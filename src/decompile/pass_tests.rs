@@ -1,0 +1,925 @@
+//! Unit tests for passes the corpus alone covered: each builds a few
+//! statements of IR by hand (`Func::from_stmts`) and checks what one pass
+//! makes of them.
+
+use super::Conv;
+use super::ir::{BinOp, CallHints, Callee, Cc, Expr, Loc, Stmt, StmtKind};
+use super::passes::Func;
+use super::x86::{RAX, RBP, RDI, RSP};
+
+impl Func {
+    /// A function of x86-64 System V code for tests: blocks given as
+    /// (start, statements), each statement at its block's start plus its
+    /// index, linked by their last statements' targets.
+    pub fn from_stmts(blocks: &[(u64, Vec<StmtKind>)]) -> Func {
+        let (_, arg_regs) = super::call_regs(Conv::SysV);
+        let mut f = Func {
+            blocks: blocks
+                .iter()
+                .map(|(start, stmts)| super::ir::Block {
+                    start: *start,
+                    stmts: stmts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, k)| Stmt::new(k.clone(), start + i as u64))
+                        .collect(),
+                    succs: Vec::new(),
+                    preds: Vec::new(),
+                })
+                .collect(),
+            conv: Conv::SysV,
+            sp: RSP,
+            fp: Some(RBP),
+            full: 8,
+            preserved: vec![super::x86::RBX, RBP, 12, 13, 14, 15],
+            arg_regs: arg_regs
+                .iter()
+                .filter_map(|l| match l {
+                    Loc::Reg(r) => Some(*r),
+                    _ => None,
+                })
+                .collect(),
+            ret_regs: (RAX, Some(super::x86::XMM0)),
+            params: Vec::new(),
+            returns: None,
+            returns2: None,
+            saved: Vec::new(),
+            frame: 0,
+            escaped: Default::default(),
+            slot_webs: Default::default(),
+            shared_objects: Default::default(),
+            float_slots: Default::default(),
+            notes: Vec::new(),
+            jump_tables: Vec::new(),
+            entry_notes: Default::default(),
+            tries: Vec::new(),
+            try_regions: Vec::new(),
+            held_pads: Vec::new(),
+            eh32_sp_slot: None,
+            fp_offset: None,
+            decoded: Vec::new(),
+            folded_away: Default::default(),
+            entry_seeds: Default::default(),
+            frame_shared: false,
+            low_sp: None,
+            max_args: None,
+            min_args: None,
+            variadic: false,
+            proto: None,
+            param_decls: Vec::new(),
+            this_param: false,
+            named_params: Vec::new(),
+            ret_decl: None,
+            vars: Default::default(),
+            big_endian: false,
+            pairs64: Vec::new(),
+            pad: false,
+            ret_mem: None,
+        };
+        f.link();
+        f
+    }
+
+    /// Every statement, in block order (for assertions).
+    fn stmts(&self) -> Vec<&StmtKind> {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .map(|s| &s.kind)
+            .collect()
+    }
+}
+
+fn reg(r: u8) -> Expr {
+    Expr::reg(r)
+}
+
+fn add(a: Expr, c: i64) -> Expr {
+    Expr::bin(BinOp::Add, a, Expr::c(c as u64, 8), 8)
+}
+
+fn sub(a: Expr, c: u64) -> Expr {
+    Expr::bin(BinOp::Sub, a, Expr::c(c, 8), 8)
+}
+
+fn set(r: u8, e: Expr) -> StmtKind {
+    StmtKind::Assign(Loc::Reg(r), e)
+}
+
+fn call(to: u64) -> StmtKind {
+    StmtKind::Call {
+        ret: None,
+        ret2: None,
+        callee: Callee::Addr(to),
+        args: Vec::new(),
+        clobbers: vec![Loc::Reg(RAX), Loc::Reg(RDI)],
+        arg_regs: vec![Loc::Reg(RDI)],
+        tail: false,
+        hints: CallHints::default(),
+    }
+}
+
+fn depth(f: &Func) -> usize {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .map(Stmt::depth)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The stack pass, with a frame pointer: `push rbp; mov rbp, rsp; sub rsp,
+/// 0x10; mov dword [rbp-4], 7; call; leave; ret`. Slots are numbered from
+/// the stack pointer on entry (the return address at 0).
+#[test]
+fn stack_with_a_frame_pointer() {
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            set(RSP, sub(reg(RSP), 8)),
+            StmtKind::Store(reg(RSP), reg(RBP), 8),
+            set(RBP, reg(RSP)),
+            set(RSP, sub(reg(RSP), 0x10)),
+            StmtKind::Store(add(reg(RBP), -4), Expr::c(7, 4), 4),
+            call(0x2000),
+            set(RSP, reg(RBP)),
+            set(RBP, Expr::load(reg(RSP), 8)),
+            set(RSP, add(reg(RSP), 8)),
+            StmtKind::Return(None),
+        ],
+    )]);
+    super::passes::stack(&mut f);
+    let s = f.stmts();
+    // The pointers' own changes are gone; what they addressed are slots.
+    assert!(matches!(s[0], StmtKind::Nop));
+    assert!(matches!(
+        s[1],
+        StmtKind::Assign(Loc::Stack(-8, 8), Expr::Loc(Loc::Reg(RBP)))
+    ));
+    assert!(matches!(s[2], StmtKind::Nop));
+    assert!(matches!(
+        s[4],
+        StmtKind::Assign(Loc::Stack(-12, 4), Expr::Const(7, 4))
+    ));
+    assert!(matches!(
+        s[7],
+        StmtKind::Assign(Loc::Reg(RBP), Expr::Loc(Loc::Stack(-8, 8)))
+    ));
+    // Where the stack is at the call, for arguments passed on it.
+    let StmtKind::Call { hints, .. } = s[5] else {
+        panic!("{:?}", s[5])
+    };
+    assert_eq!(hints.sp, Some(-24));
+    assert_eq!(f.frame, 12);
+}
+
+/// Without a frame pointer (MSVC's x64 code): `sub rsp, 0x28; mov [rsp+0x20],
+/// rdi; call; add rsp, 0x28; ret`.
+#[test]
+fn stack_without_a_frame_pointer() {
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            set(RSP, sub(reg(RSP), 0x28)),
+            StmtKind::Store(add(reg(RSP), 0x20), reg(RDI), 8),
+            call(0x2000),
+            set(RSP, add(reg(RSP), 0x28)),
+            StmtKind::Return(None),
+        ],
+    )]);
+    super::passes::stack(&mut f);
+    let s = f.stmts();
+    assert!(matches!(
+        s[1],
+        StmtKind::Assign(Loc::Stack(-8, 8), Expr::Loc(Loc::Reg(RDI)))
+    ));
+    let StmtKind::Call { hints, .. } = s[2] else {
+        panic!("{:?}", s[2])
+    };
+    assert_eq!(hints.sp, Some(-0x28));
+    assert!(matches!(s[3], StmtKind::Nop));
+}
+
+/// Register splitting: a register given unrelated values in turn becomes
+/// a variable for each (`rax` here, then a web of its own).
+#[test]
+fn split_unrelated_values() {
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            set(RAX, Expr::c(1, 8)),
+            StmtKind::Store(Expr::Global(0x5000), reg(RAX), 8),
+            set(RAX, reg(RDI)),
+            StmtKind::Store(Expr::Global(0x5008), reg(RAX), 8),
+            StmtKind::Return(None),
+        ],
+    )]);
+    super::split::variables(&mut f);
+    let s = f.stmts();
+    let StmtKind::Store(_, Expr::Loc(first), _) = s[1] else {
+        panic!("{:?}", s[1])
+    };
+    let StmtKind::Assign(second, _) = s[2] else {
+        panic!("{:?}", s[2])
+    };
+    assert_ne!(first, second);
+    assert!(matches!(s[3], StmtKind::Store(_, Expr::Loc(l), _) if l == second));
+}
+
+/// ... but values that meet (an `if` giving the register one value or
+/// another, read after) stay one variable.
+#[test]
+fn split_keeps_values_that_meet() {
+    let mut f = Func::from_stmts(&[
+        (
+            0x1000,
+            vec![StmtKind::Branch(
+                Expr::Cmp(
+                    super::ir::CmpOp::Eq,
+                    Box::new(reg(RDI)),
+                    Box::new(Expr::c(0, 8)),
+                    8,
+                ),
+                0x1010,
+                0x1020,
+            )],
+        ),
+        (
+            0x1010,
+            vec![set(RAX, Expr::c(1, 8)), StmtKind::Jump(0x1030)],
+        ),
+        (
+            0x1020,
+            vec![set(RAX, Expr::c(2, 8)), StmtKind::Jump(0x1030)],
+        ),
+        (
+            0x1030,
+            vec![
+                StmtKind::Store(Expr::Global(0x5000), reg(RAX), 8),
+                StmtKind::Return(None),
+            ],
+        ),
+    ]);
+    super::split::variables(&mut f);
+    let def = |b: usize| match &f.blocks[b].stmts[0].kind {
+        StmtKind::Assign(l, _) => *l,
+        k => panic!("{k:?}"),
+    };
+    let StmtKind::Store(_, Expr::Loc(used), _) = &f.blocks[3].stmts[0].kind else {
+        panic!()
+    };
+    assert_eq!(def(1), def(2));
+    assert_eq!(def(1), *used);
+}
+
+/// A long chain of values each used once (`rax = rax * rsi`, 400 times)
+/// isn't folded into one expression deeper than `MAX_EXPR_DEPTH`: every
+/// walk over an expression is recursive.
+#[test]
+fn propagation_stops_at_the_depth_cap() {
+    let mut stmts = vec![set(RAX, reg(RDI))];
+    for _ in 0..400 {
+        stmts.push(set(
+            RAX,
+            Expr::bin(BinOp::Mul, reg(RAX), reg(super::x86::RSI), 8),
+        ));
+    }
+    stmts.push(StmtKind::Return(Some(reg(RAX))));
+    let mut f = Func::from_stmts(&[(0x1000, stmts)]);
+    super::split::variables(&mut f);
+    super::passes::propagate(&mut f);
+    let d = depth(&f);
+    // Folded whole it would be 401 deep.
+    const _: () = assert!(super::passes::MAX_EXPR_DEPTH < 401);
+    assert!(d <= super::passes::MAX_EXPR_DEPTH, "{d}");
+    // (Folded up to the cap, not stopped early.)
+    assert!(d > super::passes::MAX_EXPR_DEPTH / 2, "{d}");
+}
+
+/// `Expr::depth` counts without recursion.
+#[test]
+fn expression_depth() {
+    assert_eq!(reg(RAX).depth(), 1);
+    assert_eq!(add(reg(RAX), 1).depth(), 2);
+    let mut e = reg(RAX);
+    for _ in 0..100_000 {
+        e = Expr::Neg(Box::new(e), 8);
+    }
+    assert_eq!(e.depth(), 100_001);
+    // (Dropping a tree that deep recurses too: leave it.)
+    std::mem::forget(e);
+}
+
+/// The x87 stack's depth before each instruction (32-bit code): two loads,
+/// an add that pops one, a store that pops the other; a call whose
+/// result the code after reads in st(0) leaves one value.
+#[test]
+fn x87_depths() {
+    let code: &[u8] = &[
+        0xdd, 0x44, 0x24, 0x04, // fld qword [esp+4]
+        0xdd, 0x44, 0x24, 0x0c, // fld qword [esp+0xc]
+        0xde, 0xc1, // faddp st(1), st
+        0xdd, 0x5c, 0x24, 0x14, // fstp qword [esp+0x14]
+        0xe8, 0x00, 0x00, 0x00, 0x00, // call (the next instruction)
+        0xdd, 0x5c, 0x24, 0x14, // fstp qword [esp+0x14]
+        0xc3, // ret
+    ];
+    let mut insns = std::collections::BTreeMap::new();
+    let mut dec = iced_x86::Decoder::with_ip(32, code, 0x1000, iced_x86::DecoderOptions::NONE);
+    while dec.can_decode() {
+        let ins = dec.decode();
+        insns.insert(ins.ip(), ins);
+    }
+    let d = super::x86::Decoded {
+        insns,
+        leaders: [0x1000].into_iter().collect(),
+        tables: Default::default(),
+        data: Vec::new(),
+        sizes: Default::default(),
+        start: 0x1000,
+        reached: 0,
+        junk: 0,
+        zeros: 0,
+    };
+    let depths = super::x86::fpu_depths(&d, 0x1000, &[]);
+    let at = |a: u64| depths.get(&a).copied();
+    assert_eq!(at(0x1000), Some(0));
+    assert_eq!(at(0x1004), Some(1));
+    assert_eq!(at(0x1008), Some(2));
+    assert_eq!(at(0x100a), Some(1));
+    assert_eq!(at(0x100e), Some(0));
+    assert_eq!(at(0x1013), Some(1));
+    assert_eq!(at(0x1017), Some(0));
+}
+
+/// `infer_param_types` on one block, with one 8-byte parameter in rdi;
+/// `callee` the types callees expect, `returns` the parameters callees
+/// return as they came.
+fn param_types(
+    stmts: Vec<StmtKind>,
+    callee: &dyn Fn(&Callee, usize) -> Option<super::proto::CType>,
+    returns: &dyn Fn(&Callee) -> Vec<u8>,
+) -> Vec<Option<String>> {
+    let mut f = Func::from_stmts(&[(0x1000, stmts)]);
+    f.params = vec![(Loc::Reg(RDI), 8)];
+    super::passes::infer_param_types(&f, callee, returns)
+        .into_iter()
+        .map(|t| t.map(|t| t.text))
+        .collect()
+}
+
+fn p0() -> Expr {
+    Expr::Param(0, 8)
+}
+
+fn none(_: &Callee, _: usize) -> Option<super::proto::CType> {
+    None
+}
+
+fn nothing(_: &Callee) -> Vec<u8> {
+    Vec::new()
+}
+
+fn void_ptr(_: &Callee, _: usize) -> Option<super::proto::CType> {
+    Some(super::proto::pointer_to(
+        super::proto::base_type("void", 8),
+        8,
+    ))
+}
+
+/// A parameter copied into another register, which is read through
+/// (`result = a1; ... *result`): a pointer.
+#[test]
+fn param_read_through_a_copy() {
+    let t = param_types(
+        vec![
+            set(RAX, p0()),
+            set(RAX, Expr::c(0, 8)),
+            StmtKind::Store(Expr::Global(0x5000), Expr::load(reg(RAX), 1), 1),
+            StmtKind::Return(None),
+        ],
+        &none,
+        &nothing,
+    );
+    assert_eq!(t, [Some("char*".to_string())]);
+}
+
+/// An atomic update through it (a reference count, 192 bytes in): a
+/// pointer, to a record (struct recovery makes the field).
+#[test]
+fn param_updated_atomically() {
+    let t = param_types(
+        vec![
+            StmtKind::Call {
+                ret: Some(Loc::Reg(RAX)),
+                ret2: None,
+                callee: Callee::Named("__atomic_fetch_add".into()),
+                args: vec![add(p0(), 192), Expr::c(1, 4), Expr::c(5, 4)],
+                clobbers: Vec::new(),
+                arg_regs: Vec::new(),
+                tail: false,
+                hints: CallHints::default(),
+            },
+            StmtKind::Return(None),
+        ],
+        &none,
+        &nothing,
+    );
+    assert_eq!(t, [Some("void*".to_string())]);
+}
+
+/// A member's address passed where a pointer is expected (`f(a1 + 8)`): a
+/// `void*` (what the member is says nothing of the struct).
+#[test]
+fn param_member_passed() {
+    let mut c = call(0x2000);
+    if let StmtKind::Call { args, .. } = &mut c {
+        *args = vec![add(p0(), 8)];
+    }
+    let t = param_types(vec![c, StmtKind::Return(None)], &void_ptr, &nothing);
+    assert_eq!(t, [Some("void*".to_string())]);
+}
+
+/// Given to a callee that returns it as it came (`ctx =
+/// get_concrete(a1)`), its result read through: a pointer.
+#[test]
+fn param_returned_by_a_callee_and_read_through() {
+    let mut c = call(0x2000);
+    if let StmtKind::Call { args, ret, .. } = &mut c {
+        *args = vec![p0()];
+        *ret = Some(Loc::Reg(RAX));
+    }
+    let t = param_types(
+        vec![
+            c,
+            set(super::x86::RBX, reg(RAX)),
+            StmtKind::Store(
+                Expr::Global(0x5000),
+                Expr::load(add(reg(super::x86::RBX), 176), 8),
+                8,
+            ),
+            StmtKind::Return(None),
+        ],
+        &none,
+        &|_| vec![0],
+    );
+    assert!(t[0].as_deref().is_some_and(|t| t.ends_with('*')), "{t:?}");
+}
+
+/// Kept in a global and read through it (`argv = a2; *argv`): a pointer.
+#[test]
+fn param_read_through_a_global() {
+    let t = param_types(
+        vec![
+            StmtKind::Store(Expr::Global(0x5000), p0(), 8),
+            StmtKind::Store(
+                Expr::Global(0x5008),
+                Expr::load(Expr::load(Expr::Global(0x5000), 8), 8),
+                8,
+            ),
+            StmtKind::Return(None),
+        ],
+        &none,
+        &nothing,
+    );
+    assert!(t[0].as_deref().is_some_and(|t| t.ends_with('*')), "{t:?}");
+}
+
+/// What it points at passed as a pointer (`free(*a1)`): it points at
+/// pointers.
+#[test]
+fn param_points_at_pointers() {
+    let mut c = call(0x2000);
+    if let StmtKind::Call { args, .. } = &mut c {
+        *args = vec![Expr::load(p0(), 8)];
+    }
+    let t = param_types(
+        vec![
+            c,
+            StmtKind::Store(p0(), Expr::c(0, 8), 8),
+            StmtKind::Return(None),
+        ],
+        &void_ptr,
+        &nothing,
+    );
+    assert_eq!(t, [Some("void**".to_string())]);
+}
+
+/// A slot holding it passed by address as a `void**` (`ASN1_item_free`'s
+/// `&var_8`): it is a `void*`, also when clang's `push rax` (keeping the
+/// stack aligned) stored a register's value from before the entry there
+/// first; not when the code itself stored something else there.
+#[test]
+fn param_held_in_a_slot_passed_on() {
+    let ptr_ptr = |_: &Callee, _: usize| {
+        Some(super::proto::pointer_to(
+            super::proto::pointer_to(super::proto::base_type("void", 8), 8),
+            8,
+        ))
+    };
+    let body = |first: Expr| {
+        let mut c = call(0x2000);
+        if let StmtKind::Call { args, .. } = &mut c {
+            *args = vec![Expr::StackAddr(-8)];
+        }
+        vec![
+            StmtKind::Store(Expr::StackAddr(-8), first, 8),
+            StmtKind::Store(Expr::StackAddr(-8), p0(), 8),
+            c,
+            StmtKind::Return(None),
+        ]
+    };
+    let t = param_types(body(Expr::Loc(Loc::Reg(RAX))), &ptr_ptr, &nothing);
+    assert_eq!(t, [Some("void*".to_string())]);
+    let t = param_types(body(Expr::c(5, 8)), &ptr_ptr, &nothing);
+    assert_ne!(t, [Some("void*".to_string())]);
+}
+
+/// Read only at fixed offsets reaching 16 bytes in (`a1[72] & 2`): a
+/// record's field, not a string's 73rd character, so a plain pointer
+/// (struct recovery may make it the record); an array read at an index
+/// keeps its elements' type.
+#[test]
+fn param_read_as_a_record_or_an_array() {
+    let read = |a: Expr| StmtKind::Store(Expr::Global(0x5000), Expr::load(a, 1), 1);
+    let t = param_types(
+        vec![read(add(p0(), 72)), StmtKind::Return(None)],
+        &none,
+        &nothing,
+    );
+    assert_eq!(t, [Some("void*".to_string())]);
+    let t = param_types(
+        vec![read(add(p0(), 1)), read(p0()), StmtKind::Return(None)],
+        &none,
+        &nothing,
+    );
+    assert_eq!(t, [Some("char*".to_string())]);
+    let index = Expr::bin(BinOp::Add, p0(), reg(super::x86::RSI), 8);
+    let t = param_types(
+        vec![read(index), read(add(p0(), 72)), StmtKind::Return(None)],
+        &none,
+        &nothing,
+    );
+    assert_eq!(t, [Some("char*".to_string())]);
+}
+
+/// A parameter used only as a float (32-bit x86 passes floats on the
+/// stack: `FloatToFloat(a1, 4, 8)`) is a `float`; one also used as an
+/// integer isn't.
+#[test]
+fn param_used_as_a_float() {
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            set(
+                super::x86::XMM0,
+                Expr::FloatToFloat(Box::new(Expr::Param(0, 4)), 4, 8),
+            ),
+            StmtKind::Return(None),
+        ],
+    )]);
+    f.params = vec![(Loc::Stack(4, 4), 4)];
+    assert_eq!(super::passes::param_float_width(&f, 0), Some(4));
+    f.blocks[0].stmts.insert(
+        1,
+        Stmt::new(
+            StmtKind::Store(Expr::Global(0x5000), add(Expr::Param(0, 4), 1), 4),
+            0x1001,
+        ),
+    );
+    assert_eq!(super::passes::param_float_width(&f, 0), None);
+}
+
+#[test]
+fn jump_without_an_address_out_of_the_function() {
+    // A jump put in where a block was split has no address of its own; one
+    // out of the function (a tail call) is linked without one (fd: the
+    // decompiler failed on a closure, an index out of bounds).
+    let mut f = Func::from_stmts(&[(0x1000, vec![set(RAX, Expr::Const(1, 8)), StmtKind::Return(None)])]);
+    f.blocks[0].stmts.pop();
+    f.blocks[0].stmts.push(Stmt {
+        kind: StmtKind::Jump(0x9000),
+        addrs: Vec::new(),
+    });
+    f.link();
+    assert!(matches!(
+        f.blocks[0].stmts.last().map(|s| &s.kind),
+        Some(StmtKind::Call { tail: true, .. })
+    ));
+    // And a block of only that jump.
+    let mut g = Func::from_stmts(&[(0x2000, vec![StmtKind::Return(None)])]);
+    g.blocks[0].stmts = vec![Stmt {
+        kind: StmtKind::Jump(0x9000),
+        addrs: Vec::new(),
+    }];
+    g.link();
+}
+
+#[test]
+fn printf_formats_counted() {
+    use super::passes::{format_counts, format_wide_ints};
+    assert_eq!(format_counts("can't execute '%s'"), Some((1, 0)));
+    assert_eq!(format_counts("%*s %.2f %%"), Some((2, 1)));
+    assert_eq!(format_counts("%zu %Zd"), Some((2, 0)));
+    // nginx's `%Z` (its NUL, no argument) after its own conversions:
+    // glibc's Z is a length, so no count rather than one too many.
+    assert_eq!(format_counts("%ui%Z"), None);
+    assert_eq!(format_counts("^Ft:T:"), None);
+    assert_eq!(format_wide_ints("%s %lld %llx %jd %ld %Lf %%lld"), 3);
+}
+
+/// A call through a register both paths give the same function's address
+/// (MIPS's `lw t9, %got(f)(gp)` before each jump to a shared `jalr t9`)
+/// is a call of that function; given two different ones, it stays a call
+/// through the register.
+#[test]
+fn joined_register_callee() {
+    let build = |second: u64| {
+        let mut f = Func::from_stmts(&[
+            (
+                0x1000,
+                vec![StmtKind::Branch(
+                    Expr::Cmp(super::ir::CmpOp::Eq, Box::new(reg(RDI)), Box::new(Expr::c(0, 8)), 8),
+                    0x1010,
+                    0x1020,
+                )],
+            ),
+            (0x1010, vec![set(RAX, Expr::Global(0x4000)), StmtKind::Jump(0x1030)]),
+            (0x1020, vec![set(RAX, Expr::Global(second)), StmtKind::Jump(0x1030)]),
+            (
+                0x1030,
+                vec![
+                    StmtKind::Call {
+                        ret: None,
+                        ret2: None,
+                        callee: Callee::Ptr(reg(RAX)),
+                        args: Vec::new(),
+                        clobbers: vec![Loc::Reg(RAX)],
+                        arg_regs: vec![Loc::Reg(RDI)],
+                        tail: false,
+                        hints: CallHints::default(),
+                    },
+                    StmtKind::Return(None),
+                ],
+            ),
+        ]);
+        super::passes::resolve_register_callees(&mut f, &|e| match e {
+            Expr::Global(g) if *g >= 0x4000 => Some(*g),
+            _ => None,
+        });
+        match &f.blocks[3].stmts[0].kind {
+            StmtKind::Call { callee, .. } => callee.clone(),
+            k => panic!("{k:?}"),
+        }
+    };
+    assert_eq!(build(0x4000), Callee::Addr(0x4000));
+    assert_eq!(build(0x4100), Callee::Ptr(reg(RAX)));
+}
+
+/// clang's loop writing a number's bytes, unrolled by eight: `if (n ==
+/// 0)`, `if ((n & 7) == 0)` to the unrolled part, and there `if (n < 8)`
+/// past it. n is at least 8 there: the third test never skips (and the
+/// register the loop sets is no parameter for a way that can't be gone).
+/// Reached another way, without the first test, it stays.
+#[test]
+fn branches_the_tests_on_the_way_decide() {
+    use super::ir::{Cc, FlagOp};
+    const RCX: u8 = 1;
+    const R10: u8 = 10;
+    let flags = |op: FlagOp, a: Expr, b: Expr| {
+        StmtKind::Assign(Loc::Flags, Expr::Flags(op, Box::new(a), Box::new(b), 8))
+    };
+    let branch = |cc: Cc, t: u64, e: u64| {
+        StmtKind::Branch(Expr::Cond(cc, Box::new(Expr::Loc(Loc::Flags))), t, e)
+    };
+    let build = |other_way: bool| {
+        let mut entry = vec![
+            set(RCX, Expr::Load(Box::new(reg(RDI)), 8, false)),
+            flags(FlagOp::Logic, reg(RCX), reg(RCX)),
+            branch(Cc::E, 0x1050, 0x1010),
+        ];
+        if other_way {
+            // (A way to the third test from the entry no test is on.)
+            entry = vec![
+                set(RCX, Expr::Load(Box::new(reg(RDI)), 8, false)),
+                flags(FlagOp::Logic, reg(RDI), reg(RDI)),
+                branch(Cc::E, 0x1030, 0x1010),
+            ];
+        }
+        let mut f = Func::from_stmts(&[
+            (0x1000, entry),
+            (
+                0x1010,
+                vec![
+                    set(R10, reg(RCX)),
+                    set(R10, Expr::bin(BinOp::And, reg(R10), Expr::c(7, 8), 8)),
+                    flags(FlagOp::LogicR, reg(R10), Expr::c(7, 8)),
+                    branch(Cc::E, 0x1030, 0x1020),
+                ],
+            ),
+            (0x1020, vec![set(9, reg(RCX)), StmtKind::Jump(0x1040)]),
+            (
+                0x1030,
+                vec![
+                    flags(FlagOp::Sub, reg(RCX), Expr::c(8, 8)),
+                    branch(Cc::B, 0x1040, 0x1048),
+                ],
+            ),
+            (0x1048, vec![set(9, reg(RCX)), StmtKind::Jump(0x1040)]),
+            (
+                0x1040,
+                vec![
+                    StmtKind::Store(Expr::Global(0x5000), reg(9), 8),
+                    StmtKind::Return(None),
+                ],
+            ),
+            (0x1050, vec![StmtKind::Return(None)]),
+        ]);
+        super::implied::implied_branches(&mut f);
+        f.blocks[3].stmts.last().unwrap().kind.clone()
+    };
+    assert!(matches!(build(false), StmtKind::Jump(0x1048)));
+    assert!(matches!(build(true), StmtKind::Branch(..)));
+}
+
+#[test]
+fn conditional_writes_are_no_reads_of_a_calls_result() {
+    // (Change 719.) A call that may change rdx, then rdx written on a
+    // condition that keeps it otherwise (`movge r1, #0`): not a read of
+    // what the call left; then two writes on opposite conditions (`ite eq;
+    // moveq; andne`), which write it on every way: a read after them reads
+    // theirs, not the call's.
+    let rdx = super::x86::RDX;
+    let call_rdx = StmtKind::Call {
+        ret: Some(Loc::Reg(RAX)),
+        ret2: None,
+        callee: Callee::Addr(0x100),
+        args: Vec::new(),
+        clobbers: vec![Loc::Reg(RAX), Loc::Reg(rdx), Loc::Reg(RDI)],
+        arg_regs: vec![Loc::Reg(RDI)],
+        tail: false,
+        hints: CallHints::default(),
+    };
+    let keep = |cc: Cc, v: Expr| {
+        set(rdx, Expr::Select(Box::new(Expr::Cond(cc, Box::new(Expr::Loc(Loc::Flags)))), Box::new(v), Box::new(reg(rdx))))
+    };
+    let one = Func::from_stmts(&[(
+        0x10,
+        vec![call_rdx.clone(), keep(Cc::Ge, Expr::c(0, 8)), StmtKind::Return(Some(reg(RAX)))],
+    )]);
+    assert!(super::passes::second_result_reads(&one).is_empty());
+    let two = Func::from_stmts(&[(
+        0x10,
+        vec![
+            call_rdx,
+            keep(Cc::E, Expr::c(0, 8)),
+            keep(Cc::Ne, reg(RAX)),
+            StmtKind::Return(Some(add(reg(rdx), 0))),
+        ],
+    )]);
+    assert!(super::passes::second_result_reads(&two).is_empty());
+}
+
+/// A byte write whose value reads the bits the write before kept (`mov
+/// al, ah; shl al, 2; ...; or al, ah`): those keep the rest, not
+/// `eax = (uint8_t)...` (change 753: MSVC x86 SQLite's
+/// `sqlite3PagerSetFlags` lost `ah` once the `or`'s flags no longer read
+/// it).
+#[test]
+fn kept_bits_read_by_the_next_byte_write() {
+    let keep = |v: Expr| {
+        set(
+            RAX,
+            Expr::bin(
+                BinOp::Or,
+                Expr::bin(BinOp::And, reg(RAX), Expr::c(0xffff_ff00, 4), 4),
+                Expr::zext(v, 1, 4),
+                4,
+            ),
+        )
+    };
+    let ah = || Expr::trunc(Expr::bin(BinOp::Shr, reg(RAX), Expr::c(8, 1), 4), 1);
+    let al = || Expr::trunc(reg(RAX), 1);
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            keep(Expr::bin(BinOp::Shl, ah(), Expr::c(2, 1), 1)),
+            keep(Expr::bin(BinOp::Or, al(), ah(), 1)),
+            StmtKind::Store(Expr::Global(0x5000), al(), 1),
+            StmtKind::Return(None),
+        ],
+    )]);
+    f.conv = Conv::Cdecl32;
+    // (A `void` function: the return reads nothing.)
+    f.returns = None;
+    super::passes::dead_kept_bits_decided(&mut f);
+    // (The first keeps the rest: the second reads `ah`.)
+    assert!(
+        matches!(&f.blocks[0].stmts[0].kind, StmtKind::Assign(_, Expr::Bin(BinOp::Or, k, _, _)) if matches!(**k, Expr::Bin(BinOp::And, ..))),
+        "{:?}",
+        f.blocks[0].stmts[0].kind
+    );
+}
+
+/// A 64-bit compare whose high half reads the second parameter only
+/// through a load (`p->nUsed + N` against `p->nAlloc`: SQLite's
+/// `jsonPrintf(N, p, zFormat, ...)` on 32-bit ARM) is no pair of the
+/// first two parameters; one whose high half is the second parameter
+/// itself is (change 766).
+#[test]
+fn a_half_read_through_a_parameter_is_no_pair() {
+    use super::ir::CmpOp;
+    let p = |i: u32| Expr::Param(i, 4);
+    let pair = |hi: Expr, lo: Expr| {
+        Expr::bin(
+            BinOp::Or,
+            Expr::bin(BinOp::Shl, Expr::zext(hi, 4, 8), Expr::c(32, 8), 8),
+            Expr::zext(lo, 4, 8),
+            8,
+        )
+    };
+    let compare = |hi_base: Expr| {
+        let lo = Expr::bin(BinOp::Add, p(0), reg(6), 4);
+        let carry = Expr::zext(Expr::Cmp(CmpOp::Ult, Box::new(lo.clone()), Box::new(reg(6)), 4), 1, 4);
+        let hi = Expr::bin(
+            BinOp::Add,
+            Expr::bin(BinOp::Add, hi_base, Expr::bin(BinOp::Sar, p(0), Expr::c(31, 4), 4), 4),
+            carry,
+            4,
+        );
+        let alloc = pair(reg(2), Expr::Load(Box::new(Expr::bin(BinOp::Add, p(1), Expr::c(8, 4), 4)), 4, false));
+        Expr::Cmp(CmpOp::Ult, Box::new(pair(hi, lo)), Box::new(alloc), 8)
+    };
+    let func = |hi_base: Expr| {
+        let mut f = Func::from_stmts(&[(0x1000, vec![set(7, compare(hi_base)), StmtKind::Return(None)])]);
+        f.conv = Conv::Aapcs32;
+        f.full = 4;
+        f.arg_regs = vec![0, 1, 2, 3];
+        f.params = vec![(Loc::Reg(0), 4), (Loc::Reg(1), 4), (Loc::Reg(2), 4)];
+        f
+    };
+    let loaded = Expr::Load(Box::new(Expr::bin(BinOp::Add, p(1), Expr::c(20, 4), 4)), 4, false);
+    assert_eq!(super::passes::pair_params(&func(loaded), false), Vec::<u8>::new());
+    assert_eq!(super::passes::pair_params(&func(p(1)), false), vec![0]);
+}
+
+/// A call through the link register as it came (ARM code decoded as
+/// Thumb in a stripped copy: `r0 = lr()`) is no call through a pointer
+/// for callers' votes; one through another register is (change 768).
+#[test]
+fn a_call_through_the_link_register_is_no_pointer_call() {
+    let call_through = |r: u8| StmtKind::Call {
+        ret: None,
+        ret2: None,
+        callee: Callee::Ptr(reg(r)),
+        args: Vec::new(),
+        clobbers: Vec::new(),
+        arg_regs: Vec::new(),
+        tail: false,
+        hints: CallHints::default(),
+    };
+    let func = |r: u8| {
+        let mut f = Func::from_stmts(&[(0x1000, vec![call_through(r), StmtKind::Return(None)])]);
+        f.conv = Conv::Aapcs32;
+        f
+    };
+    assert!(super::passes::calls_through_link_register(&func(super::arm32::LR)));
+    assert!(!super::passes::calls_through_link_register(&func(3)));
+}
+
+/// A 64-bit compare of two registers past a join, one path bringing the
+/// third and fourth parameters, the other a length computed there (SQLite's
+/// `sqlite3VdbeMemSetStr(pMem, z, n, enc, xDel)` on 32-bit ARM, `n` as
+/// r3:r4): the pair r2:r3 (change 770); two different parameters brought
+/// to one register are neither.
+#[test]
+fn a_pair_compared_past_a_join_is_a_pair() {
+    use super::ir::CmpOp;
+    let p = |i: u32| Expr::Param(i, 4);
+    let pair = |hi: Expr, lo: Expr| {
+        Expr::bin(
+            BinOp::Or,
+            Expr::bin(BinOp::Shl, Expr::zext(hi, 4, 8), Expr::c(32, 8), 8),
+            Expr::zext(lo, 4, 8),
+            8,
+        )
+    };
+    let func = |other_lo: Expr| {
+        let test = Expr::Cmp(CmpOp::Lt, Box::new(reg(3)), Box::new(Expr::c(0, 4)), 4);
+        let limit = pair(reg(10), reg(7));
+        let cmp = Expr::Cmp(CmpOp::Lt, Box::new(limit), Box::new(pair(reg(3), reg(4))), 8);
+        let mut f = Func::from_stmts(&[
+            (0x1000, vec![set(4, p(2)), set(3, p(3)), StmtKind::Branch(test, 0x1010, 0x1020)]),
+            (0x1010, vec![set(4, other_lo), set(3, Expr::c(0, 4)), StmtKind::Jump(0x1020)]),
+            (0x1020, vec![set(7, cmp), StmtKind::Return(None)]),
+        ]);
+        f.conv = Conv::Aapcs32;
+        f.full = 4;
+        f.arg_regs = vec![0, 1, 2, 3];
+        f.params = vec![(Loc::Reg(0), 4), (Loc::Reg(1), 4), (Loc::Reg(2), 4), (Loc::Reg(3), 4)];
+        f
+    };
+    // (`KIRE_PAIR_COPIES_OFF`: none.)
+    assert_eq!(super::passes::pair_params(&func(Expr::c(7, 4)), false), vec![2]);
+    assert_eq!(super::passes::pair_params(&func(p(1)), false), Vec::<u8>::new());
+}

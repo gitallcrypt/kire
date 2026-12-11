@@ -1,0 +1,33 @@
+
+hello.o:     file format elf64-x86-64
+
+
+Disassembly of section .text:
+
+0000000000000000 <main>:
+   0:	f3 0f 1e fa          	endbr64
+   4:	55                   	push   %rbp
+   5:	53                   	push   %rbx
+   6:	48 83 ec 08          	sub    $0x8,%rsp
+   a:	89 fb                	mov    %edi,%ebx
+   c:	48 89 f5             	mov    %rsi,%rbp
+   f:	8d 14 7f             	lea    (%rdi,%rdi,2),%edx
+  12:	03 15 00 00 00 00    	add    0x0(%rip),%edx        # 18 <main+0x18>
+  18:	03 15 00 00 00 00    	add    0x0(%rip),%edx        # 1e <main+0x1e>
+  1e:	89 15 00 00 00 00    	mov    %edx,0x0(%rip)        # 24 <main+0x24>
+  24:	48 8b 0d 00 00 00 00 	mov    0x0(%rip),%rcx        # 2b <main+0x2b>
+  2b:	48 8d 35 00 00 00 00 	lea    0x0(%rip),%rsi        # 32 <main+0x32>
+  32:	bf 02 00 00 00       	mov    $0x2,%edi
+  37:	b8 00 00 00 00       	mov    $0x0,%eax
+  3c:	e8 00 00 00 00       	call   41 <main+0x41>
+  41:	83 fb 02             	cmp    $0x2,%ebx
+  44:	7f 10                	jg     56 <main+0x56>
+  46:	48 8b 7d 00          	mov    0x0(%rbp),%rdi
+  4a:	e8 00 00 00 00       	call   4f <main+0x4f>
+  4f:	48 83 c4 08          	add    $0x8,%rsp
+  53:	5b                   	pop    %rbx
+  54:	5d                   	pop    %rbp
+  55:	c3                   	ret
+  56:	48 8b 7d 08          	mov    0x8(%rbp),%rdi
+  5a:	e8 00 00 00 00       	call   5f <main+0x5f>
+  5f:	eb e5                	jmp    46 <main+0x46>

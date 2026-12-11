@@ -1,0 +1,100 @@
+
+fs32.o:     file format elf32-i386
+
+
+Disassembly of section .text:
+
+00000000 <add>:
+   0:	e8 00 00 00 00       	call   5 <add+0x5>
+   5:	58                   	pop    %eax
+   6:	81 c0 03 00 00 00    	add    $0x3,%eax
+   c:	8b 80 00 00 00 00    	mov    0x0(%eax),%eax
+  12:	0f af 44 24 08       	imul   0x8(%esp),%eax
+  17:	03 44 24 04          	add    0x4(%esp),%eax
+  1b:	c3                   	ret
+  1c:	90                   	nop
+  1d:	90                   	nop
+  1e:	90                   	nop
+  1f:	90                   	nop
+
+00000020 <_start>:
+  20:	56                   	push   %esi
+  21:	e8 00 00 00 00       	call   26 <_start+0x6>
+  26:	58                   	pop    %eax
+  27:	81 c0 03 00 00 00    	add    $0x3,%eax
+  2d:	8b 90 00 00 00 00    	mov    0x0(%eax),%edx
+  33:	8b 88 00 00 00 00    	mov    0x0(%eax),%ecx
+  39:	0f af ca             	imul   %edx,%ecx
+  3c:	8b b0 04 00 00 00    	mov    0x4(%eax),%esi
+  42:	0f af f2             	imul   %edx,%esi
+  45:	46                   	inc    %esi
+  46:	89 b0 00 00 00 00    	mov    %esi,0x0(%eax)
+  4c:	8b b0 08 00 00 00    	mov    0x8(%eax),%esi
+  52:	0f af f2             	imul   %edx,%esi
+  55:	83 c6 02             	add    $0x2,%esi
+  58:	89 b0 04 00 00 00    	mov    %esi,0x4(%eax)
+  5e:	8b b0 0c 00 00 00    	mov    0xc(%eax),%esi
+  64:	0f af f2             	imul   %edx,%esi
+  67:	83 c6 03             	add    $0x3,%esi
+  6a:	89 b0 08 00 00 00    	mov    %esi,0x8(%eax)
+  70:	8b b0 10 00 00 00    	mov    0x10(%eax),%esi
+  76:	0f af f2             	imul   %edx,%esi
+  79:	83 c6 04             	add    $0x4,%esi
+  7c:	89 b0 0c 00 00 00    	mov    %esi,0xc(%eax)
+  82:	8b b0 14 00 00 00    	mov    0x14(%eax),%esi
+  88:	0f af f2             	imul   %edx,%esi
+  8b:	83 c6 05             	add    $0x5,%esi
+  8e:	89 b0 10 00 00 00    	mov    %esi,0x10(%eax)
+  94:	8b b0 18 00 00 00    	mov    0x18(%eax),%esi
+  9a:	0f af f2             	imul   %edx,%esi
+  9d:	83 c6 06             	add    $0x6,%esi
+  a0:	89 b0 14 00 00 00    	mov    %esi,0x14(%eax)
+  a6:	8b b0 1c 00 00 00    	mov    0x1c(%eax),%esi
+  ac:	0f af f2             	imul   %edx,%esi
+  af:	83 c6 07             	add    $0x7,%esi
+  b2:	89 b0 18 00 00 00    	mov    %esi,0x18(%eax)
+  b8:	8b b0 20 00 00 00    	mov    0x20(%eax),%esi
+  be:	0f af f2             	imul   %edx,%esi
+  c1:	83 c6 08             	add    $0x8,%esi
+  c4:	89 b0 1c 00 00 00    	mov    %esi,0x1c(%eax)
+  ca:	8b b0 24 00 00 00    	mov    0x24(%eax),%esi
+  d0:	0f af f2             	imul   %edx,%esi
+  d3:	83 c6 09             	add    $0x9,%esi
+  d6:	89 b0 20 00 00 00    	mov    %esi,0x20(%eax)
+  dc:	8b b0 28 00 00 00    	mov    0x28(%eax),%esi
+  e2:	0f af f2             	imul   %edx,%esi
+  e5:	83 c6 0a             	add    $0xa,%esi
+  e8:	89 b0 24 00 00 00    	mov    %esi,0x24(%eax)
+  ee:	8b b0 2c 00 00 00    	mov    0x2c(%eax),%esi
+  f4:	0f af f2             	imul   %edx,%esi
+  f7:	83 c6 0b             	add    $0xb,%esi
+  fa:	89 b0 28 00 00 00    	mov    %esi,0x28(%eax)
+ 100:	8b b0 30 00 00 00    	mov    0x30(%eax),%esi
+ 106:	0f af f2             	imul   %edx,%esi
+ 109:	83 c6 0c             	add    $0xc,%esi
+ 10c:	89 b0 2c 00 00 00    	mov    %esi,0x2c(%eax)
+ 112:	8b b0 34 00 00 00    	mov    0x34(%eax),%esi
+ 118:	0f af f2             	imul   %edx,%esi
+ 11b:	83 c6 0d             	add    $0xd,%esi
+ 11e:	89 b0 30 00 00 00    	mov    %esi,0x30(%eax)
+ 124:	8b b0 38 00 00 00    	mov    0x38(%eax),%esi
+ 12a:	0f af f2             	imul   %edx,%esi
+ 12d:	83 c6 0e             	add    $0xe,%esi
+ 130:	89 b0 34 00 00 00    	mov    %esi,0x34(%eax)
+ 136:	0f af ca             	imul   %edx,%ecx
+ 139:	83 c1 0f             	add    $0xf,%ecx
+ 13c:	89 88 38 00 00 00    	mov    %ecx,0x38(%eax)
+ 142:	cd 80                	int    $0x80
+ 144:	90                   	nop
+ 145:	90                   	nop
+ 146:	90                   	nop
+ 147:	90                   	nop
+ 148:	90                   	nop
+ 149:	90                   	nop
+ 14a:	90                   	nop
+ 14b:	90                   	nop
+ 14c:	90                   	nop
+ 14d:	90                   	nop
+ 14e:	90                   	nop
+ 14f:	90                   	nop
+ 150:	eb fe                	jmp    150 <_start+0x130>

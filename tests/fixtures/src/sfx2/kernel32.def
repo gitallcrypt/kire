@@ -1,0 +1,13 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetModuleFileNameW@12
+CreateFileW@28
+ReadFile@20
+WriteFile@20
+SetFilePointer@16
+GetFileSize@8
+CloseHandle@4
+GetTempPathW@8
+GetTempFileNameW@16
+LoadLibraryW@4
+GetProcAddress@8

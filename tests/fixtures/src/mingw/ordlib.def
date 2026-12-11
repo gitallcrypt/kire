@@ -1,0 +1,3 @@
+LIBRARY ordlib.dll
+EXPORTS
+open_database @505 NONAME

@@ -1,0 +1,42 @@
+100 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&Open...", 1001
+        MENUITEM "&Save", 1002
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit", 1003
+    END
+    POPUP "&Tools"
+    BEGIN
+        MENUITEM "&Count windows", 1005
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About...", 1004
+    END
+END
+
+101 DIALOGEX 0, 0, 180, 70
+CAPTION "About MSVC GUI"
+BEGIN
+    LTEXT "Name:", -1, 10, 10, 40, 10
+    EDITTEXT 201, 50, 10, 120, 12
+    DEFPUSHBUTTON "OK", 1, 30, 50, 50, 14
+    PUSHBUTTON "Cancel", 2, 100, 50, 50, 14
+END
+
+102 DIALOGEX 0, 0, 180, 70
+CAPTION "Open by name"
+BEGIN
+    LTEXT "File:", -1, 10, 10, 40, 10
+    EDITTEXT 201, 50, 10, 120, 12
+    DEFPUSHBUTTON "Open", 1, 30, 50, 50, 14
+    PUSHBUTTON "Cancel", 2, 100, 50, 50, 14
+END
+
+STRINGTABLE
+BEGIN
+    2001 "MSVC GUI test"
+    2002 "Saved."
+END

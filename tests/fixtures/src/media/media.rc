@@ -1,0 +1,2 @@
+beep WAVE "beep.wav"
+note RCDATA "note.txt"

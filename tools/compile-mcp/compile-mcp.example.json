@@ -1,0 +1,13 @@
+{
+  "host": "0.0.0.0",
+  "port": 8765,
+  "token_file": "~/.config/compile-mcp/token",
+  "jobs": 2,
+  "timeout": 120,
+  "keep_hours": 24,
+  "keep_builds": 200,
+  "allow_run": false,
+  "ewdk": [],
+  "path": [],
+  "toolchains": []
+}

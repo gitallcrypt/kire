@@ -1,0 +1,3602 @@
+//! Decompiled functions as C that compiles: a preamble declaring what
+//! they use (the types, from debug information, the project's
+//! declarations and headers; prototypes of the functions they call;
+//! the globals they read and write), then the functions. For pasting into
+//! Compiler Explorer and comparing the assembly with the binary's.
+
+use crate::hmap::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use super::ctypes::{Record, TypeEnv};
+use super::proto::{CType, Proto, TKind};
+
+/// What the emitter is told about the names the functions use.
+pub struct Names<'a> {
+    /// The binary's platform: a library constant the readable view names
+    /// is defined with its value there (`RTLD_GLOBAL`). (Change 540.)
+    pub platform: Option<super::consts::Platform>,
+    /// A function's prototype by name (the project's headers and
+    /// declarations, debug information, the library table).
+    pub proto: &'a dyn Fn(&str) -> Option<Proto>,
+    /// A function of the binary without one: whether it returns a value
+    /// (none: not a function of the binary).
+    pub returns: &'a dyn Fn(&str) -> Option<bool>,
+    /// ... and whether what it returns is a floating-point number (in
+    /// xmm0, v0): `double`, not `int64_t`.
+    /// A function of the binary returning floating point: its type.
+    pub float_ret: &'a dyn Fn(&str) -> Option<&'static str>,
+    /// A function taking only floats, some `float`s: its result and
+    /// parameters (`float_sig_of`).
+    pub float_sig: &'a dyn Fn(&str) -> Option<(String, String)>,
+    /// ... and the struct it returns through memory its caller gives, as
+    /// the analysis found (the call is `x = f(...)`, the hidden pointer no
+    /// argument).
+    pub ret_struct: &'a dyn Fn(&str) -> Option<CType>,
+    /// A function returning a struct through memory its caller gives (a
+    /// hidden pointer before its arguments): the struct's size, said in a
+    /// comment the side-by-side runs read (`/* returned in memory: f 40
+    /// */`).
+    pub in_memory: &'a dyn Fn(&str) -> Option<u32>,
+    /// A data symbol's size (none: not one).
+    pub global: &'a dyn Fn(&str) -> Option<u64>,
+    /// A data symbol's type, when known.
+    pub global_type: &'a dyn Fn(&str) -> Option<CType>,
+    /// A function that doesn't return (`exit`, one of the binary's the
+    /// analysis found never returns).
+    pub noreturn: &'a dyn Fn(&str) -> bool,
+    /// 32-bit x86: the calling convention of a function of the binary
+    /// without a prototype, as `conv_attr` writes it, and how many 4-byte
+    /// arguments it takes (`Ctx::guessed_conv`); none: cdecl.
+    pub conv: &'a dyn Fn(&str) -> Option<(String, usize)>,
+    /// 32-bit Windows: how many 4-byte arguments a Windows API function
+    /// without a prototype takes off the stack (stdcall), by the table of
+    /// import libraries (change 501); none: not one.
+    pub api_conv: &'a dyn Fn(&str) -> Option<usize>,
+}
+
+/// What a C token is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum K {
+    Ident,
+    Punct,
+    Other,
+}
+
+struct Tok<'t> {
+    k: K,
+    t: &'t str,
+}
+
+/// The tokens of a piece of C, without comments, strings and characters.
+fn tokens(text: &str) -> Vec<Tok<'_>> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if text[i..].starts_with("//") {
+            i = text[i..].find('\n').map_or(b.len(), |e| i + e);
+        } else if text[i..].starts_with("/*") {
+            i = text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+        } else if c == b'"' || c == b'\'' {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push(Tok {
+                k: K::Other,
+                t: "\"\"",
+            });
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            out.push(Tok {
+                k: K::Ident,
+                t: &text[s..i],
+            });
+        } else if c.is_ascii_digit() {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
+                i += 1;
+            }
+            out.push(Tok {
+                k: K::Other,
+                t: &text[s..i],
+            });
+        } else {
+            let two = text.get(i..i + 2).unwrap_or("");
+            let n = if matches!(two, "->" | "::") { 2 } else { 1 };
+            out.push(Tok {
+                k: K::Punct,
+                t: &text[i..(i + n).min(b.len())],
+            });
+            i += n;
+        }
+    }
+    out
+}
+
+/// C++'s keywords, keywords only in a unit compiled as C++ (`is_cpp`,
+/// change 508; change 513: in C, BusyBox's `nc_main` has a variable
+/// `catch`, and a rethrow outside a `try` is `throw;` declared as a name).
+const CPP_KEYWORDS: &[&str] = &["try", "catch", "throw"];
+
+thread_local! {
+    /// Whether the unit `unit_prepared` writes is C++ (`is_cpp`).
+    static CPP_UNIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A word C (or, in a C++ unit, C++) keeps for itself.
+pub(crate) fn keyword(t: &str) -> bool {
+    KEYWORDS.contains(&t) || (CPP_KEYWORDS.contains(&t) && CPP_UNIT.with(|c| c.get()))
+}
+
+const KEYWORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "_Bool",
+    "bool",
+    "true",
+    "false",
+    "NULL",
+    "__asm",
+    "__asm__",
+    // (MSVC's structured exception handling.)
+    "__try",
+    "__except",
+    "__finally",
+    "__leave",
+    "__builtin_trap",
+    "__builtin_unreachable",
+    "__attribute__",
+    "__int128",
+    "_Complex",
+    // (Two results taken apart at a call, `print::pair_type`: the
+    // block's own `pair_`.)
+    "__typeof__",
+    "__real__",
+    "__imag__",
+    "__builtin_complex",
+    "pair_",
+    // (32-bit ARM's system call, its registers bound: change 597.)
+    "register",
+    "volatile",
+    "a0_",
+    "a1_",
+    "a2_",
+    "a3_",
+    "a4_",
+    "a5_",
+    "a6_",
+    "a7_",
+    "__pair128",
+    "__m128",
+    "wchar_t",
+    "size_t",
+    "ptrdiff_t",
+    "intptr_t",
+    "uintptr_t",
+];
+
+fn stdint(t: &str) -> bool {
+    matches!(
+        t,
+        "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+    )
+}
+
+/// A name as a C identifier (`uInt64_toAscii.isra.0` →
+/// `uInt64_toAscii_isra_0`, `zoo::Dog` → `zoo__Dog`).
+pub fn ident(n: &str) -> String {
+    let mut o = String::new();
+    let mut prev = ' ';
+    for c in n.chars() {
+        let after = std::mem::replace(&mut prev, c);
+        if c.is_ascii_alphanumeric() || c == '_' {
+            o.push(c);
+        } else if c == ']' && after == '[' {
+            // `operator delete[]` (as `delete[]`) isn't `delete`: MinGW's
+            // tinyxml2 destructors linked to the wrong one.
+            o.push_str("array");
+        } else if c == '~' {
+            // A destructor isn't its class's constructor
+            // (`X::~X` is `X__dtor_X`).
+            if !o.is_empty() && !o.ends_with('_') {
+                o.push('_');
+            }
+            o.push_str("dtor_");
+        } else if c == ':' || !o.ends_with('_') {
+            // (`::` is `__`.)
+            o.push('_');
+        }
+    }
+    // (Only the `_` put for what wasn't a letter: `tt_` stays.)
+    let o = if n.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        o
+    } else {
+        o.trim_end_matches('_').to_string()
+    };
+    if o.is_empty() || o.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{o}")
+    } else {
+        o
+    }
+}
+
+/// Replace names that aren't C identifiers (`f.isra.0`, `ns::f`, `T<int>`)
+/// by ones that are, wherever they stand alone.
+fn sanitize(text: &str, odd: &Renames) -> String {
+    odd.apply(text)
+}
+
+/// Names that aren't C identifiers and what they become, found in one pass
+/// over a text (a project's Rust and C++ types are tens of thousands of
+/// them, many starting alike: `core::option::Option<...>`).
+#[derive(Default)]
+pub struct Renames {
+    /// Sorted by name, so the names that start like a text narrow down a
+    /// character at a time (a binary search each).
+    names: Vec<(String, String)>,
+}
+
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+impl Renames {
+    pub fn new(names: &[String]) -> Renames {
+        let mut names: Vec<(String, String)> = names
+            .iter()
+            .filter(|n| !n.is_empty() && !n.chars().all(word_char))
+            .map(|n| (n.clone(), ident(n)))
+            .collect();
+        names.sort();
+        names.dedup_by(|a, b| a.0 == b.0);
+        Renames { names }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The longest name `rest` starts with that ends where a word does.
+    fn longest(&self, rest: &str) -> Option<&(String, String)> {
+        let b = rest.as_bytes();
+        let (mut lo, mut hi) = (0, self.names.len());
+        let mut best = None;
+        let mut d = 0;
+        while lo < hi && d < b.len() {
+            let c = b[d];
+            // In lo..hi all start with b[..d]: those shorter first, then by
+            // the byte at d.
+            let range = &self.names[lo..hi];
+            let start =
+                lo + range.partition_point(|(n, _)| n.as_bytes().get(d).is_none_or(|x| *x < c));
+            let end =
+                lo + range.partition_point(|(n, _)| n.as_bytes().get(d).is_none_or(|x| *x <= c));
+            lo = start;
+            hi = end;
+            d += 1;
+            if lo < hi
+                && self.names[lo].0.len() == d
+                && !rest[d..].chars().next().is_some_and(word_char)
+            {
+                best = Some(&self.names[lo]);
+            }
+        }
+        best
+    }
+
+    /// `text` with each of the names, where it stands alone, as its
+    /// identifier.
+    pub fn apply(&self, text: &str) -> String {
+        if self.names.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        let mut prev: Option<char> = None;
+        while i < text.len() {
+            let rest = &text[i..];
+            let c = rest.chars().next().unwrap_or(' ');
+            // A name starts here only where a word does.
+            if !prev.is_some_and(word_char)
+                && let Some((from, to)) = self.longest(rest)
+            {
+                out.push_str(to);
+                prev = from.chars().last();
+                i += from.len();
+                continue;
+            }
+            out.push(c);
+            prev = Some(c);
+            i += c.len_utf8();
+        }
+        out
+    }
+}
+
+/// A declaration with C++'s references as pointers (`const T& x` is
+/// `const T* x`): `&` after a type, before a name, `,` or `)`.
+fn no_refs(decl: &str) -> String {
+    let b: Vec<char> = decl.chars().collect();
+    let mut out = String::with_capacity(decl.len());
+    for (i, &c) in b.iter().enumerate() {
+        if c == '&' {
+            let prev = b[..i].iter().rev().find(|c| !c.is_whitespace());
+            let next = b[i + 1..].iter().find(|c| !c.is_whitespace());
+            let after_type = prev.is_some_and(|p| {
+                p.is_ascii_alphanumeric() || *p == '_' || *p == '*' || *p == '>' || *p == '&'
+            });
+            let before_name = next.is_none_or(|n| {
+                n.is_ascii_alphabetic() || *n == '_' || *n == ',' || *n == ')' || *n == '&'
+            });
+            if after_type && before_name {
+                out.push('*');
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// C++ words C doesn't have: `class x` is `struct x`. And a pointer to a
+/// function pointer as a type (`void (*)(int)*`) as C writes it
+/// (`void (**)(int)`).
+fn c_only(text: &str) -> String {
+    // `f(...)`: C before C23 needs a parameter before `...`; unprototyped
+    // takes the same calls.
+    // (Not a C++ `catch (...)`, which is no parameter list: change 508;
+    // it had become `catch ()`.)
+    let t = no_const(&ms_ints(&c_words(&ptr_to_fn_ptr(text))));
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t.as_str();
+    while let Some(i) = rest.find("(...)") {
+        out.push_str(&rest[..i]);
+        out.push_str(if rest[..i].ends_with("catch ") { "(...)" } else { "()" });
+        rest = &rest[i + 5..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// An `__except`'s filter as MSVC's C takes it: the constants as their
+/// values (no `<windows.h>` in the unit), a filter in code (`filter
+/// 0x409d36`, not decompiled) as `1`, said in a comment: they differ only
+/// while an exception is handled (change 467: each of these had been a
+/// syntax error, 590 of MSVC's stripped copies' errors).
+fn seh_c(text: &str) -> String {
+    if !text.contains("__except (") || crate::switches::on("KIRE_SEH_FILTER_AS_WRITTEN") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("__except (") {
+        let at = i + "__except (".len();
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // (The filter as `describe` writes it: no parentheses inside.)
+        let Some(e) = rest.find(')').filter(|&e| !rest[..e].contains(['(', '\n'])) else {
+            continue;
+        };
+        let f = &rest[..e];
+        let v = match f {
+            "EXCEPTION_EXECUTE_HANDLER" => Some("1"),
+            "EXCEPTION_CONTINUE_SEARCH" => Some("0"),
+            "EXCEPTION_CONTINUE_EXECUTION" => Some("-1"),
+            _ if f.starts_with("filter ") => Some("1"),
+            _ => None,
+        };
+        match v {
+            Some(v) => out.push_str(&format!("{v} /* {} */", f.replace("*/", "* /"))),
+            None => out.push_str(f),
+        }
+        rest = &rest[e..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Without `const`: the decompiled code writes what the types say it
+/// may not (`methods->xWrite = f` through a `const` pointer), and it
+/// changes nothing in the machine code.
+fn no_const(text: &str) -> String {
+    if !text.contains("const") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("const") {
+        let before = rest[..i].chars().last();
+        let after = rest[i + 5..].chars().next();
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        // Not inside a string literal: an odd number of quotes before it
+        // on its line.
+        let line_start = rest[..i].rfind('\n').map_or(0, |k| k + 1);
+        let quotes =
+            rest[line_start..i].matches('"').count() - rest[line_start..i].matches("\\\"").count();
+        out.push_str(&rest[..i]);
+        if word(before) || word(after) || quotes % 2 == 1 {
+            out.push_str("const");
+        } else if after == Some(' ') {
+            rest = &rest[i + 6..];
+            continue;
+        }
+        rest = &rest[i + 5..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// MSVC's integer types (`unsigned __int64`, from a PDB) as `<stdint.h>`'s.
+fn ms_ints(text: &str) -> String {
+    if !text.contains("__int") {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (from, to) in [
+        ("unsigned __int64", "uint64_t"),
+        ("unsigned __int32", "uint32_t"),
+        ("unsigned __int16", "uint16_t"),
+        ("unsigned __int8", "uint8_t"),
+        ("__int64", "int64_t"),
+        ("__int32", "int32_t"),
+        ("__int16", "int16_t"),
+        ("__int8", "int8_t"),
+    ] {
+        let mut res = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(from) {
+            let before = rest[..i].chars().last();
+            let after = rest[i + from.len()..].chars().next();
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            res.push_str(&rest[..i]);
+            if word(before) || word(after) {
+                res.push_str(from);
+            } else {
+                res.push_str(to);
+            }
+            rest = &rest[i + from.len()..];
+        }
+        res.push_str(rest);
+        out = res;
+    }
+    out
+}
+
+/// `class x` as `struct x`.
+fn c_words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("class ") {
+        let before = rest[..i].chars().last();
+        out.push_str(&rest[..i]);
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            out.push_str("class ");
+        } else {
+            out.push_str("struct ");
+        }
+        rest = &rest[i + 6..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn ptr_to_fn_ptr(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut from = 0;
+    while let Some(k) = out[from..].find("(*)(") {
+        let i = from + k;
+        // The parameter list's end.
+        let mut depth = 0;
+        let mut end = None;
+        for (j, c) in out[i + 3..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 3 + j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        if out[end + 1..].starts_with('*') {
+            out.replace_range(end + 1..end + 2, "");
+            out.replace_range(i..i + 3, "(**)");
+        }
+        from = i + 3;
+    }
+    out
+}
+
+/// `struct x` as (`struct`, `x`); none for a name without a tag.
+fn tag_split(n: &str) -> Option<(&str, &str)> {
+    ["struct ", "union ", "enum ", "class "]
+        .iter()
+        .find_map(|k| Some((k.trim_end(), n.strip_prefix(k)?)))
+}
+
+/// A name without its tag (`struct x` is `x`).
+fn bare_name(n: &str) -> &str {
+    tag_split(n).map_or(n, |x| x.1)
+}
+
+/// A type with the names in it as C identifiers.
+fn clean_type(t: &CType, odd: &Renames) -> CType {
+    CType {
+        text: c_words(&sanitize(&t.text, odd)),
+        pointee: t.pointee.as_deref().map(|p| Box::new(clean_type(p, odd))),
+        ..t.clone()
+    }
+}
+
+/// The types with their names (and the names in them) as C identifiers
+/// (`tinyxml2::XMLNode` is `tinyxml2__XMLNode`).
+fn clean_env(env: &TypeEnv, odd: &Renames) -> TypeEnv {
+    if odd.is_empty() {
+        return env.clone();
+    }
+    let name = |n: &str| c_words(&sanitize(n, odd));
+    let mut out = TypeEnv {
+        constants: env.constants.clone(),
+        // (Read only for the constants' values, change 539.)
+        enumerators: env.enumerators.clone(),
+        ..Default::default()
+    };
+    // (Two names may become one, `&[u8]` and `[u8]`: in order, the first;
+    // a struct defined over one only declared.)
+    let mut keys: Vec<&String> = env.records.keys().collect();
+    keys.sort();
+    for k in keys {
+        let mut r = env.records[k].clone();
+        r.name = name(&r.name);
+        for f in &mut r.fields {
+            f.ty = clean_type(&f.ty, odd);
+        }
+        match out.records.entry(name(k)) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(r);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if e.get().incomplete && !r.incomplete {
+                    e.insert(r);
+                }
+            }
+        }
+    }
+    let mut keys: Vec<&String> = env.typedefs.keys().collect();
+    keys.sort();
+    for k in keys {
+        out.typedefs
+            .entry(name(k))
+            .or_insert_with(|| clean_type(&env.typedefs[k], odd));
+    }
+    for (k, v) in &env.enums {
+        out.enums.entry(name(k)).or_insert(*v);
+    }
+    for (a, (n, t)) in &env.globals {
+        out.globals.insert(*a, (name(n), clean_type(t, odd)));
+    }
+    out
+}
+
+/// One decompiled function, in parts.
+struct Func {
+    name: String,
+    signature: String,
+    /// The comments before it (where it is, where its prototype came
+    /// from).
+    head: String,
+    text: String,
+    /// Its parameters, variables and labels.
+    locals: HashSet<String>,
+    /// The type names its declarations and casts use.
+    types: BTreeSet<String>,
+}
+
+fn parse_function(text: &str) -> Option<Func> {
+    let lines: Vec<&str> = text.lines().collect();
+    let k = lines
+        .iter()
+        .position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"))?;
+    let signature = lines[k].trim().to_string();
+    let toks = tokens(&signature);
+    // The name: the first word followed by `(` (`void (*f(int))()` too).
+    // (Not the result type of one returning a function pointer, `T
+    // (*f(int))(...)`: `T (*` is no call. Change 636,
+    // `KIRE_OPAQUE_TYPE_TAKEN_OFF`.)
+    let fptr_ret = !crate::switches::on("KIRE_OPAQUE_TYPE_TAKEN_OFF");
+    let at = (0..toks.len().saturating_sub(1)).find(|&i| {
+        toks[i].k == K::Ident
+            && toks[i + 1].t == "("
+            && !keyword(toks[i].t)
+            && !(fptr_ret && toks.get(i + 2).is_some_and(|t| t.t == "*"))
+    })?;
+    let open = at + 1;
+    let name = toks[at].t.to_string();
+    let mut locals = HashSet::default();
+    let mut types = BTreeSet::new();
+    // The return type: the words before the name.
+    let ret: Vec<&str> = toks[..at].iter().map(|t| t.t).collect();
+    type_words(&ret.join(" "), &mut types);
+    // Each parameter's type: all but its name.
+    {
+        let mut depth = 0;
+        let mut cur: Vec<&str> = Vec::new();
+        let flush = |cur: &mut Vec<&str>, types: &mut BTreeSet<String>| {
+            // (A function pointer's name, `bool (*enumerator)(char*,
+            // ...)`: not its parameters' last word, which left the name a
+            // type word, `typedef struct enumerator enumerator;` hiding the
+            // global `enumerator` x64 SDL3's WASAPI code reads. Change 652,
+            // `KIRE_FN_PTR_PARAM_NAME_OFF`.)
+            if let Some(n) = fn_ptr_name(cur) {
+                let mut c = cur.clone();
+                c.remove(n);
+                type_words(&c.join(" "), types);
+                cur.clear();
+                return;
+            }
+            if let Some(last) = cur
+                .iter()
+                .rposition(|w| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            {
+                let mut c = cur.clone();
+                c.remove(last);
+                type_words(&c.join(" "), types);
+            }
+            cur.clear();
+        };
+        for t in &toks[open..] {
+            match t.t {
+                "(" => {
+                    depth += 1;
+                    if depth > 1 {
+                        cur.push("(");
+                    }
+                }
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        flush(&mut cur, &mut types);
+                        break;
+                    }
+                    cur.push(")");
+                }
+                "," if depth == 1 => flush(&mut cur, &mut types),
+                w => cur.push(w),
+            }
+        }
+    }
+    // Parameters: the last name before each `,` or `)` (or a function
+    // pointer's, `(*f)(...)`: change 652).
+    let mut last: Option<&str> = None;
+    let mut depth = 0;
+    let rest: Vec<&str> = toks[open..].iter().map(|t| t.t).collect();
+    for (i, t) in toks[open..].iter().enumerate() {
+        if depth == 1
+            && t.t == "("
+            && let Some(n) = fn_ptr_name(&rest[i..])
+            && n == 2
+        {
+            locals.insert(rest[i + 2].to_string());
+        }
+        match t.t {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(l) = last.take() {
+                        locals.insert(l.to_string());
+                    }
+                    break;
+                }
+            }
+            "," if depth == 1 => {
+                if let Some(l) = last.take() {
+                    locals.insert(l.to_string());
+                }
+            }
+            _ if t.k == K::Ident && depth == 1 => last = Some(t.t),
+            _ => {}
+        }
+    }
+    // Variables: the declarations at the top (`T name;`, `T name[4];`).
+    for l in &lines[k + 1..] {
+        let l = l.trim();
+        if l == "{" || l.starts_with("//") {
+            continue;
+        }
+        if l.is_empty() {
+            break;
+        }
+        let decl = l.split("//").next().unwrap_or("").trim();
+        // (`T name = 0;`: a variable read before it is set, zeroed.)
+        let zeroed;
+        let decl = match decl.strip_suffix(" = 0;") {
+            Some(d) => {
+                zeroed = format!("{d};");
+                zeroed.as_str()
+            }
+            None => decl,
+        };
+        let ts = tokens(decl);
+        // `T name;`, `T* name[4];`, `int (*f)(int);`: words, `*`, sizes.
+        let words = ts.iter().filter(|t| t.k == K::Ident).count();
+        // `int (*f)(int);`, not a call (`free(*(int64_t*)p);` in a
+        // function without variables).
+        let fn_ptr = ts.windows(5).any(|w| {
+            w[0].t == "("
+                && w[1].t == "*"
+                && w[2].k == K::Ident
+                && w[3].t == ")"
+                && matches!(w[4].t, "(" | "[")
+        });
+        if !decl.ends_with(';')
+            || decl.contains('=')
+            || decl.contains('(') && !fn_ptr
+            || ts
+                .iter()
+                .any(|t| matches!(t.t, "." | "->" | "+" | "-" | "&" | "!"))
+            || words < 2
+            || ts.first().is_none_or(|t| t.k != K::Ident)
+            // (`return (*Curl_ccalloc)(1, 88);` in a function without
+            // variables: a statement.)
+            || ts.first().is_some_and(|t| {
+                matches!(t.t, "return" | "goto" | "if" | "while" | "do" | "switch" | "case" | "else" | "for")
+            })
+        {
+            break;
+        }
+        let end = ts
+            .iter()
+            .position(|t| t.t == "[" || t.t == ";")
+            .unwrap_or(ts.len());
+        // (`int (*f)(int);`: `f`, change 652.)
+        let words_of: Vec<&str> = ts.iter().map(|t| t.t).collect();
+        let named = fn_ptr_name(&words_of).or_else(|| ts[..end].iter().rposition(|t| t.k == K::Ident));
+        if let Some(n) = named {
+            locals.insert(ts[n].t.to_string());
+            let words: Vec<&str> = ts[..n].iter().map(|t| t.t).collect();
+            type_words(&words.join(" "), &mut types);
+        }
+    }
+    // Labels.
+    for l in &lines[k..] {
+        let t = l.trim();
+        if let Some(lbl) = t.strip_suffix(':')
+            && lbl.starts_with("L_")
+        {
+            locals.insert(lbl.to_string());
+        }
+        // What a C++ catch clause declares (`} catch (eh::Error &e) {`:
+        // `e`), and its type's words (change 508).
+        if let Some(c) = t.strip_prefix("} catch (").and_then(|c| c.strip_suffix(") {"))
+            && c != "..."
+        {
+            let ts = tokens(c);
+            if let Some(n) = ts.iter().rposition(|t| t.k == K::Ident) {
+                let ty_end = if ts.iter().take(n).any(|t| t.k == K::Ident || t.t == "&" || t.t == "*") && n > 0 {
+                    locals.insert(ts[n].t.to_string());
+                    n
+                } else {
+                    ts.len()
+                };
+                let words: Vec<&str> = ts[..ty_end].iter().filter(|t| t.t != "&").map(|t| t.t).collect();
+                type_words(&words.join(" "), &mut types);
+            }
+        }
+    }
+    // Casts: `(T*)`, `(struct x*)`.
+    let body = tokens(text);
+    for (i, t) in body.iter().enumerate() {
+        if t.t != "(" {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut words: Vec<&str> = Vec::new();
+        while let Some(x) = body.get(j)
+            && (x.k == K::Ident || x.t == "*")
+        {
+            words.push(x.t);
+            j += 1;
+        }
+        if body.get(j).is_some_and(|x| x.t == ")")
+            && words.last() == Some(&"*")
+            && words.first().is_some_and(|w| *w != "*")
+        {
+            type_words(&words.join(" "), &mut types);
+        }
+    }
+    Some(Func {
+        name,
+        signature,
+        head: lines[..k]
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        text: lines[k..].join("\n"),
+        locals,
+        types,
+    })
+}
+
+/// The type names a piece of C uses: typedefs and tags (`struct x`).
+/// (`locals`: the function's variables and parameters, which may share a
+/// name with a type of another program in the project: `int action`.)
+fn type_names(text: &str, env: &TypeEnv, locals: &HashSet<String>, out: &mut BTreeSet<String>) {
+    let ts = tokens(text);
+    for (i, t) in ts.iter().enumerate() {
+        if t.k != K::Ident {
+            continue;
+        }
+        if matches!(t.t, "struct" | "union" | "enum")
+            && let Some(n) = ts.get(i + 1).filter(|n| n.k == K::Ident)
+        {
+            out.insert(format!("{} {}", t.t, n.t));
+            continue;
+        }
+        let member = i > 0 && matches!(ts[i - 1].t, "." | "->");
+        if !member
+            && !locals.contains(t.t)
+            && (env.typedefs.contains_key(t.t)
+                || env.records.contains_key(t.t)
+                || env.enums.contains_key(t.t))
+        {
+            out.insert(t.t.to_string());
+        }
+    }
+}
+
+/// Where a function pointer's name is among declaration words: `NAME` in
+/// `( * NAME ) (` or `[` (the first such). `KIRE_FN_PTR_PARAM_NAME_OFF`
+/// turns it off (change 652).
+fn fn_ptr_name(w: &[&str]) -> Option<usize> {
+    if crate::switches::on("KIRE_FN_PTR_PARAM_NAME_OFF") {
+        return None;
+    }
+    (0..w.len().saturating_sub(4)).find_map(|i| {
+        (w[i] == "("
+            && w[i + 1] == "*"
+            && w[i + 2].chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && w[i + 2].chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && w[i + 3] == ")"
+            && matches!(w[i + 4], "(" | "["))
+        .then_some(i + 2)
+    })
+}
+
+/// Every type name a type (as `declare("")` writes it) uses, known or not:
+/// typedef names, tags (`struct x`).
+fn type_words(text: &str, out: &mut BTreeSet<String>) {
+    let ts = tokens(text);
+    let mut i = 0;
+    while i < ts.len() {
+        let t = &ts[i];
+        if t.k == K::Ident {
+            if matches!(t.t, "struct" | "union" | "enum" | "class")
+                && let Some(n) = ts.get(i + 1).filter(|n| n.k == K::Ident)
+            {
+                let kw = if t.t == "class" { "struct" } else { t.t };
+                out.insert(format!("{kw} {}", n.t));
+                i += 2;
+                continue;
+            }
+            let member = i > 0 && matches!(ts[i - 1].t, "." | "->");
+            if !member && !keyword(t.t) && !stdint(t.t) && !QUALIFIERS.contains(&t.t) {
+                out.insert(t.t.to_string());
+            }
+        }
+        i += 1;
+    }
+}
+
+const QUALIFIERS: &[&str] = &[
+    "const",
+    "volatile",
+    "restrict",
+    "_Atomic",
+    "__restrict",
+    "long",
+    "short",
+    "signed",
+    "unsigned",
+    "this",
+];
+
+/// C declarations of the types `wanted` names, and those they need, in an
+/// order C accepts: the structs declared first, then the typedefs, then
+/// each struct after those it holds by value.
+/// `taken`: names of functions and globals, which a typedef of the same
+/// name would hide (`struct stat64` and `stat64()`).
+fn types_c(
+    env: &TypeEnv,
+    wanted: &BTreeSet<String>,
+    odd: &Renames,
+    taken: &BTreeSet<String>,
+) -> String {
+    // All the names needed (closing over field and typedef types).
+    let mut all: BTreeSet<String> = BTreeSet::new();
+    let mut work: Vec<String> = wanted.iter().cloned().collect();
+    while let Some(n) = work.pop() {
+        if builtin(&n) || !all.insert(n.clone()) {
+            continue;
+        }
+        let mut more = BTreeSet::new();
+        if let Some(t) = env.typedefs.get(&n) {
+            type_words(&t.declare(""), &mut more);
+        }
+        if let Some(r) = env.records.get(&n) {
+            for f in &r.fields {
+                type_words(&f.ty.declare(""), &mut more);
+            }
+        }
+        for m in more {
+            if !all.contains(&m) {
+                work.push(m);
+            }
+        }
+    }
+    let mut out = String::new();
+    let tag = |n: &str| -> Option<(&'static str, String)> {
+        let (kw, rest) = n.split_once(' ')?;
+        let kw = match kw {
+            "struct" | "class" => "struct",
+            "union" => "union",
+            "enum" => "enum",
+            _ => return None,
+        };
+        Some((kw, rest.to_string()))
+    };
+    // A record known by a bare name (debug information's `zoo::Point`):
+    // declared as a struct, a typedef gives the name.
+    let bare: Vec<&String> = all
+        .iter()
+        .filter(|n| {
+            tag(n).is_none()
+                && env.records.contains_key(*n)
+                && env.typedefs.get(*n).is_none_or(|t| t.text == **n)
+        })
+        .collect();
+    // Forward declarations.
+    for n in &all {
+        if let Some((kw, rest)) = tag(n)
+            && kw != "enum"
+        {
+            let _ = writeln!(out, "{kw} {};", sanitize(&rest, odd));
+        }
+    }
+    // Each name typedef'd once (two programs of a project may give one
+    // name to a struct and an enum: SQLite's `Hash`).
+    let mut named: HashSet<String> = HashSet::default();
+    for n in &bare {
+        if taken.contains(*n) || !named.insert(n.to_string()) {
+            continue;
+        }
+        let r = &env.records[*n];
+        let kw = if r.union { "union" } else { "struct" };
+        let s = sanitize(n, odd);
+        let _ = writeln!(out, "typedef {kw} {s} {s};");
+    }
+    // Types nothing describes (`typedef void BZFILE`, a struct only
+    // declared): opaque.
+    for n in &all {
+        if tag(n).is_none()
+            && !env.records.contains_key(n)
+            && !env.typedefs.contains_key(n)
+            && !env.enums.contains_key(n)
+            && !DEFINED.contains(&n.as_str())
+            // (Not a function's or a global's name: a declarator of one
+            // returning a function pointer, `SDL_AssertState
+            // (*SDL_GetAssertionHandler_REAL(void** userdata))(...)`, had
+            // been taken for a type, `typedef struct
+            // SDL_GetAssertionHandler_REAL ...;`, which cl refuses with
+            // the function. Change 636, `KIRE_OPAQUE_TYPE_TAKEN_OFF`.)
+            && (!taken.contains(n) || crate::switches::on("KIRE_OPAQUE_TYPE_TAKEN_OFF"))
+            && named.insert(n.clone())
+        {
+            let s = sanitize(n, odd);
+            // One the prototypes' table knows (`mode_t`, `off_t`, `HANDLE`).
+            let b = super::proto::base_type(n, 8);
+            let known = match b.kind {
+                TKind::Int | TKind::Uint if matches!(b.size, 1 | 2 | 4 | 8) => Some(format!(
+                    "{}int{}_t",
+                    if b.kind == TKind::Uint { "u" } else { "" },
+                    b.size * 8
+                )),
+                TKind::Float if b.size == 4 => Some("float".into()),
+                TKind::Float if b.size == 8 => Some("double".into()),
+                TKind::Pointer => Some("void*".into()),
+                _ => None,
+            };
+            match known {
+                Some(t) => {
+                    let _ = writeln!(out, "typedef {t} {s};");
+                }
+                None => {
+                    let _ = writeln!(out, "typedef struct {s} {s};");
+                }
+            }
+        }
+    }
+    // Enums: an int of their size.
+    for n in &all {
+        if let Some(("enum", rest)) = tag(n).as_ref().map(|(k, r)| (*k, r.clone())) {
+            let _ = writeln!(
+                out,
+                "enum {} {{ {}_0 }};",
+                sanitize(&rest, odd),
+                ident(&rest)
+            );
+        } else if env.enums.contains_key(n)
+            && tag(n).is_none()
+            && env.typedefs.get(n).is_none_or(|t| t.text == *n)
+            && named.insert(n.clone())
+        {
+            let _ = writeln!(out, "typedef int32_t {};", sanitize(n, odd));
+        }
+    }
+    // Typedefs and structs, each after what it needs: the typedefs it
+    // names, the structs it holds by value.
+    let mut e = Emit {
+        env,
+        odd,
+        done: HashSet::default(),
+        out,
+    };
+    for n in &all {
+        e.need(n, 0);
+    }
+    e.out
+}
+
+struct Emit<'a> {
+    env: &'a TypeEnv,
+    odd: &'a Renames,
+    done: HashSet<String>,
+    out: String,
+}
+
+impl Emit<'_> {
+    /// The struct a type holds by value (through arrays and typedefs).
+    fn by_value(&self, t: &CType) -> Option<String> {
+        let mut t = t;
+        while t.kind == TKind::Aggregate
+            && let Some(e) = t.pointee.as_deref()
+        {
+            t = e;
+        }
+        if t.kind != TKind::Aggregate {
+            return None;
+        }
+        let mut name = t.text.clone();
+        for _ in 0..8 {
+            match self.env.typedefs.get(&name) {
+                Some(x) if x.kind == TKind::Aggregate && x.text != name => {
+                    let mut y = x;
+                    while y.kind == TKind::Aggregate
+                        && let Some(e) = y.pointee.as_deref()
+                    {
+                        y = e;
+                    }
+                    name = y.text.clone();
+                }
+                _ => break,
+            }
+        }
+        if self.env.records.contains_key(&name) {
+            return Some(name);
+        }
+        // `struct x` known as `x` (debug information's names).
+        let bare = ["struct ", "union ", "class "]
+            .iter()
+            .find_map(|p| name.strip_prefix(p))?;
+        self.env
+            .records
+            .contains_key(bare)
+            .then(|| bare.to_string())
+    }
+
+    /// The typedefs a type names.
+    fn typedefs_in(&self, t: &CType, me: &str) -> Vec<String> {
+        let mut words = BTreeSet::new();
+        type_words(&t.declare(""), &mut words);
+        words
+            .into_iter()
+            .filter(|w| w != me && self.env.typedefs.contains_key(w) && !builtin(w))
+            .collect()
+    }
+
+    fn need(&mut self, n: &str, depth: u32) {
+        self.need_typedef(n, depth);
+        self.need_record(n, depth);
+    }
+
+    /// A typedef, after the typedefs it names (and the struct an array of
+    /// them holds).
+    fn need_typedef(&mut self, n: &str, depth: u32) {
+        if depth > 64 || !self.done.insert(format!("t {n}")) {
+            return;
+        }
+        let Some(t) = self.env.typedefs.get(n) else {
+            return;
+        };
+        for d in self.typedefs_in(t, n) {
+            self.need_typedef(&d, depth + 1);
+        }
+        if t.pointee.is_some()
+            && t.kind == TKind::Aggregate
+            && let Some(r) = self.by_value(t)
+        {
+            self.need_record(&r, depth + 1);
+        }
+        // (A typedef of itself, `typedef struct x x`, is the record's.)
+        if t.text != n {
+            let mut d = t.declare(n);
+            // A function type (what `X*` points at), not a pointer to one.
+            if function_type(t) {
+                d = d.replacen(&format!("(*{n})"), &format!("({n})"), 1);
+            }
+            let _ = writeln!(self.out, "typedef {};", sanitize(&d, self.odd));
+        }
+    }
+
+    /// A struct, after the typedefs it names and the structs it holds.
+    fn need_record(&mut self, n: &str, depth: u32) {
+        if depth > 64 || !self.done.insert(format!("r {n}")) {
+            return;
+        }
+        let Some(r) = self.env.records.get(n) else {
+            return;
+        };
+        if r.incomplete {
+            return;
+        }
+        // (`timespec` from debug information and `struct timespec` from the
+        // C library's types: one struct.)
+        let tag = format!(
+            "#{} {}",
+            if r.union { "union" } else { "struct" },
+            bare_name(n)
+        );
+        if !self.done.insert(tag) {
+            return;
+        }
+        let mut r = r.clone();
+        for f in &r.fields {
+            for d in self.typedefs_in(&f.ty, n) {
+                self.need_typedef(&d, depth + 1);
+            }
+            if let Some(v) = self.by_value(&f.ty) {
+                self.need_record(&v, depth + 1);
+            }
+        }
+        // A struct held whole at the size C will give it, which may have
+        // grown since it was put there (a C++ class's base, which struct
+        // recovery gave fields beyond the derived class's own first one):
+        // then it overlaps the members after it, and is laid out so.
+        for f in &mut r.fields {
+            if f.ty.kind == TKind::Aggregate
+                && f.ty.pointee.is_none()
+                && f.bits.is_none()
+                && let Some(v) = self.by_value(&f.ty)
+                && let Some(held) = self.env.records.get(&v)
+                && held.size > f.ty.size
+            {
+                f.ty.size = held.size;
+            }
+        }
+        self.out.push_str(&record_text(n, &r, self.odd));
+    }
+}
+
+/// A struct as C, with its members at their offsets whatever C would do
+/// (packed, padded, aligned as the binary's).
+fn record_text(n: &str, r: &Record, odd: &Renames) -> String {
+    let kw = if r.union { "union" } else { "struct" };
+    let name = match tag_split(n) {
+        Some((_, rest)) => rest.to_string(),
+        None => n.to_string(),
+    };
+    let mut s = format!("{kw} {} {{\n", sanitize(&name, odd));
+    // (A union whose members don't all start at 0, one with an anonymous
+    // struct's members flattened into it: one anonymous struct laid out
+    // as a struct is, members that share bytes as an anonymous union.)
+    let union_laid_out = r.union && r.fields.iter().any(|f| f.offset != 0);
+    if r.union && !union_laid_out {
+        for f in &r.fields {
+            let _ = writeln!(s, "    {};", field_decl(f, odd));
+        }
+        if r.fields.is_empty() {
+            let _ = writeln!(s, "    uint8_t _all[{}];", r.size.max(1));
+        }
+    } else if union_laid_out {
+        let inner = Record {
+            union: false,
+            ..r.clone()
+        };
+        let body = struct_body(&inner, odd);
+        s.push_str("    struct {\n");
+        for l in body.lines() {
+            let _ = writeln!(s, "    {l}");
+        }
+        s.push_str("    } __attribute__((packed));\n");
+    } else {
+        s.push_str(&struct_body(r, odd));
+    }
+    // (Bit-fields laid out as GCC does on Linux, which the padding above
+    // counts on: MinGW's compilers lay them out as MSVC does by default, a
+    // whole `unsigned int` for three bits, and SQLite's `sqlite3` came out
+    // 8 bytes longer.)
+    let bits = !r.union && r.fields.iter().any(|f| f.bits.is_some());
+    let _ = writeln!(
+        s,
+        "}} __attribute__((packed, aligned({}){}));",
+        r.align.clamp(1, 16).next_power_of_two(),
+        if bits { ", gcc_struct" } else { "" }
+    );
+    s
+}
+
+/// A struct's members as C, each at its offset: padding between them,
+/// members that share bytes as an anonymous union (`overlapped_text`).
+fn struct_body(r: &Record, odd: &Renames) -> String {
+    if let Some(body) = overlapped_text(r, odd) {
+        return body;
+    }
+    let mut fields: Vec<&super::ctypes::Field> = r.fields.iter().collect();
+    fields.sort_by_key(|f| (f.offset, f.bits.map_or(0, |b| b.0)));
+    let mut pad = 0;
+    seq_text(&fields, 0, Some(r.size), "    ", &mut pad, odd)
+}
+
+/// Members one after another from byte `from` (to byte `to`, padded), each
+/// at its offset: bit fields in the unit at theirs, a member that would
+/// overlap the one before left out (`overlapped_text` keeps those).
+fn seq_text(
+    fields: &[&super::ctypes::Field],
+    from: u32,
+    to: Option<u32>,
+    ind: &str,
+    pad: &mut usize,
+    odd: &Renames,
+) -> String {
+    let mut s = String::new();
+    let mut at = from;
+    let mut bit_at: Option<(u32, u32)> = None; // (unit offset, next bit)
+    // (In a packed struct the bits follow each other whatever the type; a
+    // field wider than an `int` needs a type that wide, or C refuses it.)
+    let bit_type = |n: u32| {
+        if n > 32 {
+            "unsigned long long"
+        } else {
+            "unsigned int"
+        }
+    };
+    for f in fields {
+        if let Some((bo, bits)) = f.bits {
+            // A bit field: in the unit at its offset.
+            let unit = f.offset;
+            match bit_at {
+                Some((u, next)) if u == unit && bo >= next => {
+                    if bo > next {
+                        let _ = writeln!(s, "{ind}{} : {};", bit_type(bo - next), bo - next);
+                    }
+                }
+                _ => {
+                    if unit < at {
+                        continue;
+                    }
+                    if unit > at {
+                        let _ = writeln!(s, "{ind}uint8_t _pad{pad}[{}];", unit - at);
+                        *pad += 1;
+                    }
+                    if bo > 0 {
+                        let _ = writeln!(s, "{ind}{} : {bo};", bit_type(bo));
+                    }
+                }
+            }
+            let _ = writeln!(
+                s,
+                "{ind}{} {} : {bits};",
+                bit_type(bits),
+                field_name(&f.name)
+            );
+            bit_at = Some((unit, bo + bits));
+            at = unit + (bo + bits).div_ceil(8);
+            continue;
+        }
+        bit_at = None;
+        if f.offset < at {
+            continue;
+        }
+        if f.offset > at {
+            let _ = writeln!(s, "{ind}uint8_t _pad{pad}[{}];", f.offset - at);
+            *pad += 1;
+        }
+        let _ = writeln!(s, "{ind}{};", field_decl(f, odd));
+        at = f.offset + f.ty.size.max(if f.ty.size == 0 { 0 } else { 1 });
+    }
+    if let Some(to) = to
+        && to > at
+    {
+        let _ = writeln!(s, "{ind}uint8_t _pad{pad}[{}];", to - at);
+        *pad += 1;
+    }
+    s
+}
+
+/// A struct's members where some share their bytes (a union with no name
+/// inside it: `OVERLAPPED`'s `Offset` and `Pointer`, an anonymous union's
+/// members flattened into the struct): those as an anonymous union of
+/// anonymous structs, each laid out from the union's start. Overlap is
+/// counted in bits, so bit fields side by side in one unit don't count.
+/// None when none overlap.
+fn overlapped_text(r: &Record, odd: &Renames) -> Option<String> {
+    let mut fields: Vec<&super::ctypes::Field> = r.fields.iter().collect();
+    fields.sort_by_key(|f| (f.offset, f.bits.map_or(0, |b| b.0)));
+    let bit_start = |f: &super::ctypes::Field| f.offset * 8 + f.bits.map_or(0, |b| b.0);
+    let bit_end = |f: &super::ctypes::Field| match f.bits {
+        Some((bo, n)) => f.offset * 8 + bo + n.max(1),
+        None => (f.offset + f.ty.size.max(1)) * 8,
+    };
+    // Runs of members whose bits overlap.
+    let mut groups: Vec<Vec<&super::ctypes::Field>> = Vec::new();
+    let mut group_end = 0u32;
+    for f in fields {
+        match groups.last_mut() {
+            Some(g) if bit_start(f) < group_end => {
+                g.push(f);
+                group_end = group_end.max(bit_end(f));
+            }
+            _ => {
+                groups.push(vec![f]);
+                group_end = bit_end(f);
+            }
+        }
+    }
+    if groups.iter().all(|g| g.len() == 1) {
+        return None;
+    }
+    let mut s = String::new();
+    let mut at = 0u32;
+    let mut pad = 0;
+    let mut run: Vec<&super::ctypes::Field> = Vec::new();
+    let flush =
+        |run: &mut Vec<&super::ctypes::Field>, at: &mut u32, s: &mut String, pad: &mut usize| {
+            if run.is_empty() {
+                return;
+            }
+            s.push_str(&seq_text(run, *at, None, "    ", pad, odd));
+            *at = run
+                .iter()
+                .map(|f| bit_end(f).div_ceil(8))
+                .max()
+                .unwrap_or(*at)
+                .max(*at);
+            run.clear();
+        };
+    for g in groups {
+        if g.len() == 1 {
+            // (Kept with its neighbours: bit fields in one unit.)
+            run.push(g[0]);
+            continue;
+        }
+        flush(&mut run, &mut at, &mut s, &mut pad);
+        let start = g[0].offset;
+        if start < at {
+            // Shares a byte with the bit fields before it: left out of the
+            // layout, but named, so nothing is dropped silently.
+            let names: Vec<&str> = g.iter().map(|f| f.name.as_str()).collect();
+            let _ = writeln!(
+                s,
+                "    /* at +{start:#x}, overlapping the bit fields before: {} */",
+                names.join(", ")
+            );
+            continue;
+        }
+        if start > at {
+            let _ = writeln!(s, "    uint8_t _pad{pad}[{}];", start - at);
+            pad += 1;
+        }
+        let gend = g
+            .iter()
+            .map(|f| bit_end(f).div_ceil(8))
+            .max()
+            .unwrap_or(start);
+        // Layers of members that don't overlap each other.
+        let mut layers: Vec<Vec<&super::ctypes::Field>> = Vec::new();
+        for f in g {
+            match layers
+                .iter_mut()
+                .find(|l| l.last().is_some_and(|x| bit_end(x) <= bit_start(f)))
+            {
+                Some(l) => l.push(f),
+                None => layers.push(vec![f]),
+            }
+        }
+        s.push_str("    union {\n");
+        for l in layers {
+            let bits = l.iter().any(|f| f.bits.is_some());
+            s.push_str("        struct {\n");
+            s.push_str(&seq_text(&l, start, None, "            ", &mut pad, odd));
+            let _ = writeln!(
+                s,
+                "        }} __attribute__((packed{}));",
+                if bits { ", gcc_struct" } else { "" }
+            );
+        }
+        s.push_str("    } __attribute__((packed));\n");
+        at = gend;
+    }
+    flush(&mut run, &mut at, &mut s, &mut pad);
+    if r.size > at {
+        let _ = writeln!(s, "    uint8_t _pad{pad}[{}];", r.size - at);
+    }
+    Some(s)
+}
+
+/// A member's declaration. A struct or union with no name whose members
+/// aren't known (`union {...}`): an integer of its size, as the decompiled
+/// code uses it.
+fn field_decl(f: &super::ctypes::Field, odd: &Renames) -> String {
+    let name = field_name(&f.name);
+    if f.ty.text.contains("{...}") {
+        return match f.ty.size {
+            1 | 2 | 4 | 8 => format!("uint{}_t {name}", f.ty.size * 8),
+            s => format!("uint8_t {name}[{}]", s.max(1)),
+        };
+    }
+    sanitize(&f.ty.declare(&name), odd)
+}
+
+fn field_name(n: &str) -> String {
+    if n.is_empty() || n.starts_with('<') {
+        "_anon".into()
+    } else {
+        ident(n)
+    }
+}
+
+/// Helpers the decompiled code uses that C doesn't have (no system
+/// header: its declarations would clash with the binary's own).
+const HELPERS: &str = "typedef float __m128 __attribute__((vector_size(16), may_alias));\n\
+typedef long long __v2di_ __attribute__((vector_size(16)));\n\
+typedef int __v4si_ __attribute__((vector_size(16)));\n\
+typedef double __v2df_ __attribute__((vector_size(16)));\n\
+typedef short __v8hi_ __attribute__((vector_size(16)));\n\
+typedef signed char __v16qi_ __attribute__((vector_size(16)));\n\
+typedef unsigned long long __v2du_ __attribute__((vector_size(16)));\n\
+typedef unsigned int __v4su_ __attribute__((vector_size(16)));\n\
+typedef unsigned short __v8hu_ __attribute__((vector_size(16)));\n\
+typedef unsigned char __v16qu_ __attribute__((vector_size(16)));\n\
+static inline __m128 __vec_i64(int64_t x) { return (__m128)(__v2di_){x, 0}; }\n\
+static inline __m128 __vec_i32(int32_t x) { return (__m128)(__v4si_){x, 0, 0, 0}; }\n\
+static inline __m128 __vec_f64(double x) { return (__m128)(__v2df_){x, 0}; }\n\
+static inline __m128 __vec_f32(float x) { return (__m128){x, 0, 0, 0}; }\n\
+static inline __m128 __vec_u64x2(uint64_t lo, uint64_t hi) { return (__m128)(__v2du_){lo, hi}; }\n\
+static inline __m128 __vec_ones(void) { return (__m128)(__v2du_){~0ull, ~0ull}; }\n\
+static inline __m128 __vec_set_hi64(__m128 v, uint64_t hi) { __v2du_ u = (__v2du_)v; u[1] = hi; return (__m128)u; }\n\
+static inline uint64_t __hi_u64(__m128 x) { return ((__v2du_)x)[1]; }\n\
+static inline int64_t __lo_i64(__m128 x) { return ((__v2di_)x)[0]; }\n\
+static inline int32_t __lo_i32(__m128 x) { return ((__v4si_)x)[0]; }\n\
+static inline double __lo_f64(__m128 x) { return ((__v2df_)x)[0]; }\n\
+static inline float __lo_f32(__m128 x) { return x[0]; }\n\
+static inline uint64_t __f64_bits(double x) { uint64_t u; __builtin_memcpy(&u, &x, 8); return u; }\n\
+static inline uint32_t __f32_bits(float x) { uint32_t u; __builtin_memcpy(&u, &x, 4); return u; }\n\
+#if defined(__x86_64__) || defined(__i386__)\n\
+__attribute__((target(\"sse\"))) static inline uint32_t __getmxcsr(void) { return __builtin_ia32_stmxcsr(); }\n\
+__attribute__((target(\"sse\"))) static inline void __setmxcsr(uint32_t v) { __builtin_ia32_ldmxcsr(v); }\n\
+static inline uint16_t __x87_getsw(void) { uint16_t v; __asm__ volatile(\"fnstsw %0\" : \"=m\"(v)); return v; }\n\
+static inline uint16_t __x87_getcw(void) { uint16_t v; __asm__ volatile(\"fnstcw %0\" : \"=m\"(v)); return v; }\n\
+static inline void __x87_setcw(uint16_t v) { __asm__ volatile(\"fldcw %0\" : : \"m\"(v)); }\n\
+static inline void __x87_clex(void) { __asm__ volatile(\"fnclex\"); }\n\
+static inline uint64_t __cpuid_ab(uint64_t l, uint64_t s) { uint32_t a, b, c, d; __asm__ volatile(\"cpuid\" : \"=a\"(a), \"=b\"(b), \"=c\"(c), \"=d\"(d) : \"a\"((uint32_t)l), \"c\"((uint32_t)s)); return (uint64_t)b << 32 | a; }\n\
+static inline uint64_t __cpuid_cd(uint64_t l, uint64_t s) { uint32_t a, b, c, d; __asm__ volatile(\"cpuid\" : \"=a\"(a), \"=b\"(b), \"=c\"(c), \"=d\"(d) : \"a\"((uint32_t)l), \"c\"((uint32_t)s)); return (uint64_t)d << 32 | c; }\n\
+static inline uint64_t __xgetbv(uint64_t c) { uint32_t a, d; __asm__ volatile(\"xgetbv\" : \"=a\"(a), \"=d\"(d) : \"c\"((uint32_t)c)); return (uint64_t)d << 32 | a; }\n\
+#endif\n\
+#if defined(__aarch64__)\n\
+static inline uint64_t __getfpcr(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(v)); return v; }\n\
+static inline uint64_t __getfpsr(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpsr\" : \"=r\"(v)); return v; }\n\
+static inline void __setfpcr(uint64_t v) { __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(v)); }\n\
+static inline void __setfpsr(uint64_t v) { __asm__ volatile(\"msr fpsr, %0\" : : \"r\"(v)); }\n\
+#endif\n\
+/* Rounding to a whole number as the processor does (x86's modes: 0 to */\n\
+/* nearest even, 1 down, 2 up, 3 toward zero; -0.0, NaNs and big values */\n\
+/* kept), in plain C: `frndint`, `roundsd`, AArch64's `frint*`. */\n\
+static inline double __rnd_mode(double x, int m) { if (!(x > -4503599627370496.0 && x < 4503599627370496.0)) return x; double t = (double)(int64_t)x, d = x - t; if (m == 1) { if (t > x) t -= 1.0; } else if (m == 2) { if (t < x) t += 1.0; } else if (m == 0) { if (d > 0.5 || (d == 0.5 && ((int64_t)t & 1))) t += 1.0; else if (d < -0.5 || (d == -0.5 && ((int64_t)t & 1))) t -= 1.0; } return t == 0.0 ? x * 0.0 : t; }\n\
+static inline double __rnd_away(double x) { if (!(x > -4503599627370496.0 && x < 4503599627370496.0)) return x; double t = (double)(int64_t)x, d = x - t; if (d >= 0.5) t += 1.0; else if (d <= -0.5) t -= 1.0; return t == 0.0 ? x * 0.0 : t; }\n\
+static inline float __rnd_modef(float x, int m) { return (float)__rnd_mode(x, m); }\n\
+static inline float __rnd_awayf(float x) { return (float)__rnd_away(x); }\n\
+/* SSE4.2's `crc32`: CRC-32C (Castagnoli) of n bytes of v, bit by bit */\n\
+static inline uint64_t __crc32c(uint64_t c, uint64_t v, int n) { uint32_t r = (uint32_t)c; for (int i = 0; i < 8 * n; i++) { r ^= (uint32_t)(v >> i & 1); r = (r >> 1) ^ (0x82f63b78u & (0u - (r & 1))); } return r; }\n\
+static inline int __fpcr_rmode(uint64_t c) { int r = (int)(c >> 22) & 3; return r == 1 ? 2 : r == 2 ? 1 : r; }\n\
+#define __rnd_x87(x) __rnd_mode((x), (__x87_getcw() >> 10) & 3)\n\
+#define __rnd_sse(x) __rnd_mode((x), (int)(__getmxcsr() >> 13) & 3)\n\
+#define __rnd_ssef(x) __rnd_modef((x), (int)(__getmxcsr() >> 13) & 3)\n\
+#define __rnd_fpcr(x) __rnd_mode((x), __fpcr_rmode(__getfpcr()))\n\
+#define __rnd_fpcrf(x) __rnd_modef((x), __fpcr_rmode(__getfpcr()))\n\
+/* A fused multiply-add as FMA does it (rounded once), in plain C: the */\n\
+/* product exact as two doubles (Veltkamp, Dekker), the sum exact, the */\n\
+/* last addition rounded to odd (Boldo, Melquiond); a*b+c beyond 1e299 or */\n\
+/* with a product below 2^-960. */\n\
+static inline double __ro_add(double x, double y) { double s = x + y, bb = s - x, e = (x - (s - bb)) + (y - bb); if (e != 0.0) { union { double d; uint64_t u; } v; v.d = s; if (!(v.u & 1)) { if ((e > 0.0) == (s > 0.0)) v.u++; else v.u--; } s = v.d; } return s; }\n\
+static inline double __fused_madd(double a, double b, double c) { double p = a * b; double ap = a < 0 ? -a : a, bp = b < 0 ? -b : b, pp = p < 0 ? -p : p, cp = c < 0 ? -c : c; if (!(ap < 1e299 && bp < 1e299 && pp < 1e306 && cp < 1e306) || pp < 1.0e-289 || ap == 0.0 || bp == 0.0) { if (cp > 1.7976931348623157e308 && ap <= 1.7976931348623157e308 && bp <= 1.7976931348623157e308) return c; return p + c; } double t = 134217729.0 * a, ah = t - (t - a), al = a - ah; t = 134217729.0 * b; double bh = t - (t - b), bl = b - bh; double pl = ((ah * bh - p) + ah * bl + al * bh) + al * bl; double uh = c + p, bb = uh - c, ul = (c - (uh - bb)) + (p - bb); return uh + __ro_add(ul, pl); }\n\
+static inline float __fused_maddf(float a, float b, float c) { return (float)__ro_add((double)a * (double)b, (double)c); }\n\
+typedef struct { uint64_t lo, hi; } __pair128;\n\
+static inline __pair128 __pair128_make(uint64_t lo, uint64_t hi) { __pair128 p; p.lo = lo; p.hi = hi; return p; }\n\
+static inline __pair128 __pair128_id(__pair128 p) { return p; }\n\
+static inline __pair128 __pair128_int(uint64_t x) { __pair128 p; p.lo = x; p.hi = 0; return p; }\n\
+#define __pair128_of(x) _Generic((x), __pair128: __pair128_id, default: __pair128_int)(x)\n\
+/* Flags the decompiler couldn't turn into a comparison: x86's, as bits */\n\
+/* (1 CF, 2 ZF, 4 SF, 8 OF, 16 PF), from the operation, its operands or */\n\
+/* result, and its width. */\n\
+static inline uint32_t __flags(int k, uint64_t a, uint64_t b, int w) {\n\
+    uint64_t m = w >= 8 ? ~0ull : (1ull << (8 * w)) - 1, sb = 1ull << (8 * w - 1), r = 0, x;\n\
+    uint32_t f = 0;\n\
+    a &= m; b &= m;\n\
+    switch (k) {\n\
+    case 0: r = (a - b) & m; f = (a < b) | (((a ^ b) & (a ^ r) & sb) ? 8 : 0); break;\n\
+    case 1: r = a & b; break;\n\
+    case 3: x = (a + b) & m; r = a; f = (x < b) | (((x ^ b) & (x ^ r) & sb) ? 8 : 0); break;\n\
+    case 4: x = (a - b) & m; r = a; f = (r < b) | ((~(x ^ b) & (x ^ r) & sb) ? 8 : 0); break;\n\
+    case 7: return (a >> (b & (8 * w - 1))) & 1;\n\
+    case 8: { int64_t p; int64_t sa = w >= 8 ? (int64_t)a : (int64_t)(a << (64 - 8 * w)) >> (64 - 8 * w);\n\
+              int64_t sb2 = w >= 8 ? (int64_t)b : (int64_t)(b << (64 - 8 * w)) >> (64 - 8 * w);\n\
+              int o = __builtin_mul_overflow(sa, sb2, &p) || (w < 8 && (p < -(int64_t)sb || p >= (int64_t)sb));\n\
+              return o ? 9 : 0; }\n\
+    case 9: { uint64_t p; int o = __builtin_mul_overflow(a, b, &p) || (w < 8 && p > m); return o ? 9 : 0; }\n\
+    case 10: return (uint32_t)a;\n\
+    case 11: x = (a - b - 1) & m; r = a; f = (r <= b) | ((~(x ^ b) & (x ^ r) & sb) ? 8 : 0); break;\n\
+    case 12: x = (a + b + 1) & m; r = a; f = (x <= b) | (((x ^ b) & (x ^ r) & sb) ? 8 : 0); break;\n\
+    case 13: r = a; f = b & 1; break;\n\
+    case 2: { double x, y; if (w == 4) { float p, q; uint32_t pa = (uint32_t)a, qb = (uint32_t)b; __builtin_memcpy(&p, &pa, 4); __builtin_memcpy(&q, &qb, 4); x = p; y = q; } else { __builtin_memcpy(&x, &a, 8); __builtin_memcpy(&y, &b, 8); } if (x != x || y != y) return 1 | 2 | 16; return (x < y) | (x == y ? 2 : 0); }\n\
+    default: r = a; break;\n\
+    }\n\
+    if (r == 0) f |= 2;\n\
+    if (r & sb) f |= 4;\n\
+    x = r & 0xff;\n\
+    if (!((0x6996u >> ((x ^ (x >> 4)) & 0xf)) & 1)) f |= 16;\n\
+    return f;\n\
+}\n\
+static inline int __cc_o(uint32_t f) { return (f & 8) != 0; }\n\
+static inline int __cc_no(uint32_t f) { return (f & 8) == 0; }\n\
+static inline int __cc_b(uint32_t f) { return (f & 1) != 0; }\n\
+static inline int __cc_ae(uint32_t f) { return (f & 1) == 0; }\n\
+static inline int __cc_e(uint32_t f) { return (f & 2) != 0; }\n\
+static inline int __cc_ne(uint32_t f) { return (f & 2) == 0; }\n\
+static inline int __cc_be(uint32_t f) { return (f & 3) != 0; }\n\
+static inline int __cc_a(uint32_t f) { return (f & 3) == 0; }\n\
+static inline int __cc_s(uint32_t f) { return (f & 4) != 0; }\n\
+static inline int __cc_ns(uint32_t f) { return (f & 4) == 0; }\n\
+static inline int __cc_p(uint32_t f) { return (f & 16) != 0; }\n\
+static inline int __cc_np(uint32_t f) { return (f & 16) == 0; }\n\
+static inline int __cc_l(uint32_t f) { return !(f & 4) != !(f & 8); }\n\
+static inline int __cc_ge(uint32_t f) { return !(f & 4) == !(f & 8); }\n\
+static inline int __cc_le(uint32_t f) { return (f & 2) || !(f & 4) != !(f & 8); }\n\
+static inline int __cc_g(uint32_t f) { return !(f & 2) && !(f & 4) == !(f & 8); }\n\
+/* ARM's and MIPS's bit and byte reversals and counts */\n\
+static inline uint32_t __rev16(uint32_t x) { return (x >> 8 & 0x00ff00ffu) | (x & 0x00ff00ffu) << 8; }\n\
+static inline uint64_t __rev16_64(uint64_t x) { return (x >> 8 & 0x00ff00ff00ff00ffull) | (x & 0x00ff00ff00ff00ffull) << 8; }\n\
+static inline uint64_t __rev32_64(uint64_t x) { return (uint64_t)__builtin_bswap32((uint32_t)(x >> 32)) << 32 | __builtin_bswap32((uint32_t)x); }\n\
+static inline int32_t __revsh(uint32_t x) { return (int16_t)((x & 0xff) << 8 | (x >> 8 & 0xff)); }\n\
+static inline uint32_t __rbit(uint32_t x) { x = (x >> 1 & 0x55555555u) | (x & 0x55555555u) << 1; x = (x >> 2 & 0x33333333u) | (x & 0x33333333u) << 2; x = (x >> 4 & 0x0f0f0f0fu) | (x & 0x0f0f0f0fu) << 4; return __builtin_bswap32(x); }\n\
+static inline uint64_t __rbit64(uint64_t x) { return (uint64_t)__rbit((uint32_t)x) << 32 | __rbit((uint32_t)(x >> 32)); }\n\
+static inline uint32_t __clz(uint32_t x) { return x ? __builtin_clz(x) : 32; }\n\
+static inline uint32_t __clo(uint32_t x) { return __clz(~x); }\n\
+static inline uint32_t __wsbh(uint32_t x) { return __rev16(x); }\n\
+static inline uint64_t __rol(uint64_t x, int n) { return x << (n & 63) | x >> (-n & 63); }\n\
+static inline uint64_t __ror(uint64_t x, int n) { return x >> (n & 63) | x << (-n & 63); }\n\
+static inline uint32_t __rol32(uint32_t x, int n) { return x << (n & 31) | x >> (-n & 31); }\n\
+static inline uint32_t __ror32(uint32_t x, int n) { return x >> (n & 31) | x << (-n & 31); }\n\
+static inline uint16_t __rol16(uint16_t x, int n) { return (uint16_t)(x << (n & 15) | x >> (-n & 15)); }\n\
+static inline uint16_t __ror16(uint16_t x, int n) { return (uint16_t)(x >> (n & 15) | x << (-n & 15)); }\n\
+static inline uint8_t __rol8(uint8_t x, int n) { return (uint8_t)(x << (n & 7) | x >> (-n & 7)); }\n\
+static inline uint8_t __ror8(uint8_t x, int n) { return (uint8_t)(x >> (n & 7) | x << (-n & 7)); }\n\
+/* 32-bit MSVC's `__ultod3` and `__dtoul3`: unsigned 64-bit <-> double */\n\
+static inline double __u64_to_double(uint64_t x) { return (double)x; }\n\
+static inline uint64_t __double_to_u64(double x) { return x > -1.0 && x < 18446744073709551616.0 ? (uint64_t)x : ~(uint64_t)0; }\n\
+#ifdef __SIZEOF_INT128__\n\
+static inline uint64_t __umulh(uint64_t a, uint64_t b) { return (unsigned __int128)a * b >> 64; }\n\
+static inline int64_t __mulh(int64_t a, int64_t b) { return (__int128)a * b >> 64; }\n\
+#elif !(defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64)))\n\
+/* without __int128 (32-bit targets): by 32-bit halves (change 683) */\n\
+static inline uint64_t __umulh(uint64_t a, uint64_t b) { uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32; uint64_t ll = al * bl, lh = al * bh, hl = ah * bl; uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl; return ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32); }\n\
+static inline int64_t __mulh(int64_t a, int64_t b) { uint64_t h = __umulh((uint64_t)a, (uint64_t)b); if (a < 0) h -= (uint64_t)b; if (b < 0) h -= (uint64_t)a; return (int64_t)h; }\n\
+#endif\n\
+static inline int64_t __bsr(uint64_t x) { return 63 - __builtin_clzll(x); }\n\
+static inline void __stos1(void* d, uint8_t v, uint64_t n) { __builtin_memset(d, v, n); }\n\
+static inline void __stos2(void* d, uint16_t v, uint64_t n) { uint16_t* p = d; while (n--) *p++ = v; }\n\
+static inline void __stos4(void* d, uint32_t v, uint64_t n) { uint32_t* p = d; while (n--) *p++ = v; }\n\
+static inline void __stos8(void* d, uint64_t v, uint64_t n) { uint64_t* p = d; while (n--) *p++ = v; }\n\
+static inline void __movs1(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, n); }\n\
+/* repne scas / repe scas: how many elements it compared (to the one equal, */\n\
+/* or not, to v, or all n). */\n\
+static inline uint64_t __repne_scas1(const void* d, uint8_t v, uint64_t n) { const uint8_t* p = d; uint64_t k = 0; while (k < n) { if (p[k++] == v) break; } return k; }\n\
+static inline uint64_t __repe_scas1(const void* d, uint8_t v, uint64_t n) { const uint8_t* p = d; uint64_t k = 0; while (k < n) { if (p[k++] != v) break; } return k; }\n\
+static inline void __movs2(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, 2 * n); }\n\
+static inline void __movs4(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, 4 * n); }\n\
+static inline void __movs8(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, 8 * n); }\n\
+#if defined(__x86_64__)\n\
+static inline uint64_t __readfsqword(uint64_t o) { uint64_t v; __asm__ volatile(\"movq %%fs:(%1), %0\" : \"=r\"(v) : \"r\"(o)); return v; }\n\
+#endif\n\
+#define __isunordered(a, b) __builtin_isunordered(a, b)\n\
+#define __halt() __builtin_trap()\n\
+#define __bits_(T, x) ({ __auto_type __v = (x); T __r; __builtin_memset(&__r, 0, sizeof __r); __builtin_memcpy(&__r, &__v, sizeof __v < sizeof __r ? sizeof __v : sizeof __r); __r; })\n\
+#define __bits_int64_t(x) __bits_(int64_t, x)\n\
+#define __bits_int32_t(x) __bits_(int32_t, x)\n\
+#define __bits_int16_t(x) __bits_(int16_t, x)\n\
+#define __bits_int8_t(x) __bits_(int8_t, x)\n\
+#define __bits_double(x) __bits_(double, x)\n\
+#define __bits_float(x) __bits_(float, x)\n\
+#define __as_vec(x) __bits_(__m128, x)\n";
+
+/// SSE2 intrinsics the decompiled code uses, as GNU C vector operations
+/// (no header: `<emmintrin.h>` brings `<stdlib.h>`); each defined only
+/// where a unit uses it. Arguments of any type are taken as their bits
+/// (`__as_vec`: a pointer or a number in the low lane).
+const SSE: &[(&str, &str)] = &[
+    (
+        "_mm_or_si128",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) | (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_or_ps",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) | (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_or_pd",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) | (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_and_si128",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) & (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_and_ps",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) & (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_and_pd",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) & (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_xor_si128",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) ^ (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_xor_ps",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) ^ (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_xor_pd",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) ^ (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_andnot_si128",
+        "(a, b) ((__m128)(~(__v2di_)__as_vec(a) & (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_andnot_ps",
+        "(a, b) ((__m128)(~(__v2di_)__as_vec(a) & (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_andnot_pd",
+        "(a, b) ((__m128)(~(__v2di_)__as_vec(a) & (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_add_epi64",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) + (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_sub_epi64",
+        "(a, b) ((__m128)((__v2di_)__as_vec(a) - (__v2di_)__as_vec(b)))",
+    ),
+    (
+        "_mm_slli_epi64",
+        "(a, n) ((__m128)((__v2di_)__as_vec(a) << (n)))",
+    ),
+    (
+        "_mm_srli_epi64",
+        "(a, n) ((__m128)((__v2du_)__as_vec(a) >> (n)))",
+    ),
+    (
+        "_mm_unpacklo_epi64",
+        "(a, b) ({ __v2di_ __x = (__v2di_)__as_vec(a), __y = (__v2di_)__as_vec(b); (__m128)(__v2di_){__x[0], __y[0]}; })",
+    ),
+    (
+        "_mm_unpackhi_epi64",
+        "(a, b) ({ __v2di_ __x = (__v2di_)__as_vec(a), __y = (__v2di_)__as_vec(b); (__m128)(__v2di_){__x[1], __y[1]}; })",
+    ),
+    (
+        "_mm_add_epi32",
+        "(a, b) ((__m128)((__v4si_)__as_vec(a) + (__v4si_)__as_vec(b)))",
+    ),
+    (
+        "_mm_sub_epi32",
+        "(a, b) ((__m128)((__v4si_)__as_vec(a) - (__v4si_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmpeq_epi32",
+        "(a, b) ((__m128)((__v4si_)__as_vec(a) == (__v4si_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmpgt_epi32",
+        "(a, b) ((__m128)((__v4si_)__as_vec(a) > (__v4si_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmplt_epi32",
+        "(a, b) ((__m128)((__v4si_)__as_vec(a) < (__v4si_)__as_vec(b)))",
+    ),
+    (
+        "_mm_slli_epi32",
+        "(a, n) ((__m128)((__v4si_)__as_vec(a) << (n)))",
+    ),
+    (
+        "_mm_srli_epi32",
+        "(a, n) ((__m128)((__v4su_)__as_vec(a) >> (n)))",
+    ),
+    (
+        "_mm_srai_epi32",
+        "(a, n) ((__m128)((__v4si_)__as_vec(a) >> (n)))",
+    ),
+    (
+        "_mm_unpacklo_epi32",
+        "(a, b) ({ __v4si_ __x = (__v4si_)__as_vec(a), __y = (__v4si_)__as_vec(b); (__m128)(__v4si_){__x[0], __y[0], __x[1], __y[1]}; })",
+    ),
+    (
+        "_mm_unpackhi_epi32",
+        "(a, b) ({ __v4si_ __x = (__v4si_)__as_vec(a), __y = (__v4si_)__as_vec(b); (__m128)(__v4si_){__x[2], __y[2], __x[3], __y[3]}; })",
+    ),
+    (
+        "_mm_add_epi16",
+        "(a, b) ((__m128)((__v8hi_)__as_vec(a) + (__v8hi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_sub_epi16",
+        "(a, b) ((__m128)((__v8hi_)__as_vec(a) - (__v8hi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmpeq_epi16",
+        "(a, b) ((__m128)((__v8hi_)__as_vec(a) == (__v8hi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmpgt_epi16",
+        "(a, b) ((__m128)((__v8hi_)__as_vec(a) > (__v8hi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmplt_epi16",
+        "(a, b) ((__m128)((__v8hi_)__as_vec(a) < (__v8hi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_slli_epi16",
+        "(a, n) ((__m128)((__v8hi_)__as_vec(a) << (n)))",
+    ),
+    (
+        "_mm_srli_epi16",
+        "(a, n) ((__m128)((__v8hu_)__as_vec(a) >> (n)))",
+    ),
+    (
+        "_mm_srai_epi16",
+        "(a, n) ((__m128)((__v8hi_)__as_vec(a) >> (n)))",
+    ),
+    (
+        "_mm_unpacklo_epi16",
+        "(a, b) ({ __v8hi_ __x = (__v8hi_)__as_vec(a), __y = (__v8hi_)__as_vec(b); (__m128)(__v8hi_){__x[0], __y[0], __x[1], __y[1], __x[2], __y[2], __x[3], __y[3]}; })",
+    ),
+    (
+        "_mm_unpackhi_epi16",
+        "(a, b) ({ __v8hi_ __x = (__v8hi_)__as_vec(a), __y = (__v8hi_)__as_vec(b); (__m128)(__v8hi_){__x[4], __y[4], __x[5], __y[5], __x[6], __y[6], __x[7], __y[7]}; })",
+    ),
+    (
+        "_mm_add_epi8",
+        "(a, b) ((__m128)((__v16qi_)__as_vec(a) + (__v16qi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_sub_epi8",
+        "(a, b) ((__m128)((__v16qi_)__as_vec(a) - (__v16qi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmpeq_epi8",
+        "(a, b) ((__m128)((__v16qi_)__as_vec(a) == (__v16qi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmpgt_epi8",
+        "(a, b) ((__m128)((__v16qi_)__as_vec(a) > (__v16qi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_cmplt_epi8",
+        "(a, b) ((__m128)((__v16qi_)__as_vec(a) < (__v16qi_)__as_vec(b)))",
+    ),
+    (
+        "_mm_unpacklo_epi8",
+        "(a, b) ({ __v16qi_ __x = (__v16qi_)__as_vec(a), __y = (__v16qi_)__as_vec(b); (__m128)(__v16qi_){__x[0], __y[0], __x[1], __y[1], __x[2], __y[2], __x[3], __y[3], __x[4], __y[4], __x[5], __y[5], __x[6], __y[6], __x[7], __y[7]}; })",
+    ),
+    (
+        "_mm_unpackhi_epi8",
+        "(a, b) ({ __v16qi_ __x = (__v16qi_)__as_vec(a), __y = (__v16qi_)__as_vec(b); (__m128)(__v16qi_){__x[8], __y[8], __x[9], __y[9], __x[10], __y[10], __x[11], __y[11], __x[12], __y[12], __x[13], __y[13], __x[14], __y[14], __x[15], __y[15]}; })",
+    ),
+    ("_mm_unpacklo_pd", "(a, b) _mm_unpacklo_epi64(a, b)"),
+    ("_mm_unpacklo_ps", "(a, b) _mm_unpacklo_epi32(a, b)"),
+    ("_mm_unpackhi_pd", "(a, b) _mm_unpackhi_epi64(a, b)"),
+    ("_mm_unpackhi_ps", "(a, b) _mm_unpackhi_epi32(a, b)"),
+    (
+        "_mm_shuffle_epi32",
+        "(a, i) ({ __v4si_ __x = (__v4si_)__as_vec(a); (__m128)(__v4si_){__x[(i) & 3], __x[(i) >> 2 & 3], __x[(i) >> 4 & 3], __x[(i) >> 6 & 3]}; })",
+    ),
+    (
+        "_mm_shufflelo_epi16",
+        "(a, i) ({ __v8hi_ __x = (__v8hi_)__as_vec(a); (__m128)(__v8hi_){__x[(i) & 3], __x[(i) >> 2 & 3], __x[(i) >> 4 & 3], __x[(i) >> 6 & 3], __x[4], __x[5], __x[6], __x[7]}; })",
+    ),
+    (
+        "_mm_shufflehi_epi16",
+        "(a, i) ({ __v8hi_ __x = (__v8hi_)__as_vec(a); (__m128)(__v8hi_){__x[0], __x[1], __x[2], __x[3], __x[4 + ((i) & 3)], __x[4 + ((i) >> 2 & 3)], __x[4 + ((i) >> 4 & 3)], __x[4 + ((i) >> 6 & 3)]}; })",
+    ),
+    (
+        "_mm_packs_epi32",
+        "(a, b) ({ __v4si_ __x = (__v4si_)__as_vec(a), __y = (__v4si_)__as_vec(b); __v8hi_ __r; for (int __i = 0; __i < 4; __i++) { __r[__i] = __x[__i] > 32767 ? 32767 : __x[__i] < -32768 ? -32768 : __x[__i]; __r[__i + 4] = __y[__i] > 32767 ? 32767 : __y[__i] < -32768 ? -32768 : __y[__i]; } (__m128)__r; })",
+    ),
+    (
+        "_mm_packs_epi16",
+        "(a, b) ({ __v8hi_ __x = (__v8hi_)__as_vec(a), __y = (__v8hi_)__as_vec(b); __v16qi_ __r; for (int __i = 0; __i < 8; __i++) { __r[__i] = __x[__i] > 127 ? 127 : __x[__i] < -128 ? -128 : __x[__i]; __r[__i + 8] = __y[__i] > 127 ? 127 : __y[__i] < -128 ? -128 : __y[__i]; } (__m128)__r; })",
+    ),
+    (
+        "_mm_packus_epi16",
+        "(a, b) ({ __v8hi_ __x = (__v8hi_)__as_vec(a), __y = (__v8hi_)__as_vec(b); __v16qu_ __r; for (int __i = 0; __i < 8; __i++) { __r[__i] = __x[__i] > 255 ? 255 : __x[__i] < 0 ? 0 : __x[__i]; __r[__i + 8] = __y[__i] > 255 ? 255 : __y[__i] < 0 ? 0 : __y[__i]; } (__m128)__r; })",
+    ),
+    (
+        "_mm_packus_epi32",
+        "(a, b) ({ __v4si_ __x = (__v4si_)__as_vec(a), __y = (__v4si_)__as_vec(b); __v8hu_ __r; for (int __i = 0; __i < 4; __i++) { __r[__i] = __x[__i] > 65535 ? 65535 : __x[__i] < 0 ? 0 : __x[__i]; __r[__i + 4] = __y[__i] > 65535 ? 65535 : __y[__i] < 0 ? 0 : __y[__i]; } (__m128)__r; })",
+    ),
+    (
+        "_mm_subs_epu8",
+        "(a, b) ({ __v16qu_ __x = (__v16qu_)__as_vec(a), __y = (__v16qu_)__as_vec(b); (__m128)((__x - __y) & (__v16qu_)(__x > __y)); })",
+    ),
+    (
+        "_mm_adds_epu8",
+        "(a, b) ({ __v16qu_ __x = (__v16qu_)__as_vec(a), __y = (__v16qu_)__as_vec(b), __r = __x + __y; (__m128)(__r | (__v16qu_)(__r < __x)); })",
+    ),
+    (
+        "_mm_subs_epu16",
+        "(a, b) ({ __v8hu_ __x = (__v8hu_)__as_vec(a), __y = (__v8hu_)__as_vec(b); (__m128)((__x - __y) & (__v8hu_)(__x > __y)); })",
+    ),
+    (
+        "_mm_adds_epu16",
+        "(a, b) ({ __v8hu_ __x = (__v8hu_)__as_vec(a), __y = (__v8hu_)__as_vec(b), __r = __x + __y; (__m128)(__r | (__v8hu_)(__r < __x)); })",
+    ),
+    (
+        "_mm_add_ps",
+        "(a, b) ((__m128)((__m128)__as_vec(a) + (__m128)__as_vec(b)))",
+    ),
+    (
+        "_mm_sub_ps",
+        "(a, b) ((__m128)((__m128)__as_vec(a) - (__m128)__as_vec(b)))",
+    ),
+    (
+        "_mm_mul_ps",
+        "(a, b) ((__m128)((__m128)__as_vec(a) * (__m128)__as_vec(b)))",
+    ),
+    (
+        "_mm_div_ps",
+        "(a, b) ((__m128)((__m128)__as_vec(a) / (__m128)__as_vec(b)))",
+    ),
+    (
+        "_mm_add_pd",
+        "(a, b) ((__m128)((__v2df_)__as_vec(a) + (__v2df_)__as_vec(b)))",
+    ),
+    (
+        "_mm_sub_pd",
+        "(a, b) ((__m128)((__v2df_)__as_vec(a) - (__v2df_)__as_vec(b)))",
+    ),
+    (
+        "_mm_mul_pd",
+        "(a, b) ((__m128)((__v2df_)__as_vec(a) * (__v2df_)__as_vec(b)))",
+    ),
+    (
+        "_mm_div_pd",
+        "(a, b) ((__m128)((__v2df_)__as_vec(a) / (__v2df_)__as_vec(b)))",
+    ),
+];
+
+/// Overflow of an operation at a width (`jo` after `add`, `imul`), in
+/// plain C (MSVC too), each defined only where a unit uses it.
+pub(crate) const OVERFLOW: &[(&str, &str)] = &[
+    (
+        "__ofadd_i8",
+        "(int8_t a, int8_t b) { int8_t r = (int8_t)(uint8_t)((uint8_t)a + (uint8_t)b); return ((r ^ a) & (r ^ b)) < 0; }",
+    ),
+    (
+        "__ofsub_i8",
+        "(int8_t a, int8_t b) { int8_t r = (int8_t)(uint8_t)((uint8_t)a - (uint8_t)b); return ((a ^ b) & (a ^ r)) < 0; }",
+    ),
+    (
+        "__ofmul_i8",
+        "(int8_t a, int8_t b) { int64_t p = (int64_t)a * b; return p != (int8_t)p; }",
+    ),
+    (
+        "__ofmul_u8",
+        "(uint8_t a, uint8_t b) { return ((uint64_t)a * b) >> 8 != 0; }",
+    ),
+    (
+        "__ofadd_i16",
+        "(int16_t a, int16_t b) { int16_t r = (int16_t)(uint16_t)((uint16_t)a + (uint16_t)b); return ((r ^ a) & (r ^ b)) < 0; }",
+    ),
+    (
+        "__ofsub_i16",
+        "(int16_t a, int16_t b) { int16_t r = (int16_t)(uint16_t)((uint16_t)a - (uint16_t)b); return ((a ^ b) & (a ^ r)) < 0; }",
+    ),
+    (
+        "__ofmul_i16",
+        "(int16_t a, int16_t b) { int64_t p = (int64_t)a * b; return p != (int16_t)p; }",
+    ),
+    (
+        "__ofmul_u16",
+        "(uint16_t a, uint16_t b) { return ((uint64_t)a * b) >> 16 != 0; }",
+    ),
+    (
+        "__ofadd_i32",
+        "(int32_t a, int32_t b) { int32_t r = (int32_t)(uint32_t)((uint32_t)a + (uint32_t)b); return ((r ^ a) & (r ^ b)) < 0; }",
+    ),
+    (
+        "__ofsub_i32",
+        "(int32_t a, int32_t b) { int32_t r = (int32_t)(uint32_t)((uint32_t)a - (uint32_t)b); return ((a ^ b) & (a ^ r)) < 0; }",
+    ),
+    (
+        "__ofmul_i32",
+        "(int32_t a, int32_t b) { int64_t p = (int64_t)a * b; return p != (int32_t)p; }",
+    ),
+    (
+        "__ofmul_u32",
+        "(uint32_t a, uint32_t b) { return ((uint64_t)a * b) >> 32 != 0; }",
+    ),
+    (
+        "__ofadd_i64",
+        "(int64_t a, int64_t b) { int64_t r = (int64_t)(uint64_t)((uint64_t)a + (uint64_t)b); return ((r ^ a) & (r ^ b)) < 0; }",
+    ),
+    (
+        "__ofsub_i64",
+        "(int64_t a, int64_t b) { int64_t r = (int64_t)(uint64_t)((uint64_t)a - (uint64_t)b); return ((a ^ b) & (a ^ r)) < 0; }",
+    ),
+    (
+        "__ofmul_i64",
+        "(int64_t a, int64_t b) { if (a == 0 || b == 0) return 0; if (a == -1) return b == (int64_t)((uint64_t)1 << 63); if (b == -1) return a == (int64_t)((uint64_t)1 << 63); return (int64_t)((uint64_t)a * (uint64_t)b) / b != a; }",
+    ),
+    (
+        "__ofmul_u64",
+        "(uint64_t a, uint64_t b) { return a != 0 && a * b / a != b; }",
+    ),
+];
+
+/// The preamble's helpers, for a test of the MSVC translation.
+#[cfg(test)]
+pub fn helpers_text() -> String {
+    HELPERS.to_string()
+}
+
+/// Names the preamble defines.
+const DEFINED: &[&str] = &[
+    "__rol",
+    "__ror",
+    "__rol32",
+    "__ror32",
+    "__rol16",
+    "__ror16",
+    "__rol8",
+    "__ror8",
+    "__u64_to_double",
+    "__double_to_u64",
+    "__umulh",
+    "__mulh",
+    "__as_vec",
+    "__bsr",
+    "__stos1",
+    "__stos2",
+    "__stos4",
+    "__stos8",
+    "__movs1",
+    "__movs2",
+    "__movs4",
+    "__movs8",
+    "__repne_scas1",
+    "__repe_scas1",
+    "__readfsqword",
+    "__isunordered",
+    "__halt",
+    "__bits_int64_t",
+    "__bits_int32_t",
+    "__bits_int16_t",
+    "__bits_int8_t",
+    "__bits_double",
+    "__bits_float",
+    "__m128",
+    "__vec_i64",
+    "__vec_i32",
+    "__vec_f64",
+    "__vec_f32",
+    "__vec_u64x2",
+    "__vec_ones",
+    "__vec_set_hi64",
+    "__hi_u64",
+    "__flags",
+    "__cc_o",
+    "__cc_no",
+    "__cc_b",
+    "__cc_ae",
+    "__cc_e",
+    "__cc_ne",
+    "__cc_be",
+    "__cc_a",
+    "__cc_s",
+    "__cc_ns",
+    "__cc_p",
+    "__cc_np",
+    "__cc_l",
+    "__cc_ge",
+    "__cc_le",
+    "__cc_g",
+    "__lo_i64",
+    "__lo_i32",
+    "__lo_f64",
+    "__lo_f32",
+    "__f64_bits",
+    "__f32_bits",
+    "__getmxcsr",
+    "__setmxcsr",
+    "__x87_getsw",
+    "__cpuid_ab",
+    "__cpuid_cd",
+    "__xgetbv",
+    "__x87_getcw",
+    "__x87_setcw",
+    "__x87_clex",
+    "__getfpcr",
+    "__getfpsr",
+    "__setfpcr",
+    "__setfpsr",
+    "__rnd_mode",
+    "__rnd_away",
+    "__rnd_modef",
+    "__rnd_awayf",
+    "__crc32c",
+    "__fpcr_rmode",
+    "__rnd_x87",
+    "__rnd_sse",
+    "__rnd_ssef",
+    "__rnd_fpcr",
+    "__rnd_fpcrf",
+    "__ro_add",
+    "__fused_madd",
+    "__fused_maddf",
+    "__pair128",
+    "__pair128_make",
+    "__pair128_id",
+    "__pair128_int",
+    "__pair128_of",
+    "__rev16",
+    "__rev16_64",
+    "__rev32_64",
+    "__revsh",
+    "__rbit",
+    "__rbit64",
+    "__clz",
+    "__clo",
+    "__wsbh",
+];
+
+/// Types the compiler has (`__builtin_va_list`).
+fn builtin(n: &str) -> bool {
+    let n = n.strip_prefix("struct ").unwrap_or(n);
+    n.starts_with("__builtin_")
+        || DEFINED.contains(&n)
+        || matches!(n, "__int8" | "__int16" | "__int32" | "__int64")
+}
+
+/// The functions whose result the code uses somewhere (`x = f(`,
+/// `return f(`, an argument), in one pass over all of it.
+fn values_used(funcs: &[Func]) -> HashSet<String> {
+    let mut out = HashSet::default();
+    for f in funcs {
+        let ts = tokens(&f.text);
+        for w in ts.windows(3) {
+            if w[1].k == K::Ident
+                && w[2].t == "("
+                && matches!(
+                    w[0].t,
+                    "=" | "return" | "(" | "," | "+" | "-" | "!" | "<" | ">"
+                )
+            {
+                out.insert(w[1].t.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// `unit_prepared` with the types and names prepared for it alone (the
+/// tests'; `decompile::UnitTypes` keeps them for many).
+#[cfg(test)]
+pub fn unit(texts: &[String], env: &TypeEnv, names: &Names, odd_names: &[String]) -> String {
+    unit_prepared(texts, &prepare(env, odd_names), names)
+}
+
+/// What a unit of C that compiles (`unit_prepared`) works out from the
+/// types and names alone: done once for many units (each function alone).
+pub struct Prepared {
+    odd: Renames,
+    env: TypeEnv,
+    /// The types' names as C identifiers.
+    env_names: HashMap<String, String>,
+}
+
+pub fn prepare(env: &TypeEnv, odd_names: &[String]) -> Prepared {
+    let odd = Renames::new(odd_names);
+    let env = clean_env(env, &odd);
+    let mut env_keys: Vec<&String> = env
+        .records
+        .keys()
+        .chain(env.typedefs.keys())
+        .chain(env.enums.keys())
+        .collect();
+    env_keys.sort();
+    env_keys.dedup();
+    let env_names: HashMap<String, String> = env_keys
+        .into_iter()
+        .rev()
+        .map(|k| {
+            let bare = ["struct ", "union ", "enum "]
+                .iter()
+                .find_map(|p| k.strip_prefix(p))
+                .unwrap_or(k);
+            (ident(bare), bare.to_string())
+        })
+        .collect();
+    Prepared {
+        odd,
+        env,
+        env_names,
+    }
+}
+
+/// The C of decompiled functions (each as `decompile` writes it) that
+/// compiles alone: the preamble, then the functions, with what `prepare`
+/// worked out (`odd`: names to replace, see `ident`).
+pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
+    let timing = crate::switches::on("KIRE_EXPORT_TIME");
+    let mut t0 = std::time::Instant::now();
+    let mut lap = |what: &str| {
+        if timing {
+            eprintln!("  {what}: {:.2}s", t0.elapsed().as_secs_f64());
+            t0 = std::time::Instant::now();
+        }
+    };
+    let odd = &p.odd;
+    let env = &p.env;
+    // (Whether it is C++: a `try` with a `catch`, `is_cpp`.)
+    let cpp = !crate::switches::on("KIRE_CPP_UNITS_OFF") && texts.iter().any(|t| is_cpp(t));
+    CPP_UNIT.with(|c| c.set(cpp));
+    lap("renames, clean env");
+    // (`T* const this`: C++'s, and a variable C can't assign.)
+    let mut funcs: Vec<Func> = Vec::new();
+    // What isn't a function (one that couldn't be decompiled: why).
+    let mut others: Vec<String> = Vec::new();
+    for t in texts {
+        let r = parse_function(&seh_c(&c_only(&sanitize(t, odd))).replace("* const ", "* "));
+        match r {
+            Some(f) => funcs.push(f),
+            None => others.push(t.trim_end().to_string()),
+        }
+    }
+    lap("parse functions");
+    let defined: HashMap<&str, &Func> = funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let env_names = &p.env_names;
+    // Type names any function declares with.
+    let all_types: HashSet<String> = funcs.iter().flat_map(|f| f.types.iter().cloned()).collect();
+    let mut keywords: HashSet<&str> = KEYWORDS.iter().copied().collect();
+    if CPP_UNIT.with(|c| c.get()) {
+        keywords.extend(CPP_KEYWORDS.iter().copied());
+    }
+    // What each function names that it doesn't declare.
+    let mut calls: BTreeSet<String> = BTreeSet::new();
+    let mut globals: BTreeSet<String> = BTreeSet::new();
+    let mut types: BTreeSet<String> = BTreeSet::new();
+    for f in &funcs {
+        type_names(&f.text, env, &f.locals, &mut types);
+        types.extend(f.types.iter().cloned());
+        let ts = tokens(&f.text);
+        for (i, t) in ts.iter().enumerate() {
+            // A function or a global named as a type is (`stat64(path,
+            // &st)` with `struct stat64`; `version_info.features`, another
+            // program's `struct version_info`): by how it is used.
+            if t.k == K::Ident
+                && (env.records.contains_key(t.t)
+                    || env.typedefs.contains_key(t.t)
+                    || env.enums.contains_key(t.t))
+                && !f.locals.contains(t.t)
+                && !stdint(t.t)
+                && !keywords.contains(t.t)
+            {
+                let at = |k: usize| ts.get(k).map_or("", |n| n.t);
+                let prev = if i > 0 { ts[i - 1].t } else { "" };
+                let next = at(i + 1);
+                // `T (*f)(...)`, `(T (*)())p`, `T (*rows)[256]`: a type.
+                // (And `T (*f(int))(...)`, a function returning a pointer
+                // to a function: change 636, `KIRE_OPAQUE_TYPE_TAKEN_OFF`.)
+                // (`T (**f)(...)`, a pointer to one, ARM64 SDL3's `VkResult
+                // (**x24)(...)`: taken for a call of `VkResult`, declared
+                // `int64_t VkResult();` beside its typedef. Change 685.)
+                let more = if crate::switches::on("KIRE_FN_PTR_STARS_OFF") {
+                    0
+                } else {
+                    (i + 3..).take_while(|&k| at(k) == "*").count()
+                };
+                let fn_ptr = next == "("
+                    && at(i + 2) == "*"
+                    && ((at(i + 3 + more) == ")" && matches!(at(i + 4 + more), "(" | "["))
+                        || (at(i + 4 + more) == ")" && matches!(at(i + 5 + more), "(" | "["))
+                        || (at(i + 4) == "("
+                            && ts.get(i + 3).is_some_and(|n| n.k == K::Ident)
+                            && !crate::switches::on("KIRE_OPAQUE_TYPE_TAKEN_OFF")));
+                if !matches!(prev, "struct" | "union" | "enum" | "." | "->") {
+                    if next == "(" && !fn_ptr {
+                        calls.insert(t.t.to_string());
+                        continue;
+                    }
+                    if matches!(next, "." | "->" | "[")
+                        || (matches!(prev, "&" | "return" | "=") && !matches!(next, "*" | ")"))
+                    {
+                        globals.insert(t.t.to_string());
+                        continue;
+                    }
+                }
+            }
+            if t.k != K::Ident
+                || keywords.contains(t.t)
+                || stdint(t.t)
+                || f.locals.contains(t.t)
+                || f.types.contains(t.t)
+                || all_types.contains(t.t)
+                || env_names.contains_key(t.t)
+                || QUALIFIERS.contains(&t.t)
+            {
+                continue;
+            }
+            let prev = if i > 0 { ts[i - 1].t } else { "" };
+            if matches!(prev, "." | "->" | "struct" | "union" | "enum" | "goto") {
+                continue;
+            }
+            // (A member a statement declares, `(union { SDL_GUID s_;
+            // uint64_t i_; }){ f() }.i_`, 643's struct result's bits: a
+            // name after a type and before `;`, not a global; both had
+            // been declared `extern int64_t`. Change 671,
+            // `KIRE_UNION_MEMBERS_AS_GLOBALS`.)
+            if ts.get(i + 1).is_some_and(|n| n.t == ";")
+                && (stdint(prev) || all_types.contains(prev) || env.typedefs.contains_key(prev) || env.records.contains_key(prev))
+                && !crate::switches::on("KIRE_UNION_MEMBERS_AS_GLOBALS")
+            {
+                continue;
+            }
+            if env.typedefs.contains_key(t.t)
+                || env.records.contains_key(t.t)
+                || env.enums.contains_key(t.t)
+            {
+                continue;
+            }
+            if ts.get(i + 1).is_some_and(|n| n.t == "(") {
+                calls.insert(t.t.to_string());
+            } else if !crate::switches::on("KIRE_POINTER_TYPE_WORD_OFF")
+                && ts.get(i + 1).is_some_and(|n| n.t == "*")
+                && ts.get(i + 2).is_some_and(|n| matches!(n.t, ")" | ","))
+            {
+                // (`_XEvent*)` in a function pointer's parameters: a type
+                // nothing describes, which no expression writes so; it had
+                // been declared `extern int64_t _XEvent`. Change 636,
+                // `KIRE_POINTER_TYPE_WORD_OFF`.)
+                types.insert(t.t.to_string());
+            } else {
+                globals.insert(t.t.to_string());
+            }
+        }
+    }
+    // A name called somewhere and also used as a value (`x8 = MulDiv`, an
+    // import's address loaded for a call through it): the function, not
+    // a global as well, which declared it twice (`extern int64_t MulDiv;`
+    // and `int64_t MulDiv();`, cl's C2365 in MSVC ARM64 SDL3's
+    // `AddDialogControl`). Change 636, `KIRE_CALLED_NOT_GLOBAL_OFF`.
+    // (Not one given a value somewhere, `CM_Register_Notification =
+    // GetProcAddress(...)`: a variable holding a function's address.)
+    // (Names both called and given a value, of no known type: a variable
+    // holding a function's address, declared as a pointer to the function
+    // below rather than as both, change 643.)
+    let mut fn_vars: HashSet<String> = HashSet::default();
+    if !crate::switches::on("KIRE_CALLED_NOT_GLOBAL_OFF") {
+        let mut assigned: HashSet<String> = HashSet::default();
+        for f in &funcs {
+            let ts = tokens(&f.text);
+            for (i, t) in ts.iter().enumerate() {
+                if t.k == K::Ident
+                    && calls.contains(t.t)
+                    && ts.get(i + 1).is_some_and(|n| n.t == "=")
+                    && (i == 0 || !matches!(ts[i - 1].t, "." | "->"))
+                {
+                    assigned.insert(t.t.to_string());
+                }
+            }
+        }
+        globals.retain(|g| !calls.contains(g) || assigned.contains(g));
+        if !crate::switches::on("KIRE_CALLED_VARS_AS_POINTERS_OFF") {
+            fn_vars = globals
+                .iter()
+                .filter(|g| calls.contains(*g) && (names.global_type)(g).is_none())
+                .cloned()
+                .collect();
+        }
+    }
+    // Names used as functions or globals aren't types here.
+    types.retain(|n| !calls.contains(n) && !globals.contains(n));
+    lap("names used");
+    // Functions passed or compared, not called: declared as functions too.
+    let known_fn = |n: &str| {
+        defined.contains_key(n) || (names.returns)(n).is_some() || (names.proto)(n).is_some()
+    };
+    let moved: Vec<String> = globals
+        .iter()
+        .filter(|g| known_fn(g) && (names.global)(g).is_none())
+        .cloned()
+        .collect();
+    for m in moved {
+        globals.remove(&m);
+        calls.insert(m);
+    }
+    let used = values_used(&funcs);
+    // AArch64's vector intrinsics the code uses, and the SSE ones the
+    // table above doesn't have (`_mm_shuffle_pd`): defined lane by lane.
+    let neon: BTreeMap<&str, String> = calls
+        .iter()
+        .filter(|c| !defined.contains_key(c.as_str()) && (names.proto)(c).is_none())
+        .filter_map(|c| {
+            let d = if c.starts_with('v') {
+                super::neon::helper(c)
+            } else if c.starts_with("_mm_") && !SSE.iter().any(|(n, _)| n == c) {
+                super::neon::sse(c)
+            } else {
+                None
+            };
+            d.map(|d| (c.as_str(), d))
+        })
+        .collect();
+    let mut protos: BTreeMap<String, String> = BTreeMap::new();
+    let mut ptr_vars: HashSet<String> = HashSet::default();
+    for c in &calls {
+        // (A global of a function pointer type the debug information
+        // gives, called: the variable, not a function of its name too.
+        // Change 643, with `KIRE_CALLED_VARS_AS_POINTERS_OFF`.)
+        if globals.contains(c)
+            && !crate::switches::on("KIRE_CALLED_VARS_AS_POINTERS_OFF")
+            && (names.global_type)(c).is_some_and(|t| t.text.contains("(*"))
+        {
+            continue;
+        }
+        if defined.contains_key(c.as_str())
+            || DEFINED.contains(&c.as_str())
+            || SSE.iter().any(|(n, _)| n == c)
+            || OVERFLOW.iter().any(|(n, _)| n == c)
+            || neon.contains_key(c.as_str())
+            || c.starts_with("__builtin_")
+            || c.starts_with("__atomic_")
+            || c.starts_with("__sync_")
+        {
+            continue;
+        }
+        // (A prototype the calls don't fit, as many arguments: none, so
+        // the unit compiles; a function of the binary a signature set
+        // named, `_clock`, whose analysis has it take one where the C
+        // library's `clock` takes none. Change 503,
+        // `KIRE_PROTO_FIT_OFF`.)
+        let fits = |p: &Proto| {
+            p.variadic
+                || crate::switches::on("KIRE_PROTO_FIT_OFF")
+                || call_arg_counts(&funcs, c).iter().all(|k| *k == p.params.len())
+        };
+        let decl = match (names.proto)(c).filter(fits) {
+            Some(mut p) => {
+                // (A parameter pointing to a struct with no name, `struct
+                // {...}*`: a `void*`, as the function's own header has it.
+                // Change 734, `KIRE_ANON_STRUCT_PARAM_KEPT`.)
+                if !crate::switches::on("KIRE_ANON_STRUCT_PARAM_KEPT") {
+                    for q in &mut p.params {
+                        if q.ty.kind == TKind::Pointer && q.ty.text.contains("{...}") {
+                            q.ty.text = "void*".into();
+                        }
+                    }
+                }
+                type_words(&p.ret.declare(""), &mut types);
+                for q in &p.params {
+                    type_words(&q.ty.declare(""), &mut types);
+                }
+                format!("{};", no_refs(&c_only(&sanitize(&p.declaration(&format!("{}{c}", conv_attr(&p))), odd))))
+            }
+            None if let Some(t) = (names.ret_struct)(c) => {
+                let d = t.declare("");
+                type_words(&d, &mut types);
+                format!("{} {c}();", d.trim_end())
+            }
+            None => {
+                // (32-bit Windows: its convention. Thiscall and fastcall
+                // with their parameters: clang takes neither without; the
+                // calls pass as many. Pointers: what they are isn't known,
+                // and a pointer to the stack compares by what it is in the
+                // side-by-side runs, not where.)
+                // (A Windows API function: stdcall where every call passes
+                // as many arguments as it takes off; a thunk that jumps on
+                // with its caller's, `return FlsGetValue();`, as before.)
+                let api = || {
+                    let n = (names.api_conv)(c)?;
+                    let counts = call_arg_counts(&funcs, c);
+                    (!counts.is_empty() && counts.iter().all(|k| *k == n))
+                        .then(|| ("__attribute__((stdcall)) ".to_string(), n))
+                };
+                let from_api = (names.conv)(c).is_none() && api().is_some();
+                let (cv, ps) = match (names.conv)(c).or_else(api) {
+                    Some((cv, n)) if !cv.contains("stdcall") => {
+                        let ps = if n == 0 { "void".to_string() } else { vec!["void*"; n].join(", ") };
+                        (cv, ps)
+                    }
+                    Some((cv, _)) => (cv, String::new()),
+                    None => (String::new(), String::new()),
+                };
+                match (names.returns)(c) {
+                    // (MSVC's and clang's built-in breakpoint, as they
+                    // declare it: `int64_t __debugbreak();` conflicted with
+                    // clang's for Windows targets. Change 680.)
+                    _ if c == "__debugbreak" && !crate::switches::on("KIRE_DEBUGBREAK_AS_CALL") => "void __debugbreak(void);".to_string(),
+                    _ if cv.is_empty() && let Some((r, p)) = (names.float_sig)(c) => format!("{r} {c}({p});"),
+                    // (Unless the code uses what it returns.)
+                    Some(false) if !used.contains(c.as_str()) => format!("void {cv}{c}({ps});"),
+                    // Intrinsics: a vector.
+                    _ if c.starts_with("_mm_") => format!("__m128 {c}();"),
+                    _ if let Some(t) = (names.float_ret)(c) => format!("{t} {cv}{c}({ps});"),
+                    // (A Windows API function's result is eax: `!= 0` on
+                    // an `int64_t` would read edx too, which it leaves as
+                    // it likes.)
+                    _ if from_api => format!("int32_t {cv}{c}({ps});"),
+                    _ => format!("int64_t {cv}{c}({ps});"),
+                }
+            }
+        };
+        // (So the compiler, as the binary's, doesn't go on after it.)
+        let decl = if (names.noreturn)(c) && !decl.contains("noreturn") && !tail_called(&funcs, c) {
+            format!("__attribute__((noreturn)) {decl}")
+        } else {
+            decl
+        };
+        // (A variable holding a function's address, called and given a
+        // value (`HidD_GetAttributes = GetProcAddress(...)`): a pointer
+        // to the function, `extern int64_t (*HidD_GetAttributes)();`, not
+        // `extern int64_t HidD_GetAttributes;` and a function of that
+        // name too (x64 SDL3's hidapi, "redefinition as a different kind
+        // of symbol"). Not with a calling convention (32-bit x86's
+        // stdcall APIs): those stay as they were. Change 643,
+        // `KIRE_CALLED_VARS_AS_POINTERS_OFF`.)
+        let decl = if fn_vars.contains(c)
+            && !decl.contains("__attribute__((")
+            && decl.contains(&format!(" {c}("))
+        {
+            ptr_vars.insert(c.clone());
+            format!("extern {}", decl.replacen(&format!(" {c}("), &format!(" (*{c})("), 1))
+        } else {
+            decl
+        };
+        protos.insert(c.clone(), decl);
+    }
+    lap("prototypes");
+    let mut externs: Vec<String> = Vec::new();
+    let mut byte_indexed: HashSet<String> = HashSet::default();
+    for g in &globals {
+        if ptr_vars.contains(g) {
+            continue;
+        }
+        // (A library constant by name, `HEAP_ZERO_MEMORY`, as the readable
+        // view writes it: its value. Change 537.)
+        // (`errno`, as the readable view writes it: the C library's.)
+        if g == "errno" && (names.global_type)(g).is_none() {
+            // (The C library's function giving its address, by platform:
+            // glibc's `__errno_location`, macOS's `__error`, MSVC's
+            // `_errno`. Change 540.)
+            let f = match names.platform {
+                Some(super::consts::Platform::Windows) => "_errno",
+                Some(super::consts::Platform::MacOs) => "__error",
+                _ => "__errno_location",
+            };
+            externs.push(format!("extern int *{f}(void);\n#define errno (*{f}())"));
+            continue;
+        }
+        if (names.global_type)(g).is_none()
+            && (names.global)(g).is_none()
+            && let Some(v) = match names.platform {
+                Some(pf) if !crate::switches::on("KIRE_UNIT_CONSTANTS_ANY_PLATFORM") => {
+                    super::consts::value_on(g, pf)
+                }
+                _ => super::consts::value_of(g),
+            }
+        {
+            externs.push(format!("#define {g} {v}"));
+            continue;
+        }
+        // (An enumeration constant the readable view names, `VJMP` for
+        // an `expkind` the unit declares as its integer: its value, not
+        // an `extern int64_t` whose address the code would read. Change
+        // 539.)
+        if (names.global_type)(g).is_none()
+            && (names.global)(g).is_none()
+            && let Some(v) = env.constants.get(g).copied().or_else(|| {
+                env.enumerators
+                    .values()
+                    .flatten()
+                    .find(|(n, _)| n == g)
+                    .map(|(_, v)| *v)
+            })
+            && !crate::switches::on("KIRE_UNIT_ENUM_CONSTANTS_OFF")
+        {
+            externs.push(format!("enum {{ {g} = {v} }};"));
+            continue;
+        }
+        let decl = match ((names.global_type)(g), (names.global)(g)) {
+            // MSVC's /GS cookie: as its compiler declares it.
+            _ if g == "__security_cookie" => "uintptr_t __security_cookie".to_string(),
+            (Some(t), _) => {
+                type_words(&t.declare(""), &mut types);
+                sanitize(&t.declare(g), odd)
+            }
+            (None, Some(1)) => format!("uint8_t {g}"),
+            (None, Some(2)) => format!("int16_t {g}"),
+            (None, Some(4)) => format!("int32_t {g}"),
+            (None, Some(s)) if s > 8 => format!("uint8_t {g}[{s}]"),
+            // The C library's streams.
+            (None, _) if matches!(g.as_str(), "stdin" | "stdout" | "stderr") => {
+                format!("void *{g}")
+            }
+            (None, _) => {
+                // (Indexed as bytes, `_14000bf1c[w + 1]`: an AArch64 jump
+                // table read with `ldrsb` that was left in, change 646:
+                // through a pointer to bytes, the object declared as a
+                // number for its other uses.)
+                // (Only a name made of an address, `_14000bf1c`, `g_4028`:
+                // a local of the same name, `sDL_FPoint[-1].y`, had been
+                // rewritten too.)
+                let address_name = g
+                    .strip_prefix("g_")
+                    .or_else(|| g.strip_prefix('_'))
+                    .is_some_and(|h| h.len() >= 4 && h.chars().all(|c| c.is_ascii_hexdigit()));
+                if !crate::switches::on("KIRE_UNKNOWN_GLOBAL_INDEX_OFF")
+                    && address_name
+                    && funcs.iter().any(|f| !f.locals.contains(g) && has_subscript(&f.text, g))
+                {
+                    byte_indexed.insert(g.clone());
+                }
+                format!("int64_t {g}")
+            }
+        };
+        externs.push(format!("extern {decl};"));
+    }
+    let mut out = String::new();
+    out.push_str("/* Decompiled by Kire: C that compiles (gcc, clang: -std=gnu17\n   -fno-strict-aliasing -fwrapv: memory is read as other types than\n   declared, and arithmetic wraps, as the machine does it). */\n");
+    out.push_str("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n");
+    // `_Atomic` left out: clang's `__atomic_*` builtins take no pointer to
+    // an `_Atomic` type (OpenSSL's reference counts, `_Atomic int val`:
+    // `__atomic_fetch_add(&r->references.val, ...)` in 72 functions with
+    // clang), and a run is one thread. Change 728, `KIRE_ATOMIC_KEPT`.
+    if !crate::switches::on("KIRE_ATOMIC_KEPT") {
+        out.push_str("#define _Atomic\n");
+    }
+    // A vector read or written through a pointer needn't be at a multiple
+    // of 16 (`movups`, AArch64's `ldr q0`): the type says so.
+    if crate::switches::on("KIRE_VECTOR_UNALIGNED_OFF") {
+        out.push_str(HELPERS);
+    } else {
+        out.push_str(&HELPERS.replacen("may_alias)", "may_alias, aligned(1))", 1));
+    }
+    // The intrinsics used, and those they are made of (macros: in any order).
+    let mut sse: BTreeSet<&str> = SSE
+        .iter()
+        .filter(|(n, _)| calls.contains(*n))
+        .map(|(n, _)| *n)
+        .collect();
+    for n in sse.clone() {
+        if n.starts_with("_mm_unpack")
+            && let Some(inner) = n
+                .strip_suffix("_pd")
+                .map(|b| format!("{b}_epi64"))
+                .or_else(|| n.strip_suffix("_ps").map(|b| format!("{b}_epi32")))
+            && let Some((m, _)) = SSE.iter().find(|(m, _)| *m == inner)
+        {
+            sse.insert(m);
+        }
+    }
+    for n in sse {
+        if let Some((_, d)) = SSE.iter().find(|(m, _)| *m == n) {
+            let _ = writeln!(out, "#define {n}{d}");
+        }
+    }
+    for (n, d) in OVERFLOW {
+        if calls.contains(*n) {
+            let _ = writeln!(out, "static __inline int {n}{d}");
+        }
+    }
+    if !neon.is_empty() {
+        out.push_str(super::neon::BASE);
+        for d in neon.values() {
+            out.push_str(d);
+            out.push('\n');
+        }
+    }
+    // What decompiled code does that C frowns on: warnings, not errors.
+    out.push_str(
+        "#pragma GCC diagnostic ignored \"-Wint-conversion\"\n\
+         #pragma GCC diagnostic ignored \"-Wincompatible-pointer-types\"\n\
+         #pragma GCC diagnostic ignored \"-Wpointer-to-int-cast\"\n\
+         #pragma GCC diagnostic ignored \"-Wint-to-pointer-cast\"\n\
+         #pragma GCC diagnostic ignored \"-Wimplicit-function-declaration\"\n\
+         #pragma GCC diagnostic ignored \"-Wpointer-arith\"\n",
+    );
+    // Types as the code spells them (`tinyxml2__XMLNode`): by the names
+    // the types have (`tinyxml2::XMLNode`).
+    let types: BTreeSet<String> = types
+        .into_iter()
+        .map(|n| {
+            let (kw, bare) = match tag_split(&n) {
+                Some((k, b)) => (Some(k), b),
+                None => (None, n.as_str()),
+            };
+            match env_names.get(bare) {
+                // An enum the code names by its tag (`enum endian e`, the
+                // debug information's `endian`): the tag kept, so that it
+                // is declared (since change 412; the bare name was, as a
+                // typedef, and `enum endian` was an incomplete type: about
+                // 330 functions of the corpus didn't compile; with
+                // `KIRE_ENUM_TAG_OFF`, as before).
+                Some(key)
+                    if kw == Some("enum")
+                        && env.enums.contains_key(key)
+                        && !crate::switches::on("KIRE_ENUM_TAG_OFF") =>
+                {
+                    format!("enum {key}")
+                }
+                Some(key) if !env.records.contains_key(&n) && !env.typedefs.contains_key(&n) => {
+                    if env.records.contains_key(key)
+                        || env.typedefs.contains_key(key)
+                        || env.enums.contains_key(key)
+                    {
+                        key.clone()
+                    } else {
+                        format!("{} {key}", kw.unwrap_or("struct"))
+                    }
+                }
+                _ => n,
+            }
+        })
+        .collect();
+    lap("globals, type names");
+    let taken: BTreeSet<String> = calls.iter().chain(globals.iter()).cloned().collect();
+    let t = types_c(env, &types, odd, &taken);
+    lap("types");
+    if !t.is_empty() {
+        out.push_str("\n/* Types */\n");
+        out.push_str(&t);
+    }
+    if !externs.is_empty() {
+        out.push_str("\n/* Globals */\n");
+        for e in externs {
+            out.push_str(&e);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n/* Functions */\n");
+    for p in protos.values() {
+        out.push_str(p);
+        out.push('\n');
+    }
+    let mut said: BTreeSet<&str> = BTreeSet::new();
+    for c in calls.iter().chain(funcs.iter().map(|f| &f.name)) {
+        if said.insert(c.as_str())
+            && let Some(n) = (names.in_memory)(c)
+        {
+            let _ = writeln!(out, "/* returned in memory: {c} {n} */");
+        }
+    }
+    // (32-bit x86: the convention, before the name, in the declaration
+    // and the definition alike: GCC takes one without it for another
+    // function.)
+    let with_conv = |sig: &str, name: &str| -> String {
+        let attr = (names.proto)(name)
+            .map(|p| conv_attr(&p))
+            .unwrap_or_else(|| (names.conv)(name).map(|c| c.0).unwrap_or_default());
+        match sig.find(&format!("{name}(")) {
+            Some(i) if !attr.is_empty() => format!("{}{attr}{}", &sig[..i], &sig[i..]),
+            _ => sig.to_string(),
+        }
+    };
+    for f in &funcs {
+        let _ = writeln!(out, "{};", no_refs(&with_conv(&f.signature, &f.name)));
+    }
+    for f in &funcs {
+        let text = match f.text.split_once('\n') {
+            Some((sig, rest)) => format!("{}\n{rest}", no_refs(&with_conv(sig, &f.name))),
+            None => f.text.clone(),
+        };
+        let text = byte_indexed
+            .iter()
+            .filter(|g| !f.locals.contains(*g))
+            .fold(text, |t, g| index_as_bytes(&t, g));
+        let head = if f.head.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", f.head)
+        };
+        let _ = write!(out, "\n/* kire: {} */\n{head}{text}\n", f.name);
+    }
+    if !others.is_empty() {
+        out.push_str("\n/* Not decompiled */\n");
+        for o in others {
+            for l in o.lines() {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    if l.starts_with("//") {
+                        l.to_string()
+                    } else {
+                        format!("// {l}")
+                    }
+                );
+            }
+        }
+    }
+    // A type named as a function or global is (`_stat64`): where the code
+    // uses it as a type (`_stat64* p`), with its tag.
+    for n in &taken {
+        let Some(r) = env.records.get(n.as_str()) else {
+            continue;
+        };
+        out = tag_uses(&out, n, if r.union { "union" } else { "struct" });
+    }
+    // The helpers the unit uses, and those they use: a helper added to
+    // the preamble changes only the units that call it, so the compile
+    // cache keeps the others (change 496, `KIRE_ALL_HELPERS`: all of them,
+    // as before; every preamble change had made every unit new).
+    let helpers = if crate::switches::on("KIRE_VECTOR_UNALIGNED_OFF") {
+        HELPERS.to_string()
+    } else {
+        HELPERS.replacen("may_alias)", "may_alias, aligned(1))", 1)
+    };
+    if !crate::switches::on("KIRE_ALL_HELPERS")
+        && let Some(i) = out.find(&helpers)
+    {
+        let rest = format!("{}{}", &out[..i], &out[i + helpers.len()..]);
+        let kept = used_only(&helpers, &rest);
+        out.replace_range(i..i + helpers.len(), &kept);
+    }
+    // A C++ `try`/`catch` (MSVC's FuncInfo, GCC's and Clang's landing
+    // pads): the unit is for a C++ compiler (`is_cpp`), its functions and
+    // globals still with C's names and linkage (change 508).
+    if is_cpp(&out) && !crate::switches::on("KIRE_CPP_UNITS_OFF") {
+        let at = out
+            .find("\n/* Globals */\n")
+            .or_else(|| out.find("\n/* Functions */\n"))
+            .unwrap_or(out.len());
+        out.insert_str(at, "\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
+        out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
+        out = out.replacen(
+            "/* Decompiled by Kire: C that compiles (gcc, clang: -std=gnu17\n",
+            "/* Decompiled by Kire: C that compiles as C++ (a C++ try/catch: g++, clang++: -std=gnu++17;\n   cl: /TP /EHs /EHc-; the functions keep C's names and linkage), and else as C (gcc, clang: -std=gnu17\n",
+            1,
+        );
+    }
+    c_only(&out)
+}
+
+/// Whether a unit holds a C++ `try` block with a `catch` clause, which only
+/// a C++ compiler takes: compiled as C++ (`db recompile`; `export-c`'s file
+/// says so at the top). Change 508, `KIRE_CPP_UNITS_OFF`.
+pub fn is_cpp(unit: &str) -> bool {
+    let mut tried = false;
+    for l in unit.lines() {
+        let t = l.trim();
+        if t == "try {" {
+            tried = true;
+        } else if tried && t.starts_with("} catch (") {
+            return true;
+        }
+    }
+    false
+}
+
+/// A preamble's items (a line, or an `#if` ... `#endif` block, each with
+/// the comment before it) that define something `rest` uses, or that the
+/// items kept use, and those that define nothing (types, pragmas).
+pub(crate) fn used_only(block: &str, rest: &str) -> String {
+    fn idents(t: &str, into: &mut std::collections::HashSet<String>) {
+        let mut cur = String::new();
+        for c in t.chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                cur.push(c);
+            } else if !cur.is_empty() {
+                if !cur.as_bytes()[0].is_ascii_digit() {
+                    into.insert(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+        }
+        if !cur.is_empty() && !cur.as_bytes()[0].is_ascii_digit() {
+            into.insert(cur);
+        }
+    }
+    // What a line defines: a function, a macro, a typedef, a variable.
+    fn defines(l: &str) -> Option<String> {
+        let mut t = l.trim_start();
+        // (A definition after an attribute, `__attribute__((target("sse")))
+        // static inline uint32_t __getmxcsr(void)`: its name, change 593;
+        // it had defined nothing, so a unit calling only `__getmxcsr`
+        // went without it.)
+        while !crate::switches::on("KIRE_ATTR_HELPERS_DROPPED")
+            && let Some(r) = t.strip_prefix("__attribute__")
+        {
+            let mut depth = 0;
+            let mut end = None;
+            for (i, c) in r.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i + 1);
+                            break;
+                        }
+                    }
+                    _ if depth == 0 && !c.is_whitespace() => break,
+                    _ => {}
+                }
+            }
+            let Some(e) = end else { break };
+            t = r[e..].trim_start();
+        }
+        if let Some(r) = t.strip_prefix("#define ") {
+            return Some(r.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?.to_string());
+        }
+        if t.starts_with("typedef ") {
+            let head = t.trim_end().trim_end_matches(';');
+            let head = head.split(" __attribute__").next().unwrap_or(head);
+            return head
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| !w.is_empty())
+                .map(String::from);
+        }
+        if t.starts_with("static ") || t.starts_with("extern ") {
+            let cut = t.find(['(', '=', '[', ';', '{']).unwrap_or(t.len());
+            return t[..cut]
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|w| !w.is_empty())
+                .map(String::from);
+        }
+        None
+    }
+    // The items.
+    let mut items: Vec<(String, Vec<String>)> = Vec::new();
+    let mut pending = String::new();
+    let mut lines = block.lines().peekable();
+    while let Some(l) = lines.next() {
+        let t = l.trim_start();
+        if t.starts_with("/*") {
+            pending.push_str(l);
+            pending.push('\n');
+            let mut open = !t.contains("*/");
+            while open {
+                let Some(n) = lines.next() else { break };
+                pending.push_str(n);
+                pending.push('\n');
+                open = !n.contains("*/");
+            }
+            continue;
+        }
+        let mut text = std::mem::take(&mut pending);
+        text.push_str(l);
+        text.push('\n');
+        let mut names: Vec<String> = defines(l).into_iter().collect();
+        if t.starts_with("#if") {
+            let mut depth = 1;
+            for n in lines.by_ref() {
+                text.push_str(n);
+                text.push('\n');
+                let u = n.trim_start();
+                if u.starts_with("#if") {
+                    depth += 1;
+                } else if u.starts_with("#endif") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else if let Some(d) = defines(n) {
+                    names.push(d);
+                }
+            }
+            names.retain(|n| !n.starts_with("__X_"));
+        } else {
+            // (A definition over several lines: to its braces' end.)
+            let depth = |t: &str| t.matches('{').count() as i64 - t.matches('}').count() as i64;
+            let mut d = depth(l);
+            while d > 0 {
+                let Some(n) = lines.next() else { break };
+                text.push_str(n);
+                text.push('\n');
+                d += depth(n);
+            }
+        }
+        items.push((text, names));
+    }
+    let mut used = std::collections::HashSet::new();
+    idents(rest, &mut used);
+    let mut keep: Vec<bool> = items.iter().map(|(_, n)| n.is_empty()).collect();
+    for (k, (t, _)) in items.iter().enumerate() {
+        if keep[k] {
+            idents(t, &mut used);
+        }
+    }
+    loop {
+        let mut more = false;
+        for (k, (t, names)) in items.iter().enumerate() {
+            if !keep[k] && names.iter().any(|n| used.contains(n)) {
+                keep[k] = true;
+                idents(t, &mut used);
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let mut out = String::new();
+    for (k, (t, _)) in items.iter().enumerate() {
+        if keep[k] {
+            out.push_str(t);
+        }
+    }
+    out.push_str(&pending);
+    out
+}
+
+/// 32-bit x86: a prototype's calling convention when it isn't cdecl, as
+/// GCC spells it, to write before the function's name (`to_msvc` makes
+/// Whether `text` subscripts the name `g` (`g[`, not `xg[` or `g_2[`).
+fn has_subscript(text: &str, g: &str) -> bool {
+    let pat = format!("{g}[");
+    text.match_indices(&pat).any(|(i, _)| {
+        !text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '>')
+    })
+}
+
+/// `g[i]` as `((uint8_t*)&g)[i]`, for an object declared as a number.
+fn index_as_bytes(text: &str, g: &str) -> String {
+    let pat = format!("{g}[");
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in text.match_indices(&pat) {
+        if text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '>') {
+            continue;
+        }
+        out.push_str(&text[last..i]);
+        out.push_str(&format!("((uint8_t*)&{g})["));
+        last = i + pat.len();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// fastcall and stdcall MSVC's): regparm (eax, edx, ecx), fastcall (ecx,
+/// edx), thiscall (ecx), stdcall.
+pub fn conv_attr(p: &Proto) -> String {
+    match (p.reg_args, p.regparm) {
+        (0, _) if p.stdcall => "__attribute__((stdcall)) ".into(),
+        (0, _) => String::new(),
+        (n, true) => format!("__attribute__((regparm({n}))) "),
+        (1, false) => "__attribute__((thiscall)) ".into(),
+        _ => "__attribute__((fastcall)) ".into(),
+    }
+}
+
+/// A typedef of a function type (`typedef int (handler)(int)`, kept as
+/// `int (*)(int)` with size 0): pointers to it are `handler*`.
+pub fn function_type(t: &super::proto::CType) -> bool {
+    t.kind == TKind::Void && t.size == 0 && t.text.contains("(*)")
+}
+
+/// Does the code jump on to `c` (`c(x); return;`)? The binary did, so its
+/// source didn't say `c` doesn't return (a compiler calls such functions
+/// rather than jumping): no `noreturn` for it.
+/// C text with its strings', character constants' and comments' contents
+/// as spaces (their quotes kept), so a search finds only code.
+fn blank_literals(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut it = t.chars().peekable();
+    while let Some(ch) = it.next() {
+        match ch {
+            '"' | '\'' => {
+                out.push(ch);
+                while let Some(x) = it.next() {
+                    if x == '\\' {
+                        it.next();
+                        out.push_str("  ");
+                    } else if x == ch {
+                        out.push(ch);
+                        break;
+                    } else {
+                        out.push(if x == '\n' { '\n' } else { ' ' });
+                    }
+                }
+            }
+            '/' if it.peek() == Some(&'/') => {
+                out.push(' ');
+                for x in it.by_ref() {
+                    if x == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                    out.push(' ');
+                }
+            }
+            '/' if it.peek() == Some(&'*') => {
+                out.push(' ');
+                let mut prev = ' ';
+                for x in it.by_ref() {
+                    out.push(if x == '\n' { '\n' } else { ' ' });
+                    if prev == '*' && x == '/' {
+                        break;
+                    }
+                    prev = x;
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// How many arguments each call to `c` in the functions' text passes
+/// (`c(a, f(b, c), "x,y")`: 3).
+fn call_arg_counts(funcs: &[Func], c: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let ident = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    for f in funcs {
+        // (Not in a string or a comment: `"DuplicateHandle()"` names it.)
+        let t = &blank_literals(&f.text);
+        let mut from = 0;
+        while let Some(i) = t[from..].find(c) {
+            let at = from + i;
+            from = at + c.len();
+            if t[..at].chars().next_back().is_some_and(ident) || !t[from..].starts_with('(') {
+                continue;
+            }
+            let (mut depth, mut args, mut any, mut quote) = (0i32, 0usize, false, None::<char>);
+            let mut prev = ' ';
+            for ch in t[from..].chars() {
+                if let Some(q) = quote {
+                    if ch == q && prev != '\\' {
+                        quote = None;
+                    }
+                    prev = if prev == '\\' && ch == '\\' { ' ' } else { ch };
+                    continue;
+                }
+                prev = ch;
+                match ch {
+                    '"' | '\'' => {
+                        quote = Some(ch);
+                        any = true;
+                    }
+                    '(' | '[' | '{' => {
+                        depth += 1;
+                        if depth > 1 {
+                            any = true;
+                        }
+                    }
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => args += 1,
+                    ch if !ch.is_whitespace() && depth >= 1 => any = true,
+                    _ => {}
+                }
+            }
+            out.push(if any { args + 1 } else { 0 });
+        }
+    }
+    out
+}
+
+fn tail_called(funcs: &[Func], c: &str) -> bool {
+    let call = format!("{c}(");
+    let ret = format!("return {c}(");
+    funcs.iter().any(|f| {
+        let lines: Vec<&str> = f
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        lines.iter().enumerate().any(|(i, l)| {
+            l.starts_with(&ret)
+                || (l.starts_with(&call) && lines.get(i + 1).is_some_and(|n| *n == "return;"))
+        })
+    })
+}
+
+/// `name*`, `name *` and `name var` (a type) with the tag, unless tagged
+/// already.
+fn tag_uses(text: &str, name: &str, tag: &str) -> String {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(name) {
+        let before = &rest[..i];
+        let after = &rest[i + name.len()..];
+        let starts = !before.chars().next_back().is_some_and(ident);
+        let ends = !after.chars().next().is_some_and(ident);
+        // A type: a pointer to it, or a variable of it (`_stat64 st;`).
+        let next = after.trim_start_matches(' ');
+        let pointer = next.starts_with('*')
+            || (next.len() < after.len()
+                && next
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_'));
+        let tagged =
+            before.ends_with("struct ") || before.ends_with("union ") || before.ends_with("enum ");
+        out.push_str(before);
+        // (Not in a comment.)
+        let line = out.rsplit('\n').next().unwrap_or("").trim_start();
+        let comment = line.starts_with("//") || line.starts_with("/*");
+        if starts && ends && pointer && !tagged && !comment {
+            out.push_str(tag);
+            out.push(' ');
+        }
+        out.push_str(name);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arguments each call passes, nested calls, strings and all
+    /// (change 501).
+    #[test]
+    fn arguments_counted() {
+        let f = Func {
+            name: "f".into(),
+            signature: String::new(),
+            head: String::new(),
+            text: "{ x = F(a, g(b, c), \"p,(q\"); y = F(); z = oF(1); e(\"F()\"); /* F() */ return F(k[1, 2]); }".into(),
+            locals: HashSet::default(),
+            types: BTreeSet::new(),
+        };
+        assert_eq!(call_arg_counts(&[f], "F"), vec![3, 0, 1]);
+    }
+
+    /// Every SSE intrinsic the x86 lifter writes is one C that compiles
+    /// defines (the SSE table, or lane by lane): not a call to a function
+    /// no one has (`_mm_bsrli_si128` in the hold-out's recompiled code).
+    #[test]
+    fn x86_intrinsics_are_defined() {
+        let src = include_str!("x86.rs");
+        let mut missing = Vec::new();
+        let mut names: Vec<&str> = src
+            .match_indices("\"_mm_")
+            .filter_map(|(i, _)| {
+                let rest = &src[i + 1..];
+                let end = rest.find('"')?;
+                Some(&rest[..end])
+            })
+            .filter(|n| n.len() > 4 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        names.sort();
+        names.dedup();
+        for n in names {
+            if !SSE.iter().any(|(s, _)| *s == n) && super::super::neon::sse(n).is_none() {
+                missing.push(n);
+            }
+        }
+        assert!(missing.is_empty(), "not defined: {missing:?}");
+    }
+
+    /// Every function the preamble defines is one the unit doesn't
+    /// declare again (`int64_t __wsbh();` after its definition: "conflicting
+    /// types", a MIPS SQLite function lost).
+    #[test]
+    fn preamble_functions_are_defined_names() {
+        for line in HELPERS.lines() {
+            let Some(rest) = line.strip_prefix("static inline ") else {
+                continue;
+            };
+            let Some(open) = rest.find('(') else {
+                continue;
+            };
+            let name = rest[..open].rsplit(' ').next().unwrap();
+            assert!(DEFINED.contains(&name), "{name} isn't in DEFINED");
+        }
+    }
+
+    /// A helper defined after an attribute is kept when used (change 593).
+    #[test]
+    fn helpers_after_an_attribute_kept() {
+        let kept = used_only(HELPERS, "x = __getmxcsr();");
+        assert!(kept.contains("__builtin_ia32_stmxcsr"), "{kept}");
+        let none = used_only(HELPERS, "x = 1;");
+        assert!(!none.contains("__builtin_ia32_stmxcsr"), "{none}");
+    }
+
+    #[test]
+    fn a_unit() {
+        let texts = vec![
+            "// f at 0x10\nint32_t f(struct node* a1)\n{\n    int32_t eax_2;\n    int64_t rbx;\n\n    rbx = a1->next;\n    eax_2 = g.isra.0(rbx, counter);\n    if (eax_2 < 0) {\n        goto L_20;\n    }\n    return puts(\"x\");\nL_20:\n    return 0;\n}\n".to_string(),
+        ];
+        let mut env = TypeEnv::default();
+        let (mine, _) = super::super::ctypes::parse_header(
+            "struct node { int value; struct node *next; };",
+            super::super::ctypes::Abi::new(8, false),
+            &TypeEnv::default(),
+        );
+        env.extend(&mine);
+        let names = Names {
+            platform: None,
+            proto: &|n| {
+                (n == "puts")
+                    .then(|| super::super::proto::library("puts", 8))
+                    .flatten()
+            },
+            returns: &|n| (n == "g.isra.0" || n == "g_isra_0").then_some(true),
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|n| (n == "counter").then_some(4),
+            global_type: &|_| None,
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &env, &names, &["g.isra.0".to_string()]);
+        assert!(u.contains("struct node {\n    int value;\n    uint8_t _pad0[4];\n    struct node* next;\n} __attribute__((packed, aligned(8)));"), "{u}");
+        assert!(u.contains("extern int32_t counter;"), "{u}");
+        assert!(u.contains("int64_t g_isra_0();"), "{u}");
+        // (No `const`: the decompiled code may write through what it marks.)
+        assert!(u.contains("int puts(char* "), "{u}");
+        assert!(u.contains("eax_2 = g_isra_0(rbx, counter);"), "{u}");
+        assert!(u.contains("int32_t f(struct node* a1);"), "{u}");
+    }
+
+    /// MSVC's structured exception handling in the C that is compiled:
+    /// `__try` and its kin not declared as globals, an `__except`'s
+    /// filter as a value (change 467).
+    #[test]
+    fn seh_blocks_as_msvc_takes_them() {
+        let texts = vec![
+            "// f at 0x10\nint32_t f(void)\n{\n    int32_t r = 0;\n\n    __try {\n        __try {\n            r = g();\n        } __except (filter 0x409d36) {\n            r = 2;\n        }\n    } __finally {\n        h();\n    }\n    __try {\n        r = g();\n    } __except (EXCEPTION_EXECUTE_HANDLER) {\n        __leave;\n    }\n    return r;\n}\n".to_string(),
+        ];
+        let names = Names {
+            platform: None,
+            proto: &|_| None,
+            returns: &|_| None,
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|_| None,
+            global_type: &|_| None,
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &TypeEnv::default(), &names, &[]);
+        for w in ["__try", "__except", "__finally", "__leave", "filter", "EXCEPTION_EXECUTE_HANDLER"] {
+            assert!(!u.contains(&format!("extern int64_t {w};")) && !u.contains(&format!("int64_t {w}();")), "{w}: {u}");
+        }
+        assert!(u.contains("} __except (1 /* filter 0x409d36 */) {"), "{u}");
+        assert!(u.contains("} __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {"), "{u}");
+        assert!(u.contains("int64_t g();"), "{u}");
+    }
+
+    /// A struct held whole whose record grew after it was put there (a
+    /// C++ class's base that struct recovery gave more fields): laid out
+    /// at the size C gives it, over the members after it, not before them.
+    #[test]
+    fn a_held_struct_that_grew() {
+        let abi = super::super::ctypes::Abi::new(8, false);
+        let (mine, _) = super::super::ctypes::parse_header(
+            "struct B { void *vptr; long more[4]; };\n\
+             struct D { struct B base_B; long own; };",
+            abi,
+            &TypeEnv::default(),
+        );
+        let mut env = TypeEnv::default();
+        env.extend(&mine);
+        // As when `base_B` was put there: B only its vtable pointer.
+        let key = env
+            .records
+            .keys()
+            .find(|k| k.ends_with('D'))
+            .cloned()
+            .expect("D");
+        if let Some(d) = env.records.get_mut(&key) {
+            d.fields[0].ty.size = 8;
+            d.fields[1].offset = 8;
+            d.size = 16;
+        }
+        let texts =
+            vec!["// f at 0x10\nint64_t f(struct D* a1)\n{\n    return a1->own;\n}\n".to_string()];
+        let names = Names {
+            platform: None,
+            proto: &|_| None,
+            returns: &|_| None,
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|_| None,
+            global_type: &|_| None,
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &env, &names, &[]);
+        let d = &u[u.find("struct D {").expect("declared")..];
+        let d = &d[..d.find("aligned(8)));").expect("ends")];
+        assert!(d.contains("union {"), "{d}");
+        assert!(d.contains("uint8_t _pad0[8];"), "{d}");
+        assert!(d.contains("long own;") || d.contains("int64_t own;"), "{d}");
+    }
+
+    #[test]
+    fn a_return_through_a_pointer_is_no_declaration() {
+        // (A function without variables whose first line returns through
+        // a function pointer global: curl's `curl_url`.)
+        let texts = vec![
+            "// f at 0x10
+void* f(void)
+{
+    return (*alloc_hook)(1, 88);
+}
+"
+            .to_string(),
+        ];
+        let names = Names {
+            platform: None,
+            proto: &|_| None,
+            returns: &|_| None,
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|n| (n == "alloc_hook").then_some(8),
+            global_type: &|_| None,
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &TypeEnv::default(), &names, &[]);
+        assert!(u.contains("extern int64_t alloc_hook;"), "{u}");
+    }
+
+    #[test]
+    fn a_function_pointer_parameters_name_is_no_type() {
+        // (Change 652: `enumerator` a parameter in one function, a global
+        // another reads, not `typedef struct enumerator enumerator;`.)
+        let texts = vec![
+            "// f at 0x10
+int64_t f(char* path, int64_t (*enumerator)(char*, void*), void* userdata)
+{
+    return enumerator(path, userdata);
+}
+"
+            .to_string(),
+            "// g at 0x20
+int64_t g(void)
+{
+    int64_t (*h)(int64_t);
+
+    h = 0;
+    return enumerator;
+}
+"
+            .to_string(),
+        ];
+        let names = Names {
+            platform: None,
+            proto: &|_| None,
+            returns: &|_| None,
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|n| (n == "enumerator").then_some(8),
+            global_type: &|_| None,
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &TypeEnv::default(), &names, &[]);
+        assert!(!u.contains("typedef struct enumerator"), "{u}");
+        assert!(u.contains("extern int64_t enumerator;"), "{u}");
+        assert!(!u.contains("extern int64_t h;") && !u.contains("typedef struct h "), "{u}");
+    }
+
+    #[test]
+    fn identifiers_of_cpp_names() {
+        assert_eq!(ident("zoo::Dog"), "zoo__Dog");
+        assert_eq!(ident("X::~X"), "X__dtor_X");
+        assert_eq!(ident("f.isra.0"), "f_isra_0");
+        // `operator delete[]` and `operator delete` stay two functions.
+        assert_eq!(ident("delete[]"), "delete_array");
+        assert_eq!(ident("delete"), "delete");
+        assert_eq!(ident("f[abi:cxx11]"), "f_abi_cxx11");
+    }
+
+    #[test]
+    fn bit_fields_laid_out_as_gcc_does() {
+        // The padding counts the bytes bit-fields take as GCC does on
+        // Linux; MinGW's compilers would give the three bits a whole
+        // `unsigned int` (SQLite's `sqlite3InitInfo`): `gcc_struct`.
+        let ty = |t: &str, size: u32| super::super::proto::CType {
+            text: t.into(),
+            size,
+            kind: super::super::proto::TKind::Uint,
+            pointee: None,
+        };
+        let f = |name: &str, offset: u32, t, bits| super::super::ctypes::Field {
+            name: name.into(),
+            offset,
+            ty: t,
+            bits,
+        };
+        let r = Record {
+            name: "struct info".into(),
+            size: 16,
+            align: 8,
+            union: false,
+            fields: vec![
+                f("tnum", 0, ty("unsigned int", 4), None),
+                f("busy", 4, ty("unsigned char", 1), None),
+                f("orphan", 8, ty("unsigned int", 4), Some((0, 1))),
+                f("imposter", 8, ty("unsigned int", 4), Some((1, 1))),
+            ],
+            incomplete: false,
+        };
+        let t = record_text("struct info", &r, &Renames::default());
+        assert!(t.contains("unsigned int orphan : 1;"), "{t}");
+        assert!(
+            t.ends_with("} __attribute__((packed, aligned(8), gcc_struct));\n"),
+            "{t}"
+        );
+        // Side by side in one unit: no anonymous union for them.
+        assert!(!t.contains("union {"), "{t}");
+    }
+
+    #[test]
+    fn anonymous_members_flattened_lay_out() {
+        // C11's anonymous members, flattened into the record by the DWARF
+        // reader (`s->x`, `s->z`): members that share bytes, bit fields
+        // among them, as an anonymous union of structs; a union with an
+        // anonymous struct's members (not all at 0) as one struct inside it.
+        let ty = |t: &str, size: u32| super::super::proto::CType {
+            text: t.into(),
+            size,
+            kind: super::super::proto::TKind::Int,
+            pointee: None,
+        };
+        let f = |name: &str, offset: u32, t, bits| super::super::ctypes::Field {
+            name: name.into(),
+            offset,
+            ty: t,
+            bits,
+        };
+        let r = Record {
+            name: "struct T".into(),
+            size: 16,
+            align: 8,
+            union: false,
+            fields: vec![
+                f("n", 0, ty("int", 4), None),
+                f("x", 8, ty("int", 4), None),
+                f("y", 12, ty("int", 4), None),
+                f("a", 8, ty("unsigned int", 4), Some((0, 4))),
+                f("b", 8, ty("unsigned int", 4), Some((4, 4))),
+                f("z", 8, ty("long", 8), None),
+            ],
+            incomplete: false,
+        };
+        let t = record_text("struct T", &r, &Renames::default());
+        for m in [
+            "int x;",
+            "int y;",
+            "long z;",
+            "unsigned int a : 4;",
+            "unsigned int b : 4;",
+        ] {
+            assert!(t.contains(m), "{m} missing:\n{t}");
+        }
+        assert_eq!(t.matches("union {").count(), 1, "{t}");
+        let u = Record {
+            name: "union U".into(),
+            size: 8,
+            align: 8,
+            union: true,
+            fields: vec![
+                f("lo", 0, ty("unsigned int", 4), None),
+                f("hi", 4, ty("unsigned int", 4), None),
+                f("all", 0, ty("unsigned long", 8), None),
+            ],
+            incomplete: false,
+        };
+        let t = record_text("union U", &u, &Renames::default());
+        assert!(t.starts_with("union U {\n    struct {\n"), "{t}");
+        for m in ["unsigned int lo;", "unsigned int hi;", "unsigned long all;"] {
+            assert!(t.contains(m), "{m} missing:\n{t}");
+        }
+    }
+}

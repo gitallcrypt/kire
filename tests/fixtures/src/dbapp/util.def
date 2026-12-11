@@ -1,0 +1,4 @@
+LIBRARY util.dll
+EXPORTS
+    util_twice
+    util_add = core.core_add

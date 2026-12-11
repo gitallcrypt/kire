@@ -1,0 +1,6 @@
+LIBRARY user32.dll
+EXPORTS
+SetWindowLongA@12
+CallWindowProcA@20
+MessageBeep@4
+GetDesktopWindow@0

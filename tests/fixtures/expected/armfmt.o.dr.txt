@@ -1,0 +1,152 @@
+
+armfmt.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <armfmt>:
+   0:	e92d40f0 	push	{r4, r5, r6, r7, lr}
+   4:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+   8:	e0810002 	add	r0, r1, r2
+   c:	e29100ff 	adds	r0, r1, #255	@ 0xff
+  10:	e0410182 	sub	r0, r1, r2, lsl #3
+  14:	e0643fa5 	rsb	r3, r4, r5, lsr #31
+  18:	e0000041 	and	r0, r0, r1, asr #32
+  1c:	e18003e1 	orr	r0, r0, r1, ror #7
+  20:	e0200061 	eor	r0, r0, r1, rrx
+  24:	e1c00211 	bic	r0, r0, r1, lsl r2
+  28:	e2a00fff 	adc	r0, r0, #1020	@ 0x3fc
+  2c:	e2d004ff 	sbcs	r0, r0, #-16777216	@ 0xff000000
+  30:	e28fc600 	add	ip, pc, #0, 12
+  34:	e3700001 	cmn	r0, #1
+  38:	e3700001 	cmn	r0, #1
+  3c:	e3100102 	tst	r0, #-2147483648	@ 0x80000000
+  40:	e1310002 	teq	r1, r2
+  44:	e1a00001 	mov	r0, r1
+  48:	e1a00101 	lsl	r0, r1, #2
+  4c:	e1a00fa1 	lsr	r0, r1, #31
+  50:	e1a00251 	asr	r0, r1, r2
+  54:	e1a00461 	ror	r0, r1, #8
+  58:	e1a00061 	rrx	r0, r1
+  5c:	e3e00000 	mvn	r0, #0
+  60:	e3010234 	movw	r0, #4660	@ 0x1234
+  64:	e34b0eef 	movt	r0, #48879	@ 0xbeef
+  68:	e3b00040 	movs	r0, #64	@ 0x40
+  6c:	03a00001 	moveq	r0, #1
+  70:	13a00002 	movne	r0, #2
+  74:	e5910000 	ldr	r0, [r1]
+  78:	e5910004 	ldr	r0, [r1, #4]
+  7c:	e5110028 	ldr	r0, [r1, #-40]	@ 0xffffffd8
+  80:	e5b10064 	ldr	r0, [r1, #100]!	@ 0x64
+  84:	e4110004 	ldr	r0, [r1], #-4
+  88:	e7910002 	ldr	r0, [r1, r2]
+  8c:	e7110102 	ldr	r0, [r1, -r2, lsl #2]
+  90:	e6910002 	ldr	r0, [r1], r2
+  94:	e5d10021 	ldrb	r0, [r1, #33]	@ 0x21
+  98:	e15100b2 	ldrh	r0, [r1, #-2]
+  9c:	e19100f2 	ldrsh	r0, [r1, r2]
+  a0:	e0d100d1 	ldrsb	r0, [r1], #1
+  a4:	e16d41f0 	strd	r4, [sp, #-16]!
+  a8:	e1c040d8 	ldrd	r4, [r0, #8]
+  ac:	e52d0004 	push	{r0}		@ (str r0, [sp, #-4]!)
+  b0:	e49d0004 	pop	{r0}		@ (ldr r0, [sp], #4)
+  b4:	e8900006 	ldm	r0, {r1, r2}
+  b8:	e8b00006 	ldm	r0!, {r1, r2}
+  bc:	e8800006 	stm	r0, {r1, r2}
+  c0:	e8a00006 	stmia	r0!, {r1, r2}
+  c4:	e9800006 	stmib	r0, {r1, r2}
+  c8:	e8100006 	ldmda	r0, {r1, r2}
+  cc:	e9200006 	stmdb	r0!, {r1, r2}
+  d0:	e59f0140 	ldr	r0, [pc, #320]	@ 218 <armfmt+0x218>
+  d4:	e59f1140 	ldr	r1, [pc, #320]	@ 21c <armfmt+0x21c>
+  d8:	e0000291 	mul	r0, r1, r2
+  dc:	e0203291 	mla	r0, r1, r2, r3
+  e0:	e0603291 	mls	r0, r1, r2, r3
+  e4:	e0810392 	umull	r0, r1, r2, r3
+  e8:	e0e10392 	smlal	r0, r1, r2, r3
+  ec:	e16f0f11 	clz	r0, r1
+  f0:	e7e401d1 	ubfx	r0, r1, #3, #5
+  f4:	e7a00051 	sbfx	r0, r1, #0, #1
+  f8:	e7cf0411 	bfi	r0, r1, #8, #8
+  fc:	e7cf021f 	bfc	r0, #4, #12
+ 100:	e6ef0071 	uxtb	r0, r1
+ 104:	e6ff0871 	uxth	r0, r1, ror #16
+ 108:	e6af0071 	sxtb	r0, r1
+ 10c:	e6bf0071 	sxth	r0, r1
+ 110:	e6e10072 	uxtab	r0, r1, r2
+ 114:	e6b10472 	sxtah	r0, r1, r2, ror #8
+ 118:	e6bf0f31 	rev	r0, r1
+ 11c:	e6bf0fb1 	rev16	r0, r1
+ 120:	e6ff0fb1 	revsh	r0, r1
+ 124:	e6ff0f31 	rbit	r0, r1
+ 128:	e710f211 	sdiv	r0, r1, r2
+ 12c:	e730f211 	udiv	r0, r1, r2
+ 130:	e320f000 	nop	{0}
+ 134:	e320f001 	yield
+ 138:	e320f003 	wfi
+ 13c:	ef000000 	svc	0x00000000
+ 140:	e1200071 	bkpt	0x0001
+ 144:	e7f000f0 	udf	#0
+ 148:	ebfffffe 	bl	0 <armfmt>
+			148: R_ARM_CALL	armfmt
+ 14c:	fa000036 	blx	22c <thumbfn>
+ 150:	e12fff33 	blx	r3
+ 154:	e12fff1e 	bx	lr
+ 158:	cafffffe 	bgt	0 <armfmt>
+			158: R_ARM_JUMP24	armfmt
+ 15c:	ea00002d 	b	218 <armfmt+0x218>
+ 160:	ed900b00 	vldr	d0, [r0]
+ 164:	ed101b02 	vldr	d1, [r0, #-8]
+ 168:	ed8d0a10 	vstr	s0, [sp, #64]	@ 0x40
+ 16c:	ed9f2b2b 	vldr	d2, [pc, #172]	@ 220 <armfmt+0x220>
+ 170:	ed2d8b08 	vpush	{d8-d11}
+ 174:	ed2d8b02 	vpush	{d8}
+ 178:	ecbd8b08 	vpop	{d8-d11}
+ 17c:	ecb00a04 	vldmia	r0!, {s0-s3}
+ 180:	ed210b04 	vstmdb	r1!, {d0-d1}
+ 184:	ee000a10 	vmov	s0, r0
+ 188:	ee100a90 	vmov	r0, s1
+ 18c:	ec410b10 	vmov	d0, r0, r1
+ 190:	ec510b11 	vmov	r0, r1, d1
+ 194:	eeb00b41 	vmov.f64	d0, d1
+ 198:	eeb70a00 	vmov.f32	s0, #112	@ 0x3f800000  1.0
+ 19c:	eebe1b00 	vmov.f64	d1, #224	@ 0xbf000000 -0.5
+ 1a0:	eeb22b04 	vmov.f64	d2, #36	@ 0x41200000  10.0
+ 1a4:	ee202b10 	vmov.32	d0[1], r2
+ 1a8:	ee310b02 	vadd.f64	d0, d1, d2
+ 1ac:	ee300ac1 	vsub.f32	s0, s1, s2
+ 1b0:	ee210b02 	vmul.f64	d0, d1, d2
+ 1b4:	ee810b02 	vdiv.f64	d0, d1, d2
+ 1b8:	ee210b42 	vnmul.f64	d0, d1, d2
+ 1bc:	ee010b02 	vmla.f64	d0, d1, d2
+ 1c0:	ee010b42 	vmls.f64	d0, d1, d2
+ 1c4:	eea10b02 	vfma.f64	d0, d1, d2
+ 1c8:	eeb10b41 	vneg.f64	d0, d1
+ 1cc:	eeb00ae0 	vabs.f32	s0, s1
+ 1d0:	eeb10bc1 	vsqrt.f64	d0, d1
+ 1d4:	eeb40b41 	vcmp.f64	d0, d1
+ 1d8:	eeb50bc0 	vcmpe.f64	d0, #0.0
+ 1dc:	eef1fa10 	vmrs	APSR_nzcv, fpscr
+ 1e0:	eef10a10 	vmrs	r0, fpscr
+ 1e4:	eee10a10 	vmsr	fpscr, r0
+ 1e8:	eeb80bc0 	vcvt.f64.s32	d0, s0
+ 1ec:	eeb80a60 	vcvt.f32.u32	s0, s1
+ 1f0:	eebd0bc0 	vcvt.s32.f64	s0, d0
+ 1f4:	eebc0a60 	vcvtr.u32.f32	s0, s1
+ 1f8:	eeb70ac0 	vcvt.f64.f32	d0, s0
+ 1fc:	eeb70bc0 	vcvt.f32.f64	s0, d0
+ 200:	eeba0bcb 	vcvt.f64.s32	d0, d0, #10
+ 204:	eebf1bc8 	vcvt.u32.f64	d1, d1, #16
+ 208:	0e300b01 	vaddeq.f64	d0, d0, d1
+ 20c:	e8bd80f0 	pop	{r4, r5, r6, r7, pc}
+ 210:	e49df004 	pop	{pc}		@ (ldr pc, [sp], #4)
+ 214:	e320f000 	nop	{0}
+ 218:	12345678 	.word	0x12345678
+	...
+			21c: R_ARM_ABS32	armfmt
+ 224:	3ff80000 	.word	0x3ff80000
+ 228:	02011234 	.word	0x02011234
+
+0000022c <thumbfn>:
+ 22c:	4770      	bx	lr
+ 22e:	bf00      	nop

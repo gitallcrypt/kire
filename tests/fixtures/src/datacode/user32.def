@@ -1,0 +1,5 @@
+LIBRARY user32.dll
+EXPORTS
+CreateDialogParamA@20
+EndDialog@8
+MessageBeep@4

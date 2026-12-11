@@ -1,0 +1,216 @@
+# Known constants: the tables and numbers algorithms are built from, which
+# `src/consts.rs` looks for in a binary's data and in its code's immediates
+# (this file is built into Kire; a project reads more files of the same form:
+# `kire db PROJECT consts add FILE`).
+#
+#   algo LABEL id=ID kind=KIND names=NAME,NAME... [guess=WORD]
+#       An algorithm. ID tags the functions that use it (`aes`), KIND is
+#       the behaviour they add to (crypto, checksum, encoding,
+#       compression), NAMES are parts of the names such a function is
+#       likely to have (any case), WORD what a nameless one is guessed to
+#       be called (`guess_WORD`, `_block` or `_init` after it; the ID if
+#       not given). Tables and numbers refer to it by LABEL (in any file
+#       read after this one too).
+#
+#   table NAME | algo=LABEL width=W length=BYTES
+#       VALUES
+#       A table in data, found where its first entries are (the indented
+#       line or lines: hexadecimal numbers of W bytes each, in the binary's
+#       byte order; or one "quoted text" for bytes). A function whose code
+#       takes an address within LENGTH bytes of where it starts uses it.
+#
+#   numbers NAME | algo=LABEL min=N [unless=NAME;NAME]
+#       VALUES
+#       Numbers a function's code holds as immediates (hexadecimal; 64-bit
+#       where written with more than 8 digits): N of them at least, and
+#       none of the sets named by `unless` held as well.
+#
+# Lines starting with `#` are comments.
+
+# Algorithms
+algo aes id=aes kind=crypto names=aes,rijndael
+algo sha256 id=sha256 kind=crypto names=sha256,sha224,sha2
+algo sha512 id=sha512 kind=crypto names=sha512,sha384,sha2
+algo sha256-iv id=sha256 kind=crypto names=sha256,sha224,sha2,blake2
+algo sha512-iv id=sha512 kind=crypto names=sha512,sha384,sha2,blake2
+algo sha1 id=sha1 kind=crypto names=sha1,sha
+algo md5 id=md5 kind=crypto names=md5
+algo md-init id=md5-sha1-init kind=crypto names=md4,md5,sha,ripemd guess=md5_sha1
+algo ripemd160 id=ripemd160 kind=crypto names=ripemd,rmd160
+algo blowfish id=blowfish kind=crypto names=bf_,blowfish,bcrypt guess=bf
+algo chacha id=chacha20 kind=crypto names=chacha,salsa,poly1305
+algo des id=des kind=crypto names=des
+algo crc32 id=crc32 kind=checksum names=crc
+algo crc32c id=crc32c kind=checksum names=crc
+algo crc32-be id=crc32-msb kind=checksum names=crc
+algo base64 id=base64 kind=encoding names=base64,b64,encode,decode
+algo inflate id=inflate kind=compression names=inflate,inftree,huft
+algo deflate id=deflate kind=compression names=deflate,_tr_,compress,trees
+algo camellia id=camellia kind=crypto names=camellia,cmll
+algo sm3 id=sm3 kind=crypto names=sm3
+algo sm4 id=sm4 kind=crypto names=sm4
+algo keccak id=keccak kind=crypto names=keccak,sha3,shake
+algo whirlpool id=whirlpool kind=crypto names=whirlpool,wp_
+algo xxhash id=xxhash kind=checksum names=xxh guess=xxh
+algo murmur id=murmurhash kind=checksum names=murmur guess=murmur_hash
+algo crc64 id=crc64 kind=checksum names=crc64
+algo adler32 id=adler32 kind=checksum names=adler
+
+# Tables
+table AES S-box | algo=aes width=1 length=256
+    63 7c 77 7b f2 6b 6f c5 30 01 67 2b fe d7 ab 76
+table AES inverse S-box | algo=aes width=1 length=256
+    52 09 6a d5 30 36 a5 38 bf 40 a3 9e 81 f3 d7 fb
+table AES Te0 | algo=aes width=4 length=1024
+    c66363a5 f87c7c84 ee777799 f67b7b8d
+table AES Te1 | algo=aes width=4 length=1024
+    a5c66363 84f87c7c 99ee7777 8df67b7b
+table AES Te2 | algo=aes width=4 length=1024
+    63a5c663 7c84f87c 7799ee77 7b8df67b
+table AES Te3 | algo=aes width=4 length=1024
+    6363a5c6 7c7c84f8 777799ee 7b7b8df6
+table AES Td0 | algo=aes width=4 length=1024
+    51f4a750 7e416553 1a17a4c3 3a275e96
+table AES rcon | algo=aes width=4 length=40
+    01000000 02000000 04000000 08000000 10000000 20000000 40000000 80000000
+    1b000000 36000000
+table SHA-256 round constants | algo=sha256 width=4 length=256
+    428a2f98 71374491 b5c0fbcf e9b5dba5 3956c25b 59f111f1 923f82a4 ab1c5ed5
+table SHA-256 initial values | algo=sha256-iv width=4 length=16
+    6a09e667 bb67ae85 3c6ef372 a54ff53a
+table SHA-256 initial values | algo=sha256-iv width=4 length=16
+    510e527f 9b05688c 1f83d9ab 5be0cd19
+table SHA-224 initial values | algo=sha256 width=4 length=16
+    c1059ed8 367cd507 3070dd17 f70e5939
+table SHA-512 round constants | algo=sha512 width=8 length=640
+    428a2f98d728ae22 7137449123ef65cd b5c0fbcfec4d3b2f e9b5dba58189dbbc
+table SHA-512 initial values | algo=sha512-iv width=8 length=16
+    6a09e667f3bcc908 bb67ae8584caa73b
+table SHA-384 initial values | algo=sha512 width=8 length=16
+    cbbb9d5dc1059ed8 629a292a367cd507
+table MD5/SHA-1 initial values | algo=md-init width=4 length=16
+    67452301 efcdab89 98badcfe 10325476
+table MD5 sines | algo=md5 width=4 length=256
+    d76aa478 e8c7b756 242070db c1bdceee
+table Blowfish P-array | algo=blowfish width=4 length=72
+    243f6a88 85a308d3 13198a2e 03707344
+table ChaCha20 constant | algo=chacha width=1 length=16
+    "expand 32-byte k"
+table DES SPtrans | algo=des width=4 length=2048
+    02080800 00080000 02000002 02080802
+table CRC-32 table | algo=crc32 width=4 length=1024
+    00000000 77073096 ee0e612c 990951ba 076dc419 706af48f
+table CRC-32C table | algo=crc32c width=4 length=1024
+    00000000 f26b8303 e13b70f7 1350f3f4
+table CRC-32 table (most significant bit first) | algo=crc32-be width=4 length=1024
+    00000000 04c11db7 09823b6e 0d4326d9
+table base64 alphabet | algo=base64 width=1 length=64
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+table base64url alphabet | algo=base64 width=1 length=64
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+table inflate length bases | algo=inflate width=2 length=62
+    0003 0004 0005 0006 0007 0008 0009 000a
+    000b 000d 000f 0011 0013 0017 001b 001f
+table inflate distance bases | algo=inflate width=2 length=64
+    0001 0002 0003 0004 0005 0007 0009 000d
+    0011 0019 0021 0031 0041 0061 0081 00c1
+table inflate code length order | algo=inflate width=2 length=38
+    0010 0011 0012 0000 0008 0007 0009 0006
+    000a 0005 000b 0004 000c 0003 000d 0002
+    000e 0001 000f
+table deflate length bases | algo=deflate width=4 length=116
+    00000000 00000001 00000002 00000003 00000004 00000005 00000006 00000007
+    00000008 0000000a 0000000c 0000000e 00000010 00000014 00000018 0000001c
+    00000020 00000028 00000030 00000038
+table deflate code length order | algo=deflate width=1 length=19
+    10 11 12 00 08 07 09 06 0a 05 0b 04 0c 03 0d 02
+    0e 01 0f
+
+# Numbers held as immediates
+numbers MD5 sines | algo=md5 min=4
+    d76aa478 e8c7b756 242070db c1bdceee f57c0faf 4787c62a a8304613 fd469501
+    698098d8 8b44f7af ffff5bb1 895cd7be 6b901122 fd987193 a679438e 49b40821
+numbers SHA-1 round constants | algo=sha1 min=3 unless=RIPEMD-160 round constants
+    5a827999 6ed9eba1 8f1bbcdc ca62c1d6
+numbers SHA-256 round constants | algo=sha256 min=4 unless=SHA-512 round constants
+    428a2f98 71374491 b5c0fbcf e9b5dba5 3956c25b 59f111f1 923f82a4 ab1c5ed5
+numbers SHA-256 initial values | algo=sha256-iv min=4 unless=SHA-512 initial values
+    6a09e667 bb67ae85 3c6ef372 a54ff53a 510e527f 9b05688c 1f83d9ab 5be0cd19
+numbers SHA-512 round constants | algo=sha512 min=3
+    428a2f98d728ae22 7137449123ef65cd b5c0fbcfec4d3b2f e9b5dba58189dbbc
+    3956c25bf348b538 59f111f1b605d019
+numbers SHA-512 initial values | algo=sha512-iv min=3
+    6a09e667f3bcc908 bb67ae8584caa73b 3c6ef372fe94f82b a54ff53a5f1d36f1
+# (SHA-384's initial values hold SHA-224's in their low halves.)
+numbers SHA-224 initial values | algo=sha256 min=4 unless=SHA-384 initial values
+    c1059ed8 367cd507 3070dd17 f70e5939 ffc00b31 68581511 64f98fa7 befa4fa4
+numbers SHA-384 initial values | algo=sha512 min=3
+    cbbb9d5dc1059ed8 629a292a367cd507 9159015a3070dd17 152fecd8f70e5939
+numbers MD5/SHA-1 initial values | algo=md-init min=4
+    67452301 efcdab89 98badcfe 10325476
+numbers RIPEMD-160 round constants | algo=ripemd160 min=3
+    50a28be6 5c4dd124 6d703ef3 7a6d76e9
+numbers ChaCha20 constant | algo=chacha min=4
+    61707865 3320646e 79622d32 6b206574
+
+# Added in change 701: Camellia, SM3, SM4, Keccak (SHA-3), Whirlpool, xxHash,
+# MurmurHash3, CRC-64, Adler-32, and ChaCha20's constant as text.
+table Camellia S-box | algo=camellia width=1 length=256
+    70 82 2c ec b3 27 c0 e5 e4 85 57 35 ea 0c ae 41
+table Camellia S-box words | algo=camellia width=4 length=4096
+    70707000 82828200 2c2c2c00 ececec00
+table Camellia sigma | algo=camellia width=4 length=48
+    a09e667f 3bcc908b b67ae858 4caa73b2
+numbers Camellia sigma | algo=camellia min=3
+    a09e667f 3bcc908b b67ae858 4caa73b2 c6ef372f e94f82be 54ff53a5 f1d36f1c 10e527fa de682d1d b05688c2 b3e6c1fd
+
+numbers SM3 initial values | algo=sm3 min=4
+    7380166f 4914b2b9 172442d7 da8a0600 a96f30bc 163138aa e38dee4d b0fb0e4e
+numbers SM3 round constants | algo=sm3 min=3
+    79cc4519 f3988a32 e7311465 ce6228cb 9cc45197 3988a32f 7311465e e6228cbc 9d8a7a87 3b14f50f 7629ea1e ec53d43c
+table SM3 initial values | algo=sm3 width=4 length=32
+    7380166f 4914b2b9 172442d7 da8a0600
+
+table SM4 S-box | algo=sm4 width=1 length=256
+    d6 90 e9 fe cc e1 3d b7 16 b6 14 c2 28 fb 2c 05
+table SM4 S-box words | algo=sm4 width=4 length=1024
+    8ed55b5b d0924242 4deaa7a7 06fdfbfb
+table SM4 CK | algo=sm4 width=4 length=128
+    00070e15 1c232a31 383f464d 545b6269
+numbers SM4 FK | algo=sm4 min=3
+    a3b1bac6 56aa3350 677d9197 b27022dc
+
+table Keccak round constants | algo=keccak width=8 length=192
+    0000000000000001 0000000000008082 800000000000808a 8000000080008000
+numbers Keccak round constants | algo=keccak min=3
+    800000000000808a 8000000080008000 8000000080008081 8000000000008009 800000000000008b 8000000000008089 8000000000008003 8000000000008002 8000000000000080 800000008000000a 8000000000008080 8000000080008008
+
+table Whirlpool C0 | algo=whirlpool width=1 length=2128
+    18 18 60 18 c0 78 30 d8 23 23 8c 23 05 af 46 26
+table Whirlpool C0 doubled | algo=whirlpool width=1 length=4176
+    18 18 60 18 c0 78 30 d8 18 18 60 18 c0 78 30 d8
+table Whirlpool C0 words | algo=whirlpool width=8 length=2048
+    18186018c07830d8 23238c2305af4626
+
+numbers xxHash32 primes | algo=xxhash min=3 unless=xxHash64 primes
+    9e3779b1 85ebca77 c2b2ae3d 27d4eb2f 165667b1
+numbers xxHash64 primes | algo=xxhash min=3
+    9e3779b185ebca87 c2b2ae3d27d4eb4f 165667b19e3779f9 85ebca77c2b2ae63 27d4eb2f165667c5
+
+numbers MurmurHash3 32-bit | algo=murmur min=3
+    cc9e2d51 1b873593 e6546b64 85ebca6b c2b2ae35
+numbers MurmurHash3 x86 128-bit | algo=murmur min=3
+    239b961b ab0e9789 38b34ae5 a1e38b93 561ccd1b 0bcaa747 96cd1c35 32ac3b17
+numbers MurmurHash3 64-bit | algo=murmur min=3
+    87c37b91114253d5 4cf5ad432745937f ff51afd7ed558ccd c4ceb9fe1a85ec53
+
+table CRC-64 table (xz) | algo=crc64 width=8 length=2048
+    0000000000000000 b32e4cbe03a75f6f f4843657a840a05b 47aa7ae9abe7ff34
+table CRC-64 table (ECMA-182) | algo=crc64 width=8 length=2048
+    0000000000000000 42f0e1eba9ea3693 85e1c3d753d46d26 c711223cfa3e5bb5
+
+numbers Adler-32 | algo=adler32 min=2
+    0000fff1 000015b0 80078071
+
+table ChaCha20 sigma | algo=chacha width=1 length=16
+    "expand 32-byte k"

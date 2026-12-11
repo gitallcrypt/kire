@@ -1,0 +1,768 @@
+//! Static single assignment, as a view over the statements: which
+//! definition each use of a variable reads, whatever path led there.
+//!
+//! The variables are the registers, the flags, the lifter's temporaries,
+//! the stack slots (those whose address is never taken; slots that overlap
+//! are one variable, so writing any of them is a new value of all) and
+//! memory (written by stores, calls and instructions not translated). Where
+//! paths with different values of a variable meet, a φ stands for the
+//! value there (placed at the iterated dominance frontier of its
+//! definitions, Cytron et al.). The statements aren't rewritten: the view
+//! answers "which definition does this point see", which is all the
+//! passes need to move a value from one block to another safely.
+
+use crate::hmap::{HashMap, HashSet};
+use std::cell::RefCell;
+
+use super::ir::*;
+use super::passes::Func;
+
+thread_local! {
+    /// Decompiling for the reader (not for the whole-program analysis): a
+    /// stack address the same on every path is substituted too. In the
+    /// analysis it isn't, because a stack address passed to a call is one
+    /// type wherever it goes (`&list`), and compilers reuse a slot for
+    /// variables of different types: more such calls joined unrelated
+    /// structs (curl's `Curl_easy`).
+    pub static FOR_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A variable as SSA sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Var {
+    Reg(u8),
+    Web(u8, u16),
+    Flags,
+    Temp(u32),
+    /// A group of overlapping stack slots.
+    Slot(u32),
+    /// Everything in memory.
+    Mem,
+}
+
+/// Where a value comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Def {
+    /// The value the function was entered with.
+    Entry,
+    /// Written by statement `.1` of block `.0`.
+    Stmt(usize, usize),
+    /// A φ at the start of the block.
+    Phi(usize),
+}
+
+pub struct Ssa {
+    /// Over the graph with its root (see `graph`).
+    idom: Vec<usize>,
+    root: usize,
+    phis: HashSet<(usize, Var)>,
+    /// Per block: the statements (in order) that write each variable.
+    defs: Vec<HashMap<Var, Vec<usize>>>,
+    slots: HashMap<(i64, u8), u32>,
+    entry_memo: RefCell<HashMap<(usize, Var), Option<Def>>>,
+    /// Predecessors over the graph with its root (`root` before the blocks
+    /// it enters).
+    preds: Vec<Vec<usize>>,
+}
+
+/// Overlapping stack slots, as groups (`Stack(-8, 8)` and `Stack(-8, 4)`
+/// are one variable).
+fn slot_groups(f: &Func) -> HashMap<(i64, u8), u32> {
+    let mut all: Vec<(i64, u8)> = Vec::new();
+    let mut note = |l: &Loc| {
+        if let Loc::Stack(o, w) = l {
+            all.push((*o, *w));
+        }
+    };
+    for b in &f.blocks {
+        for s in &b.stmts {
+            for l in s.defs() {
+                note(&l);
+            }
+            for l in s.uses() {
+                note(&l);
+            }
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    let mut out = HashMap::default();
+    let mut group = 0u32;
+    let mut end = i64::MIN;
+    for (i, &(o, w)) in all.iter().enumerate() {
+        if i > 0 && o >= end {
+            group += 1;
+        }
+        end = if i == 0 {
+            o + w.max(1) as i64
+        } else {
+            end.max(o + w.max(1) as i64)
+        };
+        out.insert((o, w), group);
+    }
+    out
+}
+
+/// Does the statement write memory?
+fn writes_memory(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Store(..) | StmtKind::Asm { .. } => true,
+        StmtKind::Call { .. } => true,
+        StmtKind::Assign(_, e) => e.has_call(),
+        _ => false,
+    }
+}
+
+impl Ssa {
+    pub fn var(&self, l: Loc) -> Option<Var> {
+        Some(match l {
+            Loc::Reg(r) => Var::Reg(r),
+            Loc::Web(r, n) => Var::Web(r, n),
+            Loc::Flags => Var::Flags,
+            Loc::Temp(t) => Var::Temp(t),
+            Loc::Stack(o, w) => Var::Slot(*self.slots.get(&(o, w))?),
+        })
+    }
+
+    /// The variables a statement writes.
+    fn written(&self, s: &Stmt) -> Vec<Var> {
+        let mut v: Vec<Var> = s.defs().into_iter().filter_map(|l| self.var(l)).collect();
+        if writes_memory(s) {
+            v.push(Var::Mem);
+        }
+        v
+    }
+
+    pub fn build(f: &Func) -> Ssa {
+        let n = f.blocks.len();
+        let g = graph(f);
+        let idom = dominators(&g);
+        let mut ssa = Ssa {
+            idom,
+            root: n,
+            phis: HashSet::default(),
+            defs: vec![HashMap::default(); n + 1],
+            slots: slot_groups(f),
+            entry_memo: RefCell::new(HashMap::default()),
+            preds: g.preds.clone(),
+        };
+        // Where each variable is written.
+        let mut def_blocks: HashMap<Var, Vec<usize>> = HashMap::default();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for (si, s) in b.stmts.iter().enumerate() {
+                for v in ssa.written(s) {
+                    let list = ssa.defs[bi].entry(v).or_default();
+                    if list.last() != Some(&si) {
+                        list.push(si);
+                    }
+                    let blocks = def_blocks.entry(v).or_default();
+                    if blocks.last() != Some(&bi) {
+                        blocks.push(bi);
+                    }
+                }
+            }
+        }
+        // φs at the iterated dominance frontiers (the root counts as a
+        // definition of everything).
+        let df = frontiers(&g, &ssa.idom);
+        for (v, mut blocks) in def_blocks {
+            blocks.push(n);
+            let mut has: HashSet<usize> = HashSet::default();
+            let mut work = blocks.clone();
+            let mut seen: HashSet<usize> = blocks.into_iter().collect();
+            while let Some(b) = work.pop() {
+                for &y in &df[b] {
+                    if has.insert(y) {
+                        ssa.phis.insert((y, v));
+                        if seen.insert(y) {
+                            work.push(y);
+                        }
+                    }
+                }
+            }
+        }
+        ssa
+    }
+
+    /// The definition of `v` seen at the start of block `b`.
+    fn at_entry(&self, b: usize, v: Var) -> Option<Def> {
+        if let Some(d) = self.entry_memo.borrow().get(&(b, v)) {
+            return *d;
+        }
+        // Up the dominator tree to the nearest block with a φ for `v` or
+        // a write of it.
+        let mut path = Vec::new();
+        let mut cur = b;
+        let found = loop {
+            if self.phis.contains(&(cur, v)) {
+                break Some(Def::Phi(cur));
+            }
+            if cur == self.root {
+                break Some(Def::Entry);
+            }
+            let up = self.idom[cur];
+            path.push(cur);
+            if up == self.root {
+                break Some(Def::Entry);
+            }
+            // The value at the end of the dominator.
+            if let Some(&last) = self.defs[up].get(&v).and_then(|l| l.last()) {
+                break Some(Def::Stmt(up, last));
+            }
+            cur = up;
+        };
+        let mut memo = self.entry_memo.borrow_mut();
+        memo.insert((b, v), found);
+        for p in path {
+            memo.insert((p, v), found);
+        }
+        found
+    }
+
+    /// The definition of `v` seen just before statement `si` of block `bi`.
+    /// The statements (and the entry) whose value of `v` reaches
+    /// statement `si` of block `bi`, through φs; none if more than
+    /// `limit` blocks are looked at.
+    pub fn reaching(
+        &self,
+        f: &Func,
+        bi: usize,
+        si: usize,
+        v: Var,
+        limit: usize,
+    ) -> Option<Vec<Def>> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::default();
+        let mut work = vec![self.before(bi, si, v)?];
+        while let Some(d) = work.pop() {
+            match d {
+                Def::Phi(b) => {
+                    if !seen.insert(b) {
+                        continue;
+                    }
+                    if seen.len() > limit {
+                        return None;
+                    }
+                    for &p in self.preds.get(b)? {
+                        if p >= f.blocks.len() {
+                            out.push(Def::Entry);
+                            continue;
+                        }
+                        work.push(self.before(p, f.blocks[p].stmts.len(), v)?);
+                    }
+                }
+                d => {
+                    if !out.contains(&d) {
+                        out.push(d);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    pub fn before(&self, bi: usize, si: usize, v: Var) -> Option<Def> {
+        if let Some(list) = self.defs[bi].get(&v) {
+            let i = list.partition_point(|&x| x < si);
+            if i > 0 {
+                return Some(Def::Stmt(bi, list[i - 1]));
+            }
+        }
+        self.at_entry(bi, v)
+    }
+}
+
+/// What a φ's value is known to be: nothing yet (only paths not looked at
+/// reach it), one value on every path, or different values.
+#[derive(Clone, PartialEq)]
+enum Known {
+    Top,
+    One(Expr),
+    Many,
+}
+
+impl Ssa {
+    /// The value every path gives `v` at each of its φs, where it is the
+    /// same simple value (a constant, a parameter, an address) on every
+    /// path: a fixed point from "unknown" (a loop's own back edge doesn't
+    /// stop a value its entry gives).
+    fn phi_values(&self, f: &Func) -> HashMap<(usize, Var), Expr> {
+        let mut known: HashMap<(usize, Var), Known> =
+            self.phis.iter().map(|&k| (k, Known::Top)).collect();
+        // The value a definition gives `v` (the location the use reads).
+        let of_stmt = |b: usize, s: usize, v: Var| -> Known {
+            match &f.blocks[b].stmts[s].kind {
+                StmtKind::Assign(l, e)
+                    if self.var(*l) == Some(v)
+                        && e.is_simple()
+                        && (!matches!(e, Expr::StackAddr(..)) || FOR_READER.with(|x| x.get())) =>
+                {
+                    // (Only a write of the whole slot group's one location.)
+                    if matches!(v, Var::Slot(_))
+                        && self
+                            .slots
+                            .iter()
+                            .filter(|(_, g)| Var::Slot(**g) == v)
+                            .count()
+                            != 1
+                    {
+                        return Known::Many;
+                    }
+                    Known::One(e.clone())
+                }
+                _ => Known::Many,
+            }
+        };
+        let mut changed = true;
+        let mut rounds = 0;
+        while changed && rounds < 50 {
+            changed = false;
+            rounds += 1;
+            let mut keys: Vec<(usize, Var)> = known.keys().copied().collect();
+            keys.sort_unstable_by_key(|k| (k.0, format!("{:?}", k.1)));
+            for (b, v) in keys {
+                if known[&(b, v)] == Known::Many {
+                    continue;
+                }
+                let mut acc = Known::Top;
+                for &p in &self.preds[b] {
+                    let k = if p == self.root {
+                        Known::Many
+                    } else {
+                        match self.before(p, f.blocks[p].stmts.len(), v) {
+                            Some(Def::Stmt(pb, ps)) => of_stmt(pb, ps, v),
+                            Some(Def::Phi(q)) => known.get(&(q, v)).cloned().unwrap_or(Known::Many),
+                            _ => Known::Many,
+                        }
+                    };
+                    acc = match (acc, k) {
+                        (Known::Top, k) | (k, Known::Top) => k,
+                        (Known::One(a), Known::One(c)) if a == c => Known::One(a),
+                        _ => Known::Many,
+                    };
+                    if acc == Known::Many {
+                        break;
+                    }
+                }
+                if known[&(b, v)] != acc {
+                    known.insert((b, v), acc);
+                    changed = true;
+                }
+            }
+        }
+        known
+            .into_iter()
+            .filter_map(|(k, x)| match x {
+                Known::One(e) => Some((k, e)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Values the same on every path into a block (`eax = 0` on both arms of
+/// an `if`, a register a loop never changes after setting it before):
+/// what reads them takes the value (constant propagation over φs).
+pub fn constants_across(f: &mut Func) -> bool {
+    if f.blocks.len() < 2 {
+        return false;
+    }
+    let ssa = Ssa::build(f);
+    if ssa.phis.is_empty() {
+        return false;
+    }
+    let values = ssa.phi_values(f);
+    if values.is_empty() {
+        return false;
+    }
+    let mut plan: Vec<(usize, usize, Loc, Expr)> = Vec::new();
+    for (bj, b) in f.blocks.iter().enumerate() {
+        for (sj, s) in b.stmts.iter().enumerate() {
+            if matches!(s.kind, StmtKind::Asm { .. }) {
+                continue;
+            }
+            let mut locs = s.uses();
+            locs.sort_unstable_by_key(|l| format!("{l:?}"));
+            locs.dedup();
+            for l in locs {
+                if !super::passes::substitutable(l) || l == Loc::Flags {
+                    continue;
+                }
+                let Some(v) = ssa.var(l) else { continue };
+                if let Some(Def::Phi(pb)) = ssa.before(bj, sj, v)
+                    && let Some(e) = values.get(&(pb, v))
+                {
+                    plan.push((bj, sj, l, e.clone()));
+                }
+            }
+        }
+    }
+    let changed = !plan.is_empty();
+    for (b, s, l, e) in plan {
+        f.blocks[b].stmts[s].map_exprs(&mut |x| x.subst(l, &e));
+    }
+    changed
+}
+
+/// Assignments nothing needs: what statements with an effect (stores,
+/// calls, branches, returns) read, the assignments they read from, and so
+/// on (through φs); any other assignment goes. Unlike liveness, a value
+/// that only feeds itself round a loop (`k += 3` where nothing reads `k`)
+/// goes too. Functions an exception can enter, or with other entries, are
+/// left to liveness.
+pub fn dead_across(f: &mut Func) -> bool {
+    if f.blocks.len() < 2
+        || !f.entry_seeds.is_empty()
+        || !f.entry_notes.is_empty()
+        || !f.pad_edges().is_empty()
+    {
+        return false;
+    }
+    let ssa = Ssa::build(f);
+    // Candidates: plain assignments of variables, without calls.
+    let candidate = |s: &Stmt| match &s.kind {
+        StmtKind::Assign(l, e) => super::passes::substitutable(*l) && !e.has_call(),
+        _ => false,
+    };
+    let mut marked: HashSet<(usize, usize)> = HashSet::default();
+    let mut marked_phi: HashSet<(usize, Var)> = HashSet::default();
+    let mut work: Vec<(usize, usize)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
+            if !candidate(s) && !matches!(s.kind, StmtKind::Nop) {
+                marked.insert((bi, si));
+                work.push((bi, si));
+            }
+        }
+    }
+    // A definition is needed: it, and for a partial one (another location
+    // of the slot group, or a statement that only writes some of it), what
+    // it leaves of the one before.
+    enum Need {
+        At(usize, usize, Var, Loc),
+        Phi(usize, Var),
+    }
+    let mut needs: Vec<Need> = Vec::new();
+    loop {
+        while let Some((bi, si)) = work.pop() {
+            let s = &f.blocks[bi].stmts[si];
+            let mut locs = s.uses();
+            if let StmtKind::Return(None) = s.kind {
+                locs.extend(f.returns.iter().chain(f.returns2.iter()).map(|r| r.0));
+            }
+            for l in locs {
+                if let Some(v) = ssa.var(l) {
+                    needs.push(Need::At(bi, si, v, l));
+                }
+            }
+        }
+        let Some(n) = needs.pop() else { break };
+        match n {
+            Need::At(bi, si, v, l) => match ssa.before(bi, si, v) {
+                Some(Def::Stmt(b, s)) => {
+                    let whole = matches!(&f.blocks[b].stmts[s].kind,
+                        StmtKind::Assign(x, _) if *x == l);
+                    if marked.insert((b, s)) {
+                        work.push((b, s));
+                    }
+                    if !whole {
+                        needs.push(Need::At(b, s, v, l));
+                    }
+                }
+                Some(Def::Phi(b)) => needs.push(Need::Phi(b, v)),
+                _ => {}
+            },
+            Need::Phi(b, v) => {
+                if !marked_phi.insert((b, v)) {
+                    continue;
+                }
+                for &p in &ssa.preds[b] {
+                    if p == ssa.root {
+                        continue;
+                    }
+                    let end = f.blocks[p].stmts.len();
+                    match ssa.before(p, end, v) {
+                        Some(Def::Stmt(pb, ps)) => {
+                            if marked.insert((pb, ps)) {
+                                work.push((pb, ps));
+                            }
+                            // (Partial: what's before it too, by any
+                            // location of the variable.)
+                            let whole = matches!(&f.blocks[pb].stmts[ps].kind,
+                                StmtKind::Assign(x, _) if ssa.var(*x) == Some(v)
+                                    && !matches!(v, Var::Slot(_)));
+                            if !whole && let Some(prev) = ssa.before(pb, ps, v) {
+                                match prev {
+                                    Def::Stmt(qb, qs) => {
+                                        if marked.insert((qb, qs)) {
+                                            work.push((qb, qs));
+                                        }
+                                    }
+                                    Def::Phi(q) => needs.push(Need::Phi(q, v)),
+                                    Def::Entry => {}
+                                }
+                            }
+                        }
+                        Some(Def::Phi(q)) => needs.push(Need::Phi(q, v)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let mut removed = 0;
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        for (si, s) in b.stmts.iter_mut().enumerate() {
+            if candidate(s) && !marked.contains(&(bi, si)) {
+                s.kind = StmtKind::Nop;
+                removed += 1;
+            }
+        }
+    }
+    removed > 0
+}
+
+/// The control flow graph with a root before everything: the entry, and
+/// every block nothing in the function leads to from there (landing pads,
+/// which an exception enters; code nothing reaches), so that every block
+/// has dominators and a value can't seem to reach where it doesn't. The
+/// root is node `n`.
+struct Graph {
+    succs: Vec<Vec<usize>>,
+    preds: Vec<Vec<usize>>,
+}
+
+fn graph(f: &Func) -> Graph {
+    let n = f.blocks.len();
+    let mut succs: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| b.succs.iter().copied().filter(|&s| s < n).collect())
+        .collect();
+    succs.push(Vec::new());
+    let mut seen = vec![false; n];
+    let visit = |from: usize, seen: &mut Vec<bool>, succs: &Vec<Vec<usize>>| {
+        let mut work = vec![from];
+        seen[from] = true;
+        while let Some(b) = work.pop() {
+            for &s in &succs[b] {
+                if !seen[s] {
+                    seen[s] = true;
+                    work.push(s);
+                }
+            }
+        }
+    };
+    if n > 0 {
+        succs[n].push(0);
+        visit(0, &mut seen, &succs);
+    }
+    // Blocks entered otherwise: those without predecessors first, then
+    // any left (a loop nothing leads into).
+    loop {
+        let has_pred: Vec<bool> = {
+            let mut v = vec![false; n];
+            for (b, ss) in succs.iter().enumerate().take(n) {
+                if !seen[b] {
+                    for &s in ss {
+                        v[s] = true;
+                    }
+                }
+            }
+            v
+        };
+        let next = (0..n)
+            .find(|&b| !seen[b] && !has_pred[b])
+            .or_else(|| (0..n).find(|&b| !seen[b]));
+        let Some(b) = next else { break };
+        succs[n].push(b);
+        visit(b, &mut seen, &succs);
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            if !preds[s].contains(&b) {
+                preds[s].push(b);
+            }
+        }
+    }
+    Graph { succs, preds }
+}
+
+/// Immediate dominators (Cooper, Harvey, Kennedy) over the graph from its
+/// root (`n`, whose own is itself).
+fn dominators(g: &Graph) -> Vec<usize> {
+    let total = g.succs.len();
+    let root = total - 1;
+    // Reverse post-order.
+    let mut order = Vec::with_capacity(total);
+    let mut seen = vec![false; total];
+    let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+    seen[root] = true;
+    while let Some((b, i)) = stack.pop() {
+        if let Some(&s) = g.succs[b].get(i) {
+            stack.push((b, i + 1));
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            order.push(b);
+        }
+    }
+    order.reverse();
+    let mut rpo = vec![usize::MAX; total];
+    for (i, &b) in order.iter().enumerate() {
+        rpo[b] = i;
+    }
+    let mut idom: Vec<Option<usize>> = vec![None; total];
+    idom[root] = Some(root);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().skip(1) {
+            let mut new: Option<usize> = None;
+            for &p in &g.preds[b] {
+                if idom[p].is_none() {
+                    continue;
+                }
+                new = Some(match new {
+                    None => p,
+                    Some(mut a) => {
+                        let mut c = p;
+                        while a != c {
+                            while rpo[a] > rpo[c] {
+                                a = idom[a].unwrap_or(root);
+                            }
+                            while rpo[c] > rpo[a] {
+                                c = idom[c].unwrap_or(root);
+                            }
+                        }
+                        a
+                    }
+                });
+            }
+            if new.is_some() && idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    idom.into_iter().map(|d| d.unwrap_or(root)).collect()
+}
+
+/// Dominance frontiers.
+fn frontiers(g: &Graph, idom: &[usize]) -> Vec<Vec<usize>> {
+    let total = g.succs.len();
+    let root = total - 1;
+    let mut df: Vec<Vec<usize>> = vec![Vec::new(); total];
+    for b in 0..total {
+        if g.preds[b].len() < 2 {
+            continue;
+        }
+        for &p in &g.preds[b] {
+            let mut runner = p;
+            while runner != idom[b] {
+                if !df[runner].contains(&b) {
+                    df[runner].push(b);
+                }
+                if runner == root {
+                    break;
+                }
+                runner = idom[runner];
+            }
+        }
+    }
+    df
+}
+
+/// Values moved to their uses in other blocks: an assignment whose value
+/// reaches a use unchanged (every location it reads, and memory if it
+/// reads memory, still holding what it held at the assignment, on every
+/// path) is substituted there, as `forward` does within a block. A value
+/// cheap to repeat goes into every such use; any other into its only use.
+/// The assignment goes once nothing reads it (`dead_code`).
+pub fn forward_across(f: &mut Func) -> bool {
+    if f.blocks.len() < 2 {
+        return false;
+    }
+    let ssa = Ssa::build(f);
+    // The uses of each assignment, by where they are.
+    let mut uses: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::default();
+    let mut total: HashMap<(usize, usize), usize> = HashMap::default();
+    for (bj, b) in f.blocks.iter().enumerate() {
+        for (sj, s) in b.stmts.iter().enumerate() {
+            let mut locs = s.uses();
+            locs.sort_unstable_by_key(|l| format!("{l:?}"));
+            locs.dedup();
+            for l in locs {
+                let Some(v) = ssa.var(l) else { continue };
+                let Some(Def::Stmt(bi, si)) = ssa.before(bj, sj, v) else {
+                    continue;
+                };
+                // Only a whole assignment of this very location.
+                if !matches!(&f.blocks[bi].stmts[si].kind, StmtKind::Assign(x, _) if *x == l) {
+                    continue;
+                }
+                *total.entry((bi, si)).or_default() += 1;
+                if bi != bj {
+                    uses.entry((bi, si)).or_default().push((bj, sj));
+                }
+            }
+        }
+    }
+    // (location, value, the uses it goes into)
+    type Plan = Vec<(Loc, Expr, Vec<(usize, usize)>)>;
+    let mut plan: Plan = Vec::new();
+    for ((bi, si), at) in uses {
+        let StmtKind::Assign(l, e) = &f.blocks[bi].stmts[si].kind else {
+            continue;
+        };
+        if !super::passes::substitutable(*l) || e.has_call() {
+            continue;
+        }
+        let mut reads = Vec::new();
+        e.reads(&mut reads);
+        let reads: Vec<Var> = match reads
+            .iter()
+            .map(|r| ssa.var(*r))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(v) => v,
+            None => continue,
+        };
+        let memory = e.reads_memory();
+        let same = |bj: usize, sj: usize| -> bool {
+            reads
+                .iter()
+                .all(|&v| ssa.before(bj, sj, v) == ssa.before(bi, si, v))
+                && (!memory || ssa.before(bj, sj, Var::Mem) == ssa.before(bi, si, Var::Mem))
+        };
+        let ok: Vec<(usize, usize)> = at
+            .into_iter()
+            .filter(|&(bj, sj)| {
+                !matches!(f.blocks[bj].stmts[sj].kind, StmtKind::Asm { .. }) && same(bj, sj)
+            })
+            .collect();
+        if ok.is_empty() {
+            continue;
+        }
+        let copyable = e.is_simple()
+            || (matches!(e, Expr::Loc(_)) && !reads.contains(&ssa.var(*l).unwrap_or(Var::Mem)))
+            || (*l == Loc::Flags && super::passes::small_compare(e));
+        if copyable
+            || (total.get(&(bi, si)) == Some(&1)
+                && ok.len() == 1
+                && !super::passes::too_deep(e, &f.blocks[ok[0].0].stmts[ok[0].1]))
+        {
+            plan.push((*l, e.clone(), ok));
+        }
+    }
+    let changed = !plan.is_empty();
+    for (l, e, at) in plan {
+        for (bj, sj) in at {
+            f.blocks[bj].stmts[sj].map_exprs(&mut |x| x.subst(l, &e));
+        }
+    }
+    changed
+}

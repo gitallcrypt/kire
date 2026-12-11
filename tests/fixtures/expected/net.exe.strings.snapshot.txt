@@ -1,0 +1,17 @@
+
+net.exe:     file format pei-i386
+
+Strings (minimum length 4; encodings: ascii, utf-8, utf-16le, utf-32le):
+Address   File off  Encoding  Origin                 String
+00400178  00000178  ascii     (headers)              ".text"
+00401048  00000248  ascii     .text                  "BSJB"
+00401058  00000258  ascii     .NET metadata version  "v4.0.30319"
+00401070  00000270  ascii     .text                  "#Strings"
+00401089  00000289  ascii     .NET #Strings          "<Module>"
+00401092  00000292  ascii     .NET #Strings          "Program"
+0040109a  0000029a  ascii     .NET #Strings          "Main"
+0040109f  0000029f  ascii     .NET #Strings          "System.Console"
+004010ae  000002ae  ascii     .NET #Strings          "WriteLine"
+004010ba  000002ba  utf-16le  .NET #US               "Hello from .NET!"
+004010dc  000002dc  utf-16le  .NET #US               "Grüß Gott"
+

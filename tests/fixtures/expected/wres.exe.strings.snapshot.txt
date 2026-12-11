@@ -1,0 +1,58 @@
+
+wres.exe:     file format pei-x86-64
+
+Strings (minimum length 4; encodings: ascii, utf-8, utf-16le, utf-32le):
+Address           File off  Encoding  Origin                                    String
+000000014000004d  0000004d  ascii     (headers)                                 "!This program cannot be run in DOS mode.$"
+0000000140000180  00000180  ascii     (headers)                                 ".text"
+00000001400001a7  000001a7  ascii     (headers)                                 "`.rdata"
+00000001400001cf  000001cf  ascii     (headers)                                 "@.data"
+00000001400001f8  000001f8  ascii     (headers)                                 ".pdata"
+000000014000021f  0000021f  ascii     (headers)                                 "@.rsrc"
+0000000140000247  00000247  ascii     (headers)                                 "@.reloc"
+0000000140002000  00000600  utf-8     .rdata                                    "UTF-8: héllo wörld ✓"
+                  xrefs: 140003008 (data)
+0000000140002019  00000619  ascii     .rdata                                    "plain ascii string in .rdata"
+                  xrefs: 140003000 (data)
+0000000140002036  00000636  utf-16le  .rdata                                    "Caption text"
+                  xrefs: 14000100b
+0000000140002050  00000650  utf-16le  .rdata                                    "wide string for MessageBoxW"
+                  xrefs: 140001004
+000000014000210a  0000070a  ascii     import kernel32.dll                       "ExitProcess"
+0000000140002118  00000718  ascii     import user32.dll                         "MessageBoxW"
+0000000140002124  00000724  ascii     import DLL                                "kernel32.dll"
+0000000140002131  00000731  ascii     import DLL                                "user32.dll"
+00000001400052fa  00000efa  utf-16le  resource name                             "CONFIGDATA"
+0000000140005310  00000f10  utf-16le  resource name                             "MYTYPE"
+00000001400053d8  00000fd8  utf-16le  RT_VERSION/1/0409:040904b0/CompanyName    "Example Corp"
+000000014000541c  0000101c  utf-16le  RT_VERSION/1/0409:040904b0/FileDescription  "rsobjdump resource test"
+000000014000546c  0000106c  utf-16le  RT_VERSION/1/0409:040904b0/FileVersion    "1.2.3.4"
+000000014000549c  0000109c  utf-16le  RT_VERSION/1/0409:040904b0/ProductName    "Strings Demo"
+0000000140005500  00001100  ascii     RT_MANIFEST/1/0409                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+0000000140005538  00001138  ascii     RT_MANIFEST/1/0409                        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+0000000140005584  00001184  ascii     RT_MANIFEST/1/0409                        "<assemblyIdentity name=\"Example.Demo\" version=\"1.2.3.4\" type=\"win32\"/>"
+00000001400055cb  000011cb  ascii     RT_MANIFEST/1/0409                        "</assembly>"
+00000001400055ee  000011ee  utf-16le  RT_DIALOG/100/0409:caption                "About Demo"
+0000000140005606  00001206  utf-16le  RT_DIALOG/100/0409:font                   "MS Shell Dlg"
+0000000140005636  00001236  utf-16le  RT_DIALOG/100/0409:control 1              "OK"
+0000000140005656  00001256  utf-16le  RT_DIALOG/100/0409:control 2              "Version 1.2"
+000000014000568e  0000128e  utf-16le  RT_DIALOG/101/0409:caption                "Settings"
+00000001400056a6  000012a6  utf-16le  RT_DIALOG/101/0409:font                   "Segoe UI"
+00000001400056d0  000012d0  utf-16le  RT_DIALOG/101/0409:control 3 class        "Button"
+00000001400056de  000012de  utf-16le  RT_DIALOG/101/0409:control 3              "Enable logging"
+0000000140005726  00001326  utf-16le  RT_MENU/200/0409:popup                    "&File"
+0000000140005736  00001336  utf-16le  RT_MENU/200/0409:item 1001                "&Open..."
+000000014000574c  0000134c  utf-16le  RT_MENU/200/0409:item 1002                "E&xit"
+000000014000575c  0000135c  utf-16le  RT_MENU/200/0409:item 1003                "&Help"
+000000014000577e  0000137e  utf-16le  RT_MENU/201/0409:item 2000                "&Edit"
+000000014000579e  0000139e  utf-16le  RT_MENU/201/0409:item 2001                "&Copy"
+00000001400057c4  000013c4  ascii     RT_MESSAGETABLE/1/0409:message 0x100      "File not found."
+00000001400057dc  000013dc  utf-16le  RT_MESSAGETABLE/1/0409:message 0x101      "Zugriff verweigert."
+0000000140005808  00001408  ascii     RT_RCDATA/CONFIGDATA/0409                 "server=example.org\nport=8080\n"
+0000000140005828  00001428  ascii     MYTYPE/1/0409                             "custom resource text payload"
+0000000140005847  00001447  ascii     MYTYPE/1/0409                             "binary"
+000000014000585c  0000145c  utf-16le  RT_STRING/101/0409                        "Hello from the string table"
+0000000140005894  00001494  utf-16le  RT_STRING/102/0409                        "Second string, with a tab\there"
+00000001400058f4  000014f4  utf-16le  RT_STRING/117/0409                        "Grüß Gott ☺"
+000000014000592c  0000152c  utf-16le  RT_STRING/101/0407                        "Hallo aus der Stringtabelle"
+

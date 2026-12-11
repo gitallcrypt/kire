@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kire project</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <button class="menu" id="menu" type="button" aria-controls="side" aria-expanded="false">Binaries</button>
+  <a class="brand" href="#/projects" id="brand" title="The project worked on: select to switch to another one, or make a new one">Project</a>
+  <form class="search" id="search" role="search">
+    <label class="visually-hidden" for="search-q">Search symbols</label>
+    <input id="search-q" name="q" type="search" placeholder="Find a symbol, e.g. pthread_create or *alloc*" autocomplete="off" spellcheck="false">
+  </form>
+  <nav class="views" aria-label="Views">
+    <a href="#/" data-view="overview">Overview</a>
+    <a href="#/symbols" data-view="symbols">Symbols</a>
+    <a href="#/functions" data-view="functions">Functions</a>
+    <a href="#/types" data-view="types">Types</a>
+    <a href="#/declarations" data-view="declarations" title="C declarations that help the decompiler: structs, typedefs, prototypes">Declarations</a>
+    <a href="#/headers" data-view="headers" title="Header files: their prototypes and types for the decompiler, and looking declarations up">Headers</a>
+    <a href="#/strings" data-view="strings">Strings</a>
+    <a href="#/unresolved" data-view="unresolved">Unresolved</a>
+    <a href="#/compare" data-view="compare" title="Two binaries compared function by function: identical, changed, only in one">Compare</a>
+    <a href="#/bookmarks" data-view="bookmarks">Bookmarks</a>
+    <a href="#/sql" data-view="sql">SQL</a>
+    <a href="#/compile" data-view="compile">Compiler</a>
+    <a href="#/emulate" data-view="emulate" id="nav-emulate" title="Emulate a binary function or arbitrary assembly/hex code step by step">Emulate</a>
+    <a href="#/debug" data-view="debug" id="nav-debug" title="Connect to a live GDB RSP debugger (gdbserver, qemu -s, lldb-server)">Debug <span class="dbg-dot" id="dbg-dot" hidden></span></a>
+  </nav>
+  <button class="analysis-chip" id="analysis" type="button" hidden aria-haspopup="dialog">Analysis</button>
+  <button class="theme" id="theme" type="button" title="Switch between light and dark">Dark</button>
+</header>
+<div class="layout">
+  <aside class="side" id="side" aria-label="Binaries in the project">
+    <button class="side-close" id="side-close" type="button">Close</button>
+    <label class="visually-hidden" for="filter">Filter binaries</label>
+    <input id="filter" type="search" placeholder="Filter binaries" autocomplete="off" spellcheck="false">
+    <div id="bin-list"></div>
+  </aside>
+  <main id="main" tabindex="-1">
+    <p class="loading">Loading the project…</p>
+  </main>
+</div>
+</body>
+</html>

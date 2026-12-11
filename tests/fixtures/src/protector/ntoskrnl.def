@@ -1,0 +1,14 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ExAcquireFastMutex
+    ExReleaseFastMutex
+    IoAllocateMdl
+    MmProbeAndLockPages
+    MmMapLockedPagesSpecifyCache
+    MmUnmapLockedPages
+    MmUnlockPages
+    IoFreeMdl
+    IoCreateDevice
+    MmGetSystemRoutineAddress
+    KeQueryPerformanceCounter
+    RtlInitUnicodeString

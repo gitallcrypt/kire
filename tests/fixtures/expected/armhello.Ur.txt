@@ -1,0 +1,23 @@
+
+armhello:     file format elf32-littlearm
+
+DYNAMIC RELOCATION RECORDS
+OFFSET   TYPE              VALUE
+00001ec4 R_ARM_RELATIVE    *ABS*
+00001ec8 R_ARM_RELATIVE    *ABS*
+00001ff8 R_ARM_RELATIVE    *ABS*
+00002004 R_ARM_RELATIVE    *ABS*
+0000200c R_ARM_RELATIVE    *ABS*
+00001fec R_ARM_GLOB_DAT    __cxa_finalize@GLIBC_2.4
+00001ff0 R_ARM_GLOB_DAT    _ITM_deregisterTMCloneTable@Base
+00001ff4 R_ARM_GLOB_DAT    __gmon_start__@Base
+00001ffc R_ARM_GLOB_DAT    _ITM_registerTMCloneTable@Base
+00001fd0 R_ARM_JUMP_SLOT   __libc_start_main@GLIBC_2.34
+00001fd4 R_ARM_JUMP_SLOT   __cxa_finalize@GLIBC_2.4
+00001fd8 R_ARM_JUMP_SLOT   puts@GLIBC_2.4
+00001fdc R_ARM_JUMP_SLOT   __gmon_start__@Base
+00001fe0 R_ARM_JUMP_SLOT   strlen@GLIBC_2.4
+00001fe4 R_ARM_JUMP_SLOT   __printf_chk@GLIBC_2.4
+00001fe8 R_ARM_JUMP_SLOT   abort@GLIBC_2.4
+
+

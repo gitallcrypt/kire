@@ -1,0 +1,5 @@
+LIBRARY VCRUNTIME140.dll
+EXPORTS
+    __CxxFrameHandler3
+    __C_specific_handler
+    _CxxThrowException

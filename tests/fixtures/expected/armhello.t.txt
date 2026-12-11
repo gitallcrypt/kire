@@ -1,0 +1,80 @@
+
+armhello:     file format elf32-littlearm
+
+SYMBOL TABLE:
+00000154 l    d  .interp	00000000              .interp
+00000170 l    d  .note.gnu.build-id	00000000              .note.gnu.build-id
+00000194 l    d  .note.ABI-tag	00000000              .note.ABI-tag
+000001b4 l    d  .gnu.hash	00000000              .gnu.hash
+000001cc l    d  .dynsym	00000000              .dynsym
+0000028c l    d  .dynstr	00000000              .dynstr
+00000332 l    d  .gnu.version	00000000              .gnu.version
+0000034c l    d  .gnu.version_r	00000000              .gnu.version_r
+0000037c l    d  .rel.dyn	00000000              .rel.dyn
+000003c4 l    d  .rel.plt	00000000              .rel.plt
+000003fc l    d  .init	00000000              .init
+00000408 l    d  .plt	00000000              .plt
+00000470 l    d  .text	00000000              .text
+000005bc l    d  .fini	00000000              .fini
+000005c4 l    d  .rodata	00000000              .rodata
+000006fc l    d  .ARM.exidx	00000000              .ARM.exidx
+00000704 l    d  .eh_frame	00000000              .eh_frame
+00001ec4 l    d  .init_array	00000000              .init_array
+00001ec8 l    d  .fini_array	00000000              .fini_array
+00001ecc l    d  .dynamic	00000000              .dynamic
+00001fc4 l    d  .got	00000000              .got
+00002000 l    d  .data	00000000              .data
+00002010 l    d  .bss	00000000              .bss
+00000000 l    d  .comment	00000000              .comment
+00000000 l    d  .ARM.attributes	00000000              .ARM.attributes
+00000000 l    df *ABS*	00000000              Scrt1.o
+00000194 l     O .note.ABI-tag	00000020              __abi_tag
+00000000 l    df *ABS*	00000000              crti.o
+000004a4 l     F .text	00000000              call_weak_fn
+00000000 l    df *ABS*	00000000              crtn.o
+00000000 l    df *ABS*	00000000              crtstuff.c
+000005c8 l     O .rodata	00000000              all_implied_fbits
+000004c8 l     F .text	00000000              deregister_tm_clones
+000004f4 l     F .text	00000000              register_tm_clones
+00000528 l     F .text	00000000              __do_global_dtors_aux
+00002010 l     O .bss	00000001              completed.0
+00001ec8 l     O .fini_array	00000000              __do_global_dtors_aux_fini_array_entry
+00000568 l     F .text	00000000              frame_dummy
+00001ec4 l     O .init_array	00000000              __frame_dummy_init_array_entry
+00000000 l    df *ABS*	00000000              hello.c
+00002014 l     O .bss	00000004              scount
+00000000 l    df *ABS*	00000000              crtstuff.c
+0000066c l     O .rodata	00000000              all_implied_fbits
+00000704 l     O .eh_frame	00000000              __FRAME_END__
+00000000 l    df *ABS*	00000000              
+00001ecc l     O *ABS*	00000000              _DYNAMIC
+00001fc4 l     O *ABS*	00000000              _GLOBAL_OFFSET_TABLE_
+00000000       F *UND*	00000000              __libc_start_main@GLIBC_2.34
+00000000  w    F *UND*	00000000              __cxa_finalize@GLIBC_2.4
+00000000  w      *UND*	00000000              _ITM_deregisterTMCloneTable
+00002000  w      .data	00000000              data_start
+00002010 g       .bss	00000000              __bss_start__
+00002018 g       .bss	00000000              _bss_end__
+00002010 g       .data	00000000              _edata
+000005bc g     F .fini	00000000              .hidden _fini
+00002018 g       .bss	00000000              __bss_end__
+00002000 g       .data	00000000              __data_start
+00000000       F *UND*	00000000              puts@GLIBC_2.4
+00000000  w      *UND*	00000000              __gmon_start__
+00002004 g     O .data	00000000              .hidden __dso_handle
+000005c4 g     O .rodata	00000004              _IO_stdin_used
+00000000       F *UND*	00000000              strlen@GLIBC_2.4
+00002018 g       .bss	00000000              _end
+00000470 g     F .text	00000000              _start
+00002008 g     O .data	00000004              counter
+00000000       F *UND*	00000000              __printf_chk@GLIBC_2.4
+00002018 g       .bss	00000000              __end__
+00002010 g       .bss	00000000              __bss_start
+0000056c g     F .text	00000050              main
+00002010 g     O .data	00000000              .hidden __TMC_END__
+00000000  w      *UND*	00000000              _ITM_registerTMCloneTable
+00000000       F *UND*	00000000              abort@GLIBC_2.4
+000003fc g     F .init	00000000              .hidden _init
+0000200c g     O .data	00000004              msg
+
+

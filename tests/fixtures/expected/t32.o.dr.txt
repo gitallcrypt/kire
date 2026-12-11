@@ -1,0 +1,40 @@
+
+t32.o:     file format elf32-littlearm
+
+
+Disassembly of section .text:
+
+00000000 <f>:
+   0:	b510      	push	{r4, lr}
+   2:	2803      	cmp	r0, #3
+   4:	4c08      	ldr	r4, [pc, #32]	@ (28 <f+0x28>)
+   6:	447c      	add	r4, pc
+   8:	dc06      	bgt.n	18 <f+0x18>
+   a:	4a08      	ldr	r2, [pc, #32]	@ (2c <f+0x2c>)
+   c:	4603      	mov	r3, r0
+   e:	58a2      	ldr	r2, [r4, r2]
+  10:	6810      	ldr	r0, [r2, #0]
+  12:	fb03 f000 	mul.w	r0, r3, r0
+  16:	bd10      	pop	{r4, pc}
+  18:	f7ff fffe 	bl	0 <ext>
+			18: R_ARM_THM_CALL	ext
+  1c:	4b04      	ldr	r3, [pc, #16]	@ (30 <f+0x30>)
+  1e:	58e3      	ldr	r3, [r4, r3]
+  20:	681b      	ldr	r3, [r3, #0]
+  22:	4418      	add	r0, r3
+  24:	bd10      	pop	{r4, pc}
+  26:	bf00      	nop
+  28:	0000001e 	.word	0x0000001e
+			28: R_ARM_GOTPC	_GLOBAL_OFFSET_TABLE_
+	...
+			2c: R_ARM_GOT32	g2
+			30: R_ARM_GOT32	g
+
+00000034 <big>:
+  34:	b510      	push	{r4, lr}
+  36:	4604      	mov	r4, r0
+  38:	f7ff fffe 	bl	0 <__aeabi_idiv>
+			38: R_ARM_THM_CALL	__aeabi_idiv
+  3c:	eb00 00c4 	add.w	r0, r0, r4, lsl #3
+  40:	bd10      	pop	{r4, pc}
+  42:	bf00      	nop

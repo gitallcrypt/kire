@@ -1,0 +1,27 @@
+
+fs32.o:     file format elf32-i386
+
+SYMBOL TABLE:
+00000000 l    df *ABS*	00000000 fs.c
+00000000 l     O .bss	00000004 data.1
+00000004 l     O .bss	00000004 data.2
+00000008 l     O .bss	00000004 data.3
+0000000c l     O .bss	00000004 data.4
+00000010 l     O .bss	00000004 data.5
+00000014 l     O .bss	00000004 data.6
+00000018 l     O .bss	00000004 data.7
+0000001c l     O .bss	00000004 data.8
+00000020 l     O .bss	00000004 data.9
+00000024 l     O .bss	00000004 data.10
+00000028 l     O .bss	00000004 data.11
+0000002c l     O .bss	00000004 data.12
+00000030 l     O .bss	00000004 data.13
+00000034 l     O .bss	00000004 data.14
+00000038 l     O .bss	00000004 data.15
+00000000 l    d  .bss	00000000 .bss
+00000000 g     F .text	0000001c add
+00000000         *UND*	00000000 _GLOBAL_OFFSET_TABLE_
+00000000 g     O .data	00000004 g
+00000020 g     F .text	00000132 _start
+
+

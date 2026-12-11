@@ -1,0 +1,7 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetModuleHandleA@4
+GetProcAddress@8
+EnterCriticalSection@4
+LeaveCriticalSection@4
+WriteProcessMemory@20

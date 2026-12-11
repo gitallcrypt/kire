@@ -1,0 +1,1982 @@
+//! Types from DWARF: structures, classes, unions, enums and typedefs, with
+//! members, bases, methods and source positions.
+
+use std::collections::HashMap;
+
+use gimli::{AttributeValue, DwTag, constants as dw};
+
+use super::{FROM_DWARF, Kind, Member, MemberKind, TypeDef};
+use crate::lines::Reader;
+
+/// The parts of a DIE that types need.
+/// (`Default` by hand: `DwTag` has none.)
+struct Node {
+    tag: DwTag,
+    name: Option<String>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    ty: Option<usize>,
+    byte_size: Option<u64>,
+    bit_size: Option<u64>,
+    /// DWARF 4 and later: the bit field's offset from the record's start.
+    data_bit_offset: Option<u64>,
+    /// DWARF 2 and 3 (and GCC's `-gdwarf-4`): the bit field's offset from
+    /// the most significant bit of its `byte_size` storage unit.
+    bit_offset: Option<u64>,
+    location: Option<u64>,
+    decl_file: Option<u64>,
+    decl_line: Option<u64>,
+    declaration: bool,
+    artificial: bool,
+    /// `DW_AT_prototyped`: a C function type with its parameters listed,
+    /// `(void)` when there are none.
+    prototyped: bool,
+    external: bool,
+    access: u8,
+    virtuality: u8,
+    slot: Option<u64>,
+    value: Option<i64>,
+    count: Option<u64>,
+    /// DW_AT_location that is DW_OP_addr alone (a global variable).
+    addr: Option<u64>,
+    /// DW_AT_specification (a definition's declaration).
+    spec: Option<usize>,
+}
+
+impl Node {
+    /// A bit field's first bit, counted from the record's start, with the
+    /// member's storage unit at byte `at`. DWARF 4 says it outright
+    /// (`DW_AT_data_bit_offset`); DWARF 2 and 3, and GCC's `-gdwarf-4`,
+    /// count from the most significant bit of a `DW_AT_byte_size` unit
+    /// (`DW_AT_bit_offset`), which on a little-endian target is the unit's
+    /// width less the offset and the field's size. Without either, the
+    /// unit's first bit (as before this was read).
+    fn bit_position(&self, at: u64) -> u64 {
+        if let Some(b) = self.data_bit_offset {
+            return b;
+        }
+        match (self.bit_offset, self.bit_size, self.byte_size) {
+            (Some(off), Some(size), Some(unit)) => at * 8 + (unit * 8).saturating_sub(off + size),
+            _ => at * 8,
+        }
+    }
+}
+
+impl Default for Node {
+    fn default() -> Node {
+        Node {
+            tag: dw::DW_TAG_null,
+            name: None,
+            parent: None,
+            children: Vec::new(),
+            ty: None,
+            byte_size: None,
+            bit_size: None,
+            data_bit_offset: None,
+            bit_offset: None,
+            location: None,
+            decl_file: None,
+            decl_line: None,
+            declaration: false,
+            artificial: false,
+            prototyped: false,
+            external: false,
+            access: 0,
+            virtuality: 0,
+            slot: None,
+            value: None,
+            count: None,
+            addr: None,
+            spec: None,
+        }
+    }
+}
+
+const KEEP: &[DwTag] = &[
+    dw::DW_TAG_namespace,
+    dw::DW_TAG_structure_type,
+    dw::DW_TAG_class_type,
+    dw::DW_TAG_union_type,
+    dw::DW_TAG_enumeration_type,
+    dw::DW_TAG_typedef,
+    dw::DW_TAG_base_type,
+    dw::DW_TAG_pointer_type,
+    dw::DW_TAG_reference_type,
+    dw::DW_TAG_rvalue_reference_type,
+    dw::DW_TAG_const_type,
+    dw::DW_TAG_volatile_type,
+    dw::DW_TAG_restrict_type,
+    dw::DW_TAG_atomic_type,
+    dw::DW_TAG_array_type,
+    dw::DW_TAG_subrange_type,
+    dw::DW_TAG_subroutine_type,
+    dw::DW_TAG_ptr_to_member_type,
+    dw::DW_TAG_unspecified_type,
+    dw::DW_TAG_member,
+    dw::DW_TAG_inheritance,
+    dw::DW_TAG_enumerator,
+    dw::DW_TAG_subprogram,
+    dw::DW_TAG_formal_parameter,
+    dw::DW_TAG_variable,
+];
+
+fn is_aggregate(t: DwTag) -> bool {
+    matches!(
+        t,
+        dw::DW_TAG_structure_type | dw::DW_TAG_class_type | dw::DW_TAG_union_type
+    )
+}
+
+/// A constant, or a location expression of the form `DW_OP_plus_uconst N`
+/// / `DW_OP_constu N` (what compilers emit for member offsets and vtable
+/// slots).
+fn simple_value(v: &AttributeValue<Reader>) -> Option<u64> {
+    if let Some(u) = v.udata_value() {
+        return Some(u);
+    }
+    if let AttributeValue::Exprloc(e) = v {
+        let mut ops = e.clone().operations(gimli::Encoding {
+            format: gimli::Format::Dwarf32,
+            version: 4,
+            address_size: 8,
+        });
+        if let Ok(Some(op)) = ops.next() {
+            return match op {
+                gimli::Operation::PlusConstant { value } => Some(value),
+                gimli::Operation::UnsignedConstant { value } => Some(value),
+                gimli::Operation::SignedConstant { value } => Some(value as u64),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// The types, and the global variables (with an address).
+pub fn types_and_globals(file: &object::File<'_>) -> (Vec<TypeDef>, Vec<super::GlobalVar>) {
+    let Some(dwarf) = crate::lines::load_dwarf_sections(file) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut globals = Vec::new();
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        unit_types(&dwarf, &unit, &mut out, &mut globals);
+    }
+    globals.sort_by_key(|g: &super::GlobalVar| g.address);
+    globals.dedup_by_key(|g| g.address);
+    (out, globals)
+}
+
+fn unit_types(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    out: &mut Vec<TypeDef>,
+    globals: &mut Vec<super::GlobalVar>,
+) {
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut index: HashMap<usize, usize> = HashMap::new();
+    // (depth, node index or None when the DIE is skipped)
+    let mut stack: Vec<(isize, Option<usize>)> = Vec::new();
+    let mut cursor = unit.entries();
+    let string = |v: AttributeValue<Reader>| -> Option<String> {
+        let r = dwarf.attr_string(unit, v).ok()?;
+        gimli::Reader::to_string_lossy(&r)
+            .ok()
+            .map(|s| s.into_owned())
+    };
+    while let Ok(Some(e)) = cursor.next_dfs() {
+        let depth = e.depth();
+        while stack.last().is_some_and(|s| s.0 >= depth) {
+            stack.pop();
+        }
+        let tag = e.tag();
+        let parent = stack.last().map(|s| s.1);
+        // Keep a DIE when its parent is kept (or it is at the top), so
+        // function bodies are skipped.
+        let parent_ok = match parent {
+            None => true,
+            Some(None) => false,
+            Some(Some(_)) => true,
+        };
+        let parent_idx = parent.flatten();
+        let top = stack.len() <= 1;
+        let mut keep = parent_ok && KEEP.contains(&tag);
+        if keep && tag == dw::DW_TAG_subprogram {
+            // Methods only (declared inside a class).
+            keep = parent_idx.is_some_and(|p| is_aggregate(nodes[p].tag));
+        }
+        if keep && tag == dw::DW_TAG_variable {
+            // Static members; and globals (at the top, in a namespace).
+            keep = match parent_idx {
+                Some(p) => is_aggregate(nodes[p].tag) || nodes[p].tag == dw::DW_TAG_namespace,
+                None => true,
+            };
+        }
+        if keep && tag == dw::DW_TAG_formal_parameter {
+            keep = parent_idx.is_some_and(|p| {
+                matches!(
+                    nodes[p].tag,
+                    dw::DW_TAG_subprogram | dw::DW_TAG_subroutine_type
+                )
+            });
+        }
+        if tag == dw::DW_TAG_compile_unit || tag == dw::DW_TAG_partial_unit {
+            stack.push((depth, None));
+            // Children of the unit are kept on their own merit.
+            stack.pop();
+            continue;
+        }
+        let _ = top;
+        if !keep {
+            stack.push((depth, None));
+            continue;
+        }
+        let mut n = Node {
+            tag,
+            parent: parent_idx,
+            ..Default::default()
+        };
+        for a in e.attrs() {
+            let v = a.value();
+            match a.name() {
+                dw::DW_AT_name => n.name = string(v),
+                dw::DW_AT_type => {
+                    if let AttributeValue::UnitRef(o) = v {
+                        n.ty = Some(o.0);
+                    }
+                }
+                dw::DW_AT_byte_size => n.byte_size = v.udata_value(),
+                dw::DW_AT_bit_size => n.bit_size = v.udata_value(),
+                dw::DW_AT_data_bit_offset => n.data_bit_offset = v.udata_value(),
+                dw::DW_AT_bit_offset => n.bit_offset = v.udata_value(),
+                dw::DW_AT_data_member_location => n.location = simple_value(&v),
+                dw::DW_AT_decl_file => {
+                    n.decl_file = match v {
+                        AttributeValue::FileIndex(i) => Some(i),
+                        v => v.udata_value(),
+                    }
+                }
+                dw::DW_AT_decl_line => n.decl_line = v.udata_value(),
+                dw::DW_AT_declaration => n.declaration = matches!(v, AttributeValue::Flag(true)),
+                dw::DW_AT_artificial => n.artificial = matches!(v, AttributeValue::Flag(true)),
+                dw::DW_AT_prototyped => n.prototyped = matches!(v, AttributeValue::Flag(true)),
+                dw::DW_AT_external => n.external = matches!(v, AttributeValue::Flag(true)),
+                dw::DW_AT_accessibility => {
+                    if let AttributeValue::Accessibility(x) = v {
+                        n.access = x.0;
+                    }
+                }
+                dw::DW_AT_virtuality => {
+                    if let AttributeValue::Virtuality(x) = v {
+                        n.virtuality = x.0;
+                    }
+                }
+                dw::DW_AT_vtable_elem_location => n.slot = simple_value(&v),
+                dw::DW_AT_const_value => {
+                    n.value = v.sdata_value().or(v.udata_value().map(|u| u as i64))
+                }
+                dw::DW_AT_count => n.count = v.udata_value(),
+                dw::DW_AT_upper_bound if n.count.is_none() => {
+                    n.count = v.udata_value().map(|u| u + 1);
+                }
+                dw::DW_AT_location if tag == dw::DW_TAG_variable => {
+                    if let AttributeValue::Exprloc(x) = &v {
+                        let mut ops = x.clone().operations(unit.encoding());
+                        match ops.next() {
+                            Ok(Some(gimli::Operation::Address { address }))
+                                if matches!(ops.next(), Ok(None)) =>
+                            {
+                                n.addr = Some(address);
+                            }
+                            // DWARF 5: an index into .debug_addr.
+                            Ok(Some(gimli::Operation::AddressIndex { index }))
+                                if matches!(ops.next(), Ok(None)) =>
+                            {
+                                n.addr = dwarf.address(unit, index).ok();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                dw::DW_AT_specification => {
+                    if let AttributeValue::UnitRef(o) = v {
+                        n.spec = Some(o.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let idx = nodes.len();
+        if let Some(p) = parent_idx {
+            nodes[p].children.push(idx);
+        }
+        index.insert(e.offset().0, idx);
+        nodes.push(n);
+        stack.push((depth, Some(idx)));
+    }
+
+    let files: Vec<Option<String>> = {
+        let mut v = Vec::new();
+        if let Some(lp) = &unit.line_program {
+            let h = lp.header();
+            for i in 0..(h.file_names().len() as u64 + 1) {
+                v.push(h.file(i).and_then(|f| {
+                    let name = string(f.path_name())?;
+                    let dir = f.directory(h).and_then(&string).unwrap_or_default();
+                    Some(if name.starts_with('/') || dir.is_empty() {
+                        name
+                    } else {
+                        format!("{dir}/{name}")
+                    })
+                }));
+            }
+        }
+        v
+    };
+
+    // (A struct with no name reached other than through its typedef, an
+    // array of it, `typedef struct { ... } niels_s, niels_t[1];`: written
+    // by the typedef's name, `niels_s[1]`, not `struct {...}[1]`, which
+    // C that compiles made an opaque struct. Change 735,
+    // `KIRE_ANON_TYPEDEF_NAME_OFF`.)
+    let mut anon_named: HashMap<usize, usize> = HashMap::default();
+    if !crate::switches::on("KIRE_ANON_TYPEDEF_NAME_OFF") {
+        for (i, n) in nodes.iter().enumerate() {
+            if n.tag == dw::DW_TAG_typedef
+                && n.name.is_some()
+                && let Some(&t) = n.ty.and_then(|o| index.get(&o))
+                && nodes[t].name.is_none()
+                && matches!(
+                    nodes[t].tag,
+                    dw::DW_TAG_structure_type | dw::DW_TAG_union_type | dw::DW_TAG_enumeration_type
+                )
+            {
+                anon_named.entry(t).or_insert(i);
+            }
+        }
+    }
+    let cx = Cx {
+        nodes: &nodes,
+        index: &index,
+        anon_named,
+    };
+    for (i, n) in nodes.iter().enumerate() {
+        let Some(address) = n.addr.filter(|a| *a != 0) else {
+            continue;
+        };
+        // The declaration (a static member's, an `extern`) names it.
+        let decl = n.spec.and_then(|o| cx.node(o)).map(|(d, _)| d).unwrap_or(i);
+        let Some(ty) = n.ty.or(nodes[decl].ty) else {
+            continue;
+        };
+        if nodes[decl].name.is_none() {
+            continue;
+        }
+        globals.push(super::GlobalVar {
+            address,
+            name: cx.qualified(decl),
+            type_name: cx.type_name(ty, 0),
+            size: cx.size_of(ty, 0),
+        });
+    }
+    for (i, n) in nodes.iter().enumerate() {
+        let kind = match n.tag {
+            dw::DW_TAG_structure_type => Kind::Struct,
+            dw::DW_TAG_class_type => Kind::Class,
+            dw::DW_TAG_union_type => Kind::Union,
+            dw::DW_TAG_enumeration_type => Kind::Enum,
+            dw::DW_TAG_typedef => Kind::Typedef,
+            _ => continue,
+        };
+        if n.declaration || n.name.is_none() {
+            continue;
+        }
+        // Only types visible by name: at namespace or class scope.
+        if n.parent.is_some_and(|p| {
+            !matches!(nodes[p].tag, dw::DW_TAG_namespace) && !is_aggregate(nodes[p].tag)
+        }) {
+            continue;
+        }
+        // `typedef struct { ... } name;`, the C idiom, is the struct `name`.
+        let anonymous = (kind == Kind::Typedef)
+            .then(|| n.ty.and_then(|o| cx.node(o)))
+            .flatten()
+            .filter(|(_, b)| b.name.is_none() && !b.declaration)
+            .and_then(|(bi, b)| {
+                let k = match b.tag {
+                    dw::DW_TAG_structure_type => Kind::Struct,
+                    dw::DW_TAG_class_type => Kind::Class,
+                    dw::DW_TAG_union_type => Kind::Union,
+                    dw::DW_TAG_enumeration_type => Kind::Enum,
+                    _ => return None,
+                };
+                Some((bi, k))
+            });
+        let (body, kind) = anonymous.unwrap_or((i, kind));
+        let b = &nodes[body];
+        let mut t = TypeDef::new(kind, cx.qualified(i), FROM_DWARF);
+        t.size = b.byte_size;
+        t.line = n.decl_line.map(|l| l as u32);
+        t.file = n
+            .decl_file
+            .and_then(|f| files.get(f as usize).cloned().flatten());
+        if kind == Kind::Typedef {
+            t.underlying = Some(
+                n.ty.map(|o| cx.type_name(o, 0))
+                    .unwrap_or_else(|| "void".into()),
+            );
+            t.size = n.ty.and_then(|o| cx.size_of(o, 0));
+            out.push(t);
+            continue;
+        }
+        if kind == Kind::Enum {
+            t.underlying = b.ty.map(|o| cx.type_name(o, 0));
+        }
+        let mut slots_seen = false;
+        for &c in &b.children {
+            let m = &nodes[c];
+            // Without DW_AT_accessibility, members (and bases) of a class
+            // are private and those of a struct or union public.
+            let access = match m.access {
+                2 => Some("protected"),
+                3 => Some("private"),
+                0 if b.tag == dw::DW_TAG_class_type => Some("private"),
+                _ => None,
+            };
+            let mut member = match m.tag {
+                dw::DW_TAG_inheritance => {
+                    let base = m.ty.map(|o| cx.type_name(o, 0)).unwrap_or_default();
+                    let mut mm = Member::new(
+                        if m.virtuality != 0 {
+                            MemberKind::VirtualBase
+                        } else {
+                            MemberKind::Base
+                        },
+                        base.clone(),
+                        base,
+                    );
+                    mm.offset = m.location;
+                    mm.size = m.ty.and_then(|o| cx.size_of(o, 0));
+                    mm
+                }
+                dw::DW_TAG_member
+                    if m.name.is_none()
+                        && !m.declaration
+                        && m.bit_size.is_none()
+                        && anonymous_record(&cx, m.ty).is_some() =>
+                {
+                    // A struct or union with neither a name nor a member
+                    // name (C11's anonymous members, `union { int i; float
+                    // f; };`): its members are the record's own, as C reads
+                    // them (`s->i`), at their offsets in it.
+                    let base = m
+                        .location
+                        .or(if t.kind == Kind::Union { Some(0) } else { None })
+                        .unwrap_or(0);
+                    flatten_anonymous(&cx, m.ty, base, access, &mut t.members, 0);
+                    continue;
+                }
+                dw::DW_TAG_member | dw::DW_TAG_variable => {
+                    let static_ = m.tag == dw::DW_TAG_variable || (m.external && m.declaration);
+                    let name = m.name.clone().unwrap_or_default();
+                    let kind = if static_ {
+                        MemberKind::Static
+                    } else if m.artificial && name.starts_with("_vptr") {
+                        MemberKind::VPtr
+                    } else {
+                        MemberKind::Field
+                    };
+                    let mut mm = Member::new(
+                        kind,
+                        name,
+                        m.ty.map(|o| cx.type_name(o, 0)).unwrap_or_default(),
+                    );
+                    if kind != MemberKind::Static {
+                        mm.offset =
+                            m.location
+                                .or(if t.kind == Kind::Union { Some(0) } else { None });
+                        mm.size = m.byte_size.or_else(|| m.ty.and_then(|o| cx.size_of(o, 0)));
+                        if let Some(bits) = m.bit_size {
+                            let bit = m.bit_position(m.location.unwrap_or(0));
+                            mm.offset = Some(bit / 8);
+                            mm.bits = Some(((bit % 8) as u32, bits as u32));
+                        }
+                    }
+                    mm
+                }
+                dw::DW_TAG_enumerator => {
+                    let mut mm = Member::new(
+                        MemberKind::Enumerator,
+                        m.name.clone().unwrap_or_default(),
+                        String::new(),
+                    );
+                    mm.value = m.value;
+                    mm
+                }
+                dw::DW_TAG_subprogram => {
+                    if m.artificial {
+                        continue;
+                    }
+                    let name = m.name.clone().unwrap_or_default();
+                    let mut mm = Member::new(MemberKind::Method, name, cx.signature(c));
+                    if m.virtuality != 0 {
+                        mm.flags.push("virtual");
+                    }
+                    if m.virtuality == 2 {
+                        mm.flags.push("pure");
+                    }
+                    if m.slot.is_some() {
+                        slots_seen = true;
+                    }
+                    mm.slot = m.slot.map(|s| s as u32);
+                    mm
+                }
+                _ => continue,
+            };
+            if let Some(a) = access {
+                member.flags.push(a);
+            }
+            if m.artificial && member.kind != MemberKind::VPtr {
+                member.flags.push("artificial");
+            }
+            t.members.push(member);
+        }
+        let _ = slots_seen;
+        out.push(t);
+    }
+}
+
+/// The struct or union a member's type is when it has no name (an
+/// anonymous member's): its node, and whether it is a union.
+fn anonymous_record(cx: &Cx, ty: Option<usize>) -> Option<(usize, bool)> {
+    let (i, b) = cx.node(ty?)?;
+    let union = match b.tag {
+        dw::DW_TAG_structure_type | dw::DW_TAG_class_type => false,
+        dw::DW_TAG_union_type => true,
+        _ => return None,
+    };
+    (b.name.is_none() && !b.declaration).then_some((i, union))
+}
+
+/// An anonymous member's fields pushed as the enclosing record's own, `base`
+/// bytes in (nested anonymous members too).
+fn flatten_anonymous(
+    cx: &Cx,
+    ty: Option<usize>,
+    base: u64,
+    access: Option<&'static str>,
+    out: &mut Vec<Member>,
+    depth: u32,
+) {
+    let Some((bi, union)) = anonymous_record(cx, ty) else {
+        return;
+    };
+    if depth > 16 {
+        return;
+    }
+    for &c in &cx.nodes[bi].children {
+        let m = &cx.nodes[c];
+        if m.tag != dw::DW_TAG_member || (m.external && m.declaration) {
+            continue;
+        }
+        let at = m
+            .location
+            .or(if union { Some(0) } else { None })
+            .unwrap_or(0);
+        if m.name.is_none() && m.bit_size.is_none() && anonymous_record(cx, m.ty).is_some() {
+            flatten_anonymous(cx, m.ty, base + at, access, out, depth + 1);
+            continue;
+        }
+        let mut mm = Member::new(
+            MemberKind::Field,
+            m.name.clone().unwrap_or_default(),
+            m.ty.map(|o| cx.type_name(o, 0)).unwrap_or_default(),
+        );
+        mm.offset = Some(base + at);
+        mm.size = m.byte_size.or_else(|| m.ty.and_then(|o| cx.size_of(o, 0)));
+        if let Some(bits) = m.bit_size {
+            let bit = m.bit_position(at);
+            mm.offset = Some(base + bit / 8);
+            mm.bits = Some(((bit % 8) as u32, bits as u32));
+        }
+        if let Some(a) = access {
+            mm.flags.push(a);
+        }
+        out.push(mm);
+    }
+}
+
+struct Cx<'a> {
+    nodes: &'a [Node],
+    index: &'a HashMap<usize, usize>,
+    /// A struct, union or enum with no name of its own, by the typedef
+    /// that names it (`typedef struct { ... } trio_s;`).
+    anon_named: HashMap<usize, usize>,
+}
+
+impl Cx<'_> {
+    fn node(&self, off: usize) -> Option<(usize, &Node)> {
+        let i = *self.index.get(&off)?;
+        Some((i, &self.nodes[i]))
+    }
+
+    /// `ns::Outer::Name`.
+    fn qualified(&self, i: usize) -> String {
+        let mut parts = Vec::new();
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let n = &self.nodes[c];
+            match (&n.name, n.tag) {
+                (Some(name), _) => parts.push(name.clone()),
+                (None, dw::DW_TAG_namespace) => parts.push("(anonymous namespace)".into()),
+                (None, _) if c != i => parts.push("(anonymous)".into()),
+                _ => {}
+            }
+            cur = n.parent;
+        }
+        parts.reverse();
+        parts.join("::")
+    }
+
+    fn size_of(&self, off: usize, depth: u32) -> Option<u64> {
+        if depth > 16 {
+            return None;
+        }
+        let (_, n) = self.node(off)?;
+        if let Some(s) = n.byte_size {
+            return Some(s);
+        }
+        match n.tag {
+            dw::DW_TAG_pointer_type
+            | dw::DW_TAG_reference_type
+            | dw::DW_TAG_rvalue_reference_type => Some(8),
+            dw::DW_TAG_typedef
+            | dw::DW_TAG_const_type
+            | dw::DW_TAG_volatile_type
+            | dw::DW_TAG_atomic_type
+            | dw::DW_TAG_restrict_type => self.size_of(n.ty?, depth + 1),
+            dw::DW_TAG_array_type => {
+                let elem = self.size_of(n.ty?, depth + 1)?;
+                let mut count = 1;
+                for &c in &n.children {
+                    count *= self.nodes[c].count?;
+                }
+                Some(elem * count)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type at `off` as C++ writes it.
+    fn type_name(&self, off: usize, depth: u32) -> String {
+        if depth > 16 {
+            return "...".into();
+        }
+        let Some((i, n)) = self.node(off) else {
+            return "?".into();
+        };
+        let inner = |s: &Self| {
+            n.ty.map(|t| s.type_name(t, depth + 1))
+                .unwrap_or_else(|| "void".into())
+        };
+        match n.tag {
+            dw::DW_TAG_base_type | dw::DW_TAG_unspecified_type => {
+                n.name.clone().unwrap_or_else(|| "?".into())
+            }
+            dw::DW_TAG_structure_type
+            | dw::DW_TAG_class_type
+            | dw::DW_TAG_union_type
+            | dw::DW_TAG_enumeration_type
+            | dw::DW_TAG_typedef => {
+                if n.name.is_some() {
+                    self.qualified(i)
+                } else if n.tag != dw::DW_TAG_typedef
+                    && let Some(&t) = self.anon_named.get(&i)
+                {
+                    self.qualified(t)
+                } else {
+                    let k = match n.tag {
+                        dw::DW_TAG_union_type => "union",
+                        dw::DW_TAG_enumeration_type => "enum",
+                        _ => "struct",
+                    };
+                    format!("{k} {{...}}")
+                }
+            }
+            dw::DW_TAG_pointer_type => {
+                let t = n.ty.and_then(|t| self.node(t));
+                if let Some((_, f)) = t
+                    && f.tag == dw::DW_TAG_subroutine_type
+                {
+                    return self.function_type(n.ty.unwrap(), "(*)", depth);
+                }
+                let mut s = inner(self);
+                // A pointer to a function pointer: `int (**)()`.
+                if let Some((_, p)) = t
+                    && p.tag == dw::DW_TAG_pointer_type
+                    && let Some(i) = s.find("(*")
+                {
+                    s.insert(i + 1, '*');
+                    return s;
+                }
+                s.push('*');
+                s
+            }
+            dw::DW_TAG_reference_type => format!("{}&", inner(self)),
+            dw::DW_TAG_rvalue_reference_type => format!("{}&&", inner(self)),
+            dw::DW_TAG_const_type => {
+                let s = inner(self);
+                if s.ends_with('*') || s.ends_with('&') {
+                    format!("{s} const")
+                } else {
+                    format!("const {s}")
+                }
+            }
+            dw::DW_TAG_volatile_type => format!("volatile {}", inner(self)),
+            dw::DW_TAG_restrict_type => format!("{} restrict", inner(self)),
+            dw::DW_TAG_atomic_type => format!("_Atomic {}", inner(self)),
+            dw::DW_TAG_array_type => {
+                let mut s = inner(self);
+                for &c in &n.children {
+                    match self.nodes[c].count {
+                        Some(k) => s.push_str(&format!("[{k}]")),
+                        None => s.push_str("[]"),
+                    }
+                }
+                s
+            }
+            dw::DW_TAG_subroutine_type => self.function_type(off, "", depth),
+            dw::DW_TAG_ptr_to_member_type => format!("{} ::*", inner(self)),
+            _ => "?".into(),
+        }
+    }
+
+    fn function_type(&self, off: usize, mid: &str, depth: u32) -> String {
+        let Some((_, n)) = self.node(off) else {
+            return "?".into();
+        };
+        let ret =
+            n.ty.map(|t| self.type_name(t, depth + 1))
+                .unwrap_or_else(|| "void".into());
+        let args: Vec<String> = n
+            .children
+            .iter()
+            .filter(|&&c| self.nodes[c].tag == dw::DW_TAG_formal_parameter)
+            .map(|&c| {
+                let t = self.nodes[c]
+                    .ty
+                    .map(|t| self.type_name(t, depth + 1))
+                    .unwrap_or_default();
+                // (A pointer to an array, `const unsigned char L_[][16]`,
+                // written `const unsigned char[16]*`, which C doesn't
+                // parse: a `void*`, which takes it, and the type is kept:
+                // OpenSSL's `ocb128_f` had been an opaque struct, 45
+                // functions' first error "field has incomplete type".
+                // Change 730, `KIRE_ARRAY_POINTER_PARAM_KEPT`.)
+                if t.ends_with("]*") && t.contains('[') && !crate::switches::on("KIRE_ARRAY_POINTER_PARAM_KEPT") {
+                    return "void*".to_string();
+                }
+                t
+            })
+            .collect();
+        // (A C function type that takes nothing, `DW_AT_prototyped`:
+        // `(void)`, not `()`, which C reads as taking anything. Change
+        // 684, `KIRE_DWARF_PROTOTYPED_OFF`.)
+        // (C has no `(...)` without a named parameter before C23, so a
+        // prototyped type with none takes none.)
+        if args.is_empty() && n.prototyped && !crate::switches::on("KIRE_DWARF_PROTOTYPED_OFF") {
+            return format!("{ret} {mid}(void)");
+        }
+        format!("{ret} {mid}({})", args.join(", "))
+    }
+
+    /// A method's signature: `int (int, char const*) const`.
+    fn signature(&self, i: usize) -> String {
+        let n = &self.nodes[i];
+        let ret =
+            n.ty.map(|t| self.type_name(t, 0))
+                .unwrap_or_else(|| "void".into());
+        let mut args = Vec::new();
+        let mut is_const = false;
+        let mut first = true;
+        for &c in &n.children {
+            let p = &self.nodes[c];
+            if p.tag != dw::DW_TAG_formal_parameter {
+                continue;
+            }
+            let t = p.ty.map(|t| self.type_name(t, 0)).unwrap_or_default();
+            if p.artificial {
+                // `this`, first: a pointer to const for const methods. Others
+                // are the compiler's (`__vtt_parm` for virtual bases).
+                if first {
+                    is_const = t.starts_with("const ");
+                }
+                first = false;
+                continue;
+            }
+            first = false;
+            args.push(t);
+        }
+        format!(
+            "{ret} ({}){}",
+            args.join(", "),
+            if is_const { " const" } else { "" }
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function prototypes (for the decompiler)
+// ---------------------------------------------------------------------------
+
+use crate::decompile::proto::{CType, Proto, ProtoParam, TKind};
+
+/// What prototypes need of a DIE.
+#[derive(Default)]
+struct PDie {
+    tag: u16,
+    name: Option<String>,
+    ty: Option<usize>,
+    byte_size: Option<u64>,
+    encoding: Option<u8>,
+    low_pc: Option<u64>,
+    /// DW_AT_abstract_origin or DW_AT_specification.
+    origin: Option<usize>,
+    count: Option<u64>,
+    artificial: bool,
+    /// `DW_AT_prototyped` (change 684).
+    prototyped: bool,
+    children: Vec<usize>,
+    /// The enclosing entry (a namespace or class, for qualified names).
+    parent: Option<usize>,
+    /// DW_AT_location that is DW_OP_fbreg N alone: N.
+    fbreg: Option<i64>,
+    /// DW_AT_frame_base: None, Some(None) for DW_OP_call_frame_cfa,
+    /// Some(Some(r)) for DW_OP_reg r.
+    frame_base: Option<Option<u16>>,
+    /// DW_AT_data_member_location (a constant).
+    member_offset: Option<u64>,
+    /// Has a DW_AT_location (or DW_AT_const_value: known, but in no
+    /// register).
+    located: bool,
+    /// A parameter the code is not passed: its value is a constant
+    /// (DW_AT_const_value) or the caller's (DW_OP_GNU_parameter_ref) in
+    /// a clone GCC made without it (`.isra`, `.constprop`).
+    not_passed: bool,
+    /// DW_AT_calling_convention DW_CC_nocall: not called as the source's
+    /// prototype says (clang changed it: a parameter nothing reads
+    /// dropped, the rest moving up).
+    nocall: bool,
+}
+
+/// An expression that reads a parameter of the caller's
+/// (DW_OP_GNU_parameter_ref): the parameter is not passed.
+fn refers_to_caller(e: gimli::Expression<Reader>, enc: gimli::Encoding) -> bool {
+    let mut ops = e.operations(enc);
+    while let Ok(Some(op)) = ops.next() {
+        if matches!(op, gimli::Operation::ParameterRef { .. }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The bytes of an expression attribute.
+fn expr_bytes(v: &AttributeValue<Reader>) -> Option<Vec<u8>> {
+    let AttributeValue::Exprloc(e) = v else {
+        return None;
+    };
+    gimli::Reader::to_slice(&e.0).ok().map(|s| s.to_vec())
+}
+
+/// `DW_OP_fbreg N` and nothing after it: N.
+fn fbreg_of(b: &[u8]) -> Option<i64> {
+    if b.first() != Some(&0x91) {
+        return None;
+    }
+    let mut v: i64 = 0;
+    let mut shift = 0;
+    let mut i = 1;
+    loop {
+        let byte = *b.get(i)?;
+        i += 1;
+        v |= ((byte & 0x7f) as i64) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            if shift < 64 && byte & 0x40 != 0 {
+                v |= -1i64 << shift;
+            }
+            break;
+        }
+        if shift > 63 {
+            return None;
+        }
+    }
+    (i == b.len()).then_some(v)
+}
+
+/// The prototype of every function the DWARF gives an address: return
+/// type, parameters (names and types, `this` included), `...`.
+pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
+    let Some(dwarf) = crate::lines::load_dwarf_sections(file) else {
+        return Vec::new();
+    };
+    let ptr: u32 = if object::Object::is_64(file) { 8 } else { 4 };
+    let arch = object::Object::architecture(file);
+    let elf = file.format() == object::BinaryFormat::Elf;
+    // Where the frame base is from the stack pointer on entry: the CFA
+    // (above the return address on x86), or the frame pointer after the
+    // usual `push rbp; mov rbp, rsp` (DWARF register number, offset).
+    let frame = match object::Object::architecture(file) {
+        object::Architecture::X86_64 => Frame {
+            cfa: 8,
+            fp: Some((6, -8)),
+            sp: Some(7),
+        },
+        object::Architecture::I386 => Frame {
+            cfa: 4,
+            fp: Some((5, -4)),
+            sp: Some(4),
+        },
+        object::Architecture::Aarch64 => Frame {
+            cfa: 0,
+            fp: None,
+            sp: None,
+        },
+        _ => Frame {
+            cfa: 0,
+            fp: None,
+            sp: None,
+        },
+    };
+    // Every unit's entries, by their offset in .debug_info: a type may be
+    // in another unit (Rust, LTO).
+    let mut dies: HashMap<usize, PDie> = HashMap::new();
+    let mut funcs: Vec<(usize, bool)> = Vec::new();
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        unit_dies(&dwarf, &unit, &mut dies, &mut funcs);
+    }
+    let cx = PCx { dies: &dies, ptr };
+    let mut out = Vec::new();
+    for (f, rust) in funcs {
+        if let Some(mut p) = cx.proto(f) {
+            if rust {
+                cx.rust_abi(f, &mut p);
+            } else if ptr == 8
+                // (Win64, MinGW's DWARF: small structs by value differ.)
+                && (arch == object::Architecture::Aarch64
+                    || elf)
+            {
+                cx.c_abi(f, &mut p, arch);
+            }
+            p.locals = cx.locals(f, frame);
+            out.push((dies[&f].low_pc.unwrap_or(0), p));
+        }
+    }
+    out.sort_by_key(|p| p.0);
+    out.dedup_by_key(|p| p.0);
+    out
+}
+
+/// Where a function's frame base is, from the stack pointer on entry.
+#[derive(Clone, Copy)]
+struct Frame {
+    cfa: i64,
+    fp: Option<(u16, i64)>,
+    /// The stack pointer's DWARF register number: a frame base in it (clang
+    /// without a frame pointer) is from the stack pointer after the
+    /// prologue.
+    sp: Option<u16>,
+}
+
+/// A unit's entries (by offset in .debug_info), and its functions with
+/// an address (and whether they are Rust's).
+fn unit_dies(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    dies: &mut HashMap<usize, PDie>,
+    all_funcs: &mut Vec<(usize, bool)>,
+) {
+    let base = unit.header.offset().0;
+    // A reference to an entry: in this unit, or anywhere.
+    let target = |v: &AttributeValue<Reader>| -> Option<usize> {
+        match v {
+            AttributeValue::UnitRef(o) => Some(base + o.0),
+            AttributeValue::DebugInfoRef(o) => Some(o.0),
+            _ => None,
+        }
+    };
+    let (mut rust, mut full) = (false, false);
+    let mut stack: Vec<(isize, usize)> = Vec::new();
+    let mut cursor = unit.entries();
+    let string = |v: AttributeValue<Reader>| -> Option<String> {
+        let r = dwarf.attr_string(unit, v).ok()?;
+        gimli::Reader::to_string_lossy(&r)
+            .ok()
+            .map(|s| s.into_owned())
+    };
+    let mut funcs = Vec::new();
+    // Inside a function inlined somewhere, or a call site: nothing the
+    // prototypes need (and most of the entries of optimized code).
+    let mut skip_below: Option<isize> = None;
+    while let Ok(Some(e)) = cursor.next_dfs() {
+        let depth = e.depth();
+        if let Some(d) = skip_below {
+            if depth > d {
+                continue;
+            }
+            skip_below = None;
+        }
+        let tag = e.tag();
+        if tag == dw::DW_TAG_inlined_subroutine
+            || tag == dw::DW_TAG_call_site
+            || tag == dw::DW_TAG_GNU_call_site
+            || tag == dw::DW_TAG_template_type_parameter
+            || tag == dw::DW_TAG_template_value_parameter
+            || tag == dw::DW_TAG_enumerator
+        {
+            skip_below = Some(depth);
+            continue;
+        }
+        while stack.last().is_some_and(|s| s.0 >= depth) {
+            stack.pop();
+        }
+        let off = base + e.offset().0;
+        if let Some(&(_, p)) = stack.last()
+            && let Some(parent) = dies.get_mut(&p)
+        {
+            parent.children.push(off);
+        }
+        stack.push((depth, off));
+        if tag == dw::DW_TAG_formal_parameter
+            || tag == dw::DW_TAG_variable
+            || tag == dw::DW_TAG_base_type
+        {
+            full = true;
+        }
+        let mut d = PDie {
+            tag: e.tag().0,
+            parent: stack.iter().rev().nth(1).map(|s| s.1),
+            ..Default::default()
+        };
+        for a in e.attrs() {
+            let v = a.value();
+            match a.name() {
+                dw::DW_AT_name => d.name = string(v),
+                dw::DW_AT_type => d.ty = target(&v),
+                dw::DW_AT_byte_size => d.byte_size = v.udata_value(),
+                dw::DW_AT_encoding => {
+                    if let AttributeValue::Encoding(x) = v {
+                        d.encoding = Some(x.0);
+                    }
+                }
+                dw::DW_AT_low_pc => d.low_pc = dwarf.attr_address(unit, v).ok().flatten(),
+                dw::DW_AT_location => {
+                    d.located = true;
+                    d.fbreg = expr_bytes(&v).and_then(|b| fbreg_of(&b));
+                    if tag == dw::DW_TAG_formal_parameter {
+                        let enc = unit.encoding();
+                        if let AttributeValue::Exprloc(e) = &v {
+                            d.not_passed |= refers_to_caller(e.clone(), enc);
+                        } else if let Ok(Some(o)) = dwarf.attr_locations_offset(unit, v.clone())
+                            && let Ok(mut list) = dwarf.locations(unit, o)
+                        {
+                            while let Ok(Some(l)) = list.next() {
+                                if refers_to_caller(l.data, enc) {
+                                    d.not_passed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                dw::DW_AT_calling_convention => {
+                    d.nocall = matches!(v, AttributeValue::CallingConvention(c) if c == dw::DW_CC_nocall)
+                        || v.udata_value() == Some(dw::DW_CC_nocall.0 as u64);
+                }
+                dw::DW_AT_const_value if tag == dw::DW_TAG_formal_parameter => {
+                    d.located = true;
+                    d.not_passed = true;
+                }
+                dw::DW_AT_frame_base => {
+                    d.frame_base = expr_bytes(&v).and_then(|b| match b.as_slice() {
+                        [0x9c] => Some(None),
+                        [r @ 0x50..=0x6f] => Some(Some((*r - 0x50) as u16)),
+                        _ => None,
+                    })
+                }
+                dw::DW_AT_abstract_origin | dw::DW_AT_specification => d.origin = target(&v),
+                dw::DW_AT_count => d.count = v.udata_value(),
+                dw::DW_AT_upper_bound if d.count.is_none() => {
+                    d.count = v.udata_value().map(|u| u + 1)
+                }
+                dw::DW_AT_artificial => d.artificial = matches!(v, AttributeValue::Flag(true)),
+                dw::DW_AT_prototyped => d.prototyped = matches!(v, AttributeValue::Flag(true)),
+                dw::DW_AT_data_member_location => d.member_offset = simple_value(&v),
+                dw::DW_AT_language => {
+                    if let AttributeValue::Language(l) = v {
+                        rust |= l == dw::DW_LANG_Rust;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if d.tag == dw::DW_TAG_subprogram.0 && d.low_pc.is_some_and(|a| a != 0) {
+            funcs.push(off);
+        }
+        dies.insert(off, d);
+    }
+    // Line tables only (`-g1`, Rust's precompiled standard library): the
+    // functions are there but not their parameters or types, so no
+    // prototypes (an empty one would say they take nothing).
+    if full {
+        all_funcs.extend(funcs.into_iter().map(|f| (f, rust)));
+    }
+}
+
+struct PCx<'a> {
+    dies: &'a HashMap<usize, PDie>,
+    ptr: u32,
+}
+
+impl PCx<'_> {
+    /// Follow DW_AT_abstract_origin / DW_AT_specification.
+    fn chain(&self, off: usize) -> Vec<&PDie> {
+        let mut v = Vec::new();
+        let mut cur = Some(off);
+        while let Some(o) = cur {
+            let Some(d) = self.dies.get(&o) else { break };
+            v.push(d);
+            if v.len() > 4 {
+                break;
+            }
+            cur = d.origin;
+        }
+        v
+    }
+
+    fn proto(&self, f: usize) -> Option<Proto> {
+        let chain = self.chain(f);
+        let ret = chain
+            .iter()
+            .find_map(|d| d.ty)
+            .map(|t| self.ctype(t, 0))
+            .unwrap_or_else(CType::void);
+        // The parameters: of the first DIE in the chain that lists them.
+        let params_of = |d: &PDie| -> Vec<usize> {
+            d.children
+                .iter()
+                .copied()
+                .filter(|c| {
+                    self.dies.get(c).is_some_and(|x| {
+                        x.tag == dw::DW_TAG_formal_parameter.0
+                            || x.tag == dw::DW_TAG_unspecified_parameters.0
+                    })
+                })
+                .collect()
+        };
+        let (from, list) = chain
+            .iter()
+            .enumerate()
+            .map(|(k, d)| (k, params_of(d)))
+            .find(|l| !l.1.is_empty())
+            .unwrap_or_default();
+        // The code's own entry lists them: one without a location is never
+        // read (optimized out).
+        let concrete = from == 0 && chain.first().is_some_and(|d| d.low_pc.is_some());
+        // A clone of GCC's without some of the parameters (`.isra`,
+        // `.constprop`): the source's prototype does not say what is in
+        // which register (the rest move up, a pointer's fields may come
+        // instead), so none.
+        if concrete
+            && list
+                .iter()
+                .any(|c| self.dies.get(c).is_some_and(|d| d.not_passed))
+        {
+            return None;
+        }
+        // The same for clang's: a function it changed (DW_CC_nocall) with
+        // a parameter nothing reads before one that is passed (dropped,
+        // the rest moved up: `cw_out_do_write` without `flush_all`).
+        if concrete && chain.first().is_some_and(|d| d.nocall) {
+            let located: Vec<bool> = list
+                .iter()
+                .filter_map(|c| self.dies.get(c))
+                .filter(|d| d.tag == dw::DW_TAG_formal_parameter.0)
+                .map(|d| d.located)
+                .collect();
+            if located.iter().skip_while(|l| **l).any(|l| *l) {
+                return None;
+            }
+        }
+        let mut p = Proto {
+            ret,
+            params: Vec::new(),
+            variadic: false,
+            source: "dwarf",
+            reg_args: 0,
+            regparm: false,
+            stdcall: false,
+            locals: Vec::new(),
+            ret_parts: Vec::new(),
+            param_parts: Vec::new(),
+            ret_struct: false,
+        };
+        for c in list {
+            let d = &self.dies[&c];
+            if d.tag == dw::DW_TAG_unspecified_parameters.0 {
+                p.variadic = true;
+                continue;
+            }
+            // (One listed after the `...`: GCC's `.constprop` of a variadic
+            // function names a parameter it found constant again there,
+            // with its value (`file` in OpenSSL's
+            // `quic_raise_non_normal_error.constprop.0`, whose code reads
+            // the others where the source has them): no parameter of its
+            // own, and C takes none declared twice. Change 729,
+            // `KIRE_CLONE_TWICE_KEPT`.)
+            if p.variadic && !crate::switches::on("KIRE_CLONE_TWICE_KEPT") {
+                continue;
+            }
+            let pchain = self.chain(c);
+            let name = pchain.iter().find_map(|x| x.name.clone());
+            let ty = pchain
+                .iter()
+                .find_map(|x| x.ty)
+                .map(|t| self.ctype(t, 0))
+                .unwrap_or_default();
+            p.params.push(ProtoParam {
+                name,
+                ty,
+                unused: concrete && !d.located,
+            });
+        }
+        Some(p)
+    }
+
+    /// C's small structs by value (x86-64 SysV, AArch64): passed and
+    /// returned in registers, eight bytes in each (`param_parts`,
+    /// `ret_parts` with `ret_struct`).
+    fn c_abi(&self, f: usize, p: &mut Proto, arch: object::Architecture) {
+        let arm = match arch {
+            object::Architecture::X86_64 => false,
+            object::Architecture::Aarch64 => true,
+            _ => return,
+        };
+        let chain = self.chain(f);
+        let list: Vec<usize> = chain
+            .iter()
+            .map(|d| {
+                d.children
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        self.dies
+                            .get(c)
+                            .is_some_and(|x| x.tag == dw::DW_TAG_formal_parameter.0)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
+        let types: Vec<Option<usize>> = list
+            .iter()
+            .map(|&c| self.chain(c).iter().find_map(|x| x.ty))
+            .collect();
+        if types.len() == p.params.len() {
+            let parts: Vec<Vec<CType>> = p
+                .params
+                .iter()
+                .zip(&types)
+                .map(|(q, t)| match t {
+                    Some(t) if q.ty.kind == TKind::Aggregate && (1..=16).contains(&q.ty.size) => {
+                        self.eightbytes(*t, q.ty.size, arm).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            if parts.iter().any(|v| !v.is_empty()) {
+                p.param_parts = parts;
+            }
+        }
+        if p.ret.kind == TKind::Aggregate
+            && (9..=16).contains(&p.ret.size)
+            && let Some(rt) = chain.iter().find_map(|d| d.ty)
+            && let Some(v) = self.eightbytes(rt, p.ret.size, arm)
+            && v.len() == 2
+        {
+            p.ret_parts = v;
+            p.ret_struct = true;
+        }
+    }
+
+    /// The registers a struct of `size` bytes is passed in: each eight
+    /// bytes' type (an integer register's unless all it holds is one
+    /// `double`; AArch64: a vector register's each for two doubles and
+    /// nothing else). None: not as the decompiler follows it (floats
+    /// packed in eight bytes, more than two parts in vector registers).
+    fn eightbytes(&self, t: usize, size: u32, arm: bool) -> Option<Vec<CType>> {
+        let mut sc: Vec<(u64, CType)> = Vec::new();
+        let known = self.c_scalars(t, 0, 0, &mut sc);
+        let n = size.div_ceil(8) as u64;
+        let word = super::super::decompile::proto::base_type("uint64_t", 8);
+        let floats = known && !sc.is_empty() && sc.iter().all(|(_, t)| t.is_float());
+        if arm {
+            if floats {
+                // A homogeneous floating point aggregate: one per register.
+                return (sc.len() as u64 == n && sc.iter().all(|(_, t)| t.size == 8))
+                    .then(|| sc.iter().map(|x| x.1.clone()).collect());
+            }
+            return Some(vec![word; n as usize]);
+        }
+        let mut out = Vec::new();
+        for k in 0..n {
+            let inside: Vec<&(u64, CType)> = sc
+                .iter()
+                .filter(|(o, t)| *o < 8 * k + 8 && o + t.size as u64 > 8 * k)
+                .collect();
+            if known && !inside.is_empty() && inside.iter().all(|(_, t)| t.is_float()) {
+                if inside.len() != 1 || inside[0].1.size != 8 {
+                    return None;
+                }
+                out.push(inside[0].1.clone());
+            } else if known && inside.len() == 1 && inside[0].0 == 8 * k && inside[0].1.size == 8 {
+                out.push(inside[0].1.clone());
+            } else {
+                out.push(word.clone());
+            }
+        }
+        Some(out)
+    }
+
+    /// C's scalars of type `t` by offset (into structs, unions and
+    /// arrays). False: a type not all of which is known here.
+    fn c_scalars(&self, t: usize, base: u64, depth: u32, out: &mut Vec<(u64, CType)>) -> bool {
+        if depth > 8 || out.len() > 32 || base >= 16 {
+            return depth <= 8 && out.len() <= 32;
+        }
+        let Some(d) = self.dies.get(&t) else {
+            return false;
+        };
+        match gimli::DwTag(d.tag) {
+            dw::DW_TAG_typedef
+            | dw::DW_TAG_const_type
+            | dw::DW_TAG_volatile_type
+            | dw::DW_TAG_restrict_type
+            | dw::DW_TAG_atomic_type => match d.ty {
+                Some(x) => self.c_scalars(x, base, depth + 1, out),
+                None => false,
+            },
+            dw::DW_TAG_base_type | dw::DW_TAG_pointer_type | dw::DW_TAG_enumeration_type => {
+                let ty = self.ctype(t, 0);
+                if ty.size > 0 {
+                    out.push((base, ty));
+                }
+                true
+            }
+            dw::DW_TAG_structure_type | dw::DW_TAG_union_type => {
+                if d.byte_size.is_none() {
+                    return false;
+                }
+                d.children.iter().all(|c| match self.dies.get(c) {
+                    Some(x) if x.tag == dw::DW_TAG_member.0 => match x.ty {
+                        Some(ty) => {
+                            self.c_scalars(ty, base + x.member_offset.unwrap_or(0), depth + 1, out)
+                        }
+                        None => false,
+                    },
+                    _ => true,
+                })
+            }
+            dw::DW_TAG_array_type => {
+                let (Some(e), total) = (d.ty, self.ctype(t, 0).size as u64) else {
+                    return false;
+                };
+                let es = self.ctype(e, 0).size as u64;
+                if es == 0 || total == 0 {
+                    return false;
+                }
+                (0..total / es).all(|k| self.c_scalars(e, base + k * es, depth + 1, out))
+            }
+            _ => false,
+        }
+    }
+
+    /// Rust's own calling convention (not `extern "C"`), as the code
+    /// passes the parameters: a value of two scalars (`&str`, `&[T]`,
+    /// `&dyn Trait`, `(u64, u64)`, `Option<usize>`) in two registers, one
+    /// of no size not at all, another aggregate in a register when it fits
+    /// one and by reference when it doesn't; a result of two scalars (or up
+    /// to two registers' worth) in two registers.
+    fn rust_abi(&self, f: usize, p: &mut Proto) {
+        let chain = self.chain(f);
+        let list: Vec<usize> = chain
+            .iter()
+            .map(|d| {
+                d.children
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        self.dies
+                            .get(c)
+                            .is_some_and(|x| x.tag == dw::DW_TAG_formal_parameter.0)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
+        let types: Vec<Option<usize>> = list
+            .iter()
+            .map(|&c| self.chain(c).iter().find_map(|x| x.ty))
+            .collect();
+        if types.len() != p.params.len() {
+            return;
+        }
+        let mut params = Vec::new();
+        for (q, t) in p.params.drain(..).zip(types) {
+            let Some(t) = t else {
+                params.push(q);
+                continue;
+            };
+            let name = q.name.clone().unwrap_or_else(|| "arg".into());
+            match self.scalars(t) {
+                Some(v) if v.is_empty() => {}
+                Some(v) if v.len() == 1 => params.push(ProtoParam {
+                    name: q.name,
+                    ty: v.into_iter().next().map(|x| x.1).unwrap_or_default(),
+                    unused: q.unused,
+                }),
+                Some(v) if v.len() == 2 => {
+                    for (k, (field, ty)) in v.into_iter().enumerate() {
+                        params.push(ProtoParam {
+                            name: Some(part_name(&name, &field, k)),
+                            ty,
+                            unused: q.unused,
+                        });
+                    }
+                }
+                _ if q.ty.kind == TKind::Aggregate && q.ty.size > self.ptr => {
+                    params.push(ProtoParam {
+                        name: q.name,
+                        ty: CType {
+                            text: format!("{}*", q.ty.text),
+                            size: self.ptr,
+                            kind: TKind::Pointer,
+                            pointee: Some(Box::new(q.ty)),
+                        },
+                        unused: q.unused,
+                    });
+                }
+                _ => params.push(q),
+            }
+        }
+        p.params = params;
+        let Some(rt) = chain.iter().find_map(|d| d.ty) else {
+            return;
+        };
+        match self.scalars(rt) {
+            Some(v) if v.is_empty() => p.ret = CType::void(),
+            Some(v) if v.len() == 2 => p.ret_parts = v.into_iter().map(|x| x.1).collect(),
+            Some(v) if v.len() == 1 && p.ret.kind == TKind::Aggregate => {
+                p.ret = v.into_iter().next().map(|x| x.1).unwrap_or_default();
+            }
+            _ if p.ret.kind == TKind::Aggregate
+                && p.ret.size > self.ptr
+                && p.ret.size <= 2 * self.ptr =>
+            {
+                let word = super::super::decompile::proto::base_type(
+                    if self.ptr == 8 {
+                        "uint64_t"
+                    } else {
+                        "uint32_t"
+                    },
+                    self.ptr,
+                );
+                p.ret_parts = vec![word.clone(), word];
+            }
+            _ => {}
+        }
+    }
+
+    /// The scalars a value of type `t` is made of, by offset, with the
+    /// name of the field each is (None: it isn't made of plain scalars
+    /// that don't overlap: a union, an array, overlapping variants).
+    fn scalars(&self, t: usize) -> Option<Vec<(String, CType)>> {
+        let mut out: Vec<(u64, String, CType)> = Vec::new();
+        if !self.collect_scalars(t, 0, "", 0, &mut out) {
+            return None;
+        }
+        out.sort_by_key(|x| x.0);
+        let mut merged: Vec<(u64, String, CType)> = Vec::new();
+        for x in out {
+            if let Some(last) = merged.last_mut() {
+                if last.0 == x.0 {
+                    // The same place in different variants: the larger.
+                    if x.2.size > last.2.size {
+                        *last = x;
+                    }
+                    continue;
+                }
+                if last.0 + last.2.size as u64 > x.0 {
+                    return None;
+                }
+            }
+            merged.push(x);
+        }
+        if merged.len() > 2 {
+            return None;
+        }
+        Some(merged.into_iter().map(|x| (x.1, x.2)).collect())
+    }
+
+    fn collect_scalars(
+        &self,
+        t: usize,
+        base: u64,
+        field: &str,
+        depth: u32,
+        out: &mut Vec<(u64, String, CType)>,
+    ) -> bool {
+        if depth > 8 || out.len() > 4 {
+            return false;
+        }
+        let Some(d) = self.dies.get(&t) else {
+            return false;
+        };
+        let tag = gimli::DwTag(d.tag);
+        match tag {
+            dw::DW_TAG_typedef
+            | dw::DW_TAG_const_type
+            | dw::DW_TAG_volatile_type
+            | dw::DW_TAG_restrict_type
+            | dw::DW_TAG_atomic_type => match d.ty {
+                Some(x) => self.collect_scalars(x, base, field, depth + 1, out),
+                None => false,
+            },
+            dw::DW_TAG_base_type
+            | dw::DW_TAG_pointer_type
+            | dw::DW_TAG_reference_type
+            | dw::DW_TAG_rvalue_reference_type
+            | dw::DW_TAG_enumeration_type => {
+                let ty = self.ctype(t, 0);
+                if ty.size > 0 {
+                    out.push((base, field.to_string(), ty));
+                }
+                true
+            }
+            dw::DW_TAG_structure_type | dw::DW_TAG_class_type => {
+                match d.byte_size {
+                    Some(0) => return true,
+                    // Only declared here: its fields aren't known.
+                    None => return false,
+                    _ => {}
+                }
+                d.children.iter().all(|c| {
+                    let Some(x) = self.dies.get(c) else {
+                        return true;
+                    };
+                    match gimli::DwTag(x.tag) {
+                        dw::DW_TAG_member => {
+                            // (A type in another unit isn't followed.)
+                            let Some(ty) = x.ty else { return false };
+                            let name = match &x.name {
+                                Some(n) => n.clone(),
+                                None if x.artificial => "tag".into(),
+                                None => field.to_string(),
+                            };
+                            self.collect_scalars(
+                                ty,
+                                base + x.member_offset.unwrap_or(0),
+                                &name,
+                                depth + 1,
+                                out,
+                            )
+                        }
+                        // An enum's tag and variants.
+                        dw::DW_TAG_variant_part => x.children.iter().all(|v| {
+                            let Some(vd) = self.dies.get(v) else {
+                                return true;
+                            };
+                            match gimli::DwTag(vd.tag) {
+                                dw::DW_TAG_member => match vd.ty {
+                                    Some(ty) => self.collect_scalars(
+                                        ty,
+                                        base + vd.member_offset.unwrap_or(0),
+                                        "tag",
+                                        depth + 1,
+                                        out,
+                                    ),
+                                    None => false,
+                                },
+                                dw::DW_TAG_variant => vd.children.iter().all(|m| {
+                                    let Some(md) = self.dies.get(m) else {
+                                        return true;
+                                    };
+                                    match (md.tag == dw::DW_TAG_member.0, md.ty) {
+                                        (true, Some(ty)) => self.collect_scalars(
+                                            ty,
+                                            base + md.member_offset.unwrap_or(0),
+                                            md.name.as_deref().unwrap_or(field),
+                                            depth + 1,
+                                            out,
+                                        ),
+                                        (true, None) => false,
+                                        _ => true,
+                                    }
+                                }),
+                                _ => true,
+                            }
+                        }),
+                        _ => true,
+                    }
+                })
+            }
+            dw::DW_TAG_array_type => self.ctype(t, 0).size == 0,
+            _ => false,
+        }
+    }
+
+    /// The function's local variables kept on the stack (in it and its
+    /// lexical blocks, not in functions inlined into it).
+    fn locals(&self, f: usize, frame: Frame) -> Vec<crate::decompile::proto::ProtoLocal> {
+        let Some(base) = self.chain(f).iter().find_map(|d| d.frame_base) else {
+            return Vec::new();
+        };
+        // (From the stack pointer on entry; or after the prologue, where
+        // the frame base is the stack pointer itself.)
+        let (base, after_prologue) = match base {
+            None => (frame.cfa, false),
+            Some(r) => match frame.fp {
+                Some((fp, off)) if fp == r => (off, false),
+                _ if frame.sp == Some(r) => (0, true),
+                _ => return Vec::new(),
+            },
+        };
+        let mut out: Vec<crate::decompile::proto::ProtoLocal> = Vec::new();
+        let mut work = vec![f];
+        while let Some(o) = work.pop() {
+            let Some(d) = self.dies.get(&o) else { continue };
+            for &c in &d.children {
+                let Some(x) = self.dies.get(&c) else { continue };
+                match gimli::DwTag(x.tag) {
+                    // (From the stack pointer after the prologue, clang's at
+                    // -O2: only the function's own; an inner block's slot
+                    // is often reused for other values elsewhere, which
+                    // the type would then be wrong for: Lua's `io_` on a
+                    // double's slot.)
+                    dw::DW_TAG_lexical_block if !after_prologue => work.push(c),
+                    dw::DW_TAG_variable => {
+                        let Some(at) = x.fbreg else { continue };
+                        let chain = self.chain(c);
+                        let Some(name) = chain.iter().find_map(|y| y.name.clone()) else {
+                            continue;
+                        };
+                        let Some(t) = chain.iter().find_map(|y| y.ty) else {
+                            continue;
+                        };
+                        let offset = base + at;
+                        // A slot reused by another scope: the first keeps it.
+                        if out.iter().any(|l| l.offset == offset) {
+                            continue;
+                        }
+                        out.push(crate::decompile::proto::ProtoLocal {
+                            offset,
+                            name,
+                            ty: self.ctype(t, 0),
+                            after_prologue,
+                            from_fp: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.sort_by_key(|l| l.offset);
+        out
+    }
+
+    /// `name` with the namespaces and classes around the entry at `off`
+    /// (`shapes::Shape`), as the types are named.
+    fn qualified(&self, off: usize, name: &str) -> String {
+        let mut parts = vec![name.to_string()];
+        let mut cur = self.dies.get(&off).and_then(|d| d.parent);
+        for _ in 0..16 {
+            let Some(d) = cur.and_then(|c| self.dies.get(&c)) else {
+                break;
+            };
+            let tag = gimli::DwTag(d.tag);
+            if !matches!(
+                tag,
+                dw::DW_TAG_namespace
+                    | dw::DW_TAG_class_type
+                    | dw::DW_TAG_structure_type
+                    | dw::DW_TAG_union_type
+            ) {
+                break;
+            }
+            parts.push(
+                d.name
+                    .clone()
+                    .unwrap_or_else(|| "(anonymous namespace)".into()),
+            );
+            cur = d.parent;
+        }
+        parts.reverse();
+        parts.join("::")
+    }
+
+    /// The type at `off`.
+    fn ctype(&self, off: usize, depth: u32) -> CType {
+        let unknown = || CType {
+            text: "?".into(),
+            size: 0,
+            kind: TKind::Aggregate,
+            pointee: None,
+        };
+        if depth > 12 {
+            return unknown();
+        }
+        let Some(d) = self.dies.get(&off) else {
+            return unknown();
+        };
+        let inner = |s: &Self| {
+            d.ty.map(|t| s.ctype(t, depth + 1))
+                .unwrap_or_else(CType::void)
+        };
+        let tag = gimli::DwTag(d.tag);
+        match tag {
+            dw::DW_TAG_base_type => {
+                let size = d.byte_size.unwrap_or(0) as u32;
+                let kind = match d.encoding.map(gimli::DwAte) {
+                    Some(dw::DW_ATE_float) => TKind::Float,
+                    Some(dw::DW_ATE_unsigned)
+                    | Some(dw::DW_ATE_unsigned_char)
+                    | Some(dw::DW_ATE_boolean) => TKind::Uint,
+                    _ => TKind::Int,
+                };
+                CType {
+                    text: d.name.clone().unwrap_or_else(|| "?".into()),
+                    size,
+                    kind,
+                    pointee: None,
+                }
+            }
+            dw::DW_TAG_unspecified_type => CType {
+                text: d.name.clone().unwrap_or_else(|| "void".into()),
+                size: self.ptr,
+                kind: TKind::Pointer,
+                pointee: None,
+            },
+            dw::DW_TAG_typedef => {
+                let mut t = inner(self);
+                if let Some(n) = &d.name {
+                    t.text = n.clone();
+                }
+                t
+            }
+            dw::DW_TAG_const_type | dw::DW_TAG_volatile_type => {
+                let mut t = inner(self);
+                let q = if tag == dw::DW_TAG_const_type {
+                    "const"
+                } else {
+                    "volatile"
+                };
+                t.text = if t.text.ends_with('*') {
+                    format!("{} {q}", t.text)
+                } else {
+                    format!("{q} {}", t.text)
+                };
+                t
+            }
+            dw::DW_TAG_restrict_type | dw::DW_TAG_atomic_type => inner(self),
+            dw::DW_TAG_pointer_type
+            | dw::DW_TAG_reference_type
+            | dw::DW_TAG_rvalue_reference_type => {
+                let target = inner(self);
+                let mark = if tag == dw::DW_TAG_pointer_type {
+                    "*"
+                } else {
+                    "&"
+                };
+                let fptr =
+                    d.ty.and_then(|t| self.dies.get(&t))
+                        .is_some_and(|t| t.tag == dw::DW_TAG_subroutine_type.0);
+                let text = if fptr {
+                    // What the function returns and takes: `int (*)(char*,
+                    // int)`. (`()` said nothing of its parameters, and calls
+                    // through it lost their arguments, or kept registers
+                    // set for something else.)
+                    let f = d.ty.and_then(|t| self.dies.get(&t));
+                    let ret = f
+                        .and_then(|f| f.ty)
+                        .map(|r| self.ctype(r, depth + 1).text)
+                        .unwrap_or_else(|| "void".into());
+                    let params: Option<Vec<String>> = f.map(|f| {
+                        f.children
+                            .iter()
+                            .filter_map(|c| self.dies.get(c))
+                            .filter(|c| c.tag == dw::DW_TAG_formal_parameter.0)
+                            .map(|c| {
+                                c.ty.map(|t| self.ctype(t, depth + 1).text)
+                                    .unwrap_or_default()
+                            })
+                            .collect()
+                    });
+                    let variadic = f.is_some_and(|f| {
+                        f.children
+                            .iter()
+                            .filter_map(|c| self.dies.get(c))
+                            .any(|c| c.tag == dw::DW_TAG_unspecified_parameters.0)
+                    });
+                    match params {
+                        // (A type C can't write in a list, or none known:
+                        // as before.)
+                        Some(p)
+                            if depth < 4
+                                && !p.is_empty()
+                                && !variadic
+                                && p.iter().all(|t| {
+                                    !t.is_empty() && !t.contains("{...}") && !t.contains('(')
+                                }) =>
+                        {
+                            format!("{ret} (*)({})", p.join(", "))
+                        }
+                        // (A C function type taking nothing, prototyped:
+                        // `(void)`; `()` takes anything in C. Change 684,
+                        // `KIRE_DWARF_PROTOTYPED_OFF`.)
+                        Some(p)
+                            if p.is_empty()
+                                && !variadic
+                                && f.is_some_and(|f| f.prototyped)
+                                && !crate::switches::on("KIRE_DWARF_PROTOTYPED_OFF") =>
+                        {
+                            format!("{ret} (*)(void)")
+                        }
+                        _ => format!("{ret} (*)()"),
+                    }
+                } else {
+                    format!("{}{mark}", target.text)
+                };
+                CType {
+                    text,
+                    size: self.ptr,
+                    kind: TKind::Pointer,
+                    pointee: (!fptr).then(|| Box::new(target)),
+                }
+            }
+            dw::DW_TAG_structure_type | dw::DW_TAG_class_type | dw::DW_TAG_union_type => {
+                let k = match tag {
+                    dw::DW_TAG_union_type => "union",
+                    dw::DW_TAG_class_type => "class",
+                    _ => "struct",
+                };
+                CType {
+                    text: match &d.name {
+                        Some(n) => format!("{k} {}", self.qualified(off, n)),
+                        None => format!("{k} {{...}}"),
+                    },
+                    size: d.byte_size.unwrap_or(0) as u32,
+                    kind: TKind::Aggregate,
+                    pointee: None,
+                }
+            }
+            dw::DW_TAG_enumeration_type => CType {
+                text: d
+                    .name
+                    .as_ref()
+                    .map(|n| format!("enum {n}"))
+                    .unwrap_or_else(|| "enum {...}".into()),
+                size: d.byte_size.unwrap_or(4) as u32,
+                kind: TKind::Uint,
+                pointee: None,
+            },
+            dw::DW_TAG_array_type => {
+                let elem = inner(self);
+                let mut n = 1u64;
+                let mut dims = String::new();
+                for c in &d.children {
+                    if let Some(x) = self.dies.get(c) {
+                        match x.count {
+                            Some(k) => {
+                                n *= k;
+                                dims.push_str(&format!("[{k}]"));
+                            }
+                            None => dims.push_str("[]"),
+                        }
+                    }
+                }
+                CType {
+                    text: format!("{}{dims}", elem.text),
+                    size: (elem.size as u64 * n) as u32,
+                    kind: TKind::Aggregate,
+                    pointee: Some(Box::new(elem)),
+                }
+            }
+            dw::DW_TAG_subroutine_type => CType {
+                text: "void ()".into(),
+                size: 0,
+                kind: TKind::Aggregate,
+                pointee: None,
+            },
+            _ => unknown(),
+        }
+    }
+}
+
+/// The name of one of the two registers a Rust value is passed in:
+/// `s` and `s_len` for a slice or `&str`, `p_x` and `p_y` for a struct.
+fn part_name(name: &str, field: &str, k: usize) -> String {
+    match field {
+        "data_ptr" | "pointer" if k == 0 => name.to_string(),
+        "length" => format!("{name}_len"),
+        "vtable" => format!("{name}_vtable"),
+        "" => format!("{name}_{k}"),
+        f => format!("{name}_{}", f.trim_start_matches('_')),
+    }
+}
+
+#[cfg(test)]
+mod bit_field_tests {
+    use super::Node;
+
+    /// `struct { uint8_t a; unsigned b:3; unsigned c:5; unsigned d:9; uint64_t
+    /// wide:40; }`, as GCC describes it with `-gdwarf-4` (`DW_AT_bit_offset`
+    /// from the unit's most significant bit) and with `-gdwarf-5`
+    /// (`DW_AT_data_bit_offset` from the struct's start).
+    #[test]
+    fn bit_fields_of_both_dwarf_forms() {
+        let gcc4 = |location: u64, unit: u64, size: u64, off: u64| Node {
+            location: Some(location),
+            byte_size: Some(unit),
+            bit_size: Some(size),
+            bit_offset: Some(off),
+            ..Default::default()
+        };
+        // c: 5 bits at bit 11 (byte 1, bit 3) of a 4-byte unit at 0.
+        assert_eq!(gcc4(0, 4, 5, 16).bit_position(0), 11);
+        // b: 3 bits at bit 8.
+        assert_eq!(gcc4(0, 4, 3, 21).bit_position(0), 8);
+        // wide: 40 bits at bit 64, in an 8-byte unit at byte 8.
+        assert_eq!(gcc4(8, 8, 40, 24).bit_position(8), 64);
+        let dwarf5 = Node {
+            data_bit_offset: Some(11),
+            bit_size: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(dwarf5.bit_position(0), 11);
+        // Neither: the unit's first bit.
+        let bare = Node {
+            bit_size: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(bare.bit_position(4), 32);
+    }
+}

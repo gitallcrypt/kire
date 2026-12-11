@@ -1,0 +1,72 @@
+/* Functions of one field of a table of structs, all `void` (change 704):
+ * the table is registered with its length into a hash, found again by
+ * name and called through what the lookup returns, which the struct
+ * recovery doesn't join with the table's type. `f_count` and `f_len`
+ * leave the result register unset on one path; `f_log` (and `f_len`'s
+ * other path) ends in a call that returns an `int` (gcc -O2, stripped). */
+#include <stdio.h>
+#include <string.h>
+#define NI __attribute__((noinline))
+
+struct ctx {
+    int total;
+    const char *text;
+};
+
+struct def {
+    const char *name;
+    int nargs;
+    void (*fn)(struct ctx *, int);
+    struct def *chain;
+};
+
+static struct def *hash[16];
+static long logged;
+
+NI int log_value(long v) { logged += v; return (int)(logged & 0xff); }
+
+NI static void f_count(struct ctx *c, int n) { if (n < 0) return; c->total += n; }
+NI static void f_log(struct ctx *c, int n) { c->total ^= n; log_value(c->total); }
+NI static void f_len(struct ctx *c, int n) { if (n > 100) return; c->total += n; log_value((long)strlen(c->text)); }
+
+static struct def defs[] = {
+    {"count", 1, f_count, 0},
+    {"log", 1, f_log, 0},
+    {"len", 1, f_len, 0},
+};
+
+NI static unsigned hash_of(const char *z) { unsigned h = 0; while (*z) h = h * 31 + (unsigned char)*z++; return h & 15; }
+
+NI void insert_defs(struct def *a, int n)
+{
+    for (int i = 0; i < n; i++) {
+        unsigned h = hash_of(a[i].name);
+        a[i].chain = hash[h];
+        hash[h] = &a[i];
+    }
+}
+
+NI struct def *find_def(const char *z)
+{
+    for (struct def *p = hash[hash_of(z)]; p; p = p->chain)
+        if (strcmp(p->name, z) == 0)
+            return p;
+    return 0;
+}
+
+NI void run(struct ctx *c, const char *z, int n)
+{
+    struct def *d = find_def(z);
+    if (d)
+        d->fn(c, n);
+}
+
+int main(int argc, char **argv)
+{
+    struct ctx c = {0, argv[0]};
+    insert_defs(defs, 3);
+    for (int i = 1; i < argc; i++)
+        run(&c, argv[i], i);
+    printf("%d %ld\n", c.total, logged);
+    return 0;
+}

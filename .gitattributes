@@ -1,0 +1,5 @@
+# Text files with LF on every machine (you, 2026-11-13): Git for Windows'
+# core.autocrlf would check them out with CRLF. Fixtures exactly as they
+# are, byte for byte.
+* text=auto eol=lf
+tests/fixtures/** -text

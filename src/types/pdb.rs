@@ -1,0 +1,1299 @@
+//! Types from a PDB's type records (TPI stream): classes, structs, unions
+//! and enums, with members, bases, methods and vtable slots.
+
+use std::path::Path;
+
+use pdb2::{FallibleIterator, TypeData, TypeIndex};
+
+use super::{FROM_PDB, Kind, Member, MemberKind, TypeDef};
+
+pub fn types(path: &Path) -> Vec<TypeDef> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut pdb) = pdb2::PDB::open(file) else {
+        return Vec::new();
+    };
+    let Ok(info) = pdb.type_information() else {
+        return Vec::new();
+    };
+    let mut finder = info.finder();
+    let mut indexes = Vec::new();
+    let mut it = info.iter();
+    while let Ok(Some(item)) = it.next() {
+        finder.update(&it);
+        indexes.push(item.index());
+    }
+    // Source positions of user-defined types (LF_UDT_SRC_LINE, in the IPI
+    // stream).
+    let mut positions: std::collections::HashMap<TypeIndex, (String, u32)> = Default::default();
+    if let (Ok(ids), Ok(strings)) = (pdb.id_information(), pdb.string_table()) {
+        let mut it = ids.iter();
+        while let Ok(Some(item)) = it.next() {
+            if let Ok(pdb2::IdData::UserDefinedTypeSource(src)) = item.parse() {
+                let file = match src.source_file {
+                    pdb2::UserDefinedTypeSourceFileRef::Local(id) => {
+                        let mut f = ids.finder();
+                        let mut it2 = ids.iter();
+                        while let Ok(Some(_)) = it2.next() {
+                            f.update(&it2);
+                        }
+                        f.find(id)
+                            .ok()
+                            .and_then(|i| match i.parse() {
+                                Ok(pdb2::IdData::String(s)) => {
+                                    Some(s.name.to_string().into_owned())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default()
+                    }
+                    pdb2::UserDefinedTypeSourceFileRef::Remote(_, r) => r
+                        .to_string_lossy(&strings)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_default(),
+                };
+                positions.insert(src.udt, (file, src.line));
+            }
+        }
+    }
+
+    // Sizes of complete types by name: fields refer to forward
+    // declarations, whose size is 0 (see `complete_size`).
+    let mut sizes: std::collections::HashMap<String, u64> = Default::default();
+    for &idx in &indexes {
+        if let Ok(item) = finder.find(idx) {
+            match item.parse() {
+                Ok(TypeData::Class(c)) if !c.properties.forward_reference() => {
+                    sizes.insert(c.name.to_string().into_owned(), c.size);
+                }
+                Ok(TypeData::Union(u)) if !u.properties.forward_reference() => {
+                    sizes.insert(u.name.to_string().into_owned(), u.size);
+                }
+                _ => {}
+            }
+        }
+    }
+    let ptr = match pdb.debug_information().and_then(|d| d.machine_type()) {
+        Ok(pdb2::MachineType::X86) => 4,
+        _ => 8,
+    };
+    let cx = Cx {
+        finder: &finder,
+        sizes: &sizes,
+        complete: None,
+        arm64: false,
+        ptr,
+    };
+    let mut out = Vec::new();
+    for idx in indexes {
+        let Ok(item) = finder.find(idx) else { continue };
+        let Ok(data) = item.parse() else { continue };
+        let (kind, name, size, fields, props, underlying) = match &data {
+            TypeData::Class(c) => (
+                match c.kind {
+                    pdb2::ClassKind::Class => Kind::Class,
+                    _ => Kind::Struct,
+                },
+                c.name.to_string().into_owned(),
+                Some(c.size),
+                c.fields,
+                c.properties,
+                None,
+            ),
+            TypeData::Union(u) => (
+                Kind::Union,
+                u.name.to_string().into_owned(),
+                Some(u.size),
+                Some(u.fields),
+                u.properties,
+                None,
+            ),
+            TypeData::Enumeration(e) => (
+                Kind::Enum,
+                e.name.to_string().into_owned(),
+                cx.size_of(e.underlying_type, 0),
+                Some(e.fields),
+                e.properties,
+                Some(cx.type_name(e.underlying_type, 0)),
+            ),
+            _ => continue,
+        };
+        if props.forward_reference() || name.starts_with("<unnamed-") || name.contains("<lambda_") {
+            continue;
+        }
+        let mut t = TypeDef::new(kind, name, FROM_PDB);
+        t.size = size;
+        t.underlying = underlying;
+        if let Some((f, l)) = positions.get(&idx) {
+            t.file = Some(f.clone());
+            t.line = Some(*l);
+        }
+        if let Some(f) = fields {
+            cx.fields(f, &mut t, 0);
+        }
+        out.push(t);
+    }
+    out
+}
+
+struct Cx<'a, 't> {
+    finder: &'a pdb2::TypeFinder<'t>,
+    sizes: &'a std::collections::HashMap<String, u64>,
+    /// Complete structs' and unions' type records, by name (what a
+    /// forward declaration stands for; prototypes only).
+    complete: Option<&'a std::collections::HashMap<String, TypeIndex>>,
+    /// An AArch64 program's (Windows on ARM): small structs by value in
+    /// registers, as `Proto::param_parts`, `ret_parts` say.
+    arm64: bool,
+    /// Pointer size: 4 for 32-bit x86 programs.
+    ptr: u32,
+}
+
+fn access(a: pdb2::FieldAttributes) -> Option<&'static str> {
+    match a.access() {
+        1 => Some("private"),
+        2 => Some("protected"),
+        _ => None,
+    }
+}
+
+impl Cx<'_, '_> {
+    fn parse(&self, idx: TypeIndex) -> Option<TypeData<'_>> {
+        self.finder.find(idx).ok()?.parse().ok()
+    }
+
+    /// Members of a field list (following continuations).
+    fn fields(&self, idx: TypeIndex, t: &mut TypeDef, depth: u32) {
+        if depth > 32 {
+            return;
+        }
+        let Some(TypeData::FieldList(list)) = self.parse(idx) else {
+            return;
+        };
+        let ptr = self.ptr;
+        for f in &list.fields {
+            let m = match f {
+                TypeData::Member(m) => {
+                    let mut mm = Member::new(
+                        MemberKind::Field,
+                        m.name.to_string().into_owned(),
+                        self.type_name(m.field_type, 0),
+                    );
+                    mm.offset = Some(m.offset);
+                    if let Some(TypeData::Bitfield(b)) = self.parse(m.field_type) {
+                        mm.type_name = self.type_name(b.underlying_type, 0);
+                        mm.bits = Some((b.position as u32 % 8, b.length as u32));
+                        mm.offset = Some(m.offset + b.position as u64 / 8);
+                    } else {
+                        mm.size = self.size_of(m.field_type, 0);
+                    }
+                    if let Some(a) = access(m.attributes) {
+                        mm.flags.push(a);
+                    }
+                    mm
+                }
+                TypeData::StaticMember(s) => {
+                    let mut mm = Member::new(
+                        MemberKind::Static,
+                        s.name.to_string().into_owned(),
+                        self.type_name(s.field_type, 0),
+                    );
+                    if let Some(a) = access(s.attributes) {
+                        mm.flags.push(a);
+                    }
+                    mm
+                }
+                TypeData::BaseClass(b) => {
+                    let name = self.type_name(b.base_class, 0);
+                    let mut mm = Member::new(MemberKind::Base, name.clone(), name);
+                    mm.offset = Some(b.offset as u64);
+                    mm.size = self.size_of(b.base_class, 0);
+                    if let Some(a) = access(b.attributes) {
+                        mm.flags.push(a);
+                    }
+                    mm
+                }
+                TypeData::VirtualBaseClass(b) => {
+                    // MSVC finds virtual bases through a pointer to a table
+                    // of their offsets, the vbptr.
+                    let at = b.base_pointer_offset as u64;
+                    if !t.members.iter().any(|m| {
+                        m.kind == MemberKind::VPtr && m.offset == Some(at) && m.name == "__vbptr"
+                    }) {
+                        let mut vb = Member::new(MemberKind::VPtr, "__vbptr".into(), "int*".into());
+                        vb.offset = Some(at);
+                        vb.size = Some(ptr as u64);
+                        t.members.push(vb);
+                    }
+                    if !b.direct {
+                        continue;
+                    }
+                    let name = self.type_name(b.base_class, 0);
+                    let mut mm = Member::new(MemberKind::VirtualBase, name.clone(), name);
+                    mm.size = self.size_of(b.base_class, 0);
+                    if let Some(a) = access(b.attributes) {
+                        mm.flags.push(a);
+                    }
+                    mm
+                }
+                TypeData::VirtualFunctionTablePointer(_) => {
+                    let mut mm = Member::new(MemberKind::VPtr, "__vfptr".into(), "void**".into());
+                    mm.offset = Some(0);
+                    mm.size = Some(ptr as u64);
+                    mm
+                }
+                TypeData::Enumerate(e) => {
+                    let mut mm = Member::new(
+                        MemberKind::Enumerator,
+                        e.name.to_string().into_owned(),
+                        String::new(),
+                    );
+                    mm.value = Some(variant(&e.value));
+                    mm
+                }
+                TypeData::Method(m) => {
+                    let mut mm = self.method(
+                        m.name.to_string().into_owned(),
+                        m.attributes,
+                        m.method_type,
+                        m.vtable_offset,
+                        ptr,
+                    );
+                    if mm.flags.contains(&"artificial") {
+                        continue;
+                    }
+                    mm.flags.retain(|f| *f != "artificial");
+                    mm
+                }
+                TypeData::OverloadedMethod(o) => {
+                    if let Some(TypeData::MethodList(list)) = self.parse(o.method_list) {
+                        for e in &list.methods {
+                            let mm = self.method(
+                                o.name.to_string().into_owned(),
+                                e.attributes,
+                                e.method_type,
+                                e.vtable_offset,
+                                ptr,
+                            );
+                            if !mm.flags.contains(&"artificial") {
+                                t.members.push(mm);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            t.members.push(m);
+        }
+        if let Some(c) = list.continuation {
+            self.fields(c, t, depth + 1);
+        }
+    }
+
+    fn method(
+        &self,
+        name: String,
+        attrs: pdb2::FieldAttributes,
+        ty: TypeIndex,
+        vtable_offset: Option<u32>,
+        ptr: u32,
+    ) -> Member {
+        let mut mm = Member::new(MemberKind::Method, name, self.signature(ty));
+        if attrs.is_virtual() || attrs.is_intro_virtual() || attrs.is_pure_virtual() {
+            mm.flags.push("virtual");
+        }
+        if attrs.is_pure_virtual() {
+            mm.flags.push("pure");
+        }
+        if attrs.is_static() {
+            mm.flags.push("static");
+        }
+        if attrs.is_compgenx() {
+            mm.flags.push("artificial");
+        }
+        if let Some(a) = access(attrs) {
+            mm.flags.push(a);
+        }
+        mm.slot = vtable_offset.map(|o| o / ptr);
+        mm
+    }
+
+    fn signature(&self, ty: TypeIndex) -> String {
+        match self.parse(ty) {
+            Some(TypeData::MemberFunction(f)) => {
+                let ret = self.type_name(f.return_type, 0);
+                let args = self.args(f.argument_list);
+                let is_const = f
+                    .this_pointer_type
+                    .and_then(|p| self.parse(p))
+                    .and_then(|p| match p {
+                        TypeData::Pointer(p) => self.parse(p.underlying_type),
+                        _ => None,
+                    })
+                    .is_some_and(|u| matches!(u, TypeData::Modifier(m) if m.constant));
+                format!("{ret} ({args}){}", if is_const { " const" } else { "" })
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn args(&self, list: TypeIndex) -> String {
+        match self.parse(list) {
+            // (T_NOTYPE at the end: `...`, not `void`: SDL's dynamic API
+            // table read `bool (*)(const char*, void)` for SDL_SetError.)
+            Some(TypeData::ArgumentList(a)) => a
+                .arguments
+                .iter()
+                .map(|&t| {
+                    if t.0 == 0 && !crate::switches::on("KIRE_PDB_VARARGS_AS_VOID") {
+                        "...".to_string()
+                    } else {
+                        self.type_name(t, 1)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => String::new(),
+        }
+    }
+
+    fn size_of(&self, ty: TypeIndex, depth: u32) -> Option<u64> {
+        if depth > 16 {
+            return None;
+        }
+        match self.parse(ty)? {
+            TypeData::Primitive(p) => {
+                if p.indirection.is_some() {
+                    return Some(8);
+                }
+                use pdb2::PrimitiveKind as P;
+                Some(match p.kind {
+                    P::Char | P::UChar | P::RChar | P::I8 | P::U8 | P::Bool8 | P::Char8 => 1,
+                    P::Short
+                    | P::UShort
+                    | P::I16
+                    | P::U16
+                    | P::WChar
+                    | P::RChar16
+                    | P::Bool16
+                    | P::F16 => 2,
+                    P::Long
+                    | P::ULong
+                    | P::I32
+                    | P::U32
+                    | P::F32
+                    | P::Bool32
+                    | P::RChar32
+                    | P::HRESULT => 4,
+                    P::Quad | P::UQuad | P::I64 | P::U64 | P::F64 | P::Bool64 => 8,
+                    P::Octa | P::UOcta | P::I128 | P::U128 | P::F128 => 16,
+                    P::F80 => 10,
+                    _ => return None,
+                })
+            }
+            TypeData::Class(c) if c.properties.forward_reference() => {
+                self.sizes.get(&*c.name.to_string()).copied()
+            }
+            TypeData::Union(u) if u.properties.forward_reference() => {
+                self.sizes.get(&*u.name.to_string()).copied()
+            }
+            TypeData::Class(c) => Some(c.size),
+            TypeData::Union(u) => Some(u.size),
+            TypeData::Enumeration(e) => self.size_of(e.underlying_type, depth + 1),
+            TypeData::Pointer(p) => Some(p.attributes.size() as u64),
+            TypeData::Modifier(m) => self.size_of(m.underlying_type, depth + 1),
+            TypeData::Array(a) => a.dimensions.last().map(|&d| d as u64),
+            TypeData::Bitfield(b) => self.size_of(b.underlying_type, depth + 1),
+            _ => None,
+        }
+    }
+
+    fn type_name(&self, ty: TypeIndex, depth: u32) -> String {
+        if depth > 16 {
+            return "...".into();
+        }
+        let Some(data) = self.parse(ty) else {
+            return "?".into();
+        };
+        match data {
+            TypeData::Primitive(p) => {
+                use pdb2::PrimitiveKind as P;
+                let base = match p.kind {
+                    P::NoType | P::Void => "void",
+                    P::Char | P::RChar => "char",
+                    P::UChar => "unsigned char",
+                    P::Char8 => "char8_t",
+                    P::WChar => "wchar_t",
+                    P::RChar16 => "char16_t",
+                    P::RChar32 => "char32_t",
+                    P::I8 => "int8_t",
+                    P::U8 => "uint8_t",
+                    P::Short | P::I16 => "short",
+                    P::UShort | P::U16 => "unsigned short",
+                    P::Long => "long",
+                    P::ULong => "unsigned long",
+                    P::I32 => "int",
+                    P::U32 => "unsigned int",
+                    P::Quad | P::I64 => "__int64",
+                    P::UQuad | P::U64 => "unsigned __int64",
+                    P::Octa | P::I128 => "__int128",
+                    P::UOcta | P::U128 => "unsigned __int128",
+                    P::F16 => "half",
+                    P::F32 | P::F32PP => "float",
+                    P::F64 => "double",
+                    P::F80 => "long double",
+                    P::F128 => "__float128",
+                    P::Bool8 | P::Bool16 | P::Bool32 | P::Bool64 => "bool",
+                    P::HRESULT => "HRESULT",
+                    _ => "?",
+                };
+                if p.indirection.is_some() {
+                    format!("{base}*")
+                } else {
+                    base.to_string()
+                }
+            }
+            // An unnamed struct or union (`union { ush freq; ush code; } fc`)
+            // has no name to go by: as DWARF's are shown.
+            TypeData::Class(c) => {
+                let n = c.name.to_string();
+                if n.starts_with("<unnamed-") || n.starts_with("<anonymous-") {
+                    "struct {...}".into()
+                } else {
+                    n.into_owned()
+                }
+            }
+            TypeData::Union(u) => {
+                let n = u.name.to_string();
+                if n.starts_with("<unnamed-") || n.starts_with("<anonymous-") {
+                    "union {...}".into()
+                } else {
+                    n.into_owned()
+                }
+            }
+            TypeData::Enumeration(e) => {
+                let n = e.name.to_string();
+                if n.starts_with("<unnamed-") {
+                    "enum {...}".into()
+                } else {
+                    n.into_owned()
+                }
+            }
+            TypeData::Pointer(p) => {
+                let inner = self.parse(p.underlying_type);
+                if let Some(TypeData::Procedure(f)) = inner {
+                    let ret = f
+                        .return_type
+                        .map(|r| self.type_name(r, depth + 1))
+                        .unwrap_or_else(|| "void".into());
+                    return format!("{ret} (*)({})", self.args(f.argument_list));
+                }
+                let base = self.type_name(p.underlying_type, depth + 1);
+                if p.attributes.is_reference() {
+                    format!("{base}&")
+                } else {
+                    format!("{base}*")
+                }
+            }
+            TypeData::Modifier(m) => {
+                let base = self.type_name(m.underlying_type, depth + 1);
+                let mut s = String::new();
+                if m.constant {
+                    s.push_str("const ");
+                }
+                if m.volatile {
+                    s.push_str("volatile ");
+                }
+                s + &base
+            }
+            TypeData::Array(a) => {
+                let elem = self.type_name(a.element_type, depth + 1);
+                let esize = self.size_of(a.element_type, depth + 1).unwrap_or(0);
+                let mut s = elem;
+                let mut prev = esize;
+                for &d in &a.dimensions {
+                    let n = (d as u64).checked_div(prev).unwrap_or(0);
+                    s.push_str(&format!("[{n}]"));
+                    prev = d as u64;
+                }
+                s
+            }
+            TypeData::Bitfield(b) => self.type_name(b.underlying_type, depth + 1),
+            TypeData::Procedure(f) => {
+                let ret = f
+                    .return_type
+                    .map(|r| self.type_name(r, depth + 1))
+                    .unwrap_or_else(|| "void".into());
+                format!("{ret} ({})", self.args(f.argument_list))
+            }
+            TypeData::MemberFunction(_) => self.signature(ty),
+            _ => "?".into(),
+        }
+    }
+}
+
+fn variant(v: &pdb2::Variant) -> i64 {
+    use pdb2::Variant as V;
+    match *v {
+        V::U8(x) => x as i64,
+        V::U16(x) => x as i64,
+        V::U32(x) => x as i64,
+        V::U64(x) => x as i64,
+        V::I8(x) => x as i64,
+        V::I16(x) => x as i64,
+        V::I32(x) => x as i64,
+        V::I64(x) => x,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function prototypes (for the decompiler)
+// ---------------------------------------------------------------------------
+
+use crate::decompile::proto::{CType, Proto, ProtoLocal, ProtoParam, TKind};
+
+/// The prototype of every procedure in the PDB, by address (image base +
+/// RVA): its type record gives the return type and the parameter types;
+/// the parameter symbols in its scope give the names.
+pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut pdb) = pdb2::PDB::open(file) else {
+        return Vec::new();
+    };
+    let Ok(map) = pdb.address_map() else {
+        return Vec::new();
+    };
+    let Ok(info) = pdb.type_information() else {
+        return Vec::new();
+    };
+    let mut finder = info.finder();
+    let mut it = info.iter();
+    let mut sizes: std::collections::HashMap<String, u64> = Default::default();
+    let mut complete: std::collections::HashMap<String, TypeIndex> = Default::default();
+    while let Ok(Some(t)) = it.next() {
+        finder.update(&it);
+        complete_size(&t, &mut sizes);
+        match t.parse() {
+            Ok(TypeData::Class(c)) if !c.properties.forward_reference() => {
+                complete.insert(c.name.to_string().into_owned(), t.index());
+            }
+            Ok(TypeData::Union(u)) if !u.properties.forward_reference() => {
+                complete.insert(u.name.to_string().into_owned(), t.index());
+            }
+            _ => {}
+        }
+    }
+    let arm64 = matches!(
+        pdb.debug_information().and_then(|d| d.machine_type()),
+        Ok(pdb2::MachineType::Arm64)
+    ) && !crate::switches::on("KIRE_PDB_ARM64_STRUCT_REGS_OFF");
+    let cx = Cx {
+        finder: &finder,
+        sizes: &sizes,
+        complete: Some(&complete),
+        arm64,
+        ptr,
+    };
+    let mut out = Vec::new();
+    let Ok(dbi) = pdb.debug_information() else {
+        return out;
+    };
+    let Ok(mut modules) = dbi.modules() else {
+        return out;
+    };
+    while let Ok(Some(module)) = modules.next() {
+        let Ok(Some(minfo)) = pdb.module_info(&module) else {
+            continue;
+        };
+        let Ok(mut syms) = minfo.symbols() else {
+            continue;
+        };
+        // The procedure being read, and the names of its parameters.
+        let mut cur: Option<(u64, Proto, pdb2::SymbolIndex)> = None;
+        let mut local_params: Vec<String> = Vec::new();
+        let mut regrel: Vec<String> = Vec::new();
+        // Its locals on the stack; those relative to the frame's local
+        // base, and what that is (S_FRAMEPROC, which may come after them);
+        // the S_LOCAL being read.
+        let mut locals: Vec<ProtoLocal> = Vec::new();
+        let mut framed: Vec<(i64, String, CType)> = Vec::new();
+        let mut frame_base: Option<Base> = None;
+        let mut pending: Option<(String, TypeIndex)> = None;
+        let finish = |cur: &mut Option<(u64, Proto, pdb2::SymbolIndex)>,
+                      local_params: &mut Vec<String>,
+                      regrel: &mut Vec<String>,
+                      locals: &mut Vec<ProtoLocal>,
+                      framed: &mut Vec<(i64, String, CType)>,
+                      frame_base: Option<Base>,
+                      out: &mut Vec<(u64, Proto)>| {
+            let mut mine = std::mem::take(locals);
+            for (o, n, t) in std::mem::take(framed) {
+                if let Some(b) = frame_base {
+                    mine.push(b.local(o, n, t));
+                }
+            }
+            if let Some((a, mut p, _)) = cur.take() {
+                for l in mine {
+                    if !p
+                        .locals
+                        .iter()
+                        .any(|x| x.offset == l.offset && x.after_prologue == l.after_prologue)
+                    {
+                        p.locals.push(l);
+                    }
+                }
+                // S_LOCAL parameters (optimized code); otherwise the first
+                // stack variables (unoptimized code lists them first).
+                let mut names = if local_params.is_empty() {
+                    std::mem::take(regrel)
+                } else {
+                    std::mem::take(local_params)
+                };
+                let skip = usize::from(
+                    p.params
+                        .first()
+                        .is_some_and(|x| x.name.as_deref() == Some("this")),
+                );
+                // `this` may be listed with them.
+                if skip == 1 && names.first().is_some_and(|n| n == "this") {
+                    names.remove(0);
+                }
+                if names.len() >= p.params.len() - skip {
+                    for (q, n) in p.params.iter_mut().skip(skip).zip(names) {
+                        q.name = Some(n);
+                    }
+                }
+                out.push((a, p));
+            }
+            local_params.clear();
+            regrel.clear();
+        };
+        while let Ok(Some(sym)) = syms.next() {
+            if let Some((_, _, end)) = &cur
+                && sym.index() >= *end
+            {
+                finish(
+                    &mut cur,
+                    &mut local_params,
+                    &mut regrel,
+                    &mut locals,
+                    &mut framed,
+                    frame_base,
+                    &mut out,
+                );
+            }
+            match sym.parse() {
+                Ok(pdb2::SymbolData::Procedure(proc)) => {
+                    finish(
+                        &mut cur,
+                        &mut local_params,
+                        &mut regrel,
+                        &mut locals,
+                        &mut framed,
+                        frame_base,
+                        &mut out,
+                    );
+                    let Some(rva) = proc.offset.to_rva(&map) else {
+                        continue;
+                    };
+                    frame_base = None;
+                    pending = None;
+                    if let Some(p) = cx.proto(proc.type_index, ptr) {
+                        cur = Some((base + rva.0 as u64, p, proc.end));
+                    }
+                }
+                Ok(pdb2::SymbolData::FrameProcedure(fp)) if cur.is_some() => {
+                    // The local base pointer: x64 1 = rsp; x86 2 = ebp.
+                    frame_base = match (ptr, fp.flags.encoded_local_base_pointer) {
+                        (8, 1) => Some(Base::Sp),
+                        // (x64's rbp, where the prologue sets it.)
+                        (8, 2) => Some(Base::Fp),
+                        (4, 2) => Some(Base::Ebp),
+                        _ => None,
+                    };
+                }
+                Ok(pdb2::SymbolData::Local(l)) if cur.is_some() && l.flags.isparam => {
+                    local_params.push(l.name.to_string().into_owned());
+                    pending = None;
+                }
+                Ok(pdb2::SymbolData::Local(l)) if cur.is_some() => {
+                    pending = Some((l.name.to_string().into_owned(), l.type_index));
+                }
+                Ok(
+                    pdb2::SymbolData::DefRangeFramePointerRelative(
+                        pdb2::DefRangeFramePointerRelativeSymbol { offset, .. },
+                    )
+                    | pdb2::SymbolData::DefRangeFramePointerRelativeFullScope(
+                        pdb2::DefRangeFramePointerRelativeFullScopeSymbol { offset },
+                    ),
+                ) if cur.is_some() => {
+                    if let Some((name, ty)) = pending.take() {
+                        framed.push((offset as i64, name, cx.ctype(ty, ptr, 0)));
+                    }
+                }
+                Ok(pdb2::SymbolData::RegisterRelative(r)) if cur.is_some() => {
+                    let name = r.name.to_string().into_owned();
+                    // CV_REG_ESP, CV_AMD64_RSP; CV_REG_EBP.
+                    let b = match (ptr, r.register.0) {
+                        (4, 21) | (8, 335) => Some(Base::Sp),
+                        (4, 22) => Some(Base::Ebp),
+                        _ => None,
+                    };
+                    if let Some(b) = b {
+                        locals.push(b.local(
+                            r.offset as i64,
+                            name.clone(),
+                            cx.ctype(r.type_index, ptr, 0),
+                        ));
+                    }
+                    regrel.push(name);
+                }
+                _ => {}
+            }
+        }
+        finish(
+            &mut cur,
+            &mut local_params,
+            &mut regrel,
+            &mut locals,
+            &mut framed,
+            frame_base,
+            &mut out,
+        );
+    }
+    out.sort_by_key(|p| p.0);
+    out.dedup_by_key(|p| p.0);
+    out
+}
+
+/// What a PDB local's offset is from.
+#[derive(Clone, Copy)]
+enum Base {
+    /// The stack pointer after the prologue.
+    Sp,
+    /// ebp after `push ebp; mov ebp, esp`.
+    Ebp,
+    /// x64's frame pointer (rbp), where the prologue sets it (the unwind
+    /// codes say).
+    Fp,
+}
+
+impl Base {
+    fn local(self, offset: i64, name: String, ty: CType) -> ProtoLocal {
+        match self {
+            Base::Sp => ProtoLocal {
+                offset,
+                name,
+                ty,
+                after_prologue: true,
+                from_fp: false,
+            },
+            Base::Ebp => ProtoLocal {
+                offset: offset - 4,
+                name,
+                ty,
+                after_prologue: false,
+                from_fp: false,
+            },
+            Base::Fp => ProtoLocal {
+                offset,
+                name,
+                ty,
+                after_prologue: false,
+                from_fp: true,
+            },
+        }
+    }
+}
+
+impl Cx<'_, '_> {
+    fn proto(&self, ty: TypeIndex, ptr: u32) -> Option<Proto> {
+        let (ret, list, this, cc) = match self.parse(ty)? {
+            TypeData::Procedure(f) => (
+                f.return_type,
+                f.argument_list,
+                None,
+                f.attributes.calling_convention(),
+            ),
+            TypeData::MemberFunction(f) => (
+                Some(f.return_type),
+                f.argument_list,
+                f.this_pointer_type,
+                f.attributes.calling_convention(),
+            ),
+            _ => return None,
+        };
+        let mut p = Proto {
+            ret: ret
+                .map(|r| self.ctype(r, ptr, 0))
+                .unwrap_or_else(CType::void),
+            params: Vec::new(),
+            variadic: false,
+            source: "pdb",
+            // CV_CALL_NEAR_FAST, CV_CALL_THISCALL (32-bit code only: x64
+            // has one convention).
+            locals: Vec::new(),
+            ret_parts: Vec::new(),
+            param_parts: Vec::new(),
+            ret_struct: false,
+            regparm: false,
+            stdcall: false,
+            reg_args: match cc {
+                0x04 if ptr == 4 => 2,
+                0x0b if ptr == 4 && this.is_some() => 1,
+                _ => 0,
+            },
+        };
+        if let Some(t) = this {
+            p.params.push(ProtoParam {
+                name: Some("this".into()),
+                ty: self.ctype(t, ptr, 0),
+                ..Default::default()
+            });
+        }
+        let mut arg_types: Vec<TypeIndex> = Vec::new();
+        if let Some(TypeData::ArgumentList(a)) = self.parse(list) {
+            for &t in &a.arguments {
+                // T_NOTYPE at the end: `...`.
+                if t.0 == 0 {
+                    p.variadic = true;
+                    continue;
+                }
+                let ty = self.ctype(t, ptr, 0);
+                if ty.is_void() && a.arguments.len() == 1 {
+                    continue;
+                }
+                arg_types.push(t);
+                p.params.push(ProtoParam {
+                    name: None,
+                    ty,
+                    ..Default::default()
+                });
+            }
+        }
+        // Windows on ARM (AAPCS64): a struct of up to 16 bytes that isn't
+        // all floating point comes in one or two integer registers, and
+        // is returned in x0 and x1 (over 8 bytes); bigger ones by address
+        // (`Proto::by_address`). Before change 633 a PDB's prototypes
+        // said nothing of it: SDL's `SDL_GUID` (16 bytes) passed and
+        // returned as one `int64_t` (69 of MSVC ARM64's functions that
+        // don't compile).
+        if self.arm64 {
+            let word = crate::decompile::proto::base_type("uint64_t", 8);
+            let parts: Vec<Vec<CType>> = p
+                .params
+                .iter()
+                .zip(&arg_types)
+                .map(|(q, &t)| {
+                    if q.ty.kind == TKind::Aggregate && (1..=16).contains(&q.ty.size) && self.plain_words(t) {
+                        vec![word.clone(); q.ty.size.div_ceil(8) as usize]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            if parts.iter().any(|v| !v.is_empty()) {
+                p.param_parts = parts;
+            }
+            if p.ret.kind == TKind::Aggregate
+                && (9..=16).contains(&p.ret.size)
+                && ret.is_some_and(|r| self.plain_words(r))
+            {
+                p.ret_parts = vec![word.clone(), word];
+                p.ret_struct = true;
+            }
+        }
+        Some(p)
+    }
+
+    /// A struct (or union) that AAPCS64 passes in integer registers: its
+    /// complete type known, and not a homogeneous floating point aggregate
+    /// (all its members `float`, or all `double`), which goes in vector
+    /// registers instead.
+    fn plain_words(&self, ty: TypeIndex) -> bool {
+        let mut kinds: Vec<(bool, u64)> = Vec::new();
+        self.scalar_kinds(ty, 0, &mut kinds) && !kinds.is_empty() && !kinds.iter().all(|k| k.0)
+    }
+
+    /// The scalars a type is made of: (floating point, size) each. False:
+    /// a part not known here.
+    fn scalar_kinds(&self, ty: TypeIndex, depth: u32, out: &mut Vec<(bool, u64)>) -> bool {
+        if depth > 8 || out.len() > 64 {
+            return false;
+        }
+        let Some(data) = self.parse(ty) else {
+            return false;
+        };
+        let fields_of = |name: &str, fields: Option<TypeIndex>, forward: bool| -> Option<TypeIndex> {
+            if !forward {
+                return fields;
+            }
+            let full = *self.complete?.get(name)?;
+            match self.parse(full)? {
+                TypeData::Class(c) => c.fields,
+                TypeData::Union(u) => Some(u.fields),
+                _ => None,
+            }
+        };
+        let fields = match data {
+            TypeData::Primitive(p) => {
+                use pdb2::PrimitiveKind as P;
+                if p.indirection.is_some() {
+                    out.push((false, self.ptr as u64));
+                } else {
+                    let float = matches!(p.kind, P::F16 | P::F32 | P::F32PP | P::F64 | P::F80 | P::F128);
+                    out.push((float, self.size_of(ty, 0).unwrap_or(0)));
+                }
+                return true;
+            }
+            TypeData::Pointer(_) | TypeData::Enumeration(_) | TypeData::Bitfield(_) => {
+                out.push((false, 0));
+                return true;
+            }
+            TypeData::Modifier(m) => return self.scalar_kinds(m.underlying_type, depth + 1, out),
+            TypeData::Array(a) => {
+                let mut one = Vec::new();
+                if !self.scalar_kinds(a.element_type, depth + 1, &mut one) {
+                    return false;
+                }
+                let n = self.size_of(ty, 0).unwrap_or(0) / self.size_of(a.element_type, 0).unwrap_or(1).max(1);
+                for _ in 0..n.min(64) {
+                    out.extend(one.iter().copied());
+                }
+                return true;
+            }
+            TypeData::Class(c) => {
+                fields_of(&c.name.to_string(), c.fields, c.properties.forward_reference())
+            }
+            TypeData::Union(u) => {
+                fields_of(&u.name.to_string(), Some(u.fields), u.properties.forward_reference())
+            }
+            _ => return false,
+        };
+        let Some(TypeData::FieldList(list)) = fields.and_then(|f| self.parse(f)) else {
+            return false;
+        };
+        for f in &list.fields {
+            match f {
+                TypeData::Member(m) => {
+                    if !self.scalar_kinds(m.field_type, depth + 1, out) {
+                        return false;
+                    }
+                }
+                TypeData::StaticMember(_) | TypeData::Method(_) | TypeData::OverloadedMethod(_) | TypeData::Nested(_) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn ctype(&self, ty: TypeIndex, ptr: u32, depth: u32) -> CType {
+        let text = self.type_name(ty, depth);
+        let unknown = CType {
+            text: text.clone(),
+            size: 0,
+            kind: TKind::Aggregate,
+            pointee: None,
+        };
+        if depth > 12 {
+            return unknown;
+        }
+        let Some(data) = self.parse(ty) else {
+            return unknown;
+        };
+        match data {
+            TypeData::Primitive(p) => {
+                use pdb2::PrimitiveKind as P;
+                let kind = match p.kind {
+                    P::NoType | P::Void => TKind::Void,
+                    P::F16 | P::F32 | P::F32PP | P::F64 | P::F80 | P::F128 => TKind::Float,
+                    P::UChar
+                    | P::U8
+                    | P::UShort
+                    | P::U16
+                    | P::ULong
+                    | P::U32
+                    | P::UQuad
+                    | P::U64
+                    | P::UOcta
+                    | P::U128
+                    | P::WChar
+                    | P::RChar16
+                    | P::RChar32
+                    | P::Char8
+                    | P::Bool8
+                    | P::Bool16
+                    | P::Bool32
+                    | P::Bool64 => TKind::Uint,
+                    _ => TKind::Int,
+                };
+                if p.indirection.is_some() {
+                    let base = text.trim_end_matches('*').to_string();
+                    let pointee = CType {
+                        text: base,
+                        size: prim_size(p.kind),
+                        kind,
+                        pointee: None,
+                    };
+                    return CType {
+                        text,
+                        size: ptr,
+                        kind: TKind::Pointer,
+                        pointee: Some(Box::new(pointee)),
+                    };
+                }
+                CType {
+                    text,
+                    size: if kind == TKind::Void {
+                        0
+                    } else {
+                        self.size_of(ty, 0).unwrap_or(0) as u32
+                    },
+                    kind,
+                    pointee: None,
+                }
+            }
+            TypeData::Pointer(p) => {
+                let fptr = matches!(self.parse(p.underlying_type), Some(TypeData::Procedure(_)));
+                CType {
+                    text,
+                    size: ptr,
+                    kind: TKind::Pointer,
+                    pointee: (!fptr)
+                        .then(|| Box::new(self.ctype(p.underlying_type, ptr, depth + 1))),
+                }
+            }
+            TypeData::Modifier(m) => {
+                let mut t = self.ctype(m.underlying_type, ptr, depth + 1);
+                t.text = text;
+                t
+            }
+            TypeData::Enumeration(e) => CType {
+                text,
+                size: self.size_of(e.underlying_type, 0).unwrap_or(4) as u32,
+                kind: TKind::Uint,
+                pointee: None,
+            },
+            TypeData::Array(a) => CType {
+                size: self.size_of(ty, 0).unwrap_or(0) as u32,
+                pointee: Some(Box::new(self.ctype(a.element_type, ptr, depth + 1))),
+                ..unknown
+            },
+            TypeData::Class(_) | TypeData::Union(_) => CType {
+                size: self.size_of(ty, 0).unwrap_or(0) as u32,
+                ..unknown
+            },
+            _ => unknown,
+        }
+    }
+}
+
+/// The size of a primitive type's value.
+fn prim_size(k: pdb2::PrimitiveKind) -> u32 {
+    use pdb2::PrimitiveKind as P;
+    match k {
+        P::Char | P::UChar | P::RChar | P::I8 | P::U8 | P::Bool8 | P::Char8 => 1,
+        P::Short | P::UShort | P::I16 | P::U16 | P::WChar | P::RChar16 | P::Bool16 | P::F16 => 2,
+        P::Long | P::ULong | P::I32 | P::U32 | P::F32 | P::Bool32 | P::RChar32 | P::HRESULT => 4,
+        P::Quad | P::UQuad | P::I64 | P::U64 | P::F64 | P::Bool64 => 8,
+        P::Octa | P::UOcta | P::I128 | P::U128 | P::F128 => 16,
+        P::F80 => 10,
+        _ => 0,
+    }
+}
+
+/// The data the PDB names: globals and statics (with their sizes), and the
+/// linker's data names (vtables, vbtables), as C would write them.
+/// (address, size, name).
+pub fn data(path: &Path, base: u64, ptr: u32) -> Vec<(u64, u64, String)> {
+    data_typed(path, base, ptr)
+        .into_iter()
+        .map(|(a, s, n, _)| (a, s, n))
+        .collect()
+}
+
+/// The global variables and statics the PDB describes, with their types
+/// as C++ writes them (as DWARF's are), for the decompiler: `double
+/// scale` read as a double, not as 8 bytes.
+pub fn globals(path: &Path, base: u64, ptr: u32) -> Vec<super::GlobalVar> {
+    data_typed(path, base, ptr)
+        .into_iter()
+        .filter_map(|(a, s, n, t)| {
+            Some(super::GlobalVar {
+                address: a,
+                name: n,
+                type_name: t?,
+                size: (s > 0).then_some(s),
+            })
+        })
+        .collect()
+}
+
+/// `data`, with each variable's type (None for the linker's names).
+fn data_typed(path: &Path, base: u64, ptr: u32) -> Vec<(u64, u64, String, Option<String>)> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut pdb) = pdb2::PDB::open(file) else {
+        return Vec::new();
+    };
+    let Ok(map) = pdb.address_map() else {
+        return Vec::new();
+    };
+    let Ok(info) = pdb.type_information() else {
+        return Vec::new();
+    };
+    let mut finder = info.finder();
+    let mut it = info.iter();
+    let mut sizes: std::collections::HashMap<String, u64> = Default::default();
+    while let Ok(Some(t)) = it.next() {
+        finder.update(&it);
+        complete_size(&t, &mut sizes);
+    }
+    let cx = Cx {
+        finder: &finder,
+        sizes: &sizes,
+        complete: None,
+        arm64: false,
+        ptr,
+    };
+    let mut out: std::collections::HashMap<u64, (u64, String, Option<String>)> = Default::default();
+    let mut add = |sym: pdb2::SymbolData| match sym {
+        pdb2::SymbolData::Data(d) => {
+            if let Some(rva) = d.offset.to_rva(&map) {
+                let size = cx.size_of(d.type_index, 0).unwrap_or(0);
+                let t = cx.type_name(d.type_index, 0);
+                let t = (!t.contains('?') && t != "...").then_some(t);
+                out.insert(
+                    base + rva.0 as u64,
+                    (size, d.name.to_string().into_owned(), t),
+                );
+            }
+        }
+        pdb2::SymbolData::Public(p) if !p.function && !p.code => {
+            if let Some(rva) = p.offset.to_rva(&map)
+                && let Some(n) = public_data_name(&p.name.to_string())
+            {
+                out.entry(base + rva.0 as u64).or_insert((0, n, None));
+            }
+        }
+        _ => {}
+    };
+    if let Ok(globals) = pdb.global_symbols() {
+        let mut it = globals.iter();
+        while let Ok(Some(sym)) = it.next() {
+            if let Ok(s) = sym.parse() {
+                add(s);
+            }
+        }
+    }
+    // File statics: in their module's symbols.
+    if let Ok(dbi) = pdb.debug_information()
+        && let Ok(mut modules) = dbi.modules()
+    {
+        while let Ok(Some(module)) = modules.next() {
+            let Ok(Some(minfo)) = pdb.module_info(&module) else {
+                continue;
+            };
+            let Ok(mut syms) = minfo.symbols() else {
+                continue;
+            };
+            while let Ok(Some(sym)) = syms.next() {
+                if let Ok(s @ pdb2::SymbolData::Data(_)) = sym.parse() {
+                    add(s);
+                }
+            }
+        }
+    }
+    let mut v: Vec<(u64, u64, String, Option<String>)> =
+        out.into_iter().map(|(a, (s, n, t))| (a, s, n, t)).collect();
+    v.sort();
+    v
+}
+
+/// A data public's name as C would write it: `??_8Bird@zoo@@7B@` (const
+/// zoo::Bird::`vbtable') is `zoo::Bird::vbtable`; `??_7Dog@zoo@@6BNamed@1@@`
+/// is `zoo::Dog::vftable_for_Named`. Strings (`??_C@`), import slots and
+/// what has no C name (RTTI descriptors) give None.
+pub(crate) fn public_data_name(n: &str) -> Option<String> {
+    if n.starts_with("??_C@") || n.starts_with("__imp_") {
+        return None;
+    }
+    let d = crate::symbols::demangle_any(n);
+    let d = d.strip_prefix("const ").unwrap_or(&d);
+    for what in ["vbtable", "vftable"] {
+        let tag = format!("::`{what}'");
+        if let Some(i) = d.find(&tag) {
+            let class = &d[..i];
+            let rest = &d[i + tag.len()..];
+            // `{for `zoo::Named'}`; the demangler gives `{for `'}}` for
+            // the class's own table.
+            let base = rest
+                .strip_prefix("{for `")
+                .map(|f| f.trim_end_matches('}').trim_end_matches('\''))
+                .unwrap_or("");
+            let short = base.rsplit("::").next().unwrap_or(base);
+            return Some(
+                if short.is_empty() || short.contains(['`', '\'', '{', '}']) {
+                    format!("{class}::{what}")
+                } else {
+                    format!("{class}::{what}_for_{short}")
+                },
+            );
+        }
+    }
+    // A plain name (`counter`, `ns::table`).
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+    };
+    if plain(d) {
+        return Some(d.to_string());
+    }
+    // MSVC data names: `int volatile sink` -> `sink`.
+    let last = d.rsplit(' ').next().unwrap_or("");
+    (plain(last) && !n.starts_with("??_")).then(|| last.to_string())
+}
+
+/// A complete struct's or union's size, by its name: what a forward
+/// declaration of it (size 0) has (`Expr sCol[2]`, not `Expr sCol[0]`).
+fn complete_size(t: &pdb2::Type<'_>, sizes: &mut std::collections::HashMap<String, u64>) {
+    match t.parse() {
+        Ok(TypeData::Class(c)) if !c.properties.forward_reference() => {
+            sizes.insert(c.name.to_string().into_owned(), c.size);
+        }
+        Ok(TypeData::Union(u)) if !u.properties.forward_reference() => {
+            sizes.insert(u.name.to_string().into_owned(), u.size);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::public_data_name;
+
+    #[test]
+    fn data_names() {
+        assert_eq!(
+            public_data_name("??_8Bird@zoo@@7B@").as_deref(),
+            Some("zoo::Bird::vbtable")
+        );
+        assert_eq!(
+            public_data_name("??_7Dog@zoo@@6BNamed@1@@").as_deref(),
+            Some("zoo::Dog::vftable_for_Named")
+        );
+        assert_eq!(
+            public_data_name("??_7Dog@zoo@@6B@").as_deref(),
+            Some("zoo::Dog::vftable")
+        );
+        assert_eq!(public_data_name("?sink@@3HC").as_deref(), Some("sink"));
+        assert_eq!(public_data_name("??_C@_03ABC@dog@").as_deref(), None);
+        assert_eq!(public_data_name("??_R0?AVDog@zoo@@@8").as_deref(), None);
+    }
+}

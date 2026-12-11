@@ -1,0 +1,15 @@
+LIBRARY user32.dll
+EXPORTS
+RegisterClassExW@4
+CreateWindowExW@48
+DefWindowProcW@16
+DialogBoxParamW@20
+EndDialog@8
+SetTimer@16
+EnumWindows@8
+GetMessageW@16
+DispatchMessageW@4
+PostQuitMessage@4
+LoadStringW@16
+MessageBoxW@16
+MessageBoxA@16

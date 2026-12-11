@@ -1,0 +1,71 @@
+#define IDD_ABOUT 100
+#define IDM_MAIN 200
+STRINGTABLE
+LANGUAGE 9, 1
+BEGIN
+  101 "Hello from the string table"
+  102 "Second string, with a tab\there"
+  117 L"Gr\x00fc\x00df Gott \x263a"
+END
+STRINGTABLE
+LANGUAGE 7, 1
+BEGIN
+  101 "Hallo aus der Stringtabelle"
+END
+1 VERSIONINFO
+FILEVERSION 1,2,3,4
+PRODUCTVERSION 1,2,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Example Corp"
+      VALUE "FileDescription", "rsobjdump resource test"
+      VALUE "FileVersion", "1.2.3.4"
+      VALUE "ProductName", "Strings Demo"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+1 24 "app.manifest"
+IDD_ABOUT DIALOG 0, 0, 200, 100
+STYLE 0x80C80000
+CAPTION "About Demo"
+FONT 8, "MS Shell Dlg"
+BEGIN
+  DEFPUSHBUTTON "OK", 1, 10, 10, 50, 14
+  LTEXT "Version 1.2", 2, 10, 30, 100, 8
+END
+101 DIALOGEX 0, 0, 200, 100
+STYLE 0x80C80000
+CAPTION "Settings"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+  CONTROL "Enable logging", 3, "Button", 3, 10, 10, 100, 10
+  EDITTEXT 4, 10, 30, 100, 12
+END
+IDM_MAIN MENU
+BEGIN
+  POPUP "&File"
+  BEGIN
+    MENUITEM "&Open...", 1001
+    MENUITEM "E&xit", 1002
+  END
+  MENUITEM "&Help", 1003
+END
+201 MENUEX
+BEGIN
+  POPUP "&Edit", 2000
+  BEGIN
+    MENUITEM "&Copy", 2001
+  END
+END
+1 11 "msg.bin"
+CONFIGDATA RCDATA "config.txt"
+1 MYTYPE "blob.txt"

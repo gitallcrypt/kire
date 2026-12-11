@@ -1,0 +1,5 @@
+LIBRARY kernel32.dll
+EXPORTS
+CreateThread@24
+GetModuleHandleW@4
+ExitProcess@4

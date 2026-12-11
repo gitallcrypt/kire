@@ -1,0 +1,48 @@
+
+t32.o:     file format elf32-littlearm
+t32.o
+architecture: armv7, flags 0x00000011:
+HAS_RELOC, HAS_SYMS
+start address 0x00000000
+private flags = 0x5000000: [Version5 EABI]
+
+Sections:
+Idx Name          Size      VMA       LMA       File off  Algn
+  0 .text         00000044  00000000  00000000  00000034  2**2
+                  CONTENTS, ALLOC, LOAD, RELOC, READONLY, CODE
+  1 .data         00000004  00000000  00000000  00000078  2**2
+                  CONTENTS, ALLOC, LOAD, DATA
+  2 .bss          00000000  00000000  00000000  0000007c  2**0
+                  ALLOC
+  3 .comment      0000002e  00000000  00000000  0000007c  2**0
+                  CONTENTS, READONLY
+  4 .note.GNU-stack 00000000  00000000  00000000  000000aa  2**0
+                  CONTENTS, READONLY
+  5 .ARM.attributes 00000033  00000000  00000000  000000aa  2**0
+                  CONTENTS, READONLY
+SYMBOL TABLE:
+00000000 l    df *ABS*	00000000 a64.c
+00000000 l    d  .text	00000000 .text
+00000000 l    d  .data	00000000 .data
+00000000 l    d  .bss	00000000 .bss
+00000000 l    d  .note.GNU-stack	00000000 .note.GNU-stack
+00000000 l    d  .comment	00000000 .comment
+00000000 l    d  .ARM.attributes	00000000 .ARM.attributes
+00000000 g     F .text	00000034 f
+00000000         *UND*	00000000 ext
+00000000         *UND*	00000000 _GLOBAL_OFFSET_TABLE_
+00000000         *UND*	00000000 g2
+00000000 g     O .data	00000004 g
+00000000         *UND*	00000000 __aeabi_idiv
+00000034 g     F .text	0000000e big
+
+
+RELOCATION RECORDS FOR [.text]:
+OFFSET   TYPE              VALUE
+00000018 R_ARM_THM_CALL    ext
+00000028 R_ARM_GOTPC       _GLOBAL_OFFSET_TABLE_
+0000002c R_ARM_GOT32       g2
+00000030 R_ARM_GOT32       g
+00000038 R_ARM_THM_CALL    __aeabi_idiv
+
+

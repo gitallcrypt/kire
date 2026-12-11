@@ -1,0 +1,77 @@
+
+a64fmt.o:     file format elf64-littleaarch64
+
+
+Disassembly of section .text:
+
+0000000000000000 <fmt>:
+   0:	d503245f 	bti	c
+   4:	d503233f 	paciasp
+   8:	a9be7bfd 	stp	x29, x30, [sp, #-32]!
+   c:	a8c27bfd 	ldp	x29, x30, [sp], #32
+  10:	f947d211 	ldr	x17, [x16, #4000]
+  14:	3d800fe0 	str	q0, [sp, #48]
+  18:	3876c821 	ldrb	w1, [x1, w22, sxtw]
+  1c:	3876d821 	ldrb	w1, [x1, w22, sxtw #0]
+  20:	b861d9a1 	ldr	w1, [x13, w1, sxtw #2]
+  24:	52800062 	mov	w2, #0x3                   	// #3
+  28:	12800081 	mov	w1, #0xfffffffb            	// #-5
+  2c:	d2c000e2 	mov	x2, #0x700000000           	// #30064771072
+  30:	b27f7be6 	mov	x6, #0xfffffffe            	// #4294967294
+  34:	f2a24680 	movk	x0, #0x1234, lsl #16
+  38:	531d7004 	lsl	w4, w0, #3
+  3c:	d37ffc22 	lsr	x2, x1, #63
+  40:	9341fc21 	asr	x1, x1, #1
+  44:	d3431c20 	ubfx	x0, x1, #3, #5
+  48:	937e7420 	sbfiz	x0, x1, #2, #30
+  4c:	91404000 	add	x0, x0, #0x10, lsl #12
+  50:	8b000d00 	add	x0, x8, x0, lsl #3
+  54:	8b3b4ebb 	add	x27, x21, w27, uxtw #3
+  58:	cb214088 	sub	x8, x4, w1, uxtw
+  5c:	eb27405f 	cmp	x2, w7, uxtw
+  60:	8b2163ff 	add	sp, sp, x1
+  64:	8b214be0 	add	x0, sp, w1, uxtw #2
+  68:	1a80a020 	csel	w0, w1, w0, ge	// ge = tcont
+  6c:	1a872084 	csel	w4, w4, w7, cs	// cs = hs, nlast
+  70:	5a80a400 	cneg	w0, w0, lt	// lt = tstop
+  74:	5a9f03e0 	csetm	w0, ne	// ne = any
+  78:	7a431804 	ccmp	w0, #0x3, #0x4, ne	// ne = any
+  7c:	370000a0 	tbnz	w0, #0, 90 <fmt+0x90>
+  80:	54000080 	b.eq	90 <fmt+0x90>  // b.none
+  84:	54000062 	b.cs	90 <fmt+0x90>  // b.hs, b.nlast
+  88:	54000043 	b.cc	90 <fmt+0x90>  // b.lo, b.ul, b.last
+  8c:	5400002c 	b.gt	90 <fmt+0x90>
+  90:	1e609001 	fmov	d1, #2.500000000000000000e+00
+  94:	1e2e1000 	fmov	s0, #1.000000000000000000e+00
+  98:	1e6c1003 	fmov	d3, #5.000000000000000000e-01
+  9c:	1e02f902 	scvtf	s2, w8, #2
+  a0:	7f600401 	ushr	d1, d0, #32
+  a4:	6f210400 	ushr	v0.4s, v0.4s, #31
+  a8:	0f20a400 	sxtl	v0.2d, v0.2s
+  ac:	6f10a420 	uxtl2	v0.4s, v1.8h
+  b0:	4e080400 	dup	v0.2d, v0.d[0]
+  b4:	5e180420 	mov	d0, v1.d[1]
+  b8:	4f002420 	movi	v0.4s, #0x1, lsl #8
+  bc:	4c40a021 	ld1	{v1.16b-v2.16b}, [x1]
+  c0:	4cdf7800 	ld1	{v0.4s}, [x0], #16
+  c4:	4c002c04 	st1	{v4.2d-v7.2d}, [x0]
+  c8:	d53b4401 	mrs	x1, fpcr
+  cc:	d51b4437 	msr	fpsr, x23
+  d0:	d51bd05f 	msr	tpidr_el0, xzr
+  d4:	d53bd040 	mrs	x0, tpidr_el0
+  d8:	d50b7423 	dc	zva, x3
+  dc:	d50b7520 	ic	ivau, x0
+  e0:	00000000 	udf	#0
+  e4:	94000000 	bl	0 <ext>
+			e4: R_AARCH64_CALL26	ext
+  e8:	94000000 	bl	fc <glob>
+			e8: R_AARCH64_CALL26	glob
+  ec:	90000000 	adrp	x0, 0 <fmt>
+			ec: R_AARCH64_ADR_PREL_PG_HI21	var
+  f0:	f9400000 	ldr	x0, [x0]
+			f0: R_AARCH64_LDST64_ABS_LO12_NC	var
+  f4:	d50323bf 	autiasp
+  f8:	d65f03c0 	ret
+
+00000000000000fc <glob>:
+  fc:	d65f03c0 	ret

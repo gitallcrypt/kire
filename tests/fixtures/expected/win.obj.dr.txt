@@ -1,0 +1,34 @@
+
+win.obj:     file format pe-x86-64
+
+
+Disassembly of section .text:
+
+0000000000000000 <exported_fn>:
+   0:	0f af c9             	imul   %ecx,%ecx
+   3:	8b 05 00 00 00 00    	mov    0x0(%rip),%eax        # 9 <exported_fn+0x9>
+			5: IMAGE_REL_AMD64_REL32	counter
+   9:	01 c8                	add    %ecx,%eax
+   b:	ff c0                	inc    %eax
+   d:	c3                   	ret
+   e:	66 90                	xchg   %ax,%ax
+
+0000000000000010 <mainCRTStartup>:
+  10:	48 83 ec 28          	sub    $0x28,%rsp
+  14:	48 8d 15 00 00 00 00 	lea    0x0(%rip),%rdx        # 1b <mainCRTStartup+0xb>
+			17: IMAGE_REL_AMD64_REL32	??_C@_02PCEFGMJL@hi?$AA@
+  1b:	4c 8d 05 00 00 00 00 	lea    0x0(%rip),%r8        # 22 <mainCRTStartup+0x12>
+			1e: IMAGE_REL_AMD64_REL32	??_C@_01PFHFFBPC@t?$AA@
+  22:	31 c9                	xor    %ecx,%ecx
+  24:	45 31 c9             	xor    %r9d,%r9d
+  27:	ff 15 00 00 00 00    	call   *0x0(%rip)        # 2d <mainCRTStartup+0x1d>
+			29: IMAGE_REL_AMD64_REL32	__imp_MessageBoxA
+  2d:	8b 05 00 00 00 00    	mov    0x0(%rip),%eax        # 33 <mainCRTStartup+0x23>
+			2f: IMAGE_REL_AMD64_REL32	counter
+  33:	89 c1                	mov    %eax,%ecx
+  35:	0f af c9             	imul   %ecx,%ecx
+  38:	01 c1                	add    %eax,%ecx
+  3a:	ff c1                	inc    %ecx
+  3c:	48 83 c4 28          	add    $0x28,%rsp
+  40:	48 ff 25 00 00 00 00 	rex.W jmp *0x0(%rip)        # 47 <mainCRTStartup+0x37>
+			43: IMAGE_REL_AMD64_REL32	__imp_ExitProcess

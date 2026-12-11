@@ -1,0 +1,348 @@
+# MIPS32 (MIPS I, II, MIPS32 Release 1 and 2) with its FPU, as GNU
+# objdump 2.42 prints it (o32 register names). See isa/gen.rs for the
+# format. Within one major opcode the first line that fits is the one, so
+# aliases (`move`, `li`, `b`, ...) come before what they stand for.
+#
+# Not here (printed `.word`): MIPS64, Release 6, microMIPS, MIPS16, and
+# the ASEs GNU also decodes for MIPS32r2 (DSP, MSA, MT, MCU, EVA,
+# MIPS-3D, SmartMIPS, VZ, XPA).
+
+levels 1 2 32 32r2
+
+names gpr zero at v0 v1 a0 a1 a2 a3 t0 t1 t2 t3 t4 t5 t6 t7 s0 s1 s2 s3 s4 s5 s6 s7 t8 t9 k0 k1 gp sp s8 ra
+names fpr $f{0..31}
+# The FPU's formats by the fmt field (16 s, 17 d, 20 w, 21 l, 22 ps).
+names fmt - - - - - - - - - - - - - - - - s d - - w l ps - - - - - - - - -
+names fmtsd - - - - - - - - - - - - - - - - s d - - - - - - - - - - - - - -
+names cond f un eq ueq olt ult ole ule sf ngle seq ngl lt nge le ngt
+# madd.fmt and the like: by their 3-bit fmt (0 s, 1 d, 6 ps).
+names fmt3 s d - - - - ps -
+
+# General registers.
+field rs names:gpr
+field rt names:gpr
+field rd names:gpr
+field base names:gpr
+field index names:gpr
+# FPU registers and condition codes.
+field fs names:fpr
+field ft names:fpr
+field fd names:fpr
+field fr names:fpr
+field cc pre:$fcc
+field cc2 pre:$cc
+field fmt names:fmt
+field sd names:fmtsd
+field cond names:cond
+field f3 names:fmt3
+# Coprocessor registers by number.
+field c2r pre:$
+field cpr pre:$
+# Numbers.
+field sa hex
+field imm sdec
+field off branch
+field target jump
+field uimm hex
+field op hex
+field code hex
+field code2 hex
+field stype hex
+field pos hex
+field sel dec
+field cofun hex
+
+# ---------------------------------------------------------------- SPECIAL
+nop                  | 000000 00000 00000 00000 00000 000000 => nop()
+ssnop                | 000000 00000 00000 00000 00001 000000 => nop()
+ehb                  | 000000 00000 00000 00000 00011 000000 => nop()
+pause                | 000000 00000 00000 00000 00101 000000 @32r2 => nop()
+sll    rd,rt,sa      | 000000 00000 rt:5 rd:5 sa:5 000000 => rd = rt << %sa
+movf   rd,rs,cc      | 000000 rs:5 cc:3 0 0 rd:5 00000 000001 @32 => rd = select(eq(fcc(%cc), 0), rs, rd)
+movt   rd,rs,cc      | 000000 rs:5 cc:3 0 1 rd:5 00000 000001 @32 => rd = select(ne(fcc(%cc), 0), rs, rd)
+srl    rd,rt,sa      | 000000 00000 rt:5 rd:5 sa:5 000010 => rd = rt >> %sa
+ror    rd,rt,sa      | 000000 00001 rt:5 rd:5 sa:5 000010 @32 => rd = rotr(rt, %sa)
+sra    rd,rt,sa      | 000000 00000 rt:5 rd:5 sa:5 000011 => rd = sar(rt, %sa)
+sllv   rd,rt,rs      | 000000 rs:5 rt:5 rd:5 00000 000100 => rd = rt << (rs & 31)
+srlv   rd,rt,rs      | 000000 rs:5 rt:5 rd:5 00000 000110 => rd = rt >> (rs & 31)
+rorv   rd,rt,rs      | 000000 rs:5 rt:5 rd:5 00001 000110 @32 => rd = rotr(rt, rs & 31)
+srav   rd,rt,rs      | 000000 rs:5 rt:5 rd:5 00000 000111 => rd = sar(rt, rs & 31)
+jr     rs            | 000000 rs:5 00000 00000 00000 001000 @delay => jumpreg(%rs)
+jr.hb  rs            | 000000 rs:5 00000 00000 10000 001000 @32 @delay => jumpreg(%rs)
+jalr   rs            | 000000 rs:5 00000 11111 00000 001001 @delay => callreg(%rs)
+jalr   rd,rs         | 000000 rs:5 00000 rd:5 00000 001001 @delay => callreg(%rs)
+jalr.hb rs           | 000000 rs:5 00000 11111 10000 001001 @32 @delay => callreg(%rs)
+jalr.hb rd,rs        | 000000 rs:5 00000 rd:5 10000 001001 @32 @delay => callreg(%rs)
+movz   rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 001010 @32 => rd = select(eq(rt, 0), rs, rd)
+movn   rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 001011 @32 => rd = select(ne(rt, 0), rs, rd)
+syscall              | 000000 00000000000000000000 001100 => syscall()
+syscall code         | 000000 code:20 001100 => syscall()
+break                | 000000 00000000000000000000 001101 => stop()
+break  code          | 000000 code:10 0000000000 001101 => stop()
+break  code,code2    | 000000 code:10 code2:10 001101 => stop()
+sync_acquire         | 000000 00000 00000 00000 10001 001111 @32r2 => nop()
+sync_mb              | 000000 00000 00000 00000 10000 001111 @32r2 => nop()
+sync_release         | 000000 00000 00000 00000 10010 001111 @32r2 => nop()
+sync_rmb             | 000000 00000 00000 00000 10011 001111 @32r2 => nop()
+sync_wmb             | 000000 00000 00000 00000 00100 001111 @32r2 => nop()
+sync                 | 000000 00000 00000 00000 00000 001111 @2 => nop()
+sync   stype         | 000000 00000 00000 00000 stype:5 001111 @32 => nop()
+sync.p               | 000000 00000 00000 00000 10000 001111 @2 => nop()
+mfhi   rd            | 000000 00000 00000 rd:5 00000 010000 => rd = hi
+mthi   rs            | 000000 rs:5 00000 00000 00000 010001 => hi = rs
+mflo   rd            | 000000 00000 00000 rd:5 00000 010010 => rd = lo
+mtlo   rs            | 000000 rs:5 00000 00000 00000 010011 => lo = rs
+mult   rs,rt         | 000000 rs:5 rt:5 00000 00000 011000 => lo = rs * rt; hi = mulhs(rs, rt)
+multu  rs,rt         | 000000 rs:5 rt:5 00000 00000 011001 => lo = rs * rt; hi = mulhu(rs, rt)
+div    "zero,"rs,rt  | 000000 rs:5 rt:5 00000 00000 011010 => lo = sdiv(rs, rt); hi = srem(rs, rt)
+divu   "zero,"rs,rt  | 000000 rs:5 rt:5 00000 00000 011011 => lo = udiv(rs, rt); hi = urem(rs, rt)
+move   rd,rs         | 000000 rs:5 00000 rd:5 00000 100101 => rd = rs
+move   rd,rs         | 000000 rs:5 00000 rd:5 00000 100001 => rd = rs
+add    rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100000 => rd = rs + rt
+addu   rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100001 => rd = rs + rt
+and    rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100100 => rd = rs & rt
+neg    rd,rt         | 000000 00000 rt:5 rd:5 00000 100010 => rd = -rt
+negu   rd,rt         | 000000 00000 rt:5 rd:5 00000 100011 => rd = -rt
+nor    rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100111 => rd = ~(rs | rt)
+or     rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100101 => rd = rs | rt
+slt    rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 101010 => rd = flag(lt(rs, rt))
+sltu   rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 101011 => rd = flag(ltu(rs, rt))
+sub    rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100010 => rd = rs - rt
+subu   rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100011 => rd = rs - rt
+xor    rd,rs,rt      | 000000 rs:5 rt:5 rd:5 00000 100110 => rd = rs ^ rt
+tge    rs,rt         | 000000 rs:5 rt:5 0000000000 110000 @2 => trap(ge(rs, rt))
+tge    rs,rt,code    | 000000 rs:5 rt:5 code:10 110000 @2 => trap(ge(rs, rt))
+tgeu   rs,rt         | 000000 rs:5 rt:5 0000000000 110001 @2 => trap(ltu(rs, rt))
+tgeu   rs,rt,code    | 000000 rs:5 rt:5 code:10 110001 @2 => trap(ltu(rs, rt))
+tlt    rs,rt         | 000000 rs:5 rt:5 0000000000 110010 @2 => trap(lt(rs, rt))
+tlt    rs,rt,code    | 000000 rs:5 rt:5 code:10 110010 @2 => trap(lt(rs, rt))
+tltu   rs,rt         | 000000 rs:5 rt:5 0000000000 110011 @2 => trap(ltu(rs, rt))
+tltu   rs,rt,code    | 000000 rs:5 rt:5 code:10 110011 @2 => trap(ltu(rs, rt))
+teq    rs,rt         | 000000 rs:5 rt:5 0000000000 110100 @2 => trap(eq(rs, rt))
+teq    rs,rt,code    | 000000 rs:5 rt:5 code:10 110100 @2 => trap(eq(rs, rt))
+tne    rs,rt         | 000000 rs:5 rt:5 0000000000 110110 @2 => trap(ne(rs, rt))
+tne    rs,rt,code    | 000000 rs:5 rt:5 code:10 110110 @2 => trap(ne(rs, rt))
+
+# ----------------------------------------------------------------- REGIMM
+b      off           | 000001 00000 00001 off:16 @delay => jump(%off)
+bal    off           | 000001 00000 10001 off:16 @delay => call(%off)
+bltz   rs,off        | 000001 rs:5 00000 off:16 @delay => branch(lt(rs, 0), %off)
+bgez   rs,off        | 000001 rs:5 00001 off:16 @delay => branch(ge(rs, 0), %off)
+bltzl  rs,off        | 000001 rs:5 00010 off:16 @2 @delay => likely(lt(rs, 0), %off)
+bgezl  rs,off        | 000001 rs:5 00011 off:16 @2 @delay => likely(ge(rs, 0), %off)
+tgei   rs,imm        | 000001 rs:5 01000 imm:16 @2 => trap(ge(rs, %imm))
+tgeiu  rs,imm        | 000001 rs:5 01001 imm:16 @2 => trap(ltu(rs, %imm))
+tlti   rs,imm        | 000001 rs:5 01010 imm:16 @2 => trap(lt(rs, %imm))
+tltiu  rs,imm        | 000001 rs:5 01011 imm:16 @2 => trap(ltu(rs, %imm))
+teqi   rs,imm        | 000001 rs:5 01100 imm:16 @2 => trap(eq(rs, %imm))
+tnei   rs,imm        | 000001 rs:5 01110 imm:16 @2 => trap(ne(rs, %imm))
+bltzal rs,off        | 000001 rs:5 10000 off:16 @delay => callif(lt(rs, 0), %off)
+bgezal rs,off        | 000001 rs:5 10001 off:16 @delay => callif(ge(rs, 0), %off)
+bltzall rs,off       | 000001 rs:5 10010 off:16 @2 @delay => callif(lt(rs, 0), %off)
+bgezall rs,off       | 000001 rs:5 10011 off:16 @2 @delay => callif(ge(rs, 0), %off)
+synci  imm(base)     | 000001 base:5 11111 imm:16 @32r2 => nop()
+
+# ------------------------------------------------------- jumps, branches
+j      target        | 000010 target:26 @delay => jump(%target)
+jal    target        | 000011 target:26 @delay => call(%target)
+b      off           | 000100 00000 00000 off:16 @delay => jump(%off)
+beqz   rs,off        | 000100 rs:5 00000 off:16 @delay => branch(eq(rs, 0), %off)
+beq    rs,rt,off     | 000100 rs:5 rt:5 off:16 @delay => branch(eq(rs, rt), %off)
+bnez   rs,off        | 000101 rs:5 00000 off:16 @delay => branch(ne(rs, 0), %off)
+bne    rs,rt,off     | 000101 rs:5 rt:5 off:16 @delay => branch(ne(rs, rt), %off)
+blez   rs,off        | 000110 rs:5 00000 off:16 @delay => branch(le(rs, 0), %off)
+bgtz   rs,off        | 000111 rs:5 00000 off:16 @delay => branch(gt(rs, 0), %off)
+beqzl  rs,off        | 010100 rs:5 00000 off:16 @2 @delay => likely(eq(rs, 0), %off)
+beql   rs,rt,off     | 010100 rs:5 rt:5 off:16 @2 @delay => likely(eq(rs, rt), %off)
+bnezl  rs,off        | 010101 rs:5 00000 off:16 @2 @delay => likely(ne(rs, 0), %off)
+bnel   rs,rt,off     | 010101 rs:5 rt:5 off:16 @2 @delay => likely(ne(rs, rt), %off)
+blezl  rs,off        | 010110 rs:5 00000 off:16 @2 @delay => likely(le(rs, 0), %off)
+bgtzl  rs,off        | 010111 rs:5 00000 off:16 @2 @delay => likely(gt(rs, 0), %off)
+jalx   target        | 011101 target:26 @delay => call(%target)
+
+# ------------------------------------------------------------ immediates
+addi   rt,rs,imm     | 001000 rs:5 rt:5 imm:16 => rt = rs + %imm
+li     rt,imm        | 001001 00000 rt:5 imm:16 => rt = %imm
+addiu  rt,rs,imm     | 001001 rs:5 rt:5 imm:16 => rt = rs + %imm
+slti   rt,rs,imm     | 001010 rs:5 rt:5 imm:16 => rt = flag(lt(rs, %imm))
+sltiu  rt,rs,imm     | 001011 rs:5 rt:5 imm:16 => rt = flag(ltu(rs, %imm))
+andi   rt,rs,uimm    | 001100 rs:5 rt:5 uimm:16 => rt = rs & %uimm
+li     rt,uimm       | 001101 00000 rt:5 uimm:16 => rt = %uimm
+ori    rt,rs,uimm    | 001101 rs:5 rt:5 uimm:16 => rt = rs | %uimm
+xori   rt,rs,uimm    | 001110 rs:5 rt:5 uimm:16 => rt = rs ^ %uimm
+lui    rt,uimm       | 001111 00000 rt:5 uimm:16 => rt = upper(%uimm)
+
+# ----------------------------------------------------------- COP0
+mfc0   rt,{cp0(cpr)}          | 010000 00000 rt:5 cpr:5 00000000000 @1
+mfc0   rt,{cp0sel(cpr,sel)}   | 010000 00000 rt:5 cpr:5 00000000 sel:3 @32
+mtc0   rt,{cp0(cpr)}          | 010000 00100 rt:5 cpr:5 00000000000
+mtc0   rt,{cp0sel(cpr,sel)}   | 010000 00100 rt:5 cpr:5 00000000 sel:3 @32
+rdpgpr rd,rt         | 010000 01010 rt:5 rd:5 00000000000 @32r2
+di                   | 010000 01011 00000 01100 00000 000000 @32r2
+di     rt            | 010000 01011 rt:5 01100 00000 000000 @32r2
+ei                   | 010000 01011 00000 01100 00000 100000 @32r2
+ei     rt            | 010000 01011 rt:5 01100 00000 100000 @32r2
+wrpgpr rd,rt         | 010000 01110 rt:5 rd:5 00000000000 @32r2
+tlbr                 | 010000 1 0000000000000000000 000001
+tlbwi                | 010000 1 0000000000000000000 000010
+tlbwr                | 010000 1 0000000000000000000 000110
+tlbp                 | 010000 1 0000000000000000000 001000
+eret                 | 010000 1 0000000000000000000 011000 @32
+deret                | 010000 1 0000000000000000000 011111 @32
+wait                 | 010000 1 0000000000000000000 100000 @32
+wait   code          | 010000 1 code:19 100000 @32
+c0     cofun         | 010000 1 cofun:25
+
+# ----------------------------------------------------------- COP1 (FPU)
+mfc1   rt,fs         | 010001 00000 rt:5 fs:5 00000000000 => rt = fbits(fs)
+cfc1   rt,{cp1(cpr)} | 010001 00010 rt:5 cpr:5 00000000000 => rt = cfc1(%cpr)
+mfhc1  rt,fs         | 010001 00011 rt:5 fs:5 00000000000 @32r2 => rt = fhigh(%fs)
+mtc1   rt,fs         | 010001 00100 rt:5 fs:5 00000000000 => fs = fromint(rt)
+ctc1   rt,{cp1(cpr)} | 010001 00110 rt:5 cpr:5 00000000000 => ctc1(%cpr, rt)
+mthc1  rt,fs         | 010001 00111 rt:5 fs:5 00000000000 @32r2 => sethigh(%fs, rt)
+bc1f   off           | 010001 01000 000 0 0 off:16 @delay => branch(eq(fcc(0), 0), %off)
+bc1f   cc,off        | 010001 01000 cc:3 0 0 off:16 @32 @delay => branch(eq(fcc(%cc), 0), %off)
+bc1t   off           | 010001 01000 000 0 1 off:16 @delay => branch(ne(fcc(0), 0), %off)
+bc1t   cc,off        | 010001 01000 cc:3 0 1 off:16 @32 @delay => branch(ne(fcc(%cc), 0), %off)
+bc1fl  off           | 010001 01000 000 1 0 off:16 @2 @delay => likely(eq(fcc(0), 0), %off)
+bc1fl  cc,off        | 010001 01000 cc:3 1 0 off:16 @32 @delay => likely(eq(fcc(%cc), 0), %off)
+bc1tl  off           | 010001 01000 000 1 1 off:16 @2 @delay => likely(ne(fcc(0), 0), %off)
+bc1tl  cc,off        | 010001 01000 cc:3 1 1 off:16 @32 @delay => likely(ne(fcc(%cc), 0), %off)
+add.{sd} fd,fs,ft  | 010001 sd:5 ft:5 fs:5 fd:5 000000 => setf(%sd, %fd, fadd(%sd, %fs, %ft))
+add.ps fd,fs,ft  | 010001 10110 ft:5 fs:5 fd:5 000000 @32r2
+sub.{sd} fd,fs,ft  | 010001 sd:5 ft:5 fs:5 fd:5 000001 => setf(%sd, %fd, fsub(%sd, %fs, %ft))
+sub.ps fd,fs,ft  | 010001 10110 ft:5 fs:5 fd:5 000001 @32r2
+mul.{sd} fd,fs,ft  | 010001 sd:5 ft:5 fs:5 fd:5 000010 => setf(%sd, %fd, fmul(%sd, %fs, %ft))
+mul.ps fd,fs,ft  | 010001 10110 ft:5 fs:5 fd:5 000010 @32r2
+div.{sd} fd,fs,ft    | 010001 sd:5 ft:5 fs:5 fd:5 000011 => setf(%sd, %fd, fdiv(%sd, %fs, %ft))
+sqrt.{sd} fd,fs      | 010001 sd:5 00000 fs:5 fd:5 000100 @2 => setf(%sd, %fd, fsqrt(%sd, %fs))
+abs.{sd} fd,fs     | 010001 sd:5 00000 fs:5 fd:5 000101 => setf(%sd, %fd, fabs(%sd, %fs))
+abs.ps fd,fs     | 010001 10110 00000 fs:5 fd:5 000101 @32r2
+mov.{sd} fd,fs     | 010001 sd:5 00000 fs:5 fd:5 000110 => setf(%sd, %fd, getf(%sd, %fs))
+mov.ps fd,fs     | 010001 10110 00000 fs:5 fd:5 000110 @32r2
+neg.{sd} fd,fs     | 010001 sd:5 00000 fs:5 fd:5 000111 => setf(%sd, %fd, fneg(%sd, %fs))
+neg.ps fd,fs     | 010001 10110 00000 fs:5 fd:5 000111 @32r2
+round.l.{sd} fd,fs   | 010001 sd:5 00000 fs:5 fd:5 001000 @32r2 => setf(21, %fd, fround(0, %sd, 21, %fs))
+trunc.l.{sd} fd,fs   | 010001 sd:5 00000 fs:5 fd:5 001001 @32r2 => setf(21, %fd, ftoi(%sd, 21, %fs))
+ceil.l.{sd} fd,fs    | 010001 sd:5 00000 fs:5 fd:5 001010 @32r2 => setf(21, %fd, fround(1, %sd, 21, %fs))
+floor.l.{sd} fd,fs   | 010001 sd:5 00000 fs:5 fd:5 001011 @32r2 => setf(21, %fd, fround(2, %sd, 21, %fs))
+round.w.{sd} fd,fs   | 010001 sd:5 00000 fs:5 fd:5 001100 @2 => setf(20, %fd, fround(0, %sd, 20, %fs))
+trunc.w.{sd} fd,fs   | 010001 sd:5 00000 fs:5 fd:5 001101 @2 => setf(20, %fd, ftoi(%sd, 20, %fs))
+ceil.w.{sd} fd,fs    | 010001 sd:5 00000 fs:5 fd:5 001110 @2 => setf(20, %fd, fround(1, %sd, 20, %fs))
+floor.w.{sd} fd,fs   | 010001 sd:5 00000 fs:5 fd:5 001111 @2 => setf(20, %fd, fround(2, %sd, 20, %fs))
+movf.{sd} fd,fs,cc | 010001 sd:5 cc:3 0 0 fs:5 fd:5 010001 @32 => setf(%sd, %fd, select(eq(fcc(%cc), 0), getf(%sd, %fs), getf(%sd, %fd)))
+movf.ps fd,fs,cc | 010001 10110 cc:3 0 0 fs:5 fd:5 010001 @32r2
+movt.{sd} fd,fs,cc | 010001 sd:5 cc:3 0 1 fs:5 fd:5 010001 @32 => setf(%sd, %fd, select(ne(fcc(%cc), 0), getf(%sd, %fs), getf(%sd, %fd)))
+movt.ps fd,fs,cc | 010001 10110 cc:3 0 1 fs:5 fd:5 010001 @32r2
+movz.{sd} fd,fs,rt | 010001 sd:5 rt:5 fs:5 fd:5 010010 @32 => setf(%sd, %fd, select(eq(rt, 0), getf(%sd, %fs), getf(%sd, %fd)))
+movz.ps fd,fs,rt | 010001 10110 rt:5 fs:5 fd:5 010010 @32r2
+movn.{sd} fd,fs,rt | 010001 sd:5 rt:5 fs:5 fd:5 010011 @32 => setf(%sd, %fd, select(ne(rt, 0), getf(%sd, %fs), getf(%sd, %fd)))
+movn.ps fd,fs,rt | 010001 10110 rt:5 fs:5 fd:5 010011 @32r2
+recip.{sd} fd,fs     | 010001 sd:5 00000 fs:5 fd:5 010101 @32r2 => setf(%sd, %fd, frecip(%sd, %fs))
+rsqrt.{sd} fd,fs     | 010001 sd:5 00000 fs:5 fd:5 010110 @32r2 => setf(%sd, %fd, frsqrt(%sd, %fs))
+cvt.s.pu fd,fs       | 010001 10110 00000 fs:5 fd:5 100000 @32r2
+cvt.s.d fd,fs        | 010001 10001 00000 fs:5 fd:5 100000 => setf(16, %fd, fconv(17, 16, %fs))
+cvt.s.w fd,fs        | 010001 10100 00000 fs:5 fd:5 100000 => setf(16, %fd, fconv(20, 16, %fs))
+cvt.s.l fd,fs        | 010001 10101 00000 fs:5 fd:5 100000 @32r2 => setf(16, %fd, fconv(21, 16, %fs))
+cvt.d.s fd,fs        | 010001 10000 00000 fs:5 fd:5 100001 => setf(17, %fd, fconv(16, 17, %fs))
+cvt.d.w fd,fs        | 010001 10100 00000 fs:5 fd:5 100001 => setf(17, %fd, fconv(20, 17, %fs))
+cvt.d.l fd,fs        | 010001 10101 00000 fs:5 fd:5 100001 @32r2 => setf(17, %fd, fconv(21, 17, %fs))
+cvt.w.{sd} fd,fs     | 010001 sd:5 00000 fs:5 fd:5 100100 => setf(20, %fd, fconv(%sd, 20, %fs))
+cvt.l.{sd} fd,fs     | 010001 sd:5 00000 fs:5 fd:5 100101 @32r2 => setf(21, %fd, fconv(%sd, 21, %fs))
+cvt.ps.s fd,fs,ft    | 010001 10000 ft:5 fs:5 fd:5 100110 @32r2
+cvt.s.pl fd,fs       | 010001 10110 00000 fs:5 fd:5 101000 @32r2
+pll.ps fd,fs,ft      | 010001 10110 ft:5 fs:5 fd:5 101100 @32r2
+plu.ps fd,fs,ft      | 010001 10110 ft:5 fs:5 fd:5 101101 @32r2
+pul.ps fd,fs,ft      | 010001 10110 ft:5 fs:5 fd:5 101110 @32r2
+puu.ps fd,fs,ft      | 010001 10110 ft:5 fs:5 fd:5 101111 @32r2
+c.{cond}.{sd} fs,ft     | 010001 sd:5 ft:5 fs:5 000 00 11 cond:4 => fcc(0) = fcmp(%cond, %sd, %fs, %ft)
+c.{cond}.ps fs,ft     | 010001 10110 ft:5 fs:5 000 00 11 cond:4 @32r2
+c.{cond}.{sd} cc,fs,ft  | 010001 sd:5 ft:5 fs:5 cc:3 00 11 cond:4 @32 => fcc(%cc) = fcmp(%cond, %sd, %fs, %ft)
+c.{cond}.ps cc,fs,ft  | 010001 10110 ft:5 fs:5 cc:3 00 11 cond:4 @32r2
+c1     cofun         | 010001 1 cofun:25
+
+# ----------------------------------------------------------- COP2
+mfc2   rt,c2r        | 010010 00000 rt:5 c2r:5 00000000000
+mfc2   rt,c2r,sel    | 010010 00000 rt:5 c2r:5 00000000 sel:3 @32
+cfc2   rt,c2r        | 010010 00010 rt:5 c2r:5 00000000000
+mfhc2  rt,c2r        | 010010 00011 rt:5 c2r:5 00000000000 @32r2
+mfhc2  rt,c2r,sel    | 010010 00011 rt:5 c2r:5 00000000 sel:3 @32r2
+mfhc2  rt,uimm       | 010010 00011 rt:5 uimm:16 @32r2
+mtc2   rt,c2r        | 010010 00100 rt:5 c2r:5 00000000000
+mtc2   rt,c2r,sel    | 010010 00100 rt:5 c2r:5 00000000 sel:3 @32
+ctc2   rt,c2r        | 010010 00110 rt:5 c2r:5 00000000000
+mthc2  rt,c2r        | 010010 00111 rt:5 c2r:5 00000000000 @32r2
+mthc2  rt,c2r,sel    | 010010 00111 rt:5 c2r:5 00000000 sel:3 @32r2
+mthc2  rt,uimm       | 010010 00111 rt:5 uimm:16 @32r2
+bc2f   off           | 010010 01000 000 0 0 off:16 @delay
+bc2f   cc2,off       | 010010 01000 cc2:3 0 0 off:16 @32 @delay
+bc2t   off           | 010010 01000 000 0 1 off:16 @delay
+bc2t   cc2,off       | 010010 01000 cc2:3 0 1 off:16 @32 @delay
+bc2fl  off           | 010010 01000 000 1 0 off:16 @2 @delay
+bc2fl  cc2,off       | 010010 01000 cc2:3 1 0 off:16 @32 @delay
+bc2tl  off           | 010010 01000 000 1 1 off:16 @2 @delay
+bc2tl  cc2,off       | 010010 01000 cc2:3 1 1 off:16 @32 @delay
+c2     cofun         | 010010 1 cofun:25
+
+# ----------------------------------------------------------- COP1X
+lwxc1  fd,index(base)     | 010011 base:5 index:5 00000 fd:5 000000 @32r2 => setf(16, %fd, loadf(base + index, 4))
+ldxc1  fd,index(base)     | 010011 base:5 index:5 00000 fd:5 000001 @32r2 => setf(17, %fd, loadf(base + index, 8))
+luxc1  fd,index(base)     | 010011 base:5 index:5 00000 fd:5 000101 @32r2 => setf(17, %fd, loadf((base + index) & ~7, 8))
+swxc1  fs,index(base)     | 010011 base:5 index:5 fs:5 00000 001000 @32r2 => storef(base + index, 4, getf(16, %fs))
+sdxc1  fs,index(base)     | 010011 base:5 index:5 fs:5 00000 001001 @32r2 => storef(base + index, 8, getf(17, %fs))
+suxc1  fs,index(base)     | 010011 base:5 index:5 fs:5 00000 001101 @32r2 => storef((base + index) & ~7, 8, getf(17, %fs))
+prefx  op,index(base)     | 010011 base:5 index:5 op:5 00000 001111 @32r2 => nop()
+alnv.ps fd,fs,ft,rs       | 010011 rs:5 ft:5 fs:5 fd:5 011110 @32r2
+madd.{f3} fd,fr,fs,ft     | 010011 fr:5 ft:5 fs:5 fd:5 100 f3:3 @32r2 => fmadd(%f3, %fd, %fr, %fs, %ft, 0)
+msub.{f3} fd,fr,fs,ft     | 010011 fr:5 ft:5 fs:5 fd:5 101 f3:3 @32r2 => fmadd(%f3, %fd, %fr, %fs, %ft, 1)
+nmadd.{f3} fd,fr,fs,ft    | 010011 fr:5 ft:5 fs:5 fd:5 110 f3:3 @32r2 => fmadd(%f3, %fd, %fr, %fs, %ft, 2)
+nmsub.{f3} fd,fr,fs,ft    | 010011 fr:5 ft:5 fs:5 fd:5 111 f3:3 @32r2 => fmadd(%f3, %fd, %fr, %fs, %ft, 3)
+
+# ----------------------------------------------------------- SPECIAL2
+madd   rs,rt         | 011100 rs:5 rt:5 00000 00000 000000 @32 => madd(rs, rt, 1)
+maddu  rs,rt         | 011100 rs:5 rt:5 00000 00000 000001 @32 => madd(rs, rt, 0)
+mul    rd,rs,rt      | 011100 rs:5 rt:5 rd:5 00000 000010 @32 => rd = rs * rt
+msub   rs,rt         | 011100 rs:5 rt:5 00000 00000 000100 @32 => msub(rs, rt, 1)
+msubu  rs,rt         | 011100 rs:5 rt:5 00000 00000 000101 @32 => msub(rs, rt, 0)
+clz    rd,rs         | 011100 rs:5 rt:5 rd:5 00000 100000 @32 ? rt == rd || rt == 0 => rd = clz(rs)
+clz    rt,rs         | 011100 rs:5 rt:5 rd:5 00000 100000 @32 ? rd == 0 => rt = clz(rs)
+clz    rd" or "rt,rs | 011100 rs:5 rt:5 rd:5 00000 100000 @32 => rd = clz(rs)
+clo    rd,rs         | 011100 rs:5 rt:5 rd:5 00000 100001 @32 ? rt == rd || rt == 0 => rd = clo(rs)
+clo    rt,rs         | 011100 rs:5 rt:5 rd:5 00000 100001 @32 ? rd == 0 => rt = clo(rs)
+clo    rd" or "rt,rs | 011100 rs:5 rt:5 rd:5 00000 100001 @32 => rd = clo(rs)
+sdbbp                | 011100 00000000000000000000 111111 @32
+sdbbp  code          | 011100 code:20 111111 @32
+
+# ----------------------------------------------------------- SPECIAL3
+ext    rt,rs,pos,{sz+1:x}      | 011111 rs:5 rt:5 sz:5 pos:5 000000 @32r2 => rt = bits(rs, %pos, %sz + 1)
+ins    rt,rs,pos,{sz+1-pos:x}  | 011111 rs:5 rt:5 sz:5 pos:5 000100 @32r2 => rt = insert(rt, rs, %pos, %sz + 1 - %pos)
+wsbh   rd,rt         | 011111 00000 rt:5 rd:5 00010 100000 @32r2 => rd = wsbh(rt)
+seb    rd,rt         | 011111 00000 rt:5 rd:5 10000 100000 @32r2 => rd = sext(rt, 1)
+seh    rd,rt         | 011111 00000 rt:5 rd:5 11000 100000 @32r2 => rd = sext(rt, 2)
+rdhwr  rt,{hwr(cpr)} | 011111 00000 rt:5 cpr:5 00000 111011 @32r2 => rt = hwr(%cpr)
+
+# ----------------------------------------------------------- loads, stores
+lb     rt,imm(base)  | 100000 base:5 rt:5 imm:16 => rt = load(base + %imm, 1, 1)
+lh     rt,imm(base)  | 100001 base:5 rt:5 imm:16 => rt = load(base + %imm, 2, 1)
+lwl    rt,imm(base)  | 100010 base:5 rt:5 imm:16 => rt = lwl(rt, base + %imm)
+lw     rt,imm(base)  | 100011 base:5 rt:5 imm:16 => rt = load(base + %imm, 4, 0)
+lbu    rt,imm(base)  | 100100 base:5 rt:5 imm:16 => rt = load(base + %imm, 1, 0)
+lhu    rt,imm(base)  | 100101 base:5 rt:5 imm:16 => rt = load(base + %imm, 2, 0)
+lwr    rt,imm(base)  | 100110 base:5 rt:5 imm:16 => rt = lwr(rt, base + %imm)
+sb     rt,imm(base)  | 101000 base:5 rt:5 imm:16 => store(base + %imm, 1, rt)
+sh     rt,imm(base)  | 101001 base:5 rt:5 imm:16 => store(base + %imm, 2, rt)
+swl    rt,imm(base)  | 101010 base:5 rt:5 imm:16 => swl(base + %imm, rt)
+sw     rt,imm(base)  | 101011 base:5 rt:5 imm:16 => store(base + %imm, 4, rt)
+swr    rt,imm(base)  | 101110 base:5 rt:5 imm:16 => swr(base + %imm, rt)
+cache  op,imm(base)  | 101111 base:5 op:5 imm:16 @32
+ll     rt,imm(base)  | 110000 base:5 rt:5 imm:16 @2 => rt = load(base + %imm, 4, 0)
+lwc1   ft,imm(base)  | 110001 base:5 ft:5 imm:16 => setf(16, %ft, loadf(base + %imm, 4))
+lwc2   c2r,imm(base) | 110010 base:5 c2r:5 imm:16
+pref   op,imm(base)  | 110011 base:5 op:5 imm:16 @32 => nop()
+ldc1   ft,imm(base)  | 110101 base:5 ft:5 imm:16 @2 => setf(17, %ft, loadf(base + %imm, 8))
+ldc2   c2r,imm(base) | 110110 base:5 c2r:5 imm:16 @2
+sc     rt,imm(base)  | 111000 base:5 rt:5 imm:16 @2 => store(base + %imm, 4, rt); rt = 1
+swc1   ft,imm(base)  | 111001 base:5 ft:5 imm:16 => storef(base + %imm, 4, getf(16, %ft))
+swc2   c2r,imm(base) | 111010 base:5 c2r:5 imm:16
+sdc1   ft,imm(base)  | 111101 base:5 ft:5 imm:16 @2 => storef(base + %imm, 8, getf(17, %ft))
+sdc2   c2r,imm(base) | 111110 base:5 c2r:5 imm:16 @2

@@ -1,0 +1,7 @@
+LIBRARY msvcrt.dll
+EXPORTS
+__set_app_type
+__getmainargs
+_initterm
+exit
+_acmdln DATA

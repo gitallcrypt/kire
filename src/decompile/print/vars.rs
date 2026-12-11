@@ -1,0 +1,3671 @@
+//! Variables: which registers and stack slots are variables, their names
+//! (from their uses, the calls they are passed to), types and widths, and
+//! the slots that overlay or pack others.
+
+use super::*;
+
+pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
+    let full = f.full;
+    let key = |l: &Loc| match l {
+        Loc::Reg(r) => Some((*r, 0u16)),
+        Loc::Web(r, n) => Some((*r, *n)),
+        _ => None,
+    };
+    // Widths written (none: a call's result whose width isn't known) and
+    // read (full: read whole somewhere).
+    let mut defs: HashMap<(u8, u16), Option<u8>> = HashMap::default();
+    let mut unknown: HashSet<(u8, u16)> = HashSet::default();
+    let mut read: HashMap<(u8, u16), u8> = HashMap::default();
+    let mut def = |k: (u8, u16), w: Option<u8>| match w {
+        Some(w) => {
+            let e = defs.entry(k).or_insert(Some(0));
+            *e = Some(e.unwrap_or(0).max(w));
+        }
+        None => {
+            unknown.insert(k);
+        }
+    };
+    let mut reads: HashMap<(u8, u16), (u32, u32)> = HashMap::default();
+    let mut vec: HashMap<(u8, u16), u8> = HashMap::default();
+    // Vector variables given another's value: (to, from).
+    let mut copies: Vec<((u8, u16), (u8, u16))> = Vec::new();
+    // (Written other than zero-extended from 1 or 2 bytes.)
+    let mut signed: HashSet<(u8, u16)> = HashSet::default();
+    for b in &f.blocks {
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Assign(l, e)
+                    if let Some(k) = key(l)
+                        && k.0 >= crate::decompile::simplify::VEC_BASE.with(|v| v.get()) =>
+                {
+                    // A vector register: a float, a double or all of it (a
+                    // constant is the bits of whichever).
+                    let w = match e {
+                        Expr::Const(..) => 0,
+                        // A copy of another: as wide as that (below).
+                        Expr::Loc(src)
+                            if let Some(sk) = key(src)
+                                && sk.0
+                                    >= crate::decompile::simplify::VEC_BASE.with(|v| v.get()) =>
+                        {
+                            copies.push((k, sk));
+                            0
+                        }
+                        e if e.is_float() => e.width(),
+                        e if let Some((_, _, w)) = sign_idiom(ctx, e) => w,
+                        // A scalar put there (from memory, a stack slot).
+                        e @ (Expr::Load(..) | Expr::Loc(Loc::Stack(..)) | Expr::Bits(..))
+                            if matches!(e.width(), 4 | 8) =>
+                        {
+                            e.width()
+                        }
+                        // The x87 stack only holds doubles (`sqrt(st0)`).
+                        _ if crate::decompile::simplify::is_fpu(k.0) => 8,
+                        // (32-bit ARM's d0-d31 and MIPS's floating-point
+                        // registers hold a double at most: `d0 =
+                        // sqrt(d0)` isn't a `__m128`.)
+                        _ if matches!(
+                            f.conv,
+                            crate::decompile::Conv::O32 | crate::decompile::Conv::Aapcs32
+                        ) && !crate::switches::on("KIRE_FLOAT_REGS32_OFF") =>
+                        {
+                            8
+                        }
+                        _ => 16,
+                    };
+                    let e = vec.entry(k).or_insert(0);
+                    *e = (*e).max(w);
+                }
+                StmtKind::Assign(l, e) if let Some(k) = key(l) => {
+                    let me = Expr::Loc(*l);
+                    let w = match e {
+                        Expr::Zext(_, from, _) => *from,
+                        Expr::Const(v, 8)
+                            if full == 8 && (0x8000_0000..=0xffff_ffff).contains(v) =>
+                        {
+                            4
+                        }
+                        // A partial write keeps the rest: the width of what
+                        // is written.
+                        Expr::Bin(BinOp::Or, x, y, _) if matches!(&**x, Expr::Bin(BinOp::And, r, _, _) if **r == me) => {
+                            match &**y {
+                                Expr::Zext(_, w, _) => *w,
+                                _ => full,
+                            }
+                        }
+                        e => e.width().max(1),
+                    };
+                    if !matches!(e, Expr::Zext(_, 1 | 2, _)) {
+                        signed.insert(k);
+                    }
+                    def(k, Some(w.min(full)));
+                }
+                StmtKind::Call {
+                    ret, ret2, callee, ..
+                } => {
+                    if let Some(k) = ret.as_ref().and_then(key) {
+                        // (A double in a vector register on a 32-bit
+                        // processor: 8 bytes, wider than its integers.)
+                        let vector = k.0 >= crate::decompile::simplify::VEC_BASE.with(|v| v.get())
+                            && matches!(
+                                f.conv,
+                                crate::decompile::Conv::O32 | crate::decompile::Conv::Aapcs32
+                            )
+                            && !crate::switches::on("KIRE_VEC_RET_FULL");
+                        let w = ctx
+                            .callee_proto(callee)
+                            .map(|p| p.ret.size as u8)
+                            .filter(|w| matches!(w, 1 | 2 | 4 | 8) && (*w <= full || vector));
+                        if vector && let Some(w) = w {
+                            let e = vec.entry(k).or_insert(0);
+                            *e = (*e).max(w);
+                        }
+                        // (A result on the x87 stack is a double, as there
+                        // assigned: without a prototype it had taken the
+                        // integers' width on 32-bit x86, `float st0_2 =
+                        // floor(x)`, and lost digits before an exact
+                        // compare. Change 482, `KIRE_X87_RESULT_FLOAT`.)
+                        if crate::decompile::simplify::is_fpu(k.0)
+                            && w.is_none()
+                            && !crate::switches::on("KIRE_X87_RESULT_FLOAT")
+                        {
+                            let e = vec.entry(k).or_insert(0);
+                            *e = (*e).max(8);
+                        }
+                        def(k, w);
+                    }
+                    if let Some(k) = ret2.as_ref().and_then(key) {
+                        def(k, None);
+                    }
+                }
+                _ => {}
+            }
+            for e in s.exprs() {
+                e.walk(&mut |x| match x {
+                    Expr::Trunc(a, w) => {
+                        if let Expr::Loc(l) = &**a
+                            && let Some(k) = key(l)
+                        {
+                            reads.entry(k).or_default().1 += 1;
+                            let e = read.entry(k).or_insert(0);
+                            *e = (*e).max(*w);
+                        }
+                    }
+                    Expr::Loc(l) => {
+                        if let Some(k) = key(l) {
+                            reads.entry(k).or_default().0 += 1;
+                        }
+                    }
+                    _ => {}
+                });
+            }
+        }
+    }
+    for (k, (all, narrow)) in reads {
+        if all > narrow {
+            // (MIPS: a floating point register read whole is a double's
+            // 8 bytes, not the integers' 4.)
+            let vector = f.conv == crate::decompile::Conv::O32
+                && k.0 >= crate::decompile::simplify::VEC_BASE.with(|v| v.get());
+            read.insert(k, if vector { 8 } else { full });
+        }
+    }
+    // What is written decides (read wider, it is zero-extended: what
+    // the processor does); where a width written isn't known, what is
+    // read.
+    let mut out: HashMap<(u8, u16), u8> = HashMap::default();
+    let keys: HashSet<(u8, u16)> = defs
+        .keys()
+        .chain(unknown.iter())
+        .chain(read.keys())
+        .copied()
+        .collect();
+    for k in keys {
+        let d = defs.get(&k).copied().flatten().unwrap_or(0);
+        let r = read.get(&k).copied().unwrap_or(0);
+        let w = if defs.contains_key(&k) && !unknown.contains(&k) {
+            d
+        } else if unknown.contains(&k) && r == 0 {
+            full
+        } else {
+            d.max(r)
+        };
+        // (The readable view: written wider than it is ever read, `edx =
+        // al & 7` read only as `(int8_t)edx == 5`, as wide as it is read;
+        // C keeps what is read. Change 567, `KIRE_READ_WIDTH_VARS_OFF`.)
+        let w = if r > 0
+            && r < w
+            && defs.contains_key(&k)
+            && !unknown.contains(&k)
+            && k.0 < crate::decompile::simplify::VEC_BASE.with(|v| v.get())
+            && !ctx.compilable.get()
+            && !crate::switches::on("KIRE_READ_WIDTH_VARS_OFF")
+        {
+            r
+        } else {
+            w
+        };
+        out.insert(k, w);
+    }
+    // A copy is as wide as what it copies (both ways: they hold the same).
+    let mut changed = true;
+    let mut rounds = 0;
+    while changed && rounds < 20 {
+        changed = false;
+        rounds += 1;
+        for (k, sk) in &copies {
+            let a = vec.get(k).copied().unwrap_or(0);
+            let b = vec.get(sk).copied().unwrap_or(0);
+            let m = a.max(b);
+            if m != a || m != b {
+                vec.insert(*k, m);
+                vec.insert(*sk, m);
+                changed = true;
+            }
+        }
+    }
+    let mut unsigned: HashSet<(u8, u16)> = out
+        .iter()
+        .filter(|(k, w)| {
+            **w <= 2 && defs.contains_key(k) && !unknown.contains(k) && !signed.contains(k)
+        })
+        .map(|(k, _)| *k)
+        .collect();
+    // A 32-bit variable the code uses only unsigned (compared unsigned,
+    // shifted right logically, divided unsigned) and never signed: unsigned (change 518; `(uint32_t)edx < 5` had been
+    // written for each compare of an `int32_t`). `KIRE_UNSIGNED_VARS_OFF`.
+    if !crate::switches::on("KIRE_UNSIGNED_VARS_OFF") {
+        let mut votes: HashMap<(u8, u16), (u32, u32)> = HashMap::default();
+        let var = |e: &Expr| -> Option<(u8, u16)> {
+            match e {
+                Expr::Loc(l) => key(l),
+                Expr::Trunc(x, 4) => match &**x {
+                    Expr::Loc(l) => key(l),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        for b in &f.blocks {
+            for s in &b.stmts {
+                // (A store's address as a load's, below.)
+                if let StmtKind::Store(addr, ..) = &s.kind {
+                    addr.walk(&mut |y| {
+                        if let Expr::Zext(a, 4, 8) = y
+                            && let Some(k) = var(a)
+                        {
+                            votes.entry(k).or_default().0 += 1;
+                        }
+                    });
+                }
+                for e in s.exprs() {
+                    e.walk(&mut |x| {
+                        let mut vote = |e: &Expr, unsigned: bool| {
+                            if let Some(k) = var(e) {
+                                let v = votes.entry(k).or_default();
+                                if unsigned {
+                                    v.0 += 1;
+                                } else {
+                                    v.1 += 1;
+                                }
+                            }
+                        };
+                        match x {
+                            Expr::Cmp(op, a, b, _) => match op {
+                                CmpOp::Ult | CmpOp::Ule | CmpOp::Ugt | CmpOp::Uge => {
+                                    vote(a, true);
+                                    vote(b, true);
+                                }
+                                CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
+                                    vote(a, false);
+                                    vote(b, false);
+                                }
+                                _ => {}
+                            },
+                            Expr::Bin(BinOp::Shr | BinOp::UDiv | BinOp::URem, a, b, _) => {
+                                vote(a, true);
+                                if !matches!(**b, Expr::Const(..)) {
+                                    vote(b, true);
+                                }
+                            }
+                            Expr::Bin(BinOp::Sar | BinOp::SDiv | BinOp::SRem, a, b, _) => {
+                                vote(a, false);
+                                vote(b, false);
+                            }
+                            // (Widened with zeros: where registers are 32
+                            // bits, chosen (a 64-bit value put together from
+                            // two halves); with 64-bit registers every 32-bit
+                            // write is: `int top` had come out a `uint32_t`.)
+                            Expr::Zext(a, 4, _) if full == 4 => vote(a, true),
+                            // (With 64-bit registers, widened with zeros
+                            // inside an address: an index the compiler
+                            // took for unsigned, `buf[pending++]`, ARM64's
+                            // `uxtw`; a signed one is widened with its
+                            // sign. Change 522.)
+                            Expr::Load(addr, ..) => {
+                                addr.walk(&mut |y| {
+                                    if let Expr::Zext(a, 4, 8) = y {
+                                        vote(a, true);
+                                    }
+                                });
+                            }
+                            Expr::Sext(a, 4, _) => vote(a, false),
+                            _ => {}
+                        }
+                    });
+                }
+            }
+        }
+        for (k, (u, sg)) in votes {
+            // (And 64 bits wide where registers are, in the readable view:
+            // `(uint64_t)r9_6 < (uint64_t)r10_5` for each compare of a
+            // pointer walked as a number. Change 568,
+            // `KIRE_UNSIGNED_VARS64_OFF`.)
+            let wide = full == 8
+                && out.get(&k) == Some(&8)
+                && !ctx.compilable.get()
+                && !crate::switches::on("KIRE_UNSIGNED_VARS64_OFF");
+            if u > 0 && sg == 0 && (out.get(&k) == Some(&4) || wide) && !vec.contains_key(&k) {
+                unsigned.insert(k);
+            }
+        }
+    }
+    out.extend(vec);
+    (out, unsigned)
+}
+
+/// Stack variables whose address is passed where a prototype says a
+/// pointer to a struct goes (`stat(path, &st)` with `struct stat*`): that
+/// struct, where nothing else is said about the place.
+/// Objects on the stack whose address a callee taking any data gets
+/// (`lua_load(L, getS, &ls, ...)` with `void* data`), and the slots after
+/// it the function only writes: one object, its bytes (`struct LoadS ls =
+/// {s, strlen(s)}` was two variables, `var_38 = s; var_30 = len;`, and the
+/// recompiling compiler dropped the store to the second, which nothing it
+/// could see read, and the `strlen` with it).
+fn escaping_objects(
+    f: &Func,
+    ctx: &Ctx,
+    env: &crate::decompile::ctypes::TypeEnv,
+    found: &[(i64, crate::decompile::proto::CType)],
+) -> Vec<(i64, crate::decompile::proto::CType)> {
+    let mut stored: HashMap<i64, u8> = HashMap::default();
+    let mut loaded: HashSet<i64> = HashSet::default();
+    let mut addressed: HashMap<i64, usize> = HashMap::default();
+    let mut passed: Vec<i64> = Vec::new();
+    let mut held: Vec<i64> = Vec::new();
+    let mut indexed: Vec<i64> = Vec::new();
+    let mut chosen: Vec<i64> = Vec::new();
+    let mut derefs: HashSet<i64> = HashSet::default();
+    // Bytes a string instruction or `memset`/`memcpy` with a constant
+    // length covers from a slot (`rep stosq` of 32 zeroing `a[32]`): the
+    // object is at least that big.
+    let mut covers: HashMap<i64, i64> = HashMap::default();
+    // Constants passed right after a slot's address (see `look`).
+    let mut sized_by: HashMap<i64, Vec<i64>> = HashMap::default();
+    // Passed to a callee nothing declares (what it reads through the
+    // pointer not known: `passed_neighbours`, change 610).
+    let mut unknown_callee: HashSet<i64> = HashSet::default();
+    let mut look = |c: &Callee, args: &[Expr]| {
+        let konst = |e: Option<&Expr>| match e? {
+            Expr::Const(n, _) => Some(*n as i64),
+            Expr::Zext(x, ..) => match **x {
+                Expr::Const(n, _) => Some(n as i64),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Callee::Named(n), Some(Expr::StackAddr(o))) = (c, args.first()) {
+            let bytes = match n.as_str() {
+                "__stos1" | "__movs1" => konst(args.get(2)),
+                "__stos2" | "__movs2" => konst(args.get(2)).map(|k| k * 2),
+                "__stos4" | "__movs4" => konst(args.get(2)).map(|k| k * 4),
+                "__stos8" | "__movs8" => konst(args.get(2)).map(|k| k * 8),
+                "memset" | "memcpy" | "memmove" => konst(args.get(2)),
+                _ => None,
+            };
+            if let Some(b) = bytes.filter(|b| (1..0x10000).contains(b)) {
+                let e = covers.entry(*o).or_insert(0);
+                *e = (*e).max(b);
+            }
+        }
+        let p = ctx.callee_proto(c);
+        for (k, a) in args.iter().enumerate() {
+            let Expr::StackAddr(o) = a else { continue };
+            // (Passed with a constant after it, `read(fd, &buf, 2048)`:
+            // perhaps its size, whatever the callee is.)
+            if let Some(n) = konst(args.get(k + 1)).filter(|n| (2..=0x10000).contains(n)) {
+                sized_by.entry(*o).or_default().push(n);
+            }
+            let opaque = match &p {
+                None => true,
+                // (`void* data`, or a number: a prototype worked out from
+                // the code, which says nothing of what it points at.)
+                Some(p) => p.params.get(k).is_none_or(|q| {
+                    q.ty.pointee
+                        .as_deref()
+                        .is_none_or(|t| t.size <= 1 && env.record_of(t).is_none())
+                }),
+            };
+            if opaque {
+                passed.push(*o);
+            }
+            if p.is_none() {
+                unknown_callee.insert(*o);
+            }
+        }
+    };
+    // (A slot read or written as itself, `*(T*)(sp + o)`, isn't its
+    // address taken: those are counted off.)
+    let mut accessed: HashMap<i64, usize> = HashMap::default();
+    // Each slot's widest access, and whether its first access (in the
+    // order the blocks run, reads before the write in a statement) is a
+    // read: what something else filled in (a callee given the object's
+    // address: `lua_getinfo(L, "n", &ar)`, then `ar.namewhat` read).
+    let mut width: BTreeMap<i64, u8> = BTreeMap::new();
+    let mut first_load: HashMap<i64, bool> = HashMap::default();
+    for bi in f.rpo() {
+        let b = &f.blocks[bi];
+        for s in &b.stmts {
+            let mut reads: Vec<(i64, u8)> = Vec::new();
+            let mut writes: Vec<(i64, u8)> = Vec::new();
+            for l in s.defs() {
+                if let Loc::Stack(o, w) = l {
+                    writes.push((o, w));
+                }
+            }
+            for l in s.uses() {
+                if let Loc::Stack(o, w) = l {
+                    reads.push((o, w));
+                }
+            }
+            if let StmtKind::Store(Expr::StackAddr(o), _, w) = &s.kind {
+                writes.push((*o, *w));
+                *accessed.entry(*o).or_default() += 1;
+            }
+            if let StmtKind::Call { callee, args, .. } = &s.kind {
+                look(callee, args);
+            }
+            // A stack address kept in a register: what is reached through
+            // it may be other slots too (`rsi = &head; ... *(rsi + 8) =
+            // p;`, then `head.pRight` read as a slot of its own).
+            if let StmtKind::Assign(Loc::Reg(_) | Loc::Web(..), Expr::StackAddr(o)) = &s.kind {
+                held.push(*o);
+            }
+            // One of two places, a variable on the stack the other
+            // (`p = malloc(n); if (!p) p = &standin;`): what is reached
+            // through it is that variable's, as far as the callee would
+            // reach.
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::Select(_, a, b) = x {
+                        for y in [a, b] {
+                            if let Expr::StackAddr(o) = **y {
+                                chosen.push(o);
+                            }
+                        }
+                    }
+                });
+            }
+            // A slot indexed (`((int64_t*)&var_158)[i]`): an array, over
+            // the slots after it only written as themselves (an inlined
+            // `PgHdr *a[32]` zeroed sixteen bytes at a time).
+            let indexed_at = |a: &Expr| -> Option<i64> {
+                let a = match a {
+                    Expr::Bin(BinOp::Add, x, k, _) if matches!(**k, Expr::Const(..)) => &**x,
+                    a => a,
+                };
+                let Expr::Bin(BinOp::Add, x, y, _) = a else {
+                    return None;
+                };
+                match (&**x, &**y) {
+                    (Expr::StackAddr(o), i) | (i, Expr::StackAddr(o))
+                        if !matches!(i, Expr::Const(..) | Expr::StackAddr(_)) =>
+                    {
+                        Some(*o)
+                    }
+                    _ => None,
+                }
+            };
+            if let StmtKind::Store(a, ..) = &s.kind
+                && let Some(o) = indexed_at(a)
+            {
+                indexed.push(o);
+            }
+            // Slots whose value is used as an address (a pointer the
+            // function keeps there).
+            let deref_of = |a: &Expr| -> Option<i64> {
+                let slot = |a: &Expr| match a {
+                    Expr::Load(x, w, _) if *w == f.full => match **x {
+                        Expr::StackAddr(n) => Some(n),
+                        _ => None,
+                    },
+                    Expr::Loc(Loc::Stack(n, w)) if *w == f.full => Some(*n),
+                    _ => None,
+                };
+                // (`p + k`, `p + i * 8`: either side.)
+                let a = match a {
+                    Expr::Bin(BinOp::Add, x, k, _) if matches!(**k, Expr::Const(..)) => &**x,
+                    a => a,
+                };
+                match a {
+                    Expr::Bin(BinOp::Add | BinOp::Sub, x, y, _) => slot(x).or_else(|| slot(y)),
+                    a => slot(a),
+                }
+            };
+            if let StmtKind::Store(a, ..) = &s.kind
+                && let Some(n) = deref_of(a)
+            {
+                derefs.insert(n);
+            }
+            // (Called through: `(*p->f)(...)`, `(*f)(...)`.)
+            let mut through = |e: &Expr| {
+                if let Some(n) = deref_of(e) {
+                    derefs.insert(n);
+                }
+                if let Expr::Load(a, ..) = e
+                    && let Some(n) = deref_of(a)
+                {
+                    derefs.insert(n);
+                }
+            };
+            if let StmtKind::Call {
+                callee: Callee::Ptr(e),
+                ..
+            } = &s.kind
+            {
+                through(e);
+            }
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::Call(c, _) = x
+                        && let Callee::Ptr(e) = &**c
+                    {
+                        through(e);
+                    }
+                });
+            }
+            for e in s.exprs() {
+                e.walk(&mut |x| match x {
+                    Expr::StackAddr(o) => *addressed.entry(*o).or_default() += 1,
+                    Expr::Load(a, w, _) if let Expr::StackAddr(o) = **a => {
+                        reads.push((o, *w));
+                        *accessed.entry(o).or_default() += 1;
+                    }
+                    Expr::Load(a, ..) if let Some(o) = indexed_at(a) => indexed.push(o),
+                    Expr::Load(a, ..) if let Some(n) = deref_of(a) => {
+                        derefs.insert(n);
+                    }
+                    Expr::Call(c, args) => look(c, args),
+                    _ => {}
+                });
+            }
+            for &(o, w) in &reads {
+                loaded.insert(o);
+                first_load.entry(o).or_insert(true);
+                let e = width.entry(o).or_insert(w);
+                *e = (*e).max(w);
+            }
+            for &(o, w) in &writes {
+                let e = stored.entry(o).or_insert(w);
+                *e = (*e).max(w);
+                first_load.entry(o).or_insert(false);
+                let e = width.entry(o).or_insert(w);
+                *e = (*e).max(w);
+            }
+        }
+    }
+    for (o, n) in accessed {
+        if let Some(k) = addressed.get_mut(&o) {
+            *k = k.saturating_sub(n);
+            if *k == 0 {
+                addressed.remove(&o);
+            }
+        }
+    }
+    let byte = crate::decompile::proto::CType {
+        text: "uint8_t".into(),
+        size: 1,
+        kind: crate::decompile::proto::TKind::Uint,
+        pointee: None,
+    };
+    let mut out = Vec::new();
+    let indexed_set: HashSet<i64> = indexed.iter().copied().collect();
+    let chosen_set: HashSet<i64> = chosen.iter().copied().collect();
+    passed.extend(chosen);
+    let passed_set: HashSet<i64> = passed.iter().copied().collect();
+    passed.extend(indexed);
+    passed.sort_unstable();
+    passed.dedup();
+    held.sort_unstable();
+    held.dedup();
+    held.retain(|o| passed.binary_search(o).is_err());
+    // (Held: only slots read and never written as themselves follow, up
+    // to the last of them: what else would write them is the pointer.)
+    let objects = passed
+        .iter()
+        .map(|o| (*o, false))
+        .chain(held.iter().map(|o| (*o, true)));
+    for (o, held) in objects {
+        // (Inside an object already made: part of it.)
+        if out
+            .iter()
+            .any(|(s, t): &(i64, crate::decompile::proto::CType)| o > *s && o < s + t.size as i64)
+        {
+            continue;
+        }
+        if found.iter().any(|(s, _)| *s == o)
+            || f.vars
+                .get(&crate::decompile::typing::Var::Stack(o))
+                .is_some_and(|v| v.ty.is_some())
+        {
+            continue;
+        }
+        // (The object's own first bytes may be accessed only by the
+        // callee: then the next slot within 8 bytes.)
+        let w0 = width.get(&o).map_or(0, |w| *w as i64);
+        // (An address one element below an array debug information
+        // declares, never read or written there: the array's, `buf - 1`
+        // (gcc's `p = buf - 1; *++p = c`, 32-bit ARM SQLite's
+        // `putVarint64`); as a variable of its own, the stores through it
+        // missed the array. Change 712, `KIRE_BELOW_ARRAY_OFF`.)
+        if w0 == 0
+            && !crate::switches::on("KIRE_BELOW_ARRAY_OFF")
+            && below_array(f, o).is_some()
+        {
+            continue;
+        }
+        let mut end = o + w0;
+        // (A slot first read, nothing between: the callee filled it in,
+        // however far into the object: an `XMLPrinter`'s member 0x6c bytes
+        // in, read after its constructor. One only written: right after.)
+        while let Some((&n, &w)) = width.range(end..).next()
+            && n < 0
+            && !addressed.contains_key(&n)
+            && (!held || (!stored.contains_key(&n) && n - end < 0x40))
+            && ((stored.contains_key(&n)
+                && !loaded.contains(&n)
+                && (n == end || (w0 == 0 && n - o <= 8)))
+                || (first_load.get(&n) == Some(&true) && n - end < 0x1000)
+                // (Written and read, right after it, within 32 bytes of
+                // its start: the callee may read and write it through the
+                // pointer, so its place beside the object is kept; as a
+                // variable of its own the recompiled code kept it in a
+                // register (stripped Lua's `sub_fe80` passing `&var_58`
+                // to a call that reads `var_50`, `struct CloseP { level;
+                // status; }`; the solver's find). Change 610,
+                // `KIRE_PASSED_NEIGHBOURS_OFF`.)
+                // (Scalars only, the object's first slot and this, which
+                // is no wider than it: a 16-byte copy, a struct the
+                // recovery names, stays as it was, `var_38.f8`; nor an
+                // 8-byte spill after an `int` passed, SQLite's `isDate`,
+                // whose `context` and `argv` had been taken in.)
+                || (!held
+                    && unknown_callee.contains(&o)
+                    && n == end
+                    && n - o < 0x20
+                    && w0 <= 8
+                    && i64::from(w) <= w0
+                    // (64-bit: narrower than a pointer; a pointer-wide
+                    // neighbour may be a pointer the typing uses as one
+                    // (clang OpenSSL's `des_ede3_cfb1_cipher`, curl's
+                    // `Curl_altsvc_load` stopped compiling). 32-bit code,
+                    // where an `int` is as wide, keeps it: SQLite's
+                    // `sqlite3UniqueConstraint` on ARM. Change 614.)
+                    && (w < f.full || f.full == 4)
+                    // (Not where debug information names either: separate
+                    // variables there. And only an object passed to a
+                    // callee nothing declares: one with a prototype says
+                    // what it reaches, and BusyBox's `udhcpc_main` passing
+                    // `&addr` to `inet_aton` had differed so.)
+                    && ![o, n].iter().any(|x| {
+                        f.vars
+                            .get(&crate::decompile::typing::Var::Stack(*x))
+                            .is_some_and(|v| v.name.is_some() || v.ty.is_some())
+                    })
+                    && stored.contains_key(&n)
+                    && loaded.contains(&n)
+                    // (Not a pointer the function keeps there: an element
+                    // of the object, it lost its type, `*var_c[1]` on
+                    // 32-bit x86, which doesn't compile.)
+                    && !derefs.contains(&n)
+                    && !f.vars
+                        .get(&crate::decompile::typing::Var::Stack(n))
+                        .and_then(|v| v.ty.as_ref())
+                        .is_some_and(|t| t.kind == crate::decompile::proto::TKind::Pointer)
+                    && !crate::switches::on("KIRE_PASSED_NEIGHBOURS_OFF")))
+        {
+            end = n + w as i64;
+        }
+        // (Indexed: to the next slot or the saved registers, below; past
+        // any other slot indexed above it, which may be the same array
+        // indexed from another place, `W[i - 15]` as `(&w2)[i]`.)
+        // (An array indexed doesn't take in a slot that is a variable of
+        // its own: a pointer the function keeps there, used as one.)
+        let typed_at = |n: i64| {
+            derefs.contains(&n)
+                || f.vars
+                    .get(&crate::decompile::typing::Var::Stack(n))
+                    .and_then(|v| v.ty.as_ref())
+                    .is_some_and(|t| t.kind == crate::decompile::proto::TKind::Pointer)
+        };
+        // (Nor another object's start: a struct passed to a callee, which
+        // may share the bytes in another branch.)
+        let other_object = |n: i64| {
+            (passed_set.contains(&n) && !indexed_set.contains(&n))
+                || found.iter().any(|(s, _)| *s == n)
+        };
+        // (Nor the slot exactly as far on as a constant passed with its
+        // address: `read(fd, &buf, 2048)` and a counter at `buf + 2048`,
+        // a variable of its own.)
+        let sized_end = |n: i64| {
+            !crate::switches::on("KIRE_SIZED_BUFFER_OFF")
+                && sized_by.get(&o).is_some_and(|v| v.contains(&(n - o)))
+        };
+        let first_typed = if indexed_set.contains(&o) {
+            width
+                .range(o + 1..)
+                .map(|(n, _)| *n)
+                .find(|n| typed_at(*n) || other_object(*n) || sized_end(*n))
+                .unwrap_or(i64::MAX)
+        } else {
+            i64::MAX
+        };
+        if indexed_set.contains(&o) {
+            let top_indexed = indexed_set
+                .iter()
+                .copied()
+                .filter(|n| *n - o <= 0x400 && *n < first_typed)
+                .max()
+                .unwrap_or(o);
+            end = end.max(top_indexed + 1);
+        }
+        // (At least what a string instruction or `memset` covers.)
+        if let Some(&b) = covers.get(&o)
+            && o + b > end
+            && o + b <= 0
+        {
+            end = o + b;
+        }
+        if end > o + w0.max(1) || indexed_set.contains(&o) || chosen_set.contains(&o) {
+            // (What it is read and written as, where that is one width at
+            // whole multiples of it: an array of those, `var_38[1] = len`,
+            // not bytes cast at each use.)
+            let read_end = end;
+            // To the next variable, or the saved registers: what the callee
+            // writes past the last byte read here is the object's too (an
+            // `XMLPrinter` of 0x300 bytes its constructor fills, read here
+            // up to 0x70).
+            let top = if f.sp == crate::decompile::x86::RSP && !held {
+                -8 * f.saved.len() as i64
+            } else {
+                end
+            };
+            let next = width.range(end..).next().map_or(top, |(&n, _)| n.min(top));
+            if next > end {
+                end = next;
+            }
+            // (Indexed: the slots after it read and written as themselves
+            // are its elements too, `yy[1]` beside `yy[i]`, up to a
+            // pointer the function keeps or another object.)
+            if indexed_set.contains(&o) && !held {
+                end = end.max(top.min(first_typed).min(o + 0x2000));
+            }
+            end = end.min(first_typed);
+            // (At least a byte: one of two places with nothing known of
+            // its size, AArch64's `w8 == 0 ? a1 : var_40` with the next
+            // slot not found, had been `uint8_t var_40[0]`, which MSVC
+            // rejects: C2466; change 467, `KIRE_EMPTY_OBJECT_OFF`.)
+            if end <= o && !crate::switches::on("KIRE_EMPTY_OBJECT_OFF") {
+                end = o + 1;
+            }
+            let n = (end - o) as u32;
+            let ws: std::collections::BTreeSet<u8> =
+                width.range(o..read_end).map(|(_, w)| *w).collect();
+            let elem = match ws.iter().next() {
+                Some(&w)
+                    if ws.len() == 1
+                        && matches!(w, 4 | 8)
+                        && n.is_multiple_of(w as u32)
+                        && width
+                            .range(o..read_end)
+                            .all(|(k, _)| (k - o) % w as i64 == 0) =>
+                {
+                    crate::decompile::proto::CType {
+                        text: crate::decompile::print::int_type(w, true),
+                        size: w as u32,
+                        kind: crate::decompile::proto::TKind::Int,
+                        pointee: None,
+                    }
+                }
+                _ => byte.clone(),
+            };
+            out.push((
+                o,
+                crate::decompile::proto::CType {
+                    text: format!("{}[{}]", elem.text, n / elem.size),
+                    size: n,
+                    kind: crate::decompile::proto::TKind::Aggregate,
+                    pointee: Some(Box::new(elem)),
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// The array debug information declares right above the stack address
+/// `o`, one element on (`buf` for `buf - 1`): its start and how many
+/// elements below it `o` is.
+pub(crate) fn below_array(f: &crate::decompile::passes::Func, o: i64) -> Option<(i64, i64)> {
+    let (start, ty) = f
+        .vars
+        .iter()
+        .filter_map(|(v, i)| match (v, &i.ty) {
+            (crate::decompile::typing::Var::Stack(s), Some(t)) if *s > o && i.debug && i.name.is_some() => {
+                Some((*s, t))
+            }
+            _ => None,
+        })
+        .min_by_key(|(s, _)| *s)?;
+    let elem = ty.pointee.as_deref()?;
+    if ty.kind != crate::decompile::proto::TKind::Aggregate || elem.size == 0 || start - o != elem.size as i64 {
+        return None;
+    }
+    Some((start, 1))
+}
+
+/// A Win32 parameter giving the size of the buffer before it: a count of
+/// characters or bytes (`cchBufferMax`, `cbData`, `nMaxCount`, `nSize`).
+fn win32_size(n: &str) -> bool {
+    let camel = |p: &str| {
+        n.strip_prefix(p)
+            .and_then(|r| r.chars().next())
+            .is_some_and(|c| c.is_ascii_uppercase())
+    };
+    camel("cch")
+        || camel("cb")
+        || matches!(
+            n,
+            "nMaxCount" | "nSize" | "nBufferLength" | "uSize" | "cchMax" | "cbMax"
+        )
+}
+
+/// Whether a type's text names characters (`char`, `CHAR`, `WCHAR`,
+/// `wchar_t`, `TCHAR`).
+fn is_char_text(t: &str) -> bool {
+    let t = t.trim_start_matches("const ").trim();
+    matches!(
+        t,
+        "char"
+            | "CHAR"
+            | "WCHAR"
+            | "wchar_t"
+            | "TCHAR"
+            | "signed char"
+            | "unsigned char"
+            | "OLECHAR"
+    )
+}
+
+pub(super) fn passed_structs(
+    f: &Func,
+    ctx: &Ctx,
+    mut vars: BTreeMap<i64, crate::decompile::proto::CType>,
+    param_slots: &HashMap<i64, u32>,
+) -> BTreeMap<i64, crate::decompile::proto::CType> {
+    let env = ctx.types.borrow().clone();
+    let mut found: Vec<(i64, crate::decompile::proto::CType)> = Vec::new();
+    // Slots written whole as one value (`var_4 = 1; setsockopt(..., &var_4,
+    // 4)`): the value, not a buffer of its bytes.
+    let mut whole: HashSet<(i64, u64)> = HashSet::default();
+    for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+        match &st.kind {
+            StmtKind::Store(Expr::StackAddr(o), _, w) | StmtKind::Assign(Loc::Stack(o, w), _) => {
+                whole.insert((*o, *w as u64));
+            }
+            _ => {}
+        }
+    }
+    // Every stack offset the function reads, writes or takes the address
+    // of: where a buffer passed without its size can end.
+    let mut used: std::collections::BTreeSet<i64> = Default::default();
+    for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for l in st.defs().into_iter().chain(st.uses()) {
+            if let Loc::Stack(o, _) = l {
+                used.insert(o);
+            }
+        }
+        for e in st.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::StackAddr(o) = x {
+                    used.insert(*o);
+                }
+            });
+        }
+    }
+    let mut look = |c: &Callee, args: &[Expr]| {
+        let Some(p) = ctx.callee_proto(c) else { return };
+        for (k, (a, pp)) in args.iter().zip(&p.params).enumerate() {
+            let Expr::StackAddr(o) = a else { continue };
+            // A buffer and its size (`read(fd, &buf, 110)`): that many
+            // bytes (what is read into it isn't other variables).
+            let size = args.get(k + 1).and_then(|a| match a {
+                Expr::Const(n, _) => Some(*n),
+                Expr::Zext(c, ..) | Expr::Sext(c, ..) => match **c {
+                    Expr::Const(n, _) => Some(n),
+                    _ => None,
+                },
+                _ => None,
+            });
+            // (Not a variable debug information types: `uint32_t v`.)
+            let typed = f
+                .vars
+                .get(&crate::decompile::typing::Var::Stack(*o))
+                .is_some_and(|v| v.ty.is_some());
+            if !typed
+                && let (Some(q), Some(n)) = (p.params.get(k + 1), size.as_ref())
+                && !whole.contains(&(*o, *n))
+                && matches!(
+                    q.ty.kind,
+                    crate::decompile::proto::TKind::Int | crate::decompile::proto::TKind::Uint
+                )
+                && (q.ty.text.contains("size_t")
+                    || q.name.as_deref().is_some_and(win32_size)
+                    || q.name.as_deref().is_some_and(|n| {
+                        matches!(
+                            n,
+                            "n" | "len"
+                                | "size"
+                                | "count"
+                                | "nbytes"
+                                | "sz"
+                                | "maxlen"
+                                | "bufsize"
+                                | "buflen"
+                                | "length"
+                                | "nmemb"
+                                | "cnt"
+                        )
+                    }))
+                && (2..=0x10000).contains(n)
+                && pp
+                    .ty
+                    .pointee
+                    .as_deref()
+                    // (Bytes: `void*`, `char*`, or wide characters; a struct
+                    // pointer types it as the struct.)
+                    .is_none_or(|t| {
+                        (t.size <= 1 || t.size == 2 && is_char_text(&t.text))
+                            && env.record_of(t).is_none()
+                    })
+            {
+                // Characters where the callee says so (`LPSTR`: `char
+                // text[128]`; `LPWSTR` and a count of characters, `cch...`:
+                // that many `wchar_t`s), else bytes.
+                let pointee = pp.ty.pointee.as_deref();
+                let wide = pointee.is_some_and(|t| t.size == 2 && is_char_text(&t.text))
+                    && q.name.as_deref().is_some_and(|n| n.starts_with("cch"));
+                let (elem, count, size) = if wide {
+                    ("wchar_t", *n, *n as u32 * 2)
+                } else if pointee.is_some_and(|t| t.size == 1 && is_char_text(&t.text)) {
+                    ("char", *n, *n as u32)
+                } else {
+                    ("uint8_t", *n, *n as u32)
+                };
+                let one = crate::decompile::proto::CType {
+                    text: elem.into(),
+                    size: size / count as u32,
+                    kind: if elem == "uint8_t" {
+                        crate::decompile::proto::TKind::Uint
+                    } else {
+                        crate::decompile::proto::TKind::Int
+                    },
+                    pointee: None,
+                };
+                found.push((
+                    *o,
+                    crate::decompile::proto::CType {
+                        text: format!("{elem}[{count}]"),
+                        size,
+                        kind: crate::decompile::proto::TKind::Aggregate,
+                        pointee: Some(Box::new(one)),
+                    },
+                ));
+                continue;
+            }
+            // Characters a callee writes, without their size (`wsprintfA(&text,
+            // ...)`): as many as there are up to the next thing on the stack
+            // (`char text[64]`).
+            if !typed
+                && size.is_none()
+                && !crate::switches::on("KIRE_BUFFER_BY_GAP_OFF")
+                && let Some(t) = pp.ty.pointee.as_deref()
+                && t.size == 1
+                && is_char_text(&t.text)
+                && !pp.ty.text.starts_with("const")
+                && !pp.ty.text.starts_with("LPC")
+                && let Some(&next) = used.range(*o + 1..).next()
+                && (8..=4096).contains(&(next - *o))
+                && (*o >= 0 || next <= 0)
+            {
+                let n = (next - *o) as u32;
+                found.push((
+                    *o,
+                    crate::decompile::proto::CType {
+                        text: format!("char[{n}]"),
+                        size: n,
+                        kind: crate::decompile::proto::TKind::Aggregate,
+                        pointee: Some(Box::new(crate::decompile::proto::CType {
+                            text: "char".into(),
+                            size: 1,
+                            kind: crate::decompile::proto::TKind::Int,
+                            pointee: None,
+                        })),
+                    },
+                ));
+                continue;
+            }
+            let Some(t) = pp.ty.pointee.as_deref() else {
+                continue;
+            };
+            if let Some(r) = env.record_of(t)
+                && r.size > 0
+            {
+                let mut t = t.clone();
+                t.size = r.size;
+                // The variable itself isn't const (the callee only reads it).
+                t.text = t.text.trim_start_matches("const ").to_string();
+                found.push((*o, t));
+            }
+        }
+    };
+    let mut rets: Vec<(i64, crate::decompile::proto::CType)> = Vec::new();
+    // A struct passed by value where the caller copied it to the stack
+    // (32-bit x86, change 638): the slots there one variable of it, not
+    // four `int32_t`s read as one (`*(SDL_GUID*)&var_58`).
+    let struct_args = !crate::switches::on("KIRE_X86_STACK_STRUCT_ARGS_OFF");
+    let mut copied: Vec<(i64, crate::decompile::proto::CType)> = Vec::new();
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if let StmtKind::Call { callee, args, .. } = &s.kind {
+                look(callee, args);
+                if struct_args
+                    && f.conv == crate::decompile::Conv::Cdecl32
+                    && let Some(p) = ctx.callee_proto(callee)
+                {
+                    for (a, pp) in args.iter().zip(&p.params) {
+                        if let Expr::Call(c, v) = a
+                            && matches!(&**c, Callee::Named(n) if n.starts_with(crate::decompile::passes::STRUCT_REF))
+                            && let [Expr::StackAddr(o)] = v.as_slice()
+                            && pp.ty.kind == crate::decompile::proto::TKind::Aggregate
+                            && let Some(r) = env.record_of(&pp.ty)
+                            && r.size > 0
+                        {
+                            let mut t = pp.ty.clone();
+                            t.size = r.size;
+                            copied.push((*o, t));
+                        }
+                    }
+                }
+            }
+            // A struct returned through memory the caller gives, into a
+            // stack slot: the slot a variable of the struct
+            // (`OSSL_PARAM var_a0;`).
+            if let StmtKind::Call { callee, hints, args, tail: false, .. } = &s.kind
+                && let Some(d) = hints.into.as_deref().or_else(|| {
+                    ctx.callee_proto(callee).is_none().then(|| args.first()).flatten()
+                })
+                && let Expr::StackAddr(o) = *d
+                && !crate::switches::on("KIRE_RET_MEM_SLOT_OFF")
+                && let Some(ret) = ctx.ret_mem_of(callee, f.conv)
+                && let Some(r) = env.record_of(&ret)
+                && r.size > 0
+            {
+                let mut t = ret;
+                t.size = r.size;
+                rets.push((o, t));
+            }
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::Call(c, args) = x {
+                        look(c, args);
+                    }
+                });
+            }
+        }
+    }
+    found.extend(rets);
+    found.extend(copied);
+    found.extend(escaping_objects(f, ctx, &env, &found));
+    found.extend(walked_arrays(f));
+    found.sort_by_key(|x| x.0);
+    found.dedup_by(|a, b| a.0 == b.0 && a.1.text == b.1.text);
+    for (o, t) in found {
+        let end = o + t.size as i64;
+        // Not over a parameter, another struct, or the return address.
+        let clash = vars
+            .iter()
+            .any(|(s, v)| *s < end && o < s + v.size.max(1) as i64)
+            || param_slots.keys().any(|s| (o..end).contains(s))
+            || (o < 0 && end > 0);
+        if !clash {
+            vars.insert(o, t);
+        }
+    }
+    vars
+}
+
+/// Stack slots walked by a pointer (`p = &var_58; do ... while (p += 8 !=
+/// &var_48)`): one array from the first to the end the pointer is
+/// compared with (C may lay out two variables apart, or the other way
+/// round).
+pub(super) fn walked_arrays(f: &Func) -> Vec<(i64, crate::decompile::proto::CType)> {
+    let mut starts: HashMap<Loc, std::collections::BTreeSet<i64>> = HashMap::default();
+    // (Stepped: `p += 8`; not a choice of one of two objects.)
+    let mut stepped: HashSet<Loc> = HashSet::default();
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if let StmtKind::Assign(l, Expr::StackAddr(o)) = &s.kind {
+                starts.entry(*l).or_default().insert(*o);
+            }
+            if let StmtKind::Assign(l, Expr::Bin(BinOp::Add, x, c, _)) = &s.kind
+                && **x == Expr::Loc(*l)
+                && matches!(**c, Expr::Const(k, _) if k > 0 && k <= 64)
+            {
+                stepped.insert(*l);
+            }
+        }
+    }
+    starts.retain(|l, _| stepped.contains(l));
+    let base = |e: &Expr| -> Option<Loc> {
+        match e {
+            Expr::Loc(l) => Some(*l),
+            Expr::Bin(BinOp::Add | BinOp::Sub, x, c, _) if matches!(**c, Expr::Const(..)) => {
+                match &**x {
+                    Expr::Loc(l) => Some(*l),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    for b in &f.blocks {
+        for s in &b.stmts {
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    let Expr::Cmp(_, l, r, 8) = x else { return };
+                    let (end, other) = match (&**l, &**r) {
+                        (Expr::StackAddr(o), y) | (y, Expr::StackAddr(o)) => (*o, y),
+                        _ => return,
+                    };
+                    let Some(v) = base(other) else { return };
+                    let Some(set) = starts.get(&v) else { return };
+                    for &a in set.range(..end) {
+                        let n = end - a;
+                        if (2..=0x1000).contains(&n) {
+                            let byte = crate::decompile::proto::CType {
+                                text: "uint8_t".into(),
+                                size: 1,
+                                kind: crate::decompile::proto::TKind::Uint,
+                                pointee: None,
+                            };
+                            out.push((
+                                a,
+                                crate::decompile::proto::CType {
+                                    text: format!("uint8_t[{n}]"),
+                                    size: n as u32,
+                                    kind: crate::decompile::proto::TKind::Aggregate,
+                                    pointee: Some(Box::new(byte)),
+                                },
+                            ));
+                        }
+                    }
+                });
+            }
+        }
+    }
+    out
+}
+
+impl Printer<'_> {
+    /// See `slot_renames`.
+    pub(super) fn find_slot_renames(&self) -> HashMap<i64, String> {
+        let mut taken: HashSet<String> = (0..self.f.params.len() as u32)
+            .map(|i| self.param_name(i))
+            .collect();
+        // And the register variables' names (`len_2` as a register's
+        // second value).
+        for (v, info) in &self.f.vars {
+            if matches!(
+                v,
+                crate::decompile::typing::Var::Reg(_) | crate::decompile::typing::Var::Web(..)
+            ) && let Some(n) = &info.name
+            {
+                taken.insert(n.clone());
+            }
+        }
+        let mut slots: Vec<(i64, String)> = self
+            .f
+            .vars
+            .iter()
+            .filter_map(|(v, info)| match v {
+                crate::decompile::typing::Var::Stack(o) if !self.param_slots.contains_key(o) => {
+                    info.name.clone().map(|n| (*o, n))
+                }
+                _ => None,
+            })
+            .collect();
+        slots.sort();
+        // (And the names the slots' other values take, `skip_2` for the
+        // second value of the slot named `skip`: not given to a second
+        // slot of the same name, which had declared `skip_2` twice (MSVC
+        // x64 SDL3's `SDL_BlendFillRect_RGB`, two scopes' `skip`). Change
+        // 636, `KIRE_SLOT_WEB_NAMES_TAKEN_OFF`.)
+        let webs_taken = !crate::switches::on("KIRE_SLOT_WEB_NAMES_TAKEN_OFF");
+        let mut webs: HashMap<i64, Vec<u16>> = HashMap::default();
+        for &(slot, k) in self.f.slot_webs.values() {
+            webs.entry(slot).or_default().push(k);
+        }
+        // (And a parameter's slot's other values, `id_2`, change 640: a
+        // local of the PDB named `id` isn't renamed to that too.)
+        if webs_taken {
+            for (&slot, ks) in &webs {
+                if let Some(&i) = self.param_slots.get(&slot) {
+                    let n = self.param_name(i);
+                    for k in ks {
+                        taken.insert(format!("{n}_{}", k + 1));
+                    }
+                }
+            }
+        }
+        let mut out = HashMap::default();
+        for (o, n) in slots {
+            let kept = !taken.contains(&n);
+            let m = if kept {
+                n.clone()
+            } else {
+                let mut k = 2;
+                while taken.contains(&format!("{n}_{k}")) {
+                    k += 1;
+                }
+                format!("{n}_{k}")
+            };
+            taken.insert(m.clone());
+            if webs_taken && let Some(ks) = webs.get(&o) {
+                for k in ks {
+                    taken.insert(format!("{m}_{}", k + 1));
+                }
+            }
+            if !kept {
+                out.insert(o, m);
+            }
+        }
+        out
+    }
+
+    /// See `array_ends`: `r12 = offs; ... while (r12 != p)` with `p` set
+    /// to `&count[2]` and `count` just below `offs`.
+    pub(super) fn find_array_ends(&self) -> HashMap<(u8, u16), String> {
+        let key = |l: &Loc| match l {
+            Loc::Web(r, n) => Some((*r, *n)),
+            Loc::Reg(r) => Some((*r, 0)),
+            _ => None,
+        };
+        // The stack addresses each variable is set to, and how often it is set.
+        let mut addrs: HashMap<(u8, u16), Vec<i64>> = HashMap::default();
+        let mut sets: HashMap<(u8, u16), usize> = HashMap::default();
+        for b in &self.f.blocks {
+            for st in &b.stmts {
+                if let StmtKind::Assign(l, e) = &st.kind
+                    && let Some(k) = key(l)
+                {
+                    *sets.entry(k).or_default() += 1;
+                    if let Expr::StackAddr(o) = e {
+                        addrs.entry(k).or_default().push(*o);
+                    }
+                }
+            }
+        }
+        let mut out = HashMap::default();
+        for b in &self.f.blocks {
+            for st in &b.stmts {
+                for e in st.exprs() {
+                    e.walk(&mut |x| {
+                        let Expr::Cmp(_, a, b, _) = x else { return };
+                        let (Expr::Loc(la), Expr::Loc(lb)) = (&**a, &**b) else {
+                            return;
+                        };
+                        let (Some(ka), Some(kb)) = (key(la), key(lb)) else {
+                            return;
+                        };
+                        for (end, walker) in [(ka, kb), (kb, ka)] {
+                            let (Some([o]), Some(1)) =
+                                (addrs.get(&end).map(|v| v.as_slice()), sets.get(&end))
+                            else {
+                                continue;
+                            };
+                            let Some((start, ty)) =
+                                crate::decompile::typing::Types::stack_var(self, o - 1)
+                            else {
+                                continue;
+                            };
+                            let Some(el) = ty.pointee.as_ref().filter(|e| e.size > 0) else {
+                                continue;
+                            };
+                            if ty.kind != crate::decompile::proto::TKind::Aggregate
+                                || start + ty.size as i64 != *o
+                                || !addrs
+                                    .get(&walker)
+                                    .is_some_and(|w| w.iter().any(|w| *w >= start && w < o))
+                            {
+                                continue;
+                            }
+                            let name = self.expr(&Expr::StackAddr(start), 16);
+                            out.insert(end, format!("&{name}[{}]", ty.size / el.size));
+                        }
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Names for register variables from how they are used, where nothing
+    /// gives them one: what a well-known function returns (`fd =
+    /// fileno(f)`, `len = strlen(s)`), the parameter of a prototype it is
+    /// passed to (`fchown(fd, owner, group)`), the struct it points to
+    /// (`node`), or `result` for what is returned. Each name once.
+    pub(super) fn names_from_use(&self) {
+        use crate::decompile::typing::Var;
+        let f = self.f;
+        let key = |e: &Expr| -> Option<(u8, u16)> {
+            let mut e = e;
+            while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = e {
+                e = x;
+            }
+            match e {
+                Expr::Loc(Loc::Reg(r)) if !self.param_regs.contains_key(r) => Some((*r, 0)),
+                Expr::Loc(Loc::Web(r, n)) => Some((*r, *n)),
+                _ => None,
+            }
+        };
+        let given = |k: (u8, u16)| {
+            let v = if k.1 == 0 {
+                Var::Reg(k.0)
+            } else {
+                Var::Web(k.0, k.1)
+            };
+            self.var_info(v).is_some_and(|i| i.name.is_some())
+        };
+        // Names of the parameters and of variables given names.
+        let mut taken: HashSet<String> = HashSet::default();
+        for i in 0..f.params.len() {
+            taken.insert(self.param_name(i as u32));
+        }
+        for v in f.vars.values() {
+            if let Some(n) = &v.name {
+                taken.insert(n.clone());
+            }
+        }
+        // (And the stack variables renamed apart: `len_2`.)
+        taken.extend(self.slot_renames.values().cloned());
+        // (And a slot's other values, `channels_2` for the second value
+        // in the parameter `channels`'s slot: a register isn't given the
+        // name too, which had declared `channels_2` twice in x86 SDL3's
+        // `SwizzleAudio`. Change 640, `KIRE_SLOT_WEB_NAMES_KEPT_OFF`.)
+        if !crate::switches::on("KIRE_SLOT_WEB_NAMES_KEPT_OFF") {
+            for &w in f.slot_webs.keys() {
+                taken.insert(self.slot_name(w));
+            }
+        }
+        let named_already = taken.clone();
+        // Type names (a struct known by its name alone, `node`, is written
+        // so as a type too): no variable takes one.
+        // (Looked up, not a set of them all made for each function: Spotify's
+        // libcef.dll's 576,000 structs. Since change 459; with
+        // KIRE_TYPE_NAMES_SET, the set as before.)
+        let as_set = crate::switches::on("KIRE_TYPE_NAMES_SET");
+        let type_set: HashSet<&str> = if as_set {
+            self.env
+                .typedefs
+                .keys()
+                .map(String::as_str)
+                .chain(self.env.records.keys().map(|k| k.as_str()).filter(|k| !k.contains(' ')))
+                .collect()
+        } else {
+            HashSet::default()
+        };
+        let env = &self.env;
+        let is_type = |n: &str| {
+            if as_set {
+                type_set.contains(n)
+            } else {
+                env.typedefs.contains_key(n) || (!n.contains(' ') && env.records.contains_key(n))
+            }
+        };
+        // A parameter the prototype doesn't name, as it is passed on: the
+        // first parameter of a prototype it goes to (IDA names them so).
+        let param_of = |e: &Expr| -> Option<u32> {
+            let mut e = e;
+            while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = e {
+                e = x;
+            }
+            let i = match e {
+                Expr::Param(i, _) => *i,
+                Expr::Loc(Loc::Reg(r)) => self.param_regs.get(r)?.0,
+                _ => return None,
+            };
+            if (i == 0 && self.f.this_param) || self.f.named_params.iter().any(|(k, _)| *k == i) {
+                return None;
+            }
+            // (No name of its own: none, or the `a1` an inferred type
+            // comes with.)
+            match self.param_decl(i) {
+                None => Some(i),
+                Some((n, _)) if *n == format!("a{}", i + 1) => Some(i),
+                _ => None,
+            }
+        };
+        // Registers that only ever hold a copy of one parameter (kept in a
+        // callee-saved register across calls: `rbx = a2; ... fopen(rbx)`).
+        let mut copy_of: HashMap<VarKey, Option<u32>> = HashMap::default();
+        for b in &f.blocks {
+            for s in &b.stmts {
+                for d in s.defs() {
+                    let Some(k) = key(&Expr::Loc(d)) else {
+                        continue;
+                    };
+                    let p = match &s.kind {
+                        StmtKind::Assign(l, v) if *l == d => {
+                            let mut v = v;
+                            while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = v
+                            {
+                                v = x;
+                            }
+                            match v {
+                                Expr::Param(i, _) => Some(*i),
+                                Expr::Loc(Loc::Reg(r)) => self.param_regs.get(r).map(|p| p.0),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let e = copy_of.entry(k).or_insert(p);
+                    if *e != p {
+                        *e = None;
+                    }
+                }
+            }
+        }
+        let param_of = |e: &Expr| -> Option<u32> {
+            param_of(e).or_else(|| {
+                let i = (*copy_of.get(&key(e)?)?)?;
+                if (i == 0 && self.f.this_param) || self.f.named_params.iter().any(|(k, _)| *k == i)
+                {
+                    return None;
+                }
+                match self.param_decl(i) {
+                    None => Some(i),
+                    Some((n, _)) if *n == format!("a{}", i + 1) => Some(i),
+                    _ => None,
+                }
+            })
+        };
+        let mut param_want: HashMap<u32, (usize, String)> = HashMap::default();
+        let mut slot_want: HashMap<i64, (usize, String)> = HashMap::default();
+        // (Copies of parameters: named after them once they are named.)
+        let mut copies: Vec<(Option<VarKey>, u32)> = Vec::new();
+        // (priority, order seen, name)
+        let mut want: HashMap<(u8, u16), (u8, usize, String)> = HashMap::default();
+        let mut seen = 0usize;
+        let mut offer = |k: Option<(u8, u16)>, prio: u8, name: &str| {
+            let Some(k) = k else { return };
+            if given(k) || !good_name(name) {
+                return;
+            }
+            // A prototype's parameter named like a variable already (its
+            // address in a register: `&nbytes_out`): not that name again.
+            if prio == 1 && named_already.contains(name) {
+                return;
+            }
+            seen += 1;
+            let e = want.entry(k).or_insert((u8::MAX, 0, String::new()));
+            if prio < e.0 {
+                *e = (prio, seen, name.to_string());
+            }
+        };
+        let callee_name = |c: &Callee| -> Option<String> {
+            match c {
+                Callee::Named(n) => Some(n.clone()),
+                Callee::Addr(a) => (self.ctx.name_at)(*a),
+                Callee::Ptr(_) => None,
+            }
+        };
+        for b in &f.blocks {
+            for s in &b.stmts {
+                // Calls: what they return, what their parameters are called.
+                let mut calls: Vec<NameCall> = Vec::new();
+                match &s.kind {
+                    StmtKind::Call {
+                        callee, args, ret, ..
+                    } => calls.push((
+                        callee.clone(),
+                        args.clone(),
+                        ret.as_ref().and_then(|l| key(&Expr::Loc(*l))),
+                    )),
+                    StmtKind::Assign(l, Expr::Call(c, args)) => {
+                        calls.push(((**c).clone(), args.clone(), key(&Expr::Loc(*l))))
+                    }
+                    StmtKind::Return(Some(e)) => offer(key(e), 4, "result"),
+                    // A copy of a parameter (kept in a register a call
+                    // leaves alone): the parameter's name, again.
+                    StmtKind::Assign(l, v) => {
+                        let mut v = v;
+                        while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = v {
+                            v = x;
+                        }
+                        let param = match v {
+                            Expr::Param(i, _) => Some(*i),
+                            Expr::Loc(Loc::Reg(r)) => self.param_regs.get(r).map(|p| p.0),
+                            _ => None,
+                        };
+                        if let Some(i) = param {
+                            copies.push((key(&Expr::Loc(*l)), i));
+                        }
+                    }
+                    _ => {}
+                }
+                for e in s.exprs() {
+                    e.walk(&mut |x| {
+                        if let Expr::Call(c, args) = x {
+                            calls.push(((**c).clone(), args.clone(), None));
+                        }
+                    });
+                }
+                for (c, args, ret) in &calls {
+                    let (c, ret) = (c, *ret);
+                    let name = callee_name(c);
+                    if let Some(n) = name.as_deref() {
+                        taken.insert(n.to_string());
+                        if let Some(r) = result_name(n) {
+                            // (Memory: what it is for, from its type, first.)
+                            offer(ret, if r == "buf" { 3 } else { 0 }, r);
+                        }
+                    }
+                    // (A function of the binary's without a prototype: the
+                    // names its summary gives its parameters, from what it
+                    // passes them to.)
+                    let pnames: Vec<Option<String>> = match self.ctx.callee_proto(c) {
+                        Some(p) => p.params.iter().map(|q| q.name.clone()).collect(),
+                        None => match c {
+                            crate::decompile::ir::Callee::Addr(t) => self
+                                .ctx
+                                .known_ref()
+                                .get(t)
+                                .map(|k| k.param_names.clone())
+                                .unwrap_or_default(),
+                            _ => Vec::new(),
+                        },
+                    };
+                    {
+                        for (a, n) in args.iter().zip(&pnames) {
+                            if let Some(n) = n {
+                                offer(key(a), 1, n);
+                                // (A one-letter name too, as C's
+                                // prototypes have them: `s`, `n`, `p`.)
+                                // A stack variable whose address it is.
+                                if let Expr::StackAddr(o) = a
+                                    && *o < 0
+                                    && good_name(n)
+                                    && !self.slot_renames.contains_key(o)
+                                    && !slot_want.contains_key(o)
+                                {
+                                    slot_want.insert(*o, (slot_want.len(), n.clone()));
+                                }
+                                if let Some(i) = param_of(a)
+                                    && (good_name(n)
+                                        || (n.len() == 1
+                                            && n.chars().all(|c| c.is_ascii_alphabetic())
+                                            && n != "a"))
+                                    && !param_want.contains_key(&i)
+                                {
+                                    param_want.insert(i, (param_want.len(), n.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Names already in use: functions, globals, types.
+        // (From here on a name is taken if a type has it too: `is_type`.)
+        for b in &f.blocks {
+            for s in &b.stmts {
+                for e in s.exprs() {
+                    e.walk(&mut |x| {
+                        if let Expr::Global(g) = x
+                            && let Some(n) = (self.ctx.name_at)(*g)
+                        {
+                            taken.insert(n);
+                        }
+                    });
+                }
+            }
+        }
+        // The parameters' first (their names are the function's
+        // interface), each once.
+        let mut params: Vec<(u32, (usize, String))> = param_want.into_iter().collect();
+        params.sort_by_key(|(i, (at, _))| (*at, *i));
+        let mut pnamed = self.param_named.borrow_mut();
+        for (i, (_, n)) in params {
+            let mut name = n.clone();
+            let mut k = 2;
+            while taken.contains(&name) || is_type(&name) || C_WORDS.contains(&name.as_str()) {
+                name = format!("{n}_{k}");
+                k += 1;
+            }
+            taken.insert(name.clone());
+            pnamed.insert(i, name);
+        }
+        drop(pnamed);
+        // Then the stack variables (not those the debug information or the
+        // typing named).
+        let mut slots: Vec<(i64, (usize, String))> = slot_want
+            .into_iter()
+            .filter(|(o, _)| {
+                self.var_info(crate::decompile::typing::Var::Stack(*o))
+                    .and_then(|v| v.name.as_ref())
+                    .is_none()
+                    && !self.param_slots.contains_key(o)
+                    && !self.f.slot_webs.contains_key(o)
+            })
+            .collect();
+        slots.sort_by_key(|(o, (at, _))| (*at, *o));
+        let mut snamed = self.slot_named.borrow_mut();
+        for (o, (_, n)) in slots {
+            let mut name = n.clone();
+            let mut k = 2;
+            while taken.contains(&name) || is_type(&name) || C_WORDS.contains(&name.as_str()) {
+                name = format!("{n}_{k}");
+                k += 1;
+            }
+            taken.insert(name.clone());
+            snamed.insert(o, name);
+        }
+        drop(snamed);
+        for (k, i) in copies {
+            offer(k, 2, &self.param_name(i));
+        }
+        // The struct a pointer points to.
+        let types: Vec<((u8, u16), crate::decompile::proto::CType)> = self
+            .inferred
+            .borrow()
+            .iter()
+            .filter_map(|(v, t)| match v {
+                Var::Reg(r) if !self.param_regs.contains_key(r) => Some(((*r, 0), t.clone())),
+                Var::Web(r, n) => Some(((*r, *n), t.clone())),
+                _ => None,
+            })
+            .collect();
+        // (In the order they are first written: the first is `node`.)
+        let mut first: HashMap<VarKey, usize> = HashMap::default();
+        let mut at = 0usize;
+        for b in &f.blocks {
+            for s in &b.stmts {
+                for d in s.defs() {
+                    if let Some(k) = key(&Expr::Loc(d)) {
+                        first.entry(k).or_insert(at);
+                    }
+                }
+                at += 1;
+            }
+        }
+        let mut types = types;
+        types.sort_by_key(|(k, _)| (first.get(k).copied().unwrap_or(usize::MAX), *k));
+        // (The pointed-to types other variables are written with by their
+        // bare names, `stack_st_SSL_CIPHER*`: a variable named so, from
+        // `struct stack_st_SSL_CIPHER*`, would hide it from their
+        // declarations (clang OpenSSL's `SSL_CTX_new_ex`). Change 737,
+        // `KIRE_BARE_TYPE_VAR_NAME`.)
+        let bare_used: HashSet<String> = if crate::switches::on("KIRE_BARE_TYPE_VAR_NAME") {
+            HashSet::default()
+        } else {
+            types
+                .iter()
+                .filter_map(|(_, t)| t.pointee.as_deref())
+                .map(|p| p.text.trim_start_matches("const ").trim().to_string())
+                .filter(|x| !x.contains(' '))
+                .collect()
+        };
+        for (k, t) in types {
+            if let Some(n) = pointee_name(&t) {
+                // (A struct only declared, written by its own name, `typedef
+                // struct stack_st_void stack_st_void;`, which no table of
+                // types holds, is a type too: a variable called that hid it
+                // from the declarations after it, `stack_st_void*
+                // stack_st_void_2;` in clang OpenSSL's `DTLSv1_listen`. Its
+                // last part, as for a type (`globals_var` is `var`), or
+                // none (`void`). Change 733, `KIRE_OPAQUE_TYPE_VAR_NAME`.)
+                let opaque = (!crate::switches::on("KIRE_OPAQUE_TYPE_VAR_NAME")
+                    && t.pointee.as_deref().is_some_and(|p| p.text.trim_start_matches("const ").trim() == n))
+                    || bare_used.contains(&n);
+                if opaque && !is_type(n.as_str()) {
+                    match n.rsplit_once('_') {
+                        Some((_, last))
+                            if !last.is_empty()
+                                && !last.starts_with(|c: char| c.is_ascii_digit())
+                                && !is_type(last)
+                                && !crate::decompile::emit::keyword(last) =>
+                        {
+                            offer(Some(k), 2, last);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                // `node` is a type: no variable called that (`internal_state`
+                // is `state`).
+                let n = if is_type(n.as_str()) {
+                    match n.rsplit_once('_') {
+                        Some((_, last)) if !is_type(last) => last.to_string(),
+                        _ => continue,
+                    }
+                } else {
+                    n
+                };
+                offer(Some(k), 2, &n);
+            }
+        }
+        let mut order: Vec<(VarKey, (u8, usize, String))> = want.into_iter().collect();
+        order.sort_by_key(|(k, (p, at, _))| (*p, *at, *k));
+        // (The copies of parameters, by statement, worked out before the
+        // names are taken: printing a value reads them.)
+        let param_copies: HashMap<usize, String> = if crate::switches::on("KIRE_COPY_NAMES_OFF")
+            || crate::switches::on("KIRE_PARAM_COPY_NAMES_OFF")
+        {
+            HashMap::default()
+        } else {
+            let params: HashSet<String> = (0..f.params.len())
+                .map(|i| self.param_name(i as u32))
+                .collect();
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .enumerate()
+                .filter_map(|(i, st)| {
+                    let StmtKind::Assign(_, v) = &st.kind else {
+                        return None;
+                    };
+                    let mut v = v;
+                    while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = v {
+                        v = x;
+                    }
+                    // (Only what can be a parameter is printed to see:
+                    // printing every value cost mso97 half an hour.)
+                    if !could_be_param(v) {
+                        return None;
+                    }
+                    let t = self.expr(v, 0);
+                    params.contains(&t).then_some((i, t))
+                })
+                .collect()
+        };
+        // (And the names registers keep, at each width: a variable isn't
+        // named `cl` beside the register `cl`, which had declared `cl`
+        // twice in MSVC x86 Lua's `propagateall` (`traverseLclosure(g,
+        // cl)`). Change 640, `KIRE_REG_NAMES_TAKEN_OFF`.)
+        let mut reg_names: HashSet<String> = HashSet::default();
+        if !crate::switches::on("KIRE_REG_NAMES_TAKEN_OFF") {
+            for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+                for l in st.defs().into_iter().chain(st.uses()) {
+                    let (r, n) = match l {
+                        Loc::Reg(r) => (r, 0),
+                        Loc::Web(r, n) => (r, n),
+                        _ => continue,
+                    };
+                    for w in [1, 2, 4, 8, f.full] {
+                        reg_names.insert(web_name(&(self.reg_name)(r, w), n));
+                    }
+                }
+            }
+        }
+        let mut named = self.named.borrow_mut();
+        for (k, (_, _, n)) in order {
+            let mut name = n.clone();
+            let mut i = 2;
+            while taken.contains(&name)
+                || reg_names.contains(&name)
+                || is_type(&name)
+                || C_WORDS.contains(&name.as_str())
+            {
+                name = format!("{n}_{i}");
+                i += 1;
+            }
+            taken.insert(name.clone());
+            named.insert(k, name);
+        }
+        // A register whose own name is a parameter's (MIPS's a1-a3 beside
+        // the parameters a1, a2, ...): `a1_r`, not a second `a1`.
+        let mut pnames: HashSet<String> = (0..f.params.len() as u32).map(|i| self.param_name(i)).collect();
+        // (And a stack local's the debug information names so, `rdi` a
+        // `tagRID_DEVICE_INFO` in x64 SDL3's
+        // `WIN_CheckKeyboardAndMouseHotplug`: declared twice. Change 668,
+        // `KIRE_REG_LOCAL_NAME_OFF`.)
+        if !crate::switches::on("KIRE_REG_LOCAL_NAME_OFF") {
+            for (v, info) in &f.vars {
+                if let (crate::decompile::typing::Var::Stack(_), Some(n)) = (v, &info.name) {
+                    pnames.insert(n.clone());
+                }
+            }
+        }
+        let mut regs: std::collections::BTreeSet<u8> = Default::default();
+        for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+            for l in st.defs().into_iter().chain(st.uses()) {
+                if let Loc::Reg(r) = l
+                    && !self.param_regs.contains_key(&r)
+                {
+                    regs.insert(r);
+                }
+            }
+        }
+        for r in regs {
+            let mut n = (self.reg_name)(r, f.full);
+            // (Its name at any width: a variadic function's `al`, the
+            // count of vector registers its prologue tests, beside a
+            // parameter `al`, declared twice in OpenSSL's
+            // `ossl_rlayer_fatal`. Change 747, `KIRE_REG_PARAM_WIDTHS_OFF`.)
+            // (Only at the width it is declared with: `int32_t ebx` beside
+            // a parameter `bl` is no clash.)
+            if !pnames.contains(&n)
+                && !crate::switches::on("KIRE_REG_PARAM_WIDTHS_OFF")
+                && let Some(&w) = self.widths.get(&(r, 0)).filter(|w| matches!(w, 1 | 2 | 4))
+            {
+                let m = (self.reg_name)(r, w);
+                if pnames.contains(&m) {
+                    n = m;
+                }
+            }
+            if !pnames.contains(&n) || named.contains_key(&(r, 0)) || given((r, 0)) {
+                continue;
+            }
+            let mut name = format!("{n}_r");
+            let mut i = 2;
+            while taken.contains(&name) || is_type(&name) || pnames.contains(&name) {
+                name = format!("{n}_r{i}");
+                i += 1;
+            }
+            taken.insert(name.clone());
+            named.insert((r, 0), name);
+        }
+        // A register given only a copy of a named variable (kept where a
+        // call leaves it: `fd = fileno(f); ebp = fd; ... fchown(ebp, ...)`):
+        // that name again (`fd_2`), not the register's.
+        if crate::switches::on("KIRE_COPY_NAMES_OFF") {
+            return;
+        }
+        let mut defs: HashMap<VarKey, usize> = HashMap::default();
+        for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+            for d in st.defs() {
+                if let Some(k) = key(&Expr::Loc(d)) {
+                    *defs.entry(k).or_default() += 1;
+                }
+            }
+        }
+        for _ in 0..3 {
+            let mut more: Vec<(VarKey, String)> = Vec::new();
+            for (si, st) in f.blocks.iter().flat_map(|b| &b.stmts).enumerate() {
+                let StmtKind::Assign(l, v) = &st.kind else {
+                    continue;
+                };
+                let mut v = v;
+                while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = v {
+                    v = x;
+                }
+                let Some(to) = key(&Expr::Loc(*l)) else {
+                    continue;
+                };
+                if named.contains_key(&to) || given(to) || defs.get(&to) != Some(&1) {
+                    continue;
+                }
+                // A copy of a parameter (`edi = msg`, kept while msg's own
+                // slot is lent out for a result): its name again, `msg_2`.
+                let from_param = param_copies.get(&si);
+                let n = match (key(v), from_param) {
+                    (_, Some(p)) => p,
+                    (Some(from), None) if from != to => match named.get(&from) {
+                        Some(n) => n,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                // (The base name, not `fd_2_2`.)
+                let base = match n.rsplit_once('_') {
+                    Some((b, d)) if d.chars().all(|c| c.is_ascii_digit()) => b.to_string(),
+                    _ => n.clone(),
+                };
+                more.push((to, base));
+            }
+            if more.is_empty() {
+                break;
+            }
+            for (k, n) in more {
+                if named.contains_key(&k) {
+                    continue;
+                }
+                let mut name = format!("{n}_2");
+                let mut i = 3;
+                while taken.contains(&name) || is_type(&name) || C_WORDS.contains(&name.as_str()) {
+                    name = format!("{n}_{i}");
+                    i += 1;
+                }
+                taken.insert(name.clone());
+                named.insert(k, name);
+            }
+        }
+    }
+
+    /// Registers and stack slots that only ever hold values of one pointer
+    /// type (`rbx = l->head; ... rbx = rbx->next`) have that type.
+    pub(super) fn infer_var_types(&self) {
+        use crate::decompile::typing::{Var, expr_type};
+        let f = self.f;
+        let full = f.full;
+        let mut given: HashMap<Var, Vec<&Expr>> = HashMap::default();
+        let mut rets: HashMap<Var, Vec<Option<crate::decompile::proto::CType>>> =
+            HashMap::default();
+        let mut bad: HashSet<Var> = HashSet::default();
+        // Where variables' values go: (variable, the use) to learn their
+        // type from (stored into a typed place, passed to a typed
+        // parameter, returned, copied to a typed variable).
+        enum Use<'u> {
+            Store(&'u Expr, u8),
+            Arg(Callee, usize),
+            Ret,
+            Copy(Var),
+        }
+        let var_of = |e: &Expr| -> Option<Var> {
+            match e {
+                Expr::Loc(l) => Var::of_loc(l, full),
+                Expr::Load(a, w, _) if *w == full => match **a {
+                    Expr::StackAddr(o) => Some(Var::Stack(o)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let mut uses: Vec<(Var, Use)> = Vec::new();
+        for b in &f.blocks {
+            for s in &b.stmts {
+                match &s.kind {
+                    StmtKind::Store(a, v, w) => {
+                        if let Some(x) = var_of(v) {
+                            uses.push((x, Use::Store(a, *w)));
+                        }
+                    }
+                    StmtKind::Return(Some(v)) => {
+                        if let Some(x) = var_of(v) {
+                            uses.push((x, Use::Ret));
+                        }
+                    }
+                    StmtKind::Assign(l, v) => {
+                        let to = Var::of_loc(l, full);
+                        if let (Some(x), Some(to)) = (var_of(v), to) {
+                            uses.push((x, Use::Copy(to)));
+                        }
+                    }
+                    _ => {}
+                }
+                for e in s.exprs() {
+                    e.walk(&mut |x| {
+                        if let Expr::Call(c, args) = x {
+                            for (k, a) in args.iter().enumerate() {
+                                if let Some(v) = var_of(a) {
+                                    uses.push((v, Use::Arg((**c).clone(), k)));
+                                }
+                            }
+                        }
+                    });
+                }
+                if let StmtKind::Call { callee, args, .. } = &s.kind {
+                    for (k, a) in args.iter().enumerate() {
+                        if let Some(v) = var_of(a) {
+                            uses.push((v, Use::Arg(callee.clone(), k)));
+                        }
+                    }
+                }
+                match &s.kind {
+                    StmtKind::Assign(l @ (Loc::Reg(_) | Loc::Web(..)), e) => {
+                        // (Not a register that is its parameter.)
+                        let own = matches!((l, e), (Loc::Reg(r), Expr::Param(i, _))
+                            if self.param_regs.get(r).is_some_and(|p| p.0 == *i));
+                        if !own && let Some(v) = Var::of_loc(l, full) {
+                            given.entry(v).or_default().push(e);
+                        }
+                    }
+                    StmtKind::Assign(Loc::Stack(o, w), e) => {
+                        if *w == full {
+                            given.entry(Var::Stack(*o)).or_default().push(e);
+                        } else {
+                            bad.insert(Var::Stack(*o));
+                        }
+                    }
+                    StmtKind::Store(Expr::StackAddr(o), v, w) => {
+                        if *w == full {
+                            given.entry(Var::Stack(*o)).or_default().push(v);
+                        } else {
+                            bad.insert(Var::Stack(*o));
+                        }
+                    }
+                    StmtKind::Call {
+                        ret, ret2, callee, ..
+                    } => {
+                        let proto = self.ctx.callee_proto(callee);
+                        for (k, l) in [(0, ret), (1, ret2)] {
+                            let Some(l) = l else { continue };
+                            let v = match l {
+                                Loc::Stack(o, _) => Var::Stack(*o),
+                                l => match Var::of_loc(l, full) {
+                                    Some(v) => v,
+                                    None => continue,
+                                },
+                            };
+                            // A pair: the part this register holds.
+                            let t = proto
+                                .as_ref()
+                                .and_then(|p| match p.ret_parts.get(k) {
+                                    Some(t) => Some(t.clone()),
+                                    None if k == 0 => Some(p.ret.clone()),
+                                    None => None,
+                                })
+                                .filter(|t| !t.is_void());
+                            rets.entry(v).or_default().push(t);
+                        }
+                    }
+                    StmtKind::Asm { writes, .. } => {
+                        for l in writes {
+                            match l {
+                                Loc::Reg(_) | Loc::Web(..) => {
+                                    bad.extend(Var::of_loc(l, full));
+                                }
+                                Loc::Stack(o, _) => {
+                                    bad.insert(Var::Stack(*o));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let fixed = |v: &Var| -> bool {
+            match v {
+                Var::Reg(r) => self.param_regs.contains_key(r),
+                Var::Web(..) => false,
+                Var::Stack(o) => {
+                    self.param_slots.contains_key(o) || self.slot_copies.contains_key(o)
+                }
+            }
+        };
+        let cands: Vec<Var> = given
+            .keys()
+            .chain(rets.keys())
+            .copied()
+            .filter(|v| {
+                !bad.contains(v) && !fixed(v) && self.f.vars.get(v).is_none_or(|i| i.ty.is_none())
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if cands.is_empty() {
+            return;
+        }
+        let same = |a: &crate::decompile::proto::CType, b: &crate::decompile::proto::CType| {
+            strip_const(&a.text) == strip_const(&b.text) && a.size == b.size
+        };
+        let is_null = |e: &Expr| matches!(e, Expr::Const(0, _));
+        // The readable view: a variable given a string literal points at
+        // characters (`const char* ecx_3 = "<eof>"`, not `int32_t`; then
+        // `ecx_3[1]`); C that compiles keeps its type (a C++ unit can't
+        // write through a `const char*`). Change 523,
+        // `KIRE_STRING_VARS_OFF`.
+        let literals = !self.ctx.compilable.get() && !crate::switches::on("KIRE_STRING_VARS_OFF");
+        let literal = |e: &Expr| -> bool {
+            literals
+                && matches!(e, Expr::Global(g)
+                    if (self.ctx.name_at)(*g).is_none()
+                        && (self.ctx.string_at)(*g).is_some_and(|(_, wide)| !wide))
+        };
+        let chars = crate::decompile::proto::pointer_to(
+            crate::decompile::proto::CType {
+                text: "const char".into(),
+                size: 1,
+                kind: crate::decompile::proto::TKind::Int,
+                pointee: None,
+            },
+            full as u32,
+        );
+        let is_chars = |t: &crate::decompile::proto::CType| {
+            t.kind == crate::decompile::proto::TKind::Pointer
+                && t.pointee.as_deref().is_some_and(|p| p.size == 1 && is_char_text(&p.text))
+        };
+        let void_ptr =
+            |t: &crate::decompile::proto::CType| t.pointee.as_ref().is_some_and(|p| p.is_void());
+        // (A pointer, or an enum the declarations give: its values then
+        // print as its enumerators.)
+        let enums = &self.env_ref().enumerators;
+        let useful = |t: &crate::decompile::proto::CType| {
+            (t.kind == crate::decompile::proto::TKind::Pointer
+                && t.pointee.is_some()
+                && !void_ptr(t))
+                || (!enums.is_empty()
+                    && !self.ctx.compilable.get()
+                    && enums.contains_key(t.text.trim()))
+        };
+        let ret_type = self
+            .f
+            .proto
+            .as_ref()
+            .map(|p| p.ret.clone())
+            .or_else(|| self.f.ret_decl.clone());
+        // The type a use wants.
+        let wanted = |u: &Use| -> Option<crate::decompile::proto::CType> {
+            match u {
+                Use::Store(a, w) => {
+                    crate::decompile::typing::access(self, a, *w, false).map(|p| p.ty)
+                }
+                Use::Arg(c, k) => self
+                    .ctx
+                    .callee_proto(c)?
+                    .params
+                    .get(*k)
+                    .map(|p| p.ty.clone()),
+                Use::Ret => ret_type.clone(),
+                Use::Copy(to) => expr_type(self, &to.expr(full)),
+            }
+        };
+        // A register given a parameter's value only (`msg_2 = msg`, a copy
+        // kept while the parameter's slot holds something else): the
+        // parameter's type.
+        let params: HashSet<String> = if crate::switches::on("KIRE_PARAM_COPY_NAMES_OFF") {
+            HashSet::default()
+        } else {
+            (0..f.params.len())
+                .map(|i| self.param_name(i as u32))
+                .collect()
+        };
+        let param_copy = |v: &Var| -> Option<crate::decompile::proto::CType> {
+            if params.is_empty() || matches!(v, Var::Stack(_)) || rets.contains_key(v) {
+                return None;
+            }
+            let [e] = given.get(v)?.as_slice() else {
+                return None;
+            };
+            if !could_be_param(e) || !params.contains(&self.expr(e, 0)) {
+                return None;
+            }
+            expr_type(self, e).filter(|t| !t.is_void() && t.size == full as u32)
+        };
+        for _ in 0..6 {
+            let mut changed = false;
+            // Propose: the type of a value given, or of a use, now known.
+            for v in &cands {
+                if self.inferred.borrow().contains_key(v) {
+                    continue;
+                }
+                let t = param_copy(v).or_else(|| {
+                    given
+                        .get(v)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| expr_type(self, e))
+                        .find(|t| useful(t))
+                        .or_else(|| {
+                            rets.get(v)
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .find(|t| useful(t))
+                                .cloned()
+                        })
+                        .or_else(|| {
+                            uses.iter()
+                                .filter(|(x, _)| x == v)
+                                .filter_map(|(_, u)| wanted(u))
+                                .find(|t| useful(t))
+                        })
+                        // A string literal given: characters.
+                        .or_else(|| {
+                            given
+                                .get(v)
+                                .into_iter()
+                                .flatten()
+                                .any(|e| literal(e))
+                                .then(|| chars.clone())
+                        })
+                        // Last: an untyped pointer (`void *`), given or returned.
+                        .or_else(|| {
+                            given
+                                .get(v)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| expr_type(self, e))
+                                .chain(rets.get(v).into_iter().flatten().flatten().cloned())
+                                .find(|t| void_ptr(t))
+                        })
+                });
+                if let Some(t) = t {
+                    self.inferred.borrow_mut().insert(*v, t);
+                    changed = true;
+                }
+            }
+            // Check: every value given has it (or is a null or void
+            // pointer; for stack slots, a value of unknown type).
+            loop {
+                let mut current: Vec<(Var, crate::decompile::proto::CType)> = self
+                    .inferred
+                    .borrow()
+                    .iter()
+                    .map(|(k, t)| (*k, t.clone()))
+                    .collect();
+                // In a fixed order: what is dropped first can matter.
+                current.sort_by_key(|(v, _)| *v);
+                let mut dropped = false;
+                for (v, t) in current {
+                    // Stack slots (variables in unoptimized code) and
+                    // registers given one value only hold one thing.
+                    let lenient = matches!(v, Var::Stack(_))
+                        || given.get(&v).map_or(0, |g| g.len())
+                            + rets.get(&v).map_or(0, |r| r.len())
+                            <= 1;
+                    // (An enum's own values: constants among its
+                    // enumerators', or a choice between them.)
+                    let members = (!crate::switches::on("KIRE_DEBUG_ENUMS_OFF"))
+                        .then(|| enums.get(t.text.trim()))
+                        .flatten();
+                    let enum_value = |e: &Expr| -> bool {
+                        fn consts(e: &Expr, out: &mut Vec<u64>) -> bool {
+                            match e {
+                                Expr::Const(k, _) => {
+                                    out.push(*k);
+                                    true
+                                }
+                                Expr::Select(_, a, b) => consts(a, out) && consts(b, out),
+                                _ => false,
+                            }
+                        }
+                        let Some(m) = members else { return false };
+                        let mut ks = Vec::new();
+                        consts(e, &mut ks)
+                            && ks.iter().all(|k| {
+                                m.iter()
+                                    .any(|(_, x)| *x as u64 & 0xffff_ffff == *k & 0xffff_ffff)
+                            })
+                    };
+                    let ok = given.get(&v).into_iter().flatten().all(|e| {
+                        is_null(e)
+                            || enum_value(e)
+                            || (literal(e) && is_chars(&t))
+                            || match expr_type(self, e) {
+                                Some(x) => same(&x, &t) || void_ptr(&x),
+                                None => lenient,
+                            }
+                    }) && rets
+                        .get(&v)
+                        .into_iter()
+                        .flatten()
+                        .all(|r| r.as_ref().is_some_and(|x| same(x, &t) || void_ptr(x)))
+                        && uses
+                            .iter()
+                            .filter(|(x, _)| *x == v)
+                            .all(|(_, u)| match wanted(u) {
+                                Some(x) if useful(&x) => same(&x, &t),
+                                _ => true,
+                            });
+                    if !ok {
+                        self.inferred.borrow_mut().remove(&v);
+                        dropped = true;
+                    }
+                }
+                if !dropped {
+                    break;
+                }
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.locals_from_structs();
+        self.pointers_from_use();
+    }
+
+    /// The readable view: a register's variable with no type that holds a
+    /// pointer struct recovery gave a struct (what a call returned, read
+    /// through at several widths: Lua's `TValue*` from `luaH_get`):
+    /// that struct, its reads its members. Change 535,
+    /// `KIRE_LOCAL_STRUCTS_OFF`.
+    fn locals_from_structs(&self) {
+        use crate::decompile::typing::Var;
+        if self.ctx.compilable.get() || crate::switches::on("KIRE_LOCAL_STRUCTS_OFF") {
+            return;
+        }
+        let lt = self.ctx.local_types.borrow();
+        if lt.is_empty() {
+            return;
+        }
+        let full = self.f.full;
+        let mut found: HashMap<Var, Option<crate::decompile::proto::CType>> = HashMap::default();
+        for b in &self.f.blocks {
+            for s in &b.stmts {
+                let Some(a) = s.addrs.first() else { continue };
+                let Some(t) = lt.get(a) else { continue };
+                let l = match &s.kind {
+                    StmtKind::Call { ret: Some(l), .. } | StmtKind::Assign(l, _) => *l,
+                    _ => continue,
+                };
+                let Some(v) = Var::of_loc(&l, full) else { continue };
+                // (Two different ones given: neither.)
+                let e = found.entry(v).or_insert_with(|| Some(t.clone()));
+                if e.as_ref().is_some_and(|x| x.text != t.text) {
+                    *e = None;
+                }
+            }
+        }
+        for (v, t) in found {
+            let Some(t) = t else { continue };
+            let (reg, n) = match v {
+                Var::Reg(r) => (r, 0),
+                Var::Web(r, n) => (r, n),
+                _ => continue,
+            };
+            // (Not one narrower than a pointer: OpenSSL's `int32_t` result
+            // of a call, `eax_2`, typed a struct pointer, compared `> 0` at
+            // 64 bits. Change 559, `KIRE_LOCAL_STRUCTS_ANY_WIDTH`.)
+            if self.declared_width(reg, n) < full && !crate::switches::on("KIRE_LOCAL_STRUCTS_ANY_WIDTH") {
+                continue;
+            }
+            if self.param_regs.contains_key(&reg) && matches!(v, Var::Reg(_))
+                || self.inferred.borrow().contains_key(&v)
+                || self.var_info(v).is_some_and(|i| i.ty.is_some())
+                || self.vector(reg)
+            {
+                continue;
+            }
+            self.inferred.borrow_mut().insert(v, t);
+        }
+    }
+
+    /// The readable view: a register's variable with no type that is only
+    /// ever read or written through at one width (`*(int8_t*)(edx + 4)`,
+    /// `*(int8_t*)(edx + 5)`) points at numbers of that width: declared
+    /// so, its reads print as elements (`edx[4]`, `edx[5]`). C that
+    /// compiles keeps the number (what it is given, an `int`, would need a
+    /// cast). Change 534, `KIRE_POINTERS_FROM_USE_OFF`.
+    fn pointers_from_use(&self) {
+        use crate::decompile::typing::Var;
+        if self.ctx.compilable.get() || crate::switches::on("KIRE_POINTERS_FROM_USE_OFF") {
+            return;
+        }
+        let f = self.f;
+        let full = f.full;
+        // (variable -> the widths it is read or written through at; None:
+        // a way that rules it out, a float, an offset not a whole number
+        // of elements or below it).
+        let mut seen: HashMap<Var, Option<u8>> = HashMap::default();
+        let mut note = |a: &Expr, w: u8, fl: bool| {
+            let (l, k) = match a {
+                Expr::Loc(l @ (Loc::Reg(_) | Loc::Web(..))) => (*l, 0i64),
+                Expr::Bin(BinOp::Add, x, k, _) => match (&**x, &**k) {
+                    (Expr::Loc(l @ (Loc::Reg(_) | Loc::Web(..))), Expr::Const(k, kw)) => {
+                        (*l, crate::decompile::ir::sign_extend(*k, *kw))
+                    }
+                    _ => return,
+                },
+                _ => return,
+            };
+            let Some(v) = Var::of_loc(&l, full) else { return };
+            let ok = !fl && matches!(w, 1 | 2 | 4 | 8) && k >= 0 && k % i64::from(w) == 0;
+            let e = seen.entry(v).or_insert(Some(w));
+            if !ok || *e != Some(w) {
+                *e = None;
+            }
+        };
+        // (Returned, or given a string: what the function returns, or a
+        // string, says what it is; not the reads through it.)
+        let mut not: HashSet<Var> = HashSet::default();
+        for b in &f.blocks {
+            for s in &b.stmts {
+                match &s.kind {
+                    StmtKind::Return(Some(Expr::Loc(l))) => {
+                        not.extend(Var::of_loc(l, full));
+                    }
+                    StmtKind::Assign(l, Expr::Global(g)) if (self.ctx.string_at)(*g).is_some() => {
+                        not.extend(Var::of_loc(l, full));
+                    }
+                    _ => {}
+                }
+                if let StmtKind::Store(a, v, w) = &s.kind {
+                    note(a, *w, v.is_float());
+                }
+                for e in s.exprs() {
+                    e.walk(&mut |x| {
+                        if let Expr::Load(a, w, fl) = x {
+                            note(a, *w, *fl);
+                        }
+                    });
+                }
+            }
+        }
+        for (v, w) in seen {
+            let Some(w) = w else { continue };
+            if not.contains(&v) {
+                continue;
+            }
+            // (Typed already, a parameter, a stack slot: as it is.)
+            let reg = match v {
+                Var::Reg(r) | Var::Web(r, _) => r,
+                _ => continue,
+            };
+            if self.param_regs.contains_key(&reg) && matches!(v, Var::Reg(_))
+                || self.inferred.borrow().contains_key(&v)
+                || self.var_info(v).is_some_and(|i| i.ty.is_some())
+                || self.vector(reg)
+            {
+                continue;
+            }
+            // (The variable is as wide as a pointer.)
+            let dw = match v {
+                Var::Reg(r) => self.declared_width(r, 0),
+                Var::Web(r, n) => self.declared_width(r, n),
+                _ => 0,
+            };
+            if dw != full {
+                continue;
+            }
+            let t = crate::decompile::proto::pointer_to(
+                crate::decompile::proto::base_type(&super::int_type(w, true), self.ctx.ptr),
+                self.ctx.ptr,
+            );
+            self.inferred.borrow_mut().insert(v, t);
+        }
+    }
+
+    pub(super) fn line(&mut self, text: String, addrs: &[u64]) {
+        // (A `__finally` block's copy on the normal path, right after it.)
+        if let Some(want) = self.skip_lines.front() {
+            if *want == text.trim() {
+                self.skip_lines.pop_front();
+                self.pending.extend(addrs.iter().copied());
+                return;
+            }
+            self.skip_lines.clear();
+        }
+        // (A label right before a block's end gets an empty statement: C
+        // before C23 wants one after every label, MSVC said "missing ';'
+        // before '}'" (`L_1400140f8:` before `} __except`). Change 475,
+        // `KIRE_LABEL_AT_END_BARE`.)
+        if text.trim_start().starts_with('}')
+            && let Some(last) = self.lines.last_mut()
+            && last.trim_start().starts_with("L_")
+            && last.ends_with(':')
+            && !last.trim_start().contains(' ')
+            && !crate::switches::on("KIRE_LABEL_AT_END_BARE")
+        {
+            last.push_str(" ;");
+        }
+        if text.is_empty() {
+            self.lines.push(text);
+        } else {
+            self.lines
+                .push(format!("{}{}", "    ".repeat(self.indent), text));
+        }
+        let n = self.lines.len() as u32;
+        for a in self.pending.drain(..).chain(addrs.iter().copied()) {
+            self.map.push((a, n));
+        }
+    }
+
+    /// A register at a width: its name, or the parameter it holds.
+    pub(super) fn reg(&self, r: u8, w: u8) -> String {
+        if let Some(n) = self
+            .var_info(crate::decompile::typing::Var::Reg(r))
+            .and_then(|v| v.name.clone())
+        {
+            if w >= self.f.full {
+                return n;
+            }
+            return format!("({}){n}", int_type(w, true));
+        }
+        if let Some((i, pw)) = self.param_regs.get(&r) {
+            let name = self.param_name(*i);
+            if w >= *pw || w == self.f.full {
+                return name;
+            }
+            return format!("({}){name}", int_type(w, true));
+        }
+        self.sized(r, 0, w)
+    }
+
+    /// The width a register variable is declared with.
+    pub(super) fn declared_width(&self, r: u8, n: u16) -> u8 {
+        if self.vector(r) {
+            return 16;
+        }
+        self.widths
+            .get(&(r, n))
+            .copied()
+            .filter(|w| *w > 0)
+            .unwrap_or(self.f.full)
+    }
+
+    /// What a vector register variable holds: a float (4), a double (8),
+    /// or the whole vector (16).
+    pub(super) fn vector_width(&self, r: u8, n: u16) -> u8 {
+        // A vector register variable given a type (a pointer moved through
+        // xmm0): as wide as that.
+        let v = if n == 0 {
+            crate::decompile::typing::Var::Reg(r)
+        } else {
+            crate::decompile::typing::Var::Web(r, n)
+        };
+        let ty = self
+            .inferred
+            .borrow()
+            .get(&v)
+            .cloned()
+            .or_else(|| self.var_info(v).and_then(|i| i.ty.clone()));
+        if let Some(t) = ty
+            && matches!(t.size, 4 | 8)
+        {
+            return t.size as u8;
+        }
+        match self.widths.get(&(r, n)) {
+            Some(&w) if w > 0 => w,
+            _ => 8,
+        }
+    }
+
+    /// An expression's C type, a register variable's as declared.
+    pub(super) fn c_type(&self, e: &Expr) -> Option<crate::decompile::proto::CType> {
+        let v = match e {
+            Expr::Loc(Loc::Reg(r)) => crate::decompile::typing::Var::Reg(*r),
+            Expr::Loc(Loc::Web(r, n)) => crate::decompile::typing::Var::Web(*r, *n),
+            _ => return crate::decompile::typing::expr_type(self, e),
+        };
+        self.inferred
+            .borrow()
+            .get(&v)
+            .cloned()
+            .or_else(|| self.var_info(v).and_then(|i| i.ty.clone()))
+            .or_else(|| crate::decompile::typing::expr_type(self, e))
+    }
+
+    pub(super) fn vector(&self, r: u8) -> bool {
+        // (Not x86's segment registers, numbered after the vector ones:
+        // `cs` copied into a context record had been declared `__m128 cs`
+        // and stored as a 16-bit number, which C can't; change 468,
+        // `KIRE_SEGMENT_AS_VECTOR`.)
+        // (`ctx.x86` is every architecture but AArch64: not 32-bit ARM,
+        // whose s0-s5 are numbered there and had been declared integers
+        // too. Change 625, `KIRE_ARM_SINGLE_FLOATS_OFF`. MIPS's singles
+        // there as before: no difftest for MIPS to measure a change.)
+        let x86 = if crate::switches::on("KIRE_ARM_SINGLE_FLOATS_OFF") {
+            self.ctx.x86
+        } else {
+            self.ctx.x86 && !self.ctx.arm32
+        };
+        if x86
+            && (crate::decompile::x86::SEG0..crate::decompile::x86::SEG0 + 6).contains(&r)
+            && !crate::switches::on("KIRE_SEGMENT_AS_VECTOR")
+        {
+            return false;
+        }
+        r >= crate::decompile::simplify::VEC_BASE.with(|v| v.get())
+    }
+
+    /// Whether C takes an expression as printed (`text`) for signed,
+    /// when that is known: by the cast it starts with, its type, or the
+    /// variable's declaration.
+    pub(super) fn sign_of(&self, e: &Expr, text: &str) -> Option<bool> {
+        if matches!(e, Expr::Const(..) | Expr::FConst(..)) || e.is_float() {
+            return None;
+        }
+        let t = text.trim_start();
+        // (A sum, `(int32_t)x ^ edi`: the cast is the first operand's, not
+        // the whole's, an unsigned `edi` makes it unsigned: luaV_mod's
+        // `(hi ^ edi) < 0` printed as a test that never holds. Change 543,
+        // `KIRE_SIGN_OF_SUM_CAST`.)
+        // (A shift is its left operand's type; an unsigned operand makes
+        // any other unsigned too: only a signed cast before other
+        // operations says nothing.)
+        let whole = !matches!(e, Expr::Bin(op, ..) if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Sar))
+            || crate::switches::on("KIRE_SIGN_OF_SUM_CAST");
+        for (pre, s) in [
+            ("(uint", false),
+            ("(int", true),
+            ("*(uint", false),
+            ("*(int", true),
+            // (An element through a cast pointer: `((int8_t*)p)[i]`.)
+            ("((uint", false),
+            ("((int", true),
+        ] {
+            if (whole || !s) && t.starts_with(pre) && t[pre.len()..].starts_with(|c: char| c.is_ascii_digit()) {
+                return Some(s);
+            }
+        }
+        // Bits of an unsigned value: what is left of it (`p[1] & -64` is
+        // 0 to 192 in C, which compares it with 128, not -128).
+        if let Expr::Bin(BinOp::And, x, y, _) = e
+            && [x, y].iter().any(|v| self.unsigned_value(v))
+        {
+            return Some(false);
+        }
+        // (Through a typed pointer, `*p`: the type's.)
+        if t.starts_with('(') || t.starts_with("*(") {
+            return None;
+        }
+        if let Some(ty) = crate::decompile::typing::expr_type(self, e) {
+            return match ty.kind {
+                crate::decompile::proto::TKind::Int => Some(true),
+                crate::decompile::proto::TKind::Uint => Some(false),
+                _ => None,
+            };
+        }
+        match e {
+            Expr::Loc(Loc::Web(r, n)) if !self.vector(*r) => {
+                Some(!self.unsigned.contains(&(*r, *n)))
+            }
+            Expr::Loc(Loc::Reg(r)) if !self.vector(*r) => Some(!self.unsigned.contains(&(*r, 0))),
+            _ => None,
+        }
+    }
+
+    /// Arithmetic C does unsigned because an operand as wide is unsigned
+    /// (`r3_2 + (38 - (r5_2 >> 5))` with `uint32_t r5_2`): what a signed
+    /// conversion to floating point must cast first (SQLite's `computeJD`
+    /// on 32-bit ARM). Change 612.
+    pub(super) fn mixed_unsigned(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor, x, y, w) => [x, y].iter().any(|v| {
+                crate::decompile::simplify::width(v) == *w
+                    && !matches!(***v, Expr::Const(..))
+                    && (self.mixed_unsigned(v) || self.sign_of(v, &self.expr(v, 15)) == Some(false))
+            }),
+            Expr::Bin(BinOp::Shr, x, _, w) => crate::decompile::simplify::width(x) == *w && self.sign_of(x, &self.expr(x, 15)) == Some(false),
+            _ => false,
+        }
+    }
+
+    /// Arithmetic C does unsigned for a 64-bit constant in it that only
+    /// fits unsigned (`-(0x8000000000000000 / n)`: compared with a signed
+    /// value, C makes that unsigned too).
+    pub(super) fn c_unsigned(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Const(v, 8) => *v >= 1 << 63,
+            Expr::Neg(x, 8) | Expr::Not(x, 8) => self.c_unsigned(x),
+            Expr::Bin(
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::UDiv
+                | BinOp::SDiv
+                | BinOp::URem
+                | BinOp::SRem
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Xor,
+                x,
+                y,
+                8,
+            ) => self.c_unsigned(x) || self.c_unsigned(y),
+            _ => false,
+        }
+    }
+
+    /// A variable declared unsigned as wide as `w` because its uses voted
+    /// so (518).
+    pub(super) fn declared_unsigned_var(&self, e: &Expr, w: u8) -> bool {
+        match e {
+            Expr::Loc(Loc::Web(r, n)) if !self.vector(*r) => {
+                self.unsigned.contains(&(*r, *n)) && self.declared_width(*r, *n) == w
+            }
+            Expr::Loc(Loc::Reg(r)) if !self.vector(*r) => {
+                self.unsigned.contains(&(*r, 0)) && self.declared_width(*r, 0) == w
+            }
+            _ => false,
+        }
+    }
+
+    /// Arithmetic C does unsigned because a variable in it is declared
+    /// unsigned as wide as the arithmetic (`uint32_t r1; r1 << 31`: an
+    /// arithmetic shift of it then needs `(int32_t)(r1 << 31) >> 31`,
+    /// zlib's `crc32_combine_op`). Change 526, `KIRE_UNSIGNED_EXPR_CAST_OFF`.
+    pub(super) fn unsigned_arith(&self, e: &Expr, w: u8) -> bool {
+        if crate::switches::on("KIRE_UNSIGNED_EXPR_CAST_OFF") || !matches!(w, 4 | 8) {
+            return false;
+        }
+        match e {
+            Expr::Loc(Loc::Web(r, n)) if !self.vector(*r) => {
+                self.unsigned.contains(&(*r, *n)) && self.declared_width(*r, *n) == w
+            }
+            Expr::Loc(Loc::Reg(r)) if !self.vector(*r) => {
+                self.unsigned.contains(&(*r, 0)) && self.declared_width(*r, 0) == w
+            }
+            // (A member or parameter declared unsigned and as wide: shifted,
+            // `db->mDbFlags << 27 >= 0`, always true in C, where the
+            // machine tested bit 4: 32-bit ARM SQLite's `sqlite3LocateTable`
+            // read the schema again. Change 721,
+            // `KIRE_UNSIGNED_LOAD_CAST_OFF`.)
+            Expr::Load(_, lw, _) | Expr::Param(_, lw)
+                if *lw == w && !crate::switches::on("KIRE_UNSIGNED_LOAD_CAST_OFF") =>
+            {
+                self.c_type(e).is_some_and(|t| {
+                    t.kind == crate::decompile::proto::TKind::Uint && t.size == u32::from(w)
+                })
+            }
+            Expr::Neg(x, v) | Expr::Not(x, v) if *v == w => self.unsigned_arith(x, w),
+            Expr::Bin(BinOp::Shl | BinOp::Shr, x, _, v) if *v == w => self.unsigned_arith(x, w),
+            Expr::Bin(
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor,
+                x,
+                y,
+                v,
+            ) if *v == w => self.unsigned_arith(x, w) || self.unsigned_arith(y, w),
+            _ => false,
+        }
+    }
+
+    /// A parameter read at `w` bytes, declared wider (not a float).
+    pub(super) fn narrowed_param(&self, i: u32, w: u8) -> bool {
+        self.param_decl(i)
+            .is_some_and(|(_, t)| !t.is_float() && t.size > w as u32 && t.size <= 8)
+    }
+
+    /// `w` bytes of a pointer: the pointer, as C (at a precedence), and
+    /// its type.
+    pub(super) fn narrowed_pointer(&self, e: &Expr, w: u8, prec: u8) -> Option<(String, String)> {
+        match e {
+            Expr::Param(i, pw) if *pw == w && self.narrowed_param(*i, w) => self
+                .param_decl(*i)
+                .filter(|(_, t)| t.kind == crate::decompile::proto::TKind::Pointer)
+                .map(|(n, t)| (n.clone(), t.text.clone())),
+            Expr::Trunc(x, tw) if *tw == w && self.c_pointer(x) => Some((
+                self.expr(x, prec),
+                self.c_type(x).map(|t| t.text).unwrap_or_default(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// A value C has as unsigned (or, promoted, as never negative): one
+    /// zero-extended, or of an unsigned type.
+    fn unsigned_value(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Zext(..) => true,
+            Expr::Const(..) | Expr::FConst(..) => false,
+            Expr::Loc(Loc::Web(r, n)) if !self.vector(*r) => self.unsigned.contains(&(*r, *n)),
+            Expr::Loc(Loc::Reg(r)) if !self.vector(*r) => self.unsigned.contains(&(*r, 0)),
+            _ => crate::decompile::typing::expr_type(self, e)
+                .is_some_and(|t| t.kind == crate::decompile::proto::TKind::Uint),
+        }
+    }
+
+    /// A register variable's name (at the width it is declared with), read
+    /// at a width: cast when narrower.
+    pub(super) fn sized(&self, r: u8, n: u16, w: u8) -> String {
+        if self.vector(r) {
+            if let Some(name) = self.named.borrow().get(&(r, n)) {
+                return name.clone();
+            }
+            return web_name(&(self.reg_name)(r, self.vector_width(r, n)), n);
+        }
+        let dw = self.declared_width(r, n);
+        let name = self.var_name(r, n, dw);
+        if w < dw {
+            format!("({}){name}", int_type(w, true))
+        } else if w > dw && !self.unsigned.contains(&(r, n)) {
+            // Written narrower: the rest is zero.
+            format!("({}){name}", int_type(dw, false))
+        } else {
+            name
+        }
+    }
+
+    /// A register variable's name: from its use, or the register's at the
+    /// width it is declared with (`eax_3`).
+    fn var_name(&self, r: u8, n: u16, dw: u8) -> String {
+        if let Some(name) = self.named.borrow().get(&(r, n)) {
+            return name.clone();
+        }
+        web_name(&(self.reg_name)(r, dw), n)
+    }
+
+    /// A register variable as assigned to: its name, and the width it is
+    /// declared with.
+    pub(super) fn lvalue(&self, l: &Loc) -> (String, u8) {
+        let (r, n) = match l {
+            Loc::Reg(r) => (*r, 0),
+            Loc::Web(r, n) => (*r, *n),
+            l => return (self.loc(l, self.f.full), self.f.full),
+        };
+        let given = match l {
+            Loc::Reg(_) => self.var_info(crate::decompile::typing::Var::Reg(r)),
+            _ => self.var_info(crate::decompile::typing::Var::Web(r, n)),
+        }
+        .and_then(|v| v.name.clone());
+        if let Some(name) = given {
+            return (name, self.f.full);
+        }
+        if let (Loc::Reg(_), Some((i, _))) = (l, self.param_regs.get(&r)) {
+            return (self.param_name(*i), self.f.full);
+        }
+        let dw = self.declared_width(r, n);
+        if let Some(name) = self.named.borrow().get(&(r, n)) {
+            return (name.clone(), dw);
+        }
+        if self.vector(r) {
+            return (
+                web_name(&(self.reg_name)(r, self.vector_width(r, n)), n),
+                dw,
+            );
+        }
+        (web_name(&(self.reg_name)(r, dw), n), dw)
+    }
+
+    /// One of the values a register holds, as a variable of its own: its
+    /// name, or the register's with the number (`rax_2`, `eax_2`).
+    pub(super) fn web(&self, r: u8, n: u16, w: u8) -> String {
+        if let Some(name) = self
+            .var_info(crate::decompile::typing::Var::Web(r, n))
+            .and_then(|v| v.name.clone())
+        {
+            if w >= self.f.full {
+                return name;
+            }
+            return format!("({}){name}", int_type(w, true));
+        }
+        self.sized(r, n, w)
+    }
+
+    /// A register or one of its values (`Loc::Web`), at a width.
+    pub(super) fn reg_loc(&self, l: &Loc, w: u8) -> String {
+        match l {
+            Loc::Web(r, n) => self.web(*r, *n, w),
+            Loc::Reg(r) => self.reg(*r, w),
+            l => self.loc(l, w),
+        }
+    }
+
+    pub(super) fn env_ref(&self) -> &crate::decompile::ctypes::TypeEnv {
+        &self.env
+    }
+
+    /// Whether a register variable is declared signed (its declaration:
+    /// a type given, or the width with the signedness the code uses).
+    /// The width of a floating-point value as declared (a parameter
+    /// declared `double`, a variable of a floating-point register that
+    /// isn't a whole vector), else None.
+    /// The size the typing gives a register variable's floating point
+    /// type, if it gives one (change 617).
+    pub(super) fn typed_float_size(&self, e: &Expr) -> Option<u32> {
+        let v = match e {
+            Expr::Loc(Loc::Reg(r)) => crate::decompile::typing::Var::Reg(*r),
+            Expr::Loc(Loc::Web(r, n)) => crate::decompile::typing::Var::Web(*r, *n),
+            _ => return None,
+        };
+        self.var_info(v)
+            .and_then(|i| i.ty.as_ref())
+            .filter(|t| t.kind == crate::decompile::proto::TKind::Float)
+            .map(|t| t.size)
+    }
+
+    pub(super) fn declared_float(&self, e: &Expr) -> Option<u8> {
+        match e {
+            Expr::Param(i, _) if self.param_is_float(*i) => {
+                Some(self.param_decl(*i).map(|(_, t)| t.size as u8).filter(|s| matches!(s, 4 | 8)).unwrap_or(8))
+            }
+            // (On x86 a vector register's variable is a whole `__m128`.)
+            // (`ctx.x86` can't say: it is set for other code too.)
+            Expr::Loc(Loc::Reg(r) | Loc::Web(r, _))
+                if !(crate::decompile::simplify::VEC_BASE.with(|v| v.get()) == 16 && self.vector(*r)) =>
+            {
+                let n = if let Expr::Loc(Loc::Web(_, n)) = e { *n } else { 0 };
+                let v = if n == 0 {
+                    crate::decompile::typing::Var::Reg(*r)
+                } else {
+                    crate::decompile::typing::Var::Web(*r, n)
+                };
+                // (A parameter's register: as the parameter is declared.)
+                if let Some(i) = self.f.params.iter().position(|(l, _)| *l == Loc::Reg(*r))
+                    && n == 0
+                {
+                    return self.declared_float(&Expr::Param(i as u32, 0));
+                }
+                let ty = self.var_info(v).and_then(|i| i.ty.as_ref());
+                let four = ty.is_some_and(|t| t.kind == crate::decompile::proto::TKind::Float && t.size == 4);
+                // (A floating-point register's variable is declared
+                // `double`, whatever else is known of it.)
+                if crate::decompile::simplify::is_vec(*r) {
+                    return Some(if four { 4 } else { 8 });
+                }
+                // (ARM's s0-s31 and MIPS's $f0-$f31 as singles, numbered
+                // just above the doubles: 4 bytes. Not on x86, whose
+                // registers there are others.)
+                let vb = crate::decompile::simplify::VEC_BASE.with(|v| v.get());
+                if vb != 16 && *r >= vb.saturating_add(32) && *r < vb.saturating_add(64) {
+                    return Some(4);
+                }
+                match ty {
+                    Some(t) if t.kind == crate::decompile::proto::TKind::Float => Some(if four { 4 } else { 8 }),
+                    _ => None,
+                }
+            }
+            // (A call returning floating point: MIPS libm's `mfc1 v1,
+            // $f6` after `sqrt.s $f6`, then `and v0, v0, v1`: `sqrtf(x) &
+            // -4096` didn't compile. Change 621,
+            // `KIRE_FLOAT_CALL_BITS_OFF`.)
+            // (And the other floating-point values: arithmetic, a
+            // conversion, a stack variable declared so: MIPS libm's
+            // `-0.63 / x & 0x7fffffff`, `(float)d0 & 0x7fffffff`, `var_44
+            // & 0x7fffffff`.)
+            // (A stack variable: as `slot_decl` declares it.)
+            Expr::Loc(Loc::Stack(o, w)) if matches!(w, 4 | 8) && !crate::switches::on("KIRE_FLOAT_CALL_BITS_OFF") => {
+                match self.slot_type(*o) {
+                    Some(t) => (t.kind == crate::decompile::proto::TKind::Float && t.size == *w as u32).then_some(*w),
+                    None => self.f.float_slots.contains(o).then_some(*w),
+                }
+            }
+            Expr::Call(..) if !crate::switches::on("KIRE_FLOAT_CALL_BITS_OFF") => self
+                .c_type(e)
+                .filter(|t| t.kind == crate::decompile::proto::TKind::Float && matches!(t.size, 4 | 8))
+                .map(|t| t.size as u8),
+            Expr::Bin(BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv, _, _, w)
+            | Expr::IntToFloat(_, _, w)
+            | Expr::FloatToFloat(_, _, w)
+                if matches!(w, 4 | 8) && !crate::switches::on("KIRE_FLOAT_CALL_BITS_OFF") =>
+            {
+                Some(*w)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn declared_signed(&self, e: &Expr) -> Option<bool> {
+        let e = match e {
+            Expr::Trunc(x, _) => x,
+            e => e,
+        };
+        // (A parameter: as its declaration says, `int32_t a1` when
+        // nothing does.)
+        if let Expr::Param(i, _) = e
+            && !crate::switches::on("KIRE_PARAM_SIGN_OFF")
+        {
+            return match self.param_decl(*i) {
+                Some((_, t)) => match t.kind {
+                    crate::decompile::proto::TKind::Int => Some(true),
+                    crate::decompile::proto::TKind::Uint => Some(false),
+                    _ => None,
+                },
+                None if self.param_is_float(*i) => None,
+                None => Some(true),
+            };
+        }
+        let (r, n) = match e {
+            Expr::Loc(Loc::Reg(r)) => (*r, 0),
+            Expr::Loc(Loc::Web(r, n)) => (*r, *n),
+            _ => return None,
+        };
+        if self.vector(r) {
+            return None;
+        }
+        let v = if n == 0 {
+            crate::decompile::typing::Var::Reg(r)
+        } else {
+            crate::decompile::typing::Var::Web(r, n)
+        };
+        if let Some(ty) = self.var_info(v).and_then(|i| i.ty.as_ref()) {
+            return match ty.kind {
+                crate::decompile::proto::TKind::Int => Some(true),
+                crate::decompile::proto::TKind::Uint => Some(false),
+                _ => None,
+            };
+        }
+        Some(!self.unsigned.contains(&(r, n)))
+    }
+
+    pub(super) fn var_info(
+        &self,
+        v: crate::decompile::typing::Var,
+    ) -> Option<&crate::decompile::typing::VarInfo> {
+        self.f.vars.get(&v)
+    }
+
+    pub(super) fn slot_name(&self, o: i64) -> String {
+        // Another value the slot holds: named after it.
+        if let Some(&(slot, k)) = self.f.slot_webs.get(&o) {
+            return format!("{}_{}", self.slot_name(slot), k + 1);
+        }
+        if let Some(i) = self.param_slots.get(&o) {
+            return self.param_name(*i);
+        }
+        // A 64-bit number a call returned in two registers.
+        if o >= crate::decompile::passes::PAIR_LOCALS {
+            return format!("n64_{}", (o - crate::decompile::passes::PAIR_LOCALS) / 0x10);
+        }
+        // A struct returned in registers: the function's, or a call's.
+        if o >= crate::decompile::passes::STRUCT_LOCALS {
+            let k = (o - crate::decompile::passes::STRUCT_LOCALS) / 0x40;
+            return if k == 0 {
+                "result".into()
+            } else {
+                format!("st{k}")
+            };
+        }
+        if let Some(n) = self.slot_renames.get(&o) {
+            return n.clone();
+        }
+        if let Some(n) = self
+            .var_info(crate::decompile::typing::Var::Stack(o))
+            .and_then(|v| v.name.clone())
+        {
+            return n;
+        }
+        if let Some(n) = self.slot_named.borrow().get(&o) {
+            return n.clone();
+        }
+        // (Inside a scalar variable declared before it, which the
+        // declarations leave it to: MSVC reusing a PDB local's bytes,
+        // `var_74` in ARM64 SDL3's `SDL_DefaultAudioDeviceChanged` inside
+        // `SDL_AudioDevice* device` at -0x78, which C that compiles had
+        // declared `extern int64_t var_74;`. Its bytes there. Change 662,
+        // `KIRE_NAMED_PART_DECL_OFF`.)
+        if o < 0
+            && !crate::switches::on("KIRE_NAMED_PART_DECL_OFF")
+            && !self.f.slot_webs.contains_key(&o)
+            && !self.param_slots.contains_key(&o)
+            && let Some((start, t)) = crate::decompile::typing::Types::stack_var(self, o)
+            && start != o
+            && t.kind != crate::decompile::proto::TKind::Aggregate
+            // (All of it inside: not past the variable's end.)
+            && o + i64::from(self.main_width(o)) <= start + i64::from(t.size)
+        {
+            let w = self.main_width(o);
+            let ty = if self.f.float_slots.contains(&o) {
+                self.float_type(w).to_string()
+            } else {
+                int_type(w, true)
+            };
+            return format!("(*({ty}*)((char*)&{} + {}))", self.slot_name(start), o - start);
+        }
+        // Inside a wider slot declared before it (`var_74` in the 16
+        // bytes of `var_78`, a struct moved with vector stores): its bytes
+        // there, so the wider one's copy sees what is written.
+        if let Some((start, ty)) = self.inside_slot(o) {
+            let name = self.slot_name(start);
+            return format!("(*({ty}*)((char*)&{name} + {}))", o - start);
+        }
+        // An object given its own offset (sharing another's bytes): named
+        // after where it is.
+        if let Some(&at) = self.f.shared_objects.get(&o) {
+            return format!("var_{:x}", -at);
+        }
+        if o < 0 {
+            format!("var_{:x}", -o)
+        } else {
+            format!("arg_{o:x}")
+        }
+    }
+
+    /// Slots inside a wider one (`inside_slot`), where the bytes go from
+    /// one to the other: the wider slot as a union of its whole and its
+    /// parts (`union { __m128 v; struct { int64_t f0; int32_t f8; }; }`),
+    /// so `t.f8` reads what the vector store or the callee wrote, in a
+    /// type, rather than bytes by offset. (Only parts laid out as C
+    /// would lay out such a struct: each at a multiple of its size, none
+    /// over another.)
+    pub(super) fn overlay_slots(&mut self) {
+        use crate::decompile::proto::{CType, TKind};
+        use crate::decompile::typing::Types;
+        let mut parts: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for &o in self.slot_widths.keys() {
+            // (Not in a variable debug information types: its bytes by
+            // offset, `typed_around`.)
+            if self.typed_around(o).is_some() {
+                continue;
+            }
+            if let Some((start, _)) = self.inside_slot(o) {
+                parts.entry(start).or_default().push(o);
+            }
+        }
+        // And sixteen bytes moved at once with the first eight (or fewer)
+        // used on their own: `var_28.f0 = a2`, not `*(int64_t*)&var_28`.
+        let lone: Vec<i64> = self
+            .slot_widths
+            .iter()
+            .filter(|(o, ws)| {
+                **o < 0
+                    && ws.contains(&16)
+                    && ws.iter().any(|w| *w < 16)
+                    && !self.f.slot_webs.contains_key(o)
+                    && !self.param_slots.contains_key(o)
+                    && self.stack_var(**o).is_none()
+                    && self.inside_slot(**o).is_none()
+                    && self
+                        .var_info(crate::decompile::typing::Var::Stack(**o))
+                        .is_none_or(|v| v.ty.is_none() && v.name.is_none())
+            })
+            .map(|(o, _)| *o)
+            .collect();
+        for o in lone {
+            parts.entry(o).or_default();
+        }
+        let f16 = self.float_type(16);
+        let scalar = |w: u8, fl: bool| CType {
+            text: if fl {
+                if w == 16 { f16.to_string() } else { float_type(w).to_string() }
+            } else {
+                int_type(w, true)
+            },
+            size: w as u32,
+            kind: if fl { TKind::Float } else { TKind::Int },
+            pointee: None,
+        };
+        for (start, inner) in parts {
+            let whole = self.main_width(start);
+            if whole != 8 && whole != 16 {
+                continue;
+            }
+            // The fields: what the start is read as besides the whole,
+            // then the parts.
+            let mut fields: Vec<(i64, u8, bool)> = Vec::new();
+            if let Some(&w) = self.slot_widths[&start]
+                .iter()
+                .filter(|w| **w < whole)
+                .max()
+            {
+                fields.push((0, w, self.f.float_slots.contains(&start)));
+            }
+            for o in inner {
+                fields.push((
+                    o - start,
+                    self.main_width(o),
+                    self.f.float_slots.contains(&o),
+                ));
+            }
+            let mut at = 0i64;
+            let mut ok = true;
+            let mut text = String::new();
+            let mut fs = Vec::new();
+            for &(off, w, fl) in &fields {
+                if off < at || off % w as i64 != 0 || off + w as i64 > whole as i64 {
+                    ok = false;
+                    break;
+                }
+                if off > at {
+                    text += &format!(" uint8_t _{at:x}[{}];", off - at);
+                }
+                let t = scalar(w, fl);
+                text += &format!(" {} f{off:x};", t.text);
+                fs.push(crate::decompile::ctypes::Field {
+                    name: format!("f{off:x}"),
+                    offset: off as u32,
+                    ty: t,
+                    bits: None,
+                });
+                at = off + w as i64;
+            }
+            if !ok || fs.is_empty() {
+                continue;
+            }
+            let v = if whole == 16 {
+                CType {
+                    text: "__m128".into(),
+                    size: 16,
+                    kind: TKind::Float,
+                    pointee: None,
+                }
+            } else {
+                scalar(whole, self.f.float_slots.contains(&start))
+            };
+            let text = format!("union {{ {} v; struct {{{text} }}; }}", v.text);
+            fs.insert(
+                0,
+                crate::decompile::ctypes::Field {
+                    name: "v".into(),
+                    offset: 0,
+                    ty: v,
+                    bits: None,
+                },
+            );
+            self.overlay(
+                text.clone(),
+                crate::decompile::ctypes::Record {
+                    name: text.clone(),
+                    size: whole as u32,
+                    align: whole.min(8) as u32,
+                    union: true,
+                    fields: fs,
+                    incomplete: false,
+                },
+            );
+            self.stack_vars.insert(
+                start,
+                CType {
+                    text,
+                    size: whole as u32,
+                    kind: TKind::Aggregate,
+                    pointee: None,
+                },
+            );
+        }
+    }
+
+    /// A store of `w` bytes to struct variable bytes at `o` that no one
+    /// member is, of a value put together by shifts and `|` (`n << 32 |
+    /// 4`): one assignment per member, when each part is a member's
+    /// bytes and the constant's other bytes are members' or zero.
+    pub(super) fn split_packed(&self, o: i64, w: u8, e: &Expr) -> Option<Vec<String>> {
+        use crate::decompile::typing::Types;
+        if w > 8 || !matches!(e, Expr::Bin(BinOp::Or, ..) | Expr::Bin(BinOp::Shl, ..)) {
+            return None;
+        }
+        let (start, t) = self
+            .stack_var(o)
+            .filter(|(_, t)| t.kind == crate::decompile::proto::TKind::Aggregate)?;
+        if crate::decompile::typing::stack_access(self, o, w, false)
+            .is_some_and(|p| !p.segs.is_empty() && p.ty.size == w as u32)
+        {
+            return None;
+        }
+        let mut terms = Vec::new();
+        let mut stack = vec![e];
+        while let Some(x) = stack.pop() {
+            match x {
+                Expr::Bin(BinOp::Or, a, b, _) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                x => terms.push(x),
+            }
+        }
+        let mut konst = 0u64;
+        let mut covered = 0u64;
+        let mut lines = Vec::new();
+        for x in terms {
+            let (v, b) = match x {
+                Expr::Const(c, _) => {
+                    konst |= c;
+                    continue;
+                }
+                Expr::Bin(BinOp::Shl, v, k, _) => match **k {
+                    Expr::Const(k, _) if k % 8 == 0 && k < 64 => (&**v, (k / 8) as u8),
+                    _ => return None,
+                },
+                v => (v, 0),
+            };
+            let (v, vw) = match v {
+                Expr::Zext(y, f, _) => (&**y, *f),
+                Expr::Bin(BinOp::And, y, m, _) => match **m {
+                    Expr::Const(0xff, _) => (&**y, 1),
+                    Expr::Const(0xffff, _) => (&**y, 2),
+                    Expr::Const(0xffff_ffff, _) => (&**y, 4),
+                    _ => (v, 8),
+                },
+                v => (v, 8),
+            };
+            let n = vw.min(w.checked_sub(b)?);
+            let mask = (if n >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * n)) - 1
+            }) << (8 * b);
+            if covered & mask != 0 {
+                return None;
+            }
+            covered |= mask;
+            if let Some(p) = crate::decompile::typing::stack_access(self, o + b as i64, n, false)
+                .filter(|p| !p.segs.is_empty() && p.ty.size == n as u32)
+            {
+                lines.push(format!("{} = {};", self.path(&p), self.expr(v, 0)));
+                continue;
+            }
+            // Bytes of another struct variable (`(uint32_t)*(int64_t*)&a`):
+            // member by member (`result.kind = a.kind; ...`).
+            let src = match v {
+                Expr::Trunc(x, tw) if *tw == n => match **x {
+                    Expr::Loc(Loc::Stack(s, _)) => s,
+                    _ => return None,
+                },
+                Expr::Loc(Loc::Stack(s, sw)) if *sw >= n => *s,
+                _ => return None,
+            };
+            self.stack_var(src)
+                .filter(|(_, t)| t.kind == crate::decompile::proto::TKind::Aggregate)?;
+            let rec = self.env.record_of(&t)?.clone();
+            let rel = (o - start) as u32 + b as u32;
+            let mut got = 0u32;
+            for fl in &rec.fields {
+                if fl.bits.is_some() || fl.offset < rel || fl.offset + fl.ty.size > rel + n as u32 {
+                    continue;
+                }
+                let k = (fl.offset - rel) as i64;
+                let sz = fl.ty.size as u8;
+                let fl_ = fl.ty.is_float();
+                let d = crate::decompile::typing::stack_access(self, o + b as i64 + k, sz, fl_)
+                    .filter(|p| !p.segs.is_empty() && p.ty.size == sz as u32)?;
+                let sp = crate::decompile::typing::stack_access(self, src + k, sz, fl_)
+                    .filter(|p| !p.segs.is_empty() && p.ty.size == sz as u32)?;
+                lines.push(format!("{} = {};", self.path(&d), self.path(&sp)));
+                got += sz as u32;
+            }
+            if got != n as u32 {
+                return None;
+            }
+        }
+        if konst & covered != 0 {
+            return None;
+        }
+        // The constant's bytes: the members there.
+        let rec = self.env.record_of(&t)?.clone();
+        let rel = (o - start) as u32;
+        let mut left = !covered
+            & if w >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * w)) - 1
+            };
+        for fl in &rec.fields {
+            if fl.bits.is_some() || fl.offset < rel || fl.offset + fl.ty.size > rel + w as u32 {
+                continue;
+            }
+            let b = fl.offset - rel;
+            let n = fl.ty.size;
+            if n == 0 || n > 8 || fl.ty.kind == crate::decompile::proto::TKind::Aggregate {
+                continue;
+            }
+            let mask = (if n >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * n)) - 1
+            }) << (8 * b);
+            if left & mask != mask {
+                continue;
+            }
+            left &= !mask;
+            let v = (konst & mask) >> (8 * b);
+            let p = crate::decompile::typing::stack_access(
+                self,
+                o + b as i64,
+                n as u8,
+                fl.ty.is_float(),
+            )
+            .filter(|p| !p.segs.is_empty())?;
+            lines.push(format!("{} = {};", self.path(&p), constant(v, n as u8)));
+        }
+        // (Bytes no member covers: zero, padding.)
+        if konst & left != 0 || lines.is_empty() {
+            return None;
+        }
+        Some(lines)
+    }
+
+    /// `w` bytes of eight read from a struct variable on the stack, by
+    /// truncating and shifting (`(int32_t)(*(int64_t*)&v >> 32)`): the
+    /// member there, when one is exactly those bytes (`v.size`).
+    pub(super) fn unsigned_part(&self, a: &Expr, w: u8) -> Option<String> {
+        use crate::decompile::typing::Types;
+        let a = match a {
+            Expr::Trunc(x, _) => &**x,
+            a => a,
+        };
+        let (o, k) = match a {
+            Expr::Loc(Loc::Stack(o, _)) => (*o, 0),
+            Expr::Bin(BinOp::Shr | BinOp::Sar, x, c, _) => match (&**x, &**c) {
+                (Expr::Loc(Loc::Stack(o, _)), Expr::Const(k, _)) if k % 8 == 0 => {
+                    (*o, *k as i64 / 8)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.stack_var(o)
+            .filter(|(_, t)| t.kind == crate::decompile::proto::TKind::Aggregate)?;
+        let p = crate::decompile::typing::stack_access(self, o + k, w, false)?;
+        (!p.segs.is_empty()
+            && p.ty.size == w as u32
+            && p.ty.kind == crate::decompile::proto::TKind::Uint)
+            .then(|| self.path(&p))
+    }
+
+    pub(super) fn part_of_slot(&self, a: &Expr, w: u8) -> Option<String> {
+        use crate::decompile::typing::Types;
+        let (l, k) = match a {
+            Expr::Loc(l) => (l, 0),
+            Expr::Bin(BinOp::Shr | BinOp::Sar, x, c, _) => match (&**x, &**c) {
+                (Expr::Loc(l), Expr::Const(k, _)) if k % 8 == 0 => (l, *k as i64 / 8),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let Loc::Stack(o, sw) = *l else { return None };
+        if k + w as i64 > sw as i64 {
+            return None;
+        }
+        self.stack_var(o)
+            .filter(|(_, t)| t.kind == crate::decompile::proto::TKind::Aggregate)?;
+        let p = crate::decompile::typing::stack_access(self, o + k, w, false)?;
+        (!p.segs.is_empty() && p.ty.size == w as u32).then(|| self.path(&p))
+    }
+
+    /// A slot inside a wider one (by the widths it is used with), with
+    /// no type of its own: the wider slot and the type of its bytes.
+    pub(super) fn inside_slot(&self, o: i64) -> Option<(i64, String)> {
+        use crate::decompile::typing::Types;
+        if o >= 0 || self.stack_var(o).is_some() || self.f.slot_webs.contains_key(&o) {
+            return None;
+        }
+        if let Some(start) = self.typed_around(o) {
+            return Some((start, int_type(self.main_width(o), true)));
+        }
+        if self
+            .var_info(crate::decompile::typing::Var::Stack(o))
+            .is_some_and(|v| v.ty.is_some() || v.name.is_some())
+        {
+            return None;
+        }
+        let (&start, _) = self
+            .slot_widths
+            .range(..o)
+            .rev()
+            .find(|(s, _)| **s + self.main_width(**s) as i64 > o)?;
+        // (Only where the bytes go from one to the other: the wider slot
+        // read whole (a struct copied with wide moves) or the part read
+        // after the whole was written. Not `push rax` keeping the stack
+        // aligned with an `int` in its upper half, `setsockopt_1`'s `one`,
+        // whose address is passed.)
+        let read_part = self.read_slots.iter().any(|(x, _)| *x == o);
+        if !(self.read_slots.contains(&(start, self.main_width(start))) || read_part)
+            || self.stack_var(start).is_some()
+            || self.param_slots.contains_key(&start)
+            || self.inside_slot(start).is_some()
+            || start + (self.main_width(start) as i64) < o + self.main_width(o) as i64
+        {
+            return None;
+        }
+        let w = self.main_width(o);
+        let ty = if self.f.float_slots.contains(&o) {
+            self.float_type(w).to_string()
+        } else {
+            int_type(w, true)
+        };
+        Some((start, ty))
+    }
+
+    /// A slot in the bytes of a scalar variable that debug information
+    /// types wider, after its start (Lua's `lua_Integer i2` on 32-bit ARM,
+    /// its high half read and written as a 4-byte slot of its own): where
+    /// that variable starts. Change 613, `KIRE_TYPED_SLOT_PARTS_OFF`. A
+    /// `double` too (SQLite's `volatile double s` in
+    /// `kahanBabuskaNeumaierStep`, copied through two core registers, its
+    /// high word was `var_c`, so `s` lost it): change 710,
+    /// `KIRE_TYPED_FLOAT_PARTS_OFF`.
+    pub(super) fn typed_around(&self, o: i64) -> Option<i64> {
+        if crate::switches::on("KIRE_TYPED_SLOT_PARTS_OFF") {
+            return None;
+        }
+        self.f
+            .vars
+            .iter()
+            .filter_map(|(v, i)| match (v, &i.ty) {
+                (crate::decompile::typing::Var::Stack(s), Some(t))
+                    if *s < o
+                        && o < s + t.size as i64
+                        && (matches!(t.kind, crate::decompile::proto::TKind::Int | crate::decompile::proto::TKind::Uint)
+                            || (t.kind == crate::decompile::proto::TKind::Float
+                                && !crate::switches::on("KIRE_TYPED_FLOAT_PARTS_OFF"))) =>
+                {
+                    Some(*s)
+                }
+                _ => None,
+            })
+            .max()
+    }
+
+    /// Fewer bytes of a scalar variable debug information types wider,
+    /// from its start: those bytes, not the variable (`i2 = r2` writes
+    /// all 8 bytes). Change 613.
+    fn typed_low_part(&self, o: i64, sw: u8) -> Option<String> {
+        if crate::switches::on("KIRE_TYPED_SLOT_PARTS_OFF") || self.f.float_slots.contains(&o) {
+            return None;
+        }
+        let t = self.var_info(crate::decompile::typing::Var::Stack(o))?.ty.as_ref()?;
+        if !matches!(t.kind, crate::decompile::proto::TKind::Int | crate::decompile::proto::TKind::Uint)
+            || t.size <= u32::from(sw)
+            || !self.slot_widths.keys().any(|k| self.typed_around(*k) == Some(o))
+        {
+            return None;
+        }
+        Some(format!("*({}*)&{}", int_type(sw, true), self.slot_name(o)))
+    }
+
+    /// C that compiles: stack slots the debug information (or people)
+    /// declare as a scalar narrower than 16 bytes that the code also moves
+    /// 16 bytes through, a vector spilled where MSVC keeps a pointer at
+    /// other times (`unsigned char* y_ptr1` given `xmm14` in x64 SDL3's
+    /// `yuv420_rgb24_sseu`, which C refuses): each gets a companion `__m128
+    /// y_ptr1_v`, which the 16-byte moves go through. Change 666,
+    /// `KIRE_VECTOR_COMPANIONS_OFF`.
+    pub(super) fn vector_companions(&self) -> &std::collections::BTreeSet<i64> {
+        self.vec_comp.get_or_init(|| {
+            let mut out = std::collections::BTreeSet::new();
+            if !self.ctx.compilable.get() || crate::switches::on("KIRE_VECTOR_COMPANIONS_OFF") {
+                return out;
+            }
+            // (A scalar variable starting at the slot, of the type given:
+            // not a struct's member, whose bytes a 16-byte move reads as
+            // they are, `*(__m128*)&info.pName`.)
+            let narrow = |o: i64| {
+                use crate::decompile::typing::Types;
+                !self.param_slots.contains_key(&o)
+                    && self
+                        .stack_var(o)
+                        .is_some_and(|(start, t)| {
+                            start == o
+                                && t.size > 0
+                                && t.size < 16
+                                && t.kind != crate::decompile::proto::TKind::Aggregate
+                        })
+                    && self
+                        .var_info(crate::decompile::typing::Var::Stack(o))
+                        .is_some_and(|v| v.ty.as_ref().is_some_and(|t| t.size < 16))
+            };
+            let mut seen: Vec<i64> = Vec::new();
+            for b in &self.f.blocks {
+                for st in &b.stmts {
+                    for l in st.defs().into_iter().chain(st.uses()) {
+                        if let Loc::Stack(o, 16) = l {
+                            seen.push(o);
+                        }
+                    }
+                    if let StmtKind::Store(Expr::StackAddr(o), _, 16) = &st.kind {
+                        seen.push(*o);
+                    }
+                    for e in st.exprs() {
+                        e.walk(&mut |x| {
+                            if let Expr::Load(a, 16, _) = x
+                                && let Expr::StackAddr(o) = **a
+                            {
+                                seen.push(o);
+                            }
+                        });
+                    }
+                }
+            }
+            for o in seen {
+                if narrow(o) {
+                    out.insert(o);
+                }
+            }
+            out
+        })
+    }
+
+    pub(super) fn loc(&self, l: &Loc, w: u8) -> String {
+        match l {
+            Loc::Reg(r) => self.reg(*r, w),
+            Loc::Web(r, n) => self.web(*r, *n, w),
+            Loc::Flags => self.flags_name().into(),
+            Loc::Stack(o, 16) if self.vector_companions().contains(o) => format!("{}_v", self.slot_name(*o)),
+            Loc::Stack(o, sw) => {
+                if let Some(t) = self.in_stack_var(*o, *sw, self.f.float_slots.contains(o)) {
+                    return t;
+                }
+                if let Some(t) = self.typed_low_part(*o, *sw) {
+                    return t;
+                }
+                let name = self.slot_name(*o);
+                let widths = self.slot_widths.get(o).map(|v| v.len()).unwrap_or(1);
+                if widths > 1 && *sw != self.main_width(*o) {
+                    format!("*({}*)&{name}", int_type(*sw, true))
+                } else {
+                    name
+                }
+            }
+            // (32-bit ARM: a jump table's index kept before the load
+            // that overwrites it, `arm32::TABLE_INDEX`.)
+            Loc::Temp(0xa322) => "case_index".to_string(),
+            Loc::Temp(t) => format!("t{t}"),
+        }
+    }
+
+    /// The width a stack variable is declared with: the widest use.
+    pub(super) fn main_width(&self, o: i64) -> u8 {
+        self.slot_widths
+            .get(&o)
+            .and_then(|v| v.iter().max().copied())
+            .unwrap_or(self.f.full)
+    }
+
+    /// The function in slot `k` (a byte offset) of `class`'s main vtable,
+    /// named as a method.
+    pub(super) fn slot_function(&self, class: &str, k: i64) -> Option<String> {
+        let full = self.f.full as u64;
+        let (&vt, _) = self
+            .env
+            .vtables
+            .iter()
+            .find(|(_, (c, o))| c == class && *o == 0)?;
+        let b = (self.ctx.read)(vt + k as u64, full as usize)?;
+        let a = if full == 8 {
+            u64::from_le_bytes(b[..8].try_into().ok()?)
+        } else {
+            u32::from_le_bytes(b[..4].try_into().ok()?) as u64
+        };
+        if !(self.ctx.is_code)(a) {
+            return None;
+        }
+        let n = (self.ctx.name_at)(a).unwrap_or_else(|| format!("sub_{a:x}"));
+        // `zoo::Dog::legs() const`: the method's own name.
+        let head = n.split('(').next().unwrap_or(&n);
+        Some(match head.rsplit_once("::") {
+            Some((_, m)) if n.contains('(') => m.to_string(),
+            _ => n.clone(),
+        })
+    }
+
+    /// A class's vtable at `a`: `&shapes::Rect::vtable` (the one for a
+    /// base at offset 16: `&zoo::Dog::vtable_16`).
+    pub(super) fn vtable_name(&self, a: u64) -> Option<String> {
+        // (C has no `X::vtable`: the symbol, or the address.)
+        if self.ctx.compilable.get() {
+            return None;
+        }
+        let (class, o) = self.env.vtables.get(&a)?;
+        Some(if *o == 0 {
+            format!("&{class}::vtable")
+        } else {
+            format!("&{class}::vtable_{o}")
+        })
+    }
+
+    /// Note that the text names data at `a` as `text`.
+    pub(super) fn note_data(&self, text: &str, a: u64) {
+        if !(self.ctx.is_code)(a) {
+            self.data_refs.borrow_mut().push((text.to_string(), a));
+        }
+    }
+}
+
+/// An expression that may print as a parameter's name: the parameter
+/// itself, a register, or a stack slot read (not a computation, whose
+/// printing can be costly).
+fn could_be_param(e: &Expr) -> bool {
+    match e {
+        Expr::Param(..) | Expr::Loc(_) => true,
+        Expr::Load(a, ..) => matches!(**a, Expr::StackAddr(_)),
+        _ => false,
+    }
+}

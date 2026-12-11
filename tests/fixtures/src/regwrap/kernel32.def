@@ -1,0 +1,5 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetModuleHandleA@4
+ExitProcess@4
+GetVersion@0

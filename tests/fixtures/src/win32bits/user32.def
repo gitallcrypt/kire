@@ -1,0 +1,8 @@
+LIBRARY kernel32.dll
+EXPORTS
+CreateProcessA@40
+CloseHandle@4
+GetModuleFileNameA@12
+lstrcatA@8
+lstrlenA@4
+MessageBeep@4

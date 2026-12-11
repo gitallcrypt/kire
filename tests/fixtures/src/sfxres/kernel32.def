@@ -1,0 +1,12 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetModuleFileNameA@12
+CreateFileA@28
+WriteFile@20
+CloseHandle@4
+VirtualAlloc@16
+ExitProcess@4
+FindResourceA@12
+LoadResource@8
+LockResource@4
+SizeofResource@8

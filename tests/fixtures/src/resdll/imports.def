@@ -1,0 +1,6 @@
+LIBRARY kernel32.dll
+EXPORTS
+LoadLibraryA@4
+LoadStringW@16
+MessageBoxW@16
+ExitProcess@4

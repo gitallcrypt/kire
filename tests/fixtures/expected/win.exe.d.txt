@@ -1,0 +1,26 @@
+
+win.exe:     file format pei-x86-64
+
+
+Disassembly of section .text:
+
+0000000140001000 <.text>:
+   140001000:	0f af c9             	imul   %ecx,%ecx
+   140001003:	8b 05 f7 1f 00 00    	mov    0x1ff7(%rip),%eax        # 0x140003000
+   140001009:	01 c8                	add    %ecx,%eax
+   14000100b:	ff c0                	inc    %eax
+   14000100d:	c3                   	ret
+   14000100e:	66 90                	xchg   %ax,%ax
+   140001010:	48 83 ec 28          	sub    $0x28,%rsp
+   140001014:	48 8d 15 e7 0f 00 00 	lea    0xfe7(%rip),%rdx        # 0x140002002
+   14000101b:	4c 8d 05 de 0f 00 00 	lea    0xfde(%rip),%r8        # 0x140002000
+   140001022:	31 c9                	xor    %ecx,%ecx
+   140001024:	45 31 c9             	xor    %r9d,%r9d
+   140001027:	ff 15 8b 10 00 00    	call   *0x108b(%rip)        # 0x1400020b8
+   14000102d:	8b 05 cd 1f 00 00    	mov    0x1fcd(%rip),%eax        # 0x140003000
+   140001033:	89 c1                	mov    %eax,%ecx
+   140001035:	0f af c9             	imul   %ecx,%ecx
+   140001038:	01 c1                	add    %eax,%ecx
+   14000103a:	ff c1                	inc    %ecx
+   14000103c:	48 83 c4 28          	add    $0x28,%rsp
+   140001040:	48 ff 25 61 10 00 00 	rex.W jmp *0x1061(%rip)        # 0x1400020a8

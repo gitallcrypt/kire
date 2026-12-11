@@ -1,0 +1,1032 @@
+# Symbolic constants for the arguments of library functions (see
+# consts.rs): `open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644)` rather than
+# `open(path, 577, 420)`.
+#
+#   set NAME flags|enum [PLATFORM...]   a set of constants; flags are
+#                                       or-ed together, enums are one value
+#   NAME VALUE [PLATFORM...]            a constant of the set
+#   mask M                              in a flags set: the constants that
+#                                       follow are values of the bits M
+#                                       (open's access mode), not flags
+#   use FUNCTION ARGUMENT SET           FUNCTION's argument (from 0) is one
+#                                       of SET
+#   out FUNCTION ARGUMENT SET           what FUNCTION writes through its
+#                                       pointer argument is one of SET, in
+#                                       comparisons of the variable
+#   ret FUNCTION SET                    what FUNCTION returns is one of SET,
+#                                       in comparisons (`errno` stands for
+#                                       C's errno, `*__errno_location()`)
+#
+# PLATFORM is linux, linux-x86 (32- and 64-bit x86), linux-arm64, macos or
+# windows; none: all of them. A set's platforms apply to its constants
+# unless a constant names its own.
+
+# --- POSIX ---------------------------------------------------------------
+
+set open_flags flags linux macos
+mask 3
+O_RDONLY 0
+O_WRONLY 1
+O_RDWR 2
+flags
+O_CREAT 0x40 linux
+O_EXCL 0x80 linux
+O_NOCTTY 0x100 linux
+O_TRUNC 0x200 linux
+O_APPEND 0x400 linux
+O_NONBLOCK 0x800 linux
+O_DSYNC 0x1000 linux
+O_SYNC 0x101000 linux
+O_CLOEXEC 0x80000 linux
+O_NOATIME 0x40000 linux
+O_PATH 0x200000 linux
+O_DIRECT 0x4000 linux-x86
+O_DIRECTORY 0x10000 linux-x86
+O_NOFOLLOW 0x20000 linux-x86
+O_DIRECT 0x10000 linux-arm64
+O_DIRECTORY 0x4000 linux-arm64
+O_NOFOLLOW 0x8000 linux-arm64
+O_LARGEFILE 0x20000 linux-arm64
+O_LARGEFILE 0x8000 linux-x86
+O_NONBLOCK 0x4 macos
+O_APPEND 0x8 macos
+O_NOFOLLOW 0x100 macos
+O_CREAT 0x200 macos
+O_TRUNC 0x400 macos
+O_EXCL 0x800 macos
+O_NOCTTY 0x20000 macos
+O_DIRECTORY 0x100000 macos
+O_CLOEXEC 0x1000000 macos
+use open 1 open_flags
+use open64 1 open_flags
+use openat 2 open_flags
+use openat64 2 open_flags
+use __open_2 1 open_flags
+use __openat_2 2 open_flags
+
+set file_mode octal linux macos
+# (Permissions, in octal.)
+use open 2 file_mode
+use open64 2 file_mode
+use openat 3 file_mode
+use creat 1 file_mode
+use mkdir 1 file_mode
+use mkdirat 2 file_mode
+use chmod 1 file_mode
+use fchmod 1 file_mode
+use umask 0 file_mode
+
+set access_mode flags linux macos
+F_OK 0
+X_OK 1
+W_OK 2
+R_OK 4
+use access 1 access_mode
+use faccessat 2 access_mode
+use euidaccess 1 access_mode
+
+set whence enum
+SEEK_SET 0
+SEEK_CUR 1
+SEEK_END 2
+use lseek 2 whence
+use lseek64 2 whence
+use fseek 2 whence
+use fseeko 2 whence
+use fseeko64 2 whence
+use _lseek 2 whence
+use _fseeki64 2 whence
+
+set prot flags linux macos
+PROT_NONE 0
+PROT_READ 1
+PROT_WRITE 2
+PROT_EXEC 4
+use mmap 2 prot
+use mmap64 2 prot
+use mprotect 2 prot
+
+set map_flags flags linux macos
+mask 3
+MAP_SHARED 1
+MAP_PRIVATE 2
+flags
+MAP_FIXED 0x10
+MAP_ANONYMOUS 0x20 linux
+MAP_GROWSDOWN 0x100 linux
+MAP_NORESERVE 0x4000 linux
+MAP_POPULATE 0x8000 linux
+MAP_STACK 0x20000 linux
+MAP_ANON 0x1000 macos
+use mmap 3 map_flags
+use mmap64 3 map_flags
+
+set msync_flags flags linux
+MS_ASYNC 1
+MS_INVALIDATE 2
+MS_SYNC 4
+use msync 2 msync_flags
+
+set signal enum linux macos windows
+SIGHUP 1 linux macos
+SIGINT 2
+SIGQUIT 3 linux macos
+SIGILL 4
+SIGTRAP 5 linux macos
+SIGABRT 6 linux macos
+SIGBUS 7 linux
+SIGFPE 8
+SIGKILL 9 linux macos
+SIGUSR1 10 linux
+SIGSEGV 11
+SIGUSR2 12 linux
+SIGPIPE 13 linux macos
+SIGALRM 14 linux macos
+SIGTERM 15
+SIGCHLD 17 linux
+SIGCONT 18 linux
+SIGSTOP 19 linux
+SIGTSTP 20 linux
+SIGTTIN 21 linux macos
+SIGTTOU 22 linux macos
+SIGURG 23 linux
+SIGXCPU 24 linux macos
+SIGXFSZ 25 linux macos
+SIGVTALRM 26 linux macos
+SIGPROF 27 linux macos
+SIGWINCH 28 linux macos
+SIGIO 29 linux
+SIGSYS 31 linux
+SIGBUS 10 macos
+SIGSYS 12 macos
+SIGURG 16 macos
+SIGSTOP 17 macos
+SIGTSTP 18 macos
+SIGCONT 19 macos
+SIGCHLD 20 macos
+SIGIO 23 macos
+SIGUSR1 30 macos
+SIGUSR2 31 macos
+SIGBREAK 21 windows
+SIGABRT 22 windows
+use signal 0 signal
+use sigaction 0 signal
+use raise 0 signal
+use kill 1 signal
+use killpg 1 signal
+use pthread_kill 1 signal
+use sigaddset 1 signal
+use sigdelset 1 signal
+use sigismember 1 signal
+
+set sig_how enum linux
+SIG_BLOCK 0
+SIG_UNBLOCK 1
+SIG_SETMASK 2
+use sigprocmask 0 sig_how
+use pthread_sigmask 0 sig_how
+
+set fcntl_cmd enum linux macos
+F_DUPFD 0
+F_GETFD 1
+F_SETFD 2
+F_GETFL 3
+F_SETFL 4
+F_GETLK 5 linux
+F_SETLK 6 linux
+F_SETLKW 7 linux
+F_SETOWN 8 linux
+F_GETOWN 9 linux
+F_DUPFD_CLOEXEC 1030 linux
+F_SETPIPE_SZ 1031 linux
+F_GETPIPE_SZ 1032 linux
+F_GETOWN 5 macos
+F_SETOWN 6 macos
+F_GETLK 7 macos
+F_SETLK 8 macos
+F_SETLKW 9 macos
+F_DUPFD_CLOEXEC 67 macos
+use fcntl 1 fcntl_cmd
+use fcntl64 1 fcntl_cmd
+
+set wait_options flags linux macos
+WNOHANG 1
+WUNTRACED 2
+use waitpid 2 wait_options
+use wait4 2 wait_options
+
+set flock_op flags linux macos
+LOCK_SH 1
+LOCK_EX 2
+LOCK_NB 4
+LOCK_UN 8
+use flock 1 flock_op
+
+set dlopen_mode flags linux macos
+RTLD_LAZY 1
+RTLD_NOW 2 linux
+RTLD_NOLOAD 4 linux
+RTLD_GLOBAL 0x100 linux
+RTLD_NODELETE 0x1000 linux
+RTLD_NOW 2 macos
+RTLD_LOCAL 4 macos
+RTLD_GLOBAL 8 macos
+RTLD_NOLOAD 0x10 macos
+use dlopen 1 dlopen_mode
+
+# --- Sockets --------------------------------------------------------------
+
+set address_family enum
+AF_UNSPEC 0
+AF_UNIX 1
+AF_INET 2
+AF_INET6 10 linux
+AF_NETLINK 16 linux
+AF_PACKET 17 linux
+AF_INET6 30 macos
+AF_INET6 23 windows
+use socket 0 address_family
+use socketpair 0 address_family
+use inet_pton 0 address_family
+use inet_ntop 0 address_family
+
+set socket_type flags
+mask 0xf
+SOCK_STREAM 1
+SOCK_DGRAM 2
+SOCK_RAW 3
+SOCK_SEQPACKET 5
+flags
+SOCK_NONBLOCK 0x800 linux
+SOCK_CLOEXEC 0x80000 linux
+use socket 1 socket_type
+use socketpair 1 socket_type
+
+set ip_protocol enum
+IPPROTO_ICMP 1
+IPPROTO_TCP 6
+IPPROTO_UDP 17
+IPPROTO_IPV6 41
+IPPROTO_ICMPV6 58
+use socket 2 ip_protocol
+
+set shutdown_how enum linux macos
+SHUT_RD 0
+SHUT_WR 1
+SHUT_RDWR 2
+use shutdown 1 shutdown_how
+
+set shutdown_how_win enum windows
+SD_RECEIVE 0
+SD_SEND 1
+SD_BOTH 2
+use shutdown 1 shutdown_how_win
+
+set msg_flags flags linux
+MSG_OOB 1
+MSG_PEEK 2
+MSG_DONTROUTE 4
+MSG_DONTWAIT 0x40
+MSG_WAITALL 0x100
+MSG_NOSIGNAL 0x4000
+use send 3 msg_flags
+use recv 3 msg_flags
+use sendto 3 msg_flags
+use recvfrom 3 msg_flags
+use sendmsg 2 msg_flags
+use recvmsg 2 msg_flags
+
+set sock_level enum
+SOL_SOCKET 1 linux
+SOL_SOCKET 0xffff macos windows
+IPPROTO_TCP 6
+IPPROTO_IPV6 41
+use setsockopt 1 sock_level
+use getsockopt 1 sock_level
+
+# --- Windows --------------------------------------------------------------
+
+set generic_access flags windows
+GENERIC_READ 0x80000000
+GENERIC_WRITE 0x40000000
+GENERIC_EXECUTE 0x20000000
+GENERIC_ALL 0x10000000
+DELETE 0x10000
+use CreateFileA 1 generic_access
+use CreateFileW 1 generic_access
+
+set file_share flags windows
+FILE_SHARE_READ 1
+FILE_SHARE_WRITE 2
+FILE_SHARE_DELETE 4
+use CreateFileA 2 file_share
+use CreateFileW 2 file_share
+
+set creation_disposition enum windows
+CREATE_NEW 1
+CREATE_ALWAYS 2
+OPEN_EXISTING 3
+OPEN_ALWAYS 4
+TRUNCATE_EXISTING 5
+use CreateFileA 4 creation_disposition
+use CreateFileW 4 creation_disposition
+
+set file_flags flags windows
+FILE_ATTRIBUTE_READONLY 1
+FILE_ATTRIBUTE_HIDDEN 2
+FILE_ATTRIBUTE_SYSTEM 4
+FILE_ATTRIBUTE_DIRECTORY 0x10
+FILE_ATTRIBUTE_ARCHIVE 0x20
+FILE_ATTRIBUTE_NORMAL 0x80
+FILE_ATTRIBUTE_TEMPORARY 0x100
+FILE_FLAG_OPEN_REPARSE_POINT 0x200000
+FILE_FLAG_BACKUP_SEMANTICS 0x2000000
+FILE_FLAG_DELETE_ON_CLOSE 0x4000000
+FILE_FLAG_SEQUENTIAL_SCAN 0x8000000
+FILE_FLAG_RANDOM_ACCESS 0x10000000
+FILE_FLAG_NO_BUFFERING 0x20000000
+FILE_FLAG_OVERLAPPED 0x40000000
+FILE_FLAG_WRITE_THROUGH 0x80000000
+use CreateFileA 5 file_flags
+use CreateFileW 5 file_flags
+
+set move_method enum windows
+FILE_BEGIN 0
+FILE_CURRENT 1
+FILE_END 2
+use SetFilePointer 3 move_method
+use SetFilePointerEx 3 move_method
+
+set mem_type flags windows
+MEM_COMMIT 0x1000
+MEM_RESERVE 0x2000
+MEM_DECOMMIT 0x4000
+MEM_RELEASE 0x8000
+MEM_RESET 0x80000
+MEM_TOP_DOWN 0x100000
+MEM_LARGE_PAGES 0x20000000
+use VirtualAlloc 2 mem_type
+use VirtualAllocEx 3 mem_type
+use VirtualFree 2 mem_type
+use VirtualFreeEx 3 mem_type
+
+set page_protect flags windows
+mask 0xff
+PAGE_NOACCESS 1
+PAGE_READONLY 2
+PAGE_READWRITE 4
+PAGE_WRITECOPY 8
+PAGE_EXECUTE 0x10
+PAGE_EXECUTE_READ 0x20
+PAGE_EXECUTE_READWRITE 0x40
+PAGE_EXECUTE_WRITECOPY 0x80
+flags
+PAGE_GUARD 0x100
+PAGE_NOCACHE 0x200
+use VirtualAlloc 3 page_protect
+use VirtualAllocEx 4 page_protect
+use VirtualProtect 2 page_protect
+use VirtualProtectEx 3 page_protect
+
+set heap_flags flags windows
+HEAP_NO_SERIALIZE 1
+HEAP_GENERATE_EXCEPTIONS 4
+HEAP_ZERO_MEMORY 8
+use HeapAlloc 1 heap_flags
+use HeapReAlloc 1 heap_flags
+use HeapFree 1 heap_flags
+
+set wait_ms enum windows
+INFINITE 0xffffffff
+use WaitForSingleObject 1 wait_ms
+use WaitForSingleObjectEx 1 wait_ms
+use WaitForMultipleObjects 3 wait_ms
+use Sleep 0 wait_ms
+use SleepEx 0 wait_ms
+
+set process_access flags windows
+PROCESS_ALL_ACCESS 0x1fffff
+PROCESS_ALL_ACCESS 0x1f0fff
+PROCESS_TERMINATE 1
+PROCESS_CREATE_THREAD 2
+PROCESS_SET_SESSIONID 4
+PROCESS_VM_OPERATION 8
+PROCESS_VM_READ 0x10
+PROCESS_VM_WRITE 0x20
+PROCESS_DUP_HANDLE 0x40
+PROCESS_CREATE_PROCESS 0x80
+PROCESS_SET_QUOTA 0x100
+PROCESS_SET_INFORMATION 0x200
+PROCESS_QUERY_INFORMATION 0x400
+PROCESS_SUSPEND_RESUME 0x800
+PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+DELETE 0x10000
+READ_CONTROL 0x20000
+WRITE_DAC 0x40000
+WRITE_OWNER 0x80000
+SYNCHRONIZE 0x100000
+use OpenProcess 0 process_access
+
+set exit_code enum windows
+STILL_ACTIVE 259
+out GetExitCodeProcess 1 exit_code
+out GetExitCodeThread 1 exit_code
+
+set windows_hook enum windows
+WH_MSGFILTER -1
+WH_JOURNALRECORD 0
+WH_JOURNALPLAYBACK 1
+WH_KEYBOARD 2
+WH_GETMESSAGE 3
+WH_CALLWNDPROC 4
+WH_CBT 5
+WH_SYSMSGFILTER 6
+WH_MOUSE 7
+WH_DEBUG 9
+WH_SHELL 10
+WH_FOREGROUNDIDLE 11
+WH_CALLWNDPROCRET 12
+WH_KEYBOARD_LL 13
+WH_MOUSE_LL 14
+use SetWindowsHookExA 0 windows_hook
+use SetWindowsHookExW 0 windows_hook
+use SetWindowsHookA 0 windows_hook
+use SetWindowsHookW 0 windows_hook
+
+# A window or dialog procedure's message (its `msg` parameter).
+set window_message enum windows
+WM_NULL 0
+WM_CREATE 1
+WM_DESTROY 2
+WM_MOVE 3
+WM_SIZE 5
+WM_ACTIVATE 6
+WM_SETFOCUS 7
+WM_KILLFOCUS 8
+WM_ENABLE 0xa
+WM_SETREDRAW 0xb
+WM_SETTEXT 0xc
+WM_GETTEXT 0xd
+WM_GETTEXTLENGTH 0xe
+WM_PAINT 0xf
+WM_CLOSE 0x10
+WM_QUERYENDSESSION 0x11
+WM_QUIT 0x12
+WM_QUERYOPEN 0x13
+WM_ERASEBKGND 0x14
+WM_SYSCOLORCHANGE 0x15
+WM_ENDSESSION 0x16
+WM_SHOWWINDOW 0x18
+WM_SETTINGCHANGE 0x1a
+WM_DEVMODECHANGE 0x1b
+WM_ACTIVATEAPP 0x1c
+WM_FONTCHANGE 0x1d
+WM_TIMECHANGE 0x1e
+WM_CANCELMODE 0x1f
+WM_SETCURSOR 0x20
+WM_MOUSEACTIVATE 0x21
+WM_CHILDACTIVATE 0x22
+WM_QUEUESYNC 0x23
+WM_GETMINMAXINFO 0x24
+WM_DRAWITEM 0x2b
+WM_MEASUREITEM 0x2c
+WM_DELETEITEM 0x2d
+WM_VKEYTOITEM 0x2e
+WM_CHARTOITEM 0x2f
+WM_SETFONT 0x30
+WM_GETFONT 0x31
+WM_SETHOTKEY 0x32
+WM_GETHOTKEY 0x33
+WM_QUERYDRAGICON 0x37
+WM_COMPAREITEM 0x39
+WM_GETOBJECT 0x3d
+WM_COMPACTING 0x41
+WM_WINDOWPOSCHANGING 0x46
+WM_WINDOWPOSCHANGED 0x47
+WM_COPYDATA 0x4a
+WM_CANCELJOURNAL 0x4b
+WM_NOTIFY 0x4e
+WM_INPUTLANGCHANGEREQUEST 0x50
+WM_INPUTLANGCHANGE 0x51
+WM_TCARD 0x52
+WM_HELP 0x53
+WM_USERCHANGED 0x54
+WM_NOTIFYFORMAT 0x55
+WM_CONTEXTMENU 0x7b
+WM_STYLECHANGING 0x7c
+WM_STYLECHANGED 0x7d
+WM_DISPLAYCHANGE 0x7e
+WM_GETICON 0x7f
+WM_SETICON 0x80
+WM_NCCREATE 0x81
+WM_NCDESTROY 0x82
+WM_NCCALCSIZE 0x83
+WM_NCHITTEST 0x84
+WM_NCPAINT 0x85
+WM_NCACTIVATE 0x86
+WM_GETDLGCODE 0x87
+WM_NCMOUSEMOVE 0xa0
+WM_NCLBUTTONDOWN 0xa1
+WM_NCLBUTTONUP 0xa2
+WM_NCLBUTTONDBLCLK 0xa3
+WM_NCRBUTTONDOWN 0xa4
+WM_NCRBUTTONUP 0xa5
+WM_KEYDOWN 0x100
+WM_KEYUP 0x101
+WM_CHAR 0x102
+WM_DEADCHAR 0x103
+WM_SYSKEYDOWN 0x104
+WM_SYSKEYUP 0x105
+WM_SYSCHAR 0x106
+WM_SYSDEADCHAR 0x107
+WM_IME_STARTCOMPOSITION 0x10d
+WM_IME_ENDCOMPOSITION 0x10e
+WM_IME_COMPOSITION 0x10f
+WM_INITDIALOG 0x110
+WM_COMMAND 0x111
+WM_SYSCOMMAND 0x112
+WM_TIMER 0x113
+WM_HSCROLL 0x114
+WM_VSCROLL 0x115
+WM_INITMENU 0x116
+WM_INITMENUPOPUP 0x117
+WM_MENUSELECT 0x11f
+WM_MENUCHAR 0x120
+WM_ENTERIDLE 0x121
+WM_CTLCOLORMSGBOX 0x132
+WM_CTLCOLOREDIT 0x133
+WM_CTLCOLORLISTBOX 0x134
+WM_CTLCOLORBTN 0x135
+WM_CTLCOLORDLG 0x136
+WM_CTLCOLORSCROLLBAR 0x137
+WM_CTLCOLORSTATIC 0x138
+WM_MOUSEMOVE 0x200
+WM_LBUTTONDOWN 0x201
+WM_LBUTTONUP 0x202
+WM_LBUTTONDBLCLK 0x203
+WM_RBUTTONDOWN 0x204
+WM_RBUTTONUP 0x205
+WM_RBUTTONDBLCLK 0x206
+WM_MBUTTONDOWN 0x207
+WM_MBUTTONUP 0x208
+WM_MBUTTONDBLCLK 0x209
+WM_MOUSEWHEEL 0x20a
+WM_PARENTNOTIFY 0x210
+WM_ENTERMENULOOP 0x211
+WM_EXITMENULOOP 0x212
+WM_NEXTMENU 0x213
+WM_SIZING 0x214
+WM_CAPTURECHANGED 0x215
+WM_MOVING 0x216
+WM_POWERBROADCAST 0x218
+WM_DEVICECHANGE 0x219
+WM_MDICREATE 0x220
+WM_MDIDESTROY 0x221
+WM_MDIACTIVATE 0x222
+WM_MDIRESTORE 0x223
+WM_MDINEXT 0x224
+WM_MDIMAXIMIZE 0x225
+WM_MDITILE 0x226
+WM_MDICASCADE 0x227
+WM_MDIICONARRANGE 0x228
+WM_MDIGETACTIVE 0x229
+WM_MDISETMENU 0x230
+WM_ENTERSIZEMOVE 0x231
+WM_EXITSIZEMOVE 0x232
+WM_DROPFILES 0x233
+WM_MDIREFRESHMENU 0x234
+WM_MOUSEHOVER 0x2a1
+WM_MOUSELEAVE 0x2a3
+WM_CUT 0x300
+WM_COPY 0x301
+WM_PASTE 0x302
+WM_CLEAR 0x303
+WM_UNDO 0x304
+WM_RENDERFORMAT 0x305
+WM_RENDERALLFORMATS 0x306
+WM_DESTROYCLIPBOARD 0x307
+WM_DRAWCLIPBOARD 0x308
+WM_PAINTCLIPBOARD 0x309
+WM_SIZECLIPBOARD 0x30b
+WM_CHANGECBCHAIN 0x30d
+WM_ASKCBFORMATNAME 0x30c
+WM_HSCROLLCLIPBOARD 0x30e
+WM_QUERYNEWPALETTE 0x30f
+WM_PALETTEISCHANGING 0x310
+WM_PALETTECHANGED 0x311
+WM_HOTKEY 0x312
+WM_PRINT 0x317
+WM_PRINTCLIENT 0x318
+WM_THEMECHANGED 0x31a
+WM_USER 0x400
+WM_APP 0x8000
+
+# A key's virtual-key code (`WM_KEYDOWN`'s `wparam`, `GetKeyState`).
+set virtual_key enum windows
+VK_LBUTTON 0x1
+VK_RBUTTON 0x2
+VK_CANCEL 0x3
+VK_MBUTTON 0x4
+VK_BACK 0x8
+VK_TAB 0x9
+VK_CLEAR 0xc
+VK_RETURN 0xd
+VK_SHIFT 0x10
+VK_CONTROL 0x11
+VK_MENU 0x12
+VK_PAUSE 0x13
+VK_CAPITAL 0x14
+VK_ESCAPE 0x1b
+VK_SPACE 0x20
+VK_PRIOR 0x21
+VK_NEXT 0x22
+VK_END 0x23
+VK_HOME 0x24
+VK_LEFT 0x25
+VK_UP 0x26
+VK_RIGHT 0x27
+VK_DOWN 0x28
+VK_SELECT 0x29
+VK_PRINT 0x2a
+VK_EXECUTE 0x2b
+VK_SNAPSHOT 0x2c
+VK_INSERT 0x2d
+VK_DELETE 0x2e
+VK_HELP 0x2f
+VK_LWIN 0x5b
+VK_RWIN 0x5c
+VK_APPS 0x5d
+VK_NUMPAD0 0x60
+VK_NUMPAD1 0x61
+VK_NUMPAD2 0x62
+VK_NUMPAD3 0x63
+VK_NUMPAD4 0x64
+VK_NUMPAD5 0x65
+VK_NUMPAD6 0x66
+VK_NUMPAD7 0x67
+VK_NUMPAD8 0x68
+VK_NUMPAD9 0x69
+VK_MULTIPLY 0x6a
+VK_ADD 0x6b
+VK_SEPARATOR 0x6c
+VK_SUBTRACT 0x6d
+VK_DECIMAL 0x6e
+VK_DIVIDE 0x6f
+VK_F1 0x70
+VK_F2 0x71
+VK_F3 0x72
+VK_F4 0x73
+VK_F5 0x74
+VK_F6 0x75
+VK_F7 0x76
+VK_F8 0x77
+VK_F9 0x78
+VK_F10 0x79
+VK_F11 0x7a
+VK_F12 0x7b
+VK_F13 0x7c
+VK_F14 0x7d
+VK_F15 0x7e
+VK_F16 0x7f
+VK_F17 0x80
+VK_F18 0x81
+VK_F19 0x82
+VK_F20 0x83
+VK_F21 0x84
+VK_F22 0x85
+VK_F23 0x86
+VK_F24 0x87
+VK_NUMLOCK 0x90
+VK_SCROLL 0x91
+VK_LSHIFT 0xa0
+VK_RSHIFT 0xa1
+VK_LCONTROL 0xa2
+VK_RCONTROL 0xa3
+VK_LMENU 0xa4
+VK_RMENU 0xa5
+use GetKeyState 0 virtual_key
+use GetAsyncKeyState 0 virtual_key
+
+# A window menu command (`WM_SYSCOMMAND`'s `wparam`).
+set system_command enum windows
+SC_SIZE 0xf000
+SC_MOVE 0xf010
+SC_MINIMIZE 0xf020
+SC_MAXIMIZE 0xf030
+SC_NEXTWINDOW 0xf040
+SC_PREVWINDOW 0xf050
+SC_CLOSE 0xf060
+SC_VSCROLL 0xf070
+SC_HSCROLL 0xf080
+SC_MOUSEMENU 0xf090
+SC_KEYMENU 0xf100
+SC_ARRANGE 0xf110
+SC_RESTORE 0xf120
+SC_TASKLIST 0xf130
+SC_SCREENSAVE 0xf140
+SC_HOTKEY 0xf150
+SC_DEFAULT 0xf160
+SC_MONITORPOWER 0xf170
+SC_CONTEXTHELP 0xf180
+
+set std_handle enum windows
+STD_INPUT_HANDLE -10
+STD_OUTPUT_HANDLE -11
+STD_ERROR_HANDLE -12
+use GetStdHandle 0 std_handle
+
+# Windows exception codes (NTSTATUS values, winnt.h's EXCEPTION_* where
+# it names them, STATUS_* otherwise): what an exception filter or a
+# vectored handler switches on, recognised by value alone (see
+# `windows_status`).
+set exception_code enum windows
+EXCEPTION_GUARD_PAGE 0x80000001
+EXCEPTION_DATATYPE_MISALIGNMENT 0x80000002
+EXCEPTION_BREAKPOINT 0x80000003
+EXCEPTION_SINGLE_STEP 0x80000004
+EXCEPTION_ACCESS_VIOLATION 0xc0000005
+EXCEPTION_IN_PAGE_ERROR 0xc0000006
+EXCEPTION_INVALID_HANDLE 0xc0000008
+STATUS_NO_MEMORY 0xc0000017
+EXCEPTION_ILLEGAL_INSTRUCTION 0xc000001d
+EXCEPTION_NONCONTINUABLE_EXCEPTION 0xc0000025
+EXCEPTION_INVALID_DISPOSITION 0xc0000026
+EXCEPTION_ARRAY_BOUNDS_EXCEEDED 0xc000008c
+EXCEPTION_FLT_DENORMAL_OPERAND 0xc000008d
+EXCEPTION_FLT_DIVIDE_BY_ZERO 0xc000008e
+EXCEPTION_FLT_INEXACT_RESULT 0xc000008f
+EXCEPTION_FLT_INVALID_OPERATION 0xc0000090
+EXCEPTION_FLT_OVERFLOW 0xc0000091
+EXCEPTION_FLT_STACK_CHECK 0xc0000092
+EXCEPTION_FLT_UNDERFLOW 0xc0000093
+EXCEPTION_INT_DIVIDE_BY_ZERO 0xc0000094
+EXCEPTION_INT_OVERFLOW 0xc0000095
+EXCEPTION_PRIV_INSTRUCTION 0xc0000096
+EXCEPTION_STACK_OVERFLOW 0xc00000fd
+STATUS_DLL_NOT_FOUND 0xc0000135
+STATUS_ORDINAL_NOT_FOUND 0xc0000138
+STATUS_ENTRYPOINT_NOT_FOUND 0xc0000139
+STATUS_CONTROL_C_EXIT 0xc000013a
+STATUS_DLL_INIT_FAILED 0xc0000142
+STATUS_FLOAT_MULTIPLE_FAULTS 0xc00002b4
+STATUS_FLOAT_MULTIPLE_TRAPS 0xc00002b5
+STATUS_HEAP_CORRUPTION 0xc0000374
+STATUS_STACK_BUFFER_OVERRUN 0xc0000409
+STATUS_INVALID_CRUNTIME_PARAMETER 0xc0000417
+STATUS_ASSERTION_FAILURE 0xc0000420
+DBG_PRINTEXCEPTION_C 0x40010006
+DBG_CONTROL_C 0x40010005
+
+set message_box flags windows
+mask 0xf
+MB_OK 0
+MB_OKCANCEL 1
+MB_ABORTRETRYIGNORE 2
+MB_YESNOCANCEL 3
+MB_YESNO 4
+MB_RETRYCANCEL 5
+mask 0xf0
+MB_ICONERROR 0x10
+MB_ICONQUESTION 0x20
+MB_ICONWARNING 0x30
+MB_ICONINFORMATION 0x40
+flags
+MB_DEFBUTTON2 0x100
+MB_SYSTEMMODAL 0x1000
+MB_TASKMODAL 0x2000
+MB_SETFOREGROUND 0x10000
+MB_TOPMOST 0x40000
+use MessageBoxA 3 message_box
+use MessageBoxW 3 message_box
+
+set hkey enum windows
+HKEY_CLASSES_ROOT 0x80000000
+HKEY_CURRENT_USER 0x80000001
+HKEY_LOCAL_MACHINE 0x80000002
+HKEY_USERS 0x80000003
+HKEY_CURRENT_CONFIG 0x80000005
+use RegOpenKeyExA 0 hkey
+use RegOpenKeyExW 0 hkey
+use RegCreateKeyExA 0 hkey
+use RegCreateKeyExW 0 hkey
+use RegOpenKeyA 0 hkey
+use RegOpenKeyW 0 hkey
+use RegGetValueA 0 hkey
+use RegGetValueW 0 hkey
+use RegDeleteKeyA 0 hkey
+use RegDeleteKeyW 0 hkey
+
+set reg_sam flags windows
+KEY_QUERY_VALUE 1
+KEY_SET_VALUE 2
+KEY_CREATE_SUB_KEY 4
+KEY_ENUMERATE_SUB_KEYS 8
+KEY_WOW64_64KEY 0x100
+KEY_WOW64_32KEY 0x200
+KEY_READ 0x20019
+KEY_WRITE 0x20006
+KEY_ALL_ACCESS 0xf003f
+use RegOpenKeyExA 3 reg_sam
+use RegOpenKeyExW 3 reg_sam
+
+set creation_flags flags windows
+DEBUG_PROCESS 1
+DEBUG_ONLY_THIS_PROCESS 2
+CREATE_SUSPENDED 4
+DETACHED_PROCESS 8
+CREATE_NEW_CONSOLE 0x10
+CREATE_NEW_PROCESS_GROUP 0x200
+CREATE_UNICODE_ENVIRONMENT 0x400
+CREATE_NO_WINDOW 0x8000000
+use CreateProcessA 5 creation_flags
+use CreateProcessW 5 creation_flags
+
+set load_library flags windows
+DONT_RESOLVE_DLL_REFERENCES 1
+LOAD_LIBRARY_AS_DATAFILE 2
+LOAD_WITH_ALTERED_SEARCH_PATH 8
+LOAD_LIBRARY_AS_IMAGE_RESOURCE 0x20
+LOAD_LIBRARY_SEARCH_APPLICATION_DIR 0x200
+LOAD_LIBRARY_SEARCH_USER_DIRS 0x400
+LOAD_LIBRARY_SEARCH_SYSTEM32 0x800
+LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x1000
+use LoadLibraryExA 2 load_library
+use LoadLibraryExW 2 load_library
+
+set show_window enum windows
+SW_HIDE 0
+SW_SHOWNORMAL 1
+SW_SHOWMINIMIZED 2
+SW_SHOWMAXIMIZED 3
+SW_SHOWNOACTIVATE 4
+SW_SHOW 5
+SW_MINIMIZE 6
+SW_RESTORE 9
+SW_SHOWDEFAULT 10
+use ShowWindow 1 show_window
+
+# --- Results compared with constants ---------------------------------------
+
+# errno: the classic values are the same everywhere; past them Linux, macOS
+# and the Windows C runtime differ.
+set errno enum
+EPERM 1
+ENOENT 2
+ESRCH 3
+EINTR 4
+EIO 5
+ENXIO 6
+E2BIG 7
+ENOEXEC 8
+EBADF 9
+ECHILD 10
+EAGAIN 11 linux windows
+EDEADLK 11 macos
+ENOMEM 12
+EACCES 13
+EFAULT 14
+EBUSY 16
+EEXIST 17
+EXDEV 18
+ENODEV 19
+ENOTDIR 20
+EISDIR 21
+EINVAL 22
+ENFILE 23
+EMFILE 24
+ENOTTY 25
+EFBIG 27
+ENOSPC 28
+ESPIPE 29
+EROFS 30
+EMLINK 31
+EPIPE 32
+EDOM 33
+ERANGE 34
+EDEADLK 35 linux
+EAGAIN 35 macos
+EDEADLK 36 windows
+ENAMETOOLONG 36 linux
+EINPROGRESS 36 macos
+EALREADY 37 macos
+ENAMETOOLONG 38 windows
+ENOSYS 38 linux
+ENOSYS 40 windows
+ENOTEMPTY 39 linux
+ENOTEMPTY 41 windows
+ELOOP 40 linux
+EILSEQ 42 windows
+ENOTSUP 45 macos
+EADDRINUSE 48 macos
+ECONNRESET 54 macos
+ENOTCONN 57 macos
+ETIMEDOUT 60 macos
+ECONNREFUSED 61 macos
+ELOOP 62 macos
+ENAMETOOLONG 63 macos
+ENOTEMPTY 66 macos
+EOVERFLOW 75 linux
+ENOSYS 78 macos
+EILSEQ 84 linux
+EOVERFLOW 84 macos
+EILSEQ 92 macos
+EOPNOTSUPP 95 linux
+EADDRINUSE 98 linux
+EADDRINUSE 100 windows
+ECONNRESET 104 linux
+ECONNREFUSED 107 windows
+ENOTCONN 107 linux
+ECONNRESET 108 windows
+ETIMEDOUT 110 linux
+ECONNREFUSED 111 linux
+EINPROGRESS 112 windows
+EALREADY 114 linux
+EINPROGRESS 115 linux
+ENOTCONN 126 windows
+ETIMEDOUT 138 windows
+ret errno errno
+
+set win_error enum windows
+ERROR_SUCCESS 0
+ERROR_INVALID_FUNCTION 1
+ERROR_FILE_NOT_FOUND 2
+ERROR_PATH_NOT_FOUND 3
+ERROR_ACCESS_DENIED 5
+ERROR_INVALID_HANDLE 6
+ERROR_NOT_ENOUGH_MEMORY 8
+ERROR_INVALID_DATA 13
+ERROR_OUTOFMEMORY 14
+ERROR_NO_MORE_FILES 18
+ERROR_NOT_READY 21
+ERROR_BAD_LENGTH 24
+ERROR_SHARING_VIOLATION 32
+ERROR_LOCK_VIOLATION 33
+ERROR_HANDLE_EOF 38
+ERROR_NOT_SUPPORTED 50
+ERROR_FILE_EXISTS 80
+ERROR_INVALID_PARAMETER 87
+ERROR_BROKEN_PIPE 109
+ERROR_INSUFFICIENT_BUFFER 122
+ERROR_INVALID_NAME 123
+ERROR_MOD_NOT_FOUND 126
+ERROR_PROC_NOT_FOUND 127
+ERROR_ALREADY_EXISTS 183
+ERROR_ENVVAR_NOT_FOUND 203
+ERROR_PIPE_BUSY 231
+ERROR_NO_DATA 232
+ERROR_PIPE_NOT_CONNECTED 233
+ERROR_MORE_DATA 234
+WAIT_TIMEOUT 258
+ERROR_NO_MORE_ITEMS 259
+ERROR_PIPE_CONNECTED 535
+ERROR_OPERATION_ABORTED 995
+ERROR_IO_INCOMPLETE 996
+ERROR_IO_PENDING 997
+ERROR_NOACCESS 998
+ERROR_DEVICE_NOT_CONNECTED 1167
+ERROR_NOT_FOUND 1168
+ERROR_CLASS_ALREADY_EXISTS 1410
+ERROR_TIMEOUT 1460
+WSAEINTR 10004
+WSAEWOULDBLOCK 10035
+WSAEINPROGRESS 10036
+WSAEALREADY 10037
+WSAEADDRINUSE 10048
+WSAECONNABORTED 10053
+WSAECONNRESET 10054
+WSAENOTCONN 10057
+WSAETIMEDOUT 10060
+WSAECONNREFUSED 10061
+ret GetLastError win_error
+ret WSAGetLastError win_error
+
+set wait_result enum windows
+WAIT_OBJECT_0 0
+WAIT_ABANDONED 0x80
+WAIT_IO_COMPLETION 0xc0
+WAIT_TIMEOUT 0x102
+WAIT_FAILED 0xffffffff
+ret WaitForSingleObject wait_result
+ret WaitForSingleObjectEx wait_result
+ret WaitForMultipleObjects wait_result
+ret WaitForMultipleObjectsEx wait_result
+ret MsgWaitForMultipleObjects wait_result
+ret SleepEx wait_result
+
+set invalid_handle enum windows
+INVALID_HANDLE_VALUE -1
+ret CreateFileA invalid_handle
+ret CreateFileW invalid_handle
+ret CreateFile2 invalid_handle
+ret CreateNamedPipeA invalid_handle
+ret CreateNamedPipeW invalid_handle
+ret CreateMailslotA invalid_handle
+ret CreateMailslotW invalid_handle
+ret FindFirstFileA invalid_handle
+ret FindFirstFileW invalid_handle
+ret FindFirstFileExA invalid_handle
+ret FindFirstFileExW invalid_handle
+ret FindFirstChangeNotificationA invalid_handle
+ret FindFirstChangeNotificationW invalid_handle
+ret CreateToolhelp32Snapshot invalid_handle
+ret GetStdHandle invalid_handle

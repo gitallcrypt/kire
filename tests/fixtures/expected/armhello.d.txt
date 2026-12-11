@@ -1,0 +1,200 @@
+
+armhello:     file format elf32-littlearm
+
+
+Disassembly of section .init:
+
+000003fc <_init>:
+ 3fc:	e92d4008 	push	{r3, lr}
+ 400:	eb000027 	bl	4a4 <call_weak_fn>
+ 404:	e8bd8008 	pop	{r3, pc}
+
+Disassembly of section .plt:
+
+00000408 <.plt>:
+ 408:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+ 40c:	e59fe004 	ldr	lr, [pc, #4]	@ 418 <.plt+0x10>
+ 410:	e08fe00e 	add	lr, pc, lr
+ 414:	e5bef008 	ldr	pc, [lr, #8]!
+ 418:	00001bac 	.word	0x00001bac
+
+0000041c <__libc_start_main@plt>:
+ 41c:	e28fc600 	add	ip, pc, #0, 12
+ 420:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 424:	e5bcfbac 	ldr	pc, [ip, #2988]!	@ 0xbac
+
+00000428 <__cxa_finalize@plt>:
+ 428:	e28fc600 	add	ip, pc, #0, 12
+ 42c:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 430:	e5bcfba4 	ldr	pc, [ip, #2980]!	@ 0xba4
+
+00000434 <puts@plt>:
+ 434:	e28fc600 	add	ip, pc, #0, 12
+ 438:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 43c:	e5bcfb9c 	ldr	pc, [ip, #2972]!	@ 0xb9c
+
+00000440 <__gmon_start__@plt>:
+ 440:	e28fc600 	add	ip, pc, #0, 12
+ 444:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 448:	e5bcfb94 	ldr	pc, [ip, #2964]!	@ 0xb94
+
+0000044c <strlen@plt>:
+ 44c:	e28fc600 	add	ip, pc, #0, 12
+ 450:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 454:	e5bcfb8c 	ldr	pc, [ip, #2956]!	@ 0xb8c
+
+00000458 <__printf_chk@plt>:
+ 458:	e28fc600 	add	ip, pc, #0, 12
+ 45c:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 460:	e5bcfb84 	ldr	pc, [ip, #2948]!	@ 0xb84
+
+00000464 <abort@plt>:
+ 464:	e28fc600 	add	ip, pc, #0, 12
+ 468:	e28cca01 	add	ip, ip, #4096	@ 0x1000
+ 46c:	e5bcfb7c 	ldr	pc, [ip, #2940]!	@ 0xb7c
+
+Disassembly of section .text:
+
+00000470 <_start>:
+ 470:	f04f 0b00 	mov.w	fp, #0
+ 474:	f04f 0e00 	mov.w	lr, #0
+ 478:	bc02      	pop	{r1}
+ 47a:	466a      	mov	r2, sp
+ 47c:	b404      	push	{r2}
+ 47e:	b401      	push	{r0}
+ 480:	f8df a018 	ldr.w	sl, [pc, #24]	@ 49c <_start+0x2c>
+ 484:	a305      	add	r3, pc, #20	@ (adr r3, 49c <_start+0x2c>)
+ 486:	449a      	add	sl, r3
+ 488:	f04f 0300 	mov.w	r3, #0
+ 48c:	b408      	push	{r3}
+ 48e:	4804      	ldr	r0, [pc, #16]	@ (4a0 <_start+0x30>)
+ 490:	f85a 0000 	ldr.w	r0, [sl, r0]
+ 494:	f7ff efc2 	blx	41c <__libc_start_main@plt>
+ 498:	f7ff efe4 	blx	464 <abort@plt>
+ 49c:	00001b28 	.word	0x00001b28
+ 4a0:	00000034 	.word	0x00000034
+
+000004a4 <call_weak_fn>:
+ 4a4:	e59f3014 	ldr	r3, [pc, #20]	@ 4c0 <call_weak_fn+0x1c>
+ 4a8:	e59f2014 	ldr	r2, [pc, #20]	@ 4c4 <call_weak_fn+0x20>
+ 4ac:	e08f3003 	add	r3, pc, r3
+ 4b0:	e7932002 	ldr	r2, [r3, r2]
+ 4b4:	e3520000 	cmp	r2, #0
+ 4b8:	012fff1e 	bxeq	lr
+ 4bc:	eaffffdf 	b	440 <__gmon_start__@plt>
+ 4c0:	00001b10 	.word	0x00001b10
+ 4c4:	00000030 	.word	0x00000030
+
+000004c8 <deregister_tm_clones>:
+ 4c8:	4806      	ldr	r0, [pc, #24]	@ (4e4 <deregister_tm_clones+0x1c>)
+ 4ca:	4b07      	ldr	r3, [pc, #28]	@ (4e8 <deregister_tm_clones+0x20>)
+ 4cc:	4a07      	ldr	r2, [pc, #28]	@ (4ec <deregister_tm_clones+0x24>)
+ 4ce:	4478      	add	r0, pc
+ 4d0:	447b      	add	r3, pc
+ 4d2:	447a      	add	r2, pc
+ 4d4:	4283      	cmp	r3, r0
+ 4d6:	d003      	beq.n	4e0 <deregister_tm_clones+0x18>
+ 4d8:	4b05      	ldr	r3, [pc, #20]	@ (4f0 <deregister_tm_clones+0x28>)
+ 4da:	58d3      	ldr	r3, [r2, r3]
+ 4dc:	b103      	cbz	r3, 4e0 <deregister_tm_clones+0x18>
+ 4de:	4718      	bx	r3
+ 4e0:	4770      	bx	lr
+ 4e2:	bf00      	nop
+ 4e4:	00001b3e 	.word	0x00001b3e
+ 4e8:	00001b3c 	.word	0x00001b3c
+ 4ec:	00001aee 	.word	0x00001aee
+ 4f0:	0000002c 	.word	0x0000002c
+
+000004f4 <register_tm_clones>:
+ 4f4:	4808      	ldr	r0, [pc, #32]	@ (518 <register_tm_clones+0x24>)
+ 4f6:	4b09      	ldr	r3, [pc, #36]	@ (51c <register_tm_clones+0x28>)
+ 4f8:	4478      	add	r0, pc
+ 4fa:	4a09      	ldr	r2, [pc, #36]	@ (520 <register_tm_clones+0x2c>)
+ 4fc:	447b      	add	r3, pc
+ 4fe:	1a1b      	subs	r3, r3, r0
+ 500:	447a      	add	r2, pc
+ 502:	0fd9      	lsrs	r1, r3, #31
+ 504:	eb01 01a3 	add.w	r1, r1, r3, asr #2
+ 508:	1049      	asrs	r1, r1, #1
+ 50a:	d003      	beq.n	514 <register_tm_clones+0x20>
+ 50c:	4b05      	ldr	r3, [pc, #20]	@ (524 <register_tm_clones+0x30>)
+ 50e:	58d3      	ldr	r3, [r2, r3]
+ 510:	b103      	cbz	r3, 514 <register_tm_clones+0x20>
+ 512:	4718      	bx	r3
+ 514:	4770      	bx	lr
+ 516:	bf00      	nop
+ 518:	00001b14 	.word	0x00001b14
+ 51c:	00001b10 	.word	0x00001b10
+ 520:	00001ac0 	.word	0x00001ac0
+ 524:	00000038 	.word	0x00000038
+
+00000528 <__do_global_dtors_aux>:
+ 528:	b508      	push	{r3, lr}
+ 52a:	4b0a      	ldr	r3, [pc, #40]	@ (554 <__do_global_dtors_aux+0x2c>)
+ 52c:	4a0a      	ldr	r2, [pc, #40]	@ (558 <__do_global_dtors_aux+0x30>)
+ 52e:	447b      	add	r3, pc
+ 530:	447a      	add	r2, pc
+ 532:	781b      	ldrb	r3, [r3, #0]
+ 534:	b96b      	cbnz	r3, 552 <__do_global_dtors_aux+0x2a>
+ 536:	4b09      	ldr	r3, [pc, #36]	@ (55c <__do_global_dtors_aux+0x34>)
+ 538:	58d3      	ldr	r3, [r2, r3]
+ 53a:	b123      	cbz	r3, 546 <__do_global_dtors_aux+0x1e>
+ 53c:	4b08      	ldr	r3, [pc, #32]	@ (560 <__do_global_dtors_aux+0x38>)
+ 53e:	447b      	add	r3, pc
+ 540:	6818      	ldr	r0, [r3, #0]
+ 542:	f7ff ef72 	blx	428 <__cxa_finalize@plt>
+ 546:	f7ff ffbf 	bl	4c8 <deregister_tm_clones>
+ 54a:	4b06      	ldr	r3, [pc, #24]	@ (564 <__do_global_dtors_aux+0x3c>)
+ 54c:	2201      	movs	r2, #1
+ 54e:	447b      	add	r3, pc
+ 550:	701a      	strb	r2, [r3, #0]
+ 552:	bd08      	pop	{r3, pc}
+ 554:	00001ade 	.word	0x00001ade
+ 558:	00001a90 	.word	0x00001a90
+ 55c:	00000028 	.word	0x00000028
+ 560:	00001ac2 	.word	0x00001ac2
+ 564:	00001abe 	.word	0x00001abe
+
+00000568 <frame_dummy>:
+ 568:	e7c4      	b.n	4f4 <register_tm_clones>
+ 56a:	bf00      	nop
+
+0000056c <main>:
+ 56c:	b538      	push	{r3, r4, r5, lr}
+ 56e:	4604      	mov	r4, r0
+ 570:	460d      	mov	r5, r1
+ 572:	eb00 0240 	add.w	r2, r0, r0, lsl #1
+ 576:	4b0d      	ldr	r3, [pc, #52]	@ (5ac <main+0x40>)
+ 578:	447b      	add	r3, pc
+ 57a:	681b      	ldr	r3, [r3, #0]
+ 57c:	441a      	add	r2, r3
+ 57e:	4b0c      	ldr	r3, [pc, #48]	@ (5b0 <main+0x44>)
+ 580:	447b      	add	r3, pc
+ 582:	6819      	ldr	r1, [r3, #0]
+ 584:	440a      	add	r2, r1
+ 586:	601a      	str	r2, [r3, #0]
+ 588:	4b0a      	ldr	r3, [pc, #40]	@ (5b4 <main+0x48>)
+ 58a:	447b      	add	r3, pc
+ 58c:	681b      	ldr	r3, [r3, #0]
+ 58e:	490a      	ldr	r1, [pc, #40]	@ (5b8 <main+0x4c>)
+ 590:	4479      	add	r1, pc
+ 592:	2002      	movs	r0, #2
+ 594:	f7ff ef60 	blx	458 <__printf_chk@plt>
+ 598:	2c02      	cmp	r4, #2
+ 59a:	dc03      	bgt.n	5a4 <main+0x38>
+ 59c:	6828      	ldr	r0, [r5, #0]
+ 59e:	f7ff ef56 	blx	44c <strlen@plt>
+ 5a2:	bd38      	pop	{r3, r4, r5, pc}
+ 5a4:	6868      	ldr	r0, [r5, #4]
+ 5a6:	f7ff ef46 	blx	434 <puts@plt>
+ 5aa:	e7f7      	b.n	59c <main+0x30>
+ 5ac:	00001a8c 	.word	0x00001a8c
+ 5b0:	00001a90 	.word	0x00001a90
+ 5b4:	00001a7e 	.word	0x00001a7e
+ 5b8:	000000c4 	.word	0x000000c4
+
+Disassembly of section .fini:
+
+000005bc <_fini>:
+ 5bc:	e92d4008 	push	{r3, lr}
+ 5c0:	e8bd8008 	pop	{r3, pc}

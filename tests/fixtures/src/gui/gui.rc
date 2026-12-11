@@ -1,0 +1,30 @@
+#define IDOK 1
+#define IDCANCEL 2
+100 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&Open...", 1001
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit", 1002
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About...", 1003
+    END
+END
+
+101 DIALOGEX 0, 0, 200, 80
+STYLE 0x80C80000
+CAPTION "About GUI test"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "A test of following events.", -1, 10, 10, 180, 10
+    DEFPUSHBUTTON "OK", IDOK, 40, 55, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 110, 55, 50, 14
+END
+
+STRINGTABLE
+BEGIN
+    2001 "Open which database?"
+END

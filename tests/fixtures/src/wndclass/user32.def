@@ -1,0 +1,6 @@
+LIBRARY user32.dll
+EXPORTS
+RegisterClassA@4
+DefWindowProcA@16
+MessageBeep@4
+GetModuleHandleA@4

@@ -1,0 +1,3 @@
+LIBRARY helper.dll
+EXPORTS
+    read_int

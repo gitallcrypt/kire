@@ -1,0 +1,33 @@
+
+a64.o:     file format elf64-littleaarch64
+
+
+Disassembly of section .text:
+
+0000000000000000 <f>:
+   0:	7100101f 	cmp	w0, #0x4
+   4:	5400014b 	b.lt	2c <f+0x2c>  // b.tstop
+   8:	a9bf7bfd 	stp	x29, x30, [sp, #-16]!
+   c:	910003fd 	mov	x29, sp
+  10:	94000000 	bl	0 <ext>
+			10: R_AARCH64_CALL26	ext
+  14:	90000008 	adrp	x8, 0 <f>
+			14: R_AARCH64_ADR_GOT_PAGE	g
+  18:	f9400108 	ldr	x8, [x8]
+			18: R_AARCH64_LD64_GOT_LO12_NC	g
+  1c:	b9400108 	ldr	w8, [x8]
+  20:	0b000100 	add	w0, w8, w0
+  24:	a8c17bfd 	ldp	x29, x30, [sp], #16
+  28:	d65f03c0 	ret
+  2c:	90000008 	adrp	x8, 0 <g2>
+			2c: R_AARCH64_ADR_GOT_PAGE	g2
+  30:	f9400108 	ldr	x8, [x8]
+			30: R_AARCH64_LD64_GOT_LO12_NC	g2
+  34:	b9400108 	ldr	w8, [x8]
+  38:	1b007d00 	mul	w0, w8, w0
+  3c:	d65f03c0 	ret
+
+0000000000000040 <big>:
+  40:	9ac10c08 	sdiv	x8, x0, x1
+  44:	8b000d00 	add	x0, x8, x0, lsl #3
+  48:	d65f03c0 	ret

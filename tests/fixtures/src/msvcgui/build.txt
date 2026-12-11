@@ -1,0 +1,10 @@
+tests/fixtures/msvcgui/msvcgui.exe: built on Windows with the compile MCP
+(tools/compile-mcp), toolchain "msvc" (cl 19.38.33133, Windows SDK
+10.0.22000.0), x86, /O2, no debug information, /Brepro, linked with
+user32, gdi32, kernel32 and msvcgui.res (msvcgui.rc compiled with llvm-rc),
+/SUBSYSTEM:WINDOWS; the static C library is linked in (WinMain).
+
+Windows Defender takes this program for adware (Program:Win32/Contebrew.A!ml,
+a machine-learning verdict: most likely EnumWindows in a small unsigned
+program built in AppData): it was restored and allowed on the build
+machine. A copy elsewhere may need the same.

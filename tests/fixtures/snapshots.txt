@@ -1,0 +1,8 @@
+# file | options   (expected output: expected/<file>.<slug>.snapshot.txt, produced by
+# rsobjdump itself and reviewed by hand; GNU objdump has no equivalent)
+wres.exe | --strings
+wres.exe | --strings --string-format=json
+net.exe | --strings
+ustr | --strings
+ustr.o | --strings
+hello.o | --strings --string-format=csv

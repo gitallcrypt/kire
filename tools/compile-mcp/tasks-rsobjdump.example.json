@@ -1,0 +1,33 @@
+{
+  "build": {
+    "cwd": "D:\\projects\\decompile",
+    "command": ["cargo", "build", "--release"]
+  },
+  "test": {
+    "cwd": "D:\\projects\\decompile",
+    "command": ["cargo", "test", "--release"],
+    "args": true
+  },
+  "clippy": {
+    "cwd": "D:\\projects\\decompile",
+    "command": ["cargo", "clippy", "--release", "--all-targets"]
+  },
+  "demo": {
+    "cwd": "D:\\projects\\decompile",
+    "command": ["python", "tools/demo/regen.py"],
+    "args": true
+  },
+  "wsl-check": {
+    "command": ["wsl.exe", "-e", "bash", "-lc", "for t in gcc g++ clang x86_64-w64-mingw32-gcc aarch64-linux-gnu-gcc cargo python3 git make; do printf '%-26s ' $t; command -v $t || echo MISSING; done; python3 -c 'import unicorn, elftools; print(\"unicorn, pyelftools: ok\")'; nproc; free -g | head -2"]
+  },
+  "corpus": {
+    "cwd": "D:\\projects\\decompile",
+    "command": ["wsl.exe", "-e", "bash", "-lc", "cd /mnt/d/projects/decompile && CARGO_TARGET_DIR=$HOME/rso-target cargo build --release && KIRE=$HOME/rso-target/release/kire python3 -u tools/corpus/corpus.py --out $HOME/rso-corpus \"$@\"; s=$?; cp $HOME/rso-corpus/result.json target/corpus-result.json 2>/dev/null; exit $s", "corpus"],
+    "args": true
+  },
+  "patch": {
+    "cwd": "D:\\projects\\decompile",
+    "command": ["python", "tools/compile-mcp/patch_step.py"],
+    "args": true
+  }
+}

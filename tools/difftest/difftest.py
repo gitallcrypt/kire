@@ -1,0 +1,3244 @@
+#!/usr/bin/env python3
+"""Run a binary's functions and their recompiled decompiled code side by
+side, and compare what they do.
+
+`kire db PROJECT recompile BINARY --objects DIR` compiles each
+function's decompiled C as the binary was compiled and keeps the object
+files, with a manifest. This loads the binary into an emulator (Unicorn),
+places each recompiled function next to it (its undefined symbols resolved
+to the binary's own functions and globals, by name), and runs both on the
+same inputs:
+
+- arguments as the function's prototype (the C compiled) says: integers
+  from a few interesting values and random ones, pointers to buffers of
+  random bytes (some of whose words point to other buffers), floats;
+- every other function of the binary, and every import, stands in for
+  itself: the call is recorded (callee and arguments) and returns a value
+  made from them, the same for both sides; common C library functions
+  (memcpy, strlen, malloc, ...) do what they do; a call through a pointer
+  read from the buffers' random bytes stands in the same way (the buffers
+  and the heap aren't executable);
+- then compared: the result, the calls made in order with their arguments,
+  and the memory written (the binary's data, the buffers, the heap),
+  pointers to the same string counting as the same.
+
+A function agrees when every run that finished on both sides gave the same;
+one that differs is a bug in the decompiled code (or in what the
+decompiler knows of a callee), which the instruction compare of `db
+recompile` can't show: the same shape with a wrong constant, or a
+different but equivalent instruction sequence that counts as a mismatch
+there.
+
+    python3 tools/difftest/difftest.py DIR                # every function in DIR's manifest
+    python3 tools/difftest/difftest.py DIR --only name    # one function, with what differed
+    python3 tools/difftest/difftest.py DIR --json out.json
+    python3 tools/difftest/difftest.py DIR --jobs 8       # 8 functions at a time
+
+Needs `pip install unicorn pyelftools`. x86-64 ELF (gcc and clang builds),
+x86-64 PE (MinGW's: COFF objects, the Windows x64 convention), 32-bit x86
+PE (MinGW's and MSVC's: cdecl, stdcall, fastcall, thiscall), AArch64 ELF
+and PE (MSVC's), and 32-bit ARM ELF (Thumb and ARM code, the hard-float
+convention).
+"""
+
+import argparse
+import hashlib
+import json
+import multiprocessing
+import os
+import random
+import re
+import struct
+import sys
+import time
+import zlib
+
+from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
+from elftools.elf.sections import SymbolTableSection
+from unicorn import (UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_ARCH_X86, UC_HOOK_BLOCK, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_PROT, UC_HOOK_MEM_FETCH_UNMAPPED,
+                     UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_UNMAPPED, UC_MODE_32, UC_MODE_64, UC_PROT_ALL, UC_PROT_READ,
+                     UC_PROT_WRITE, UC_HOOK_MEM_WRITE, Uc, UcError)
+from unicorn.x86_const import (UC_X86_REG_FS_BASE, UC_X86_REG_GS_BASE, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_X86_REG_RCX,
+                               UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP, UC_X86_REG_RSI, UC_X86_REG_RSP,
+                               UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2, UC_X86_REG_XMM3, UC_X86_REG_XMM4,
+                               UC_X86_REG_XMM5, UC_X86_REG_XMM6, UC_X86_REG_XMM7, UC_X86_REG_RBX, UC_X86_REG_RBP,
+                               UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15, UC_X86_REG_R10,
+                               UC_X86_REG_R11, UC_X86_REG_XMM8, UC_X86_REG_XMM9, UC_X86_REG_XMM10,
+                               UC_X86_REG_XMM11, UC_X86_REG_XMM12, UC_X86_REG_XMM13, UC_X86_REG_XMM14,
+                               UC_X86_REG_XMM15)
+
+PAGE = 0x1000
+IMAGE_BASE = 0x4_0000_0000      # where a position-independent binary goes
+OBJ_BASE = 0x4_4000_0000        # the recompiled function and its data
+STUB_BASE = 0x4_6000_0000       # imports: one int3 each
+# Control Flow Guard's pointers, by name (with and without the leading
+# underscore 32-bit names have), and the stand-in each holds.
+GUARD_POINTERS = {
+    p + n: g
+    for p in ("", "_")
+    for n, g in (
+        ("__guard_dispatch_icall_fptr", "_guard_dispatch_icall"),
+        ("__guard_xfg_dispatch_icall_fptr", "_guard_dispatch_icall"),
+        ("__guard_check_icall_fptr", "_guard_check_icall"),
+        ("__guard_xfg_check_icall_fptr", "_guard_check_icall"),
+    )
+}
+
+
+def stub_data(image):
+    """The words kept in stubs (`GUARD_POINTERS`), written again whenever
+    the stubs are filled with traps."""
+    if not hasattr(image, "stub_words"):
+        image.stub_words = {}
+    return image.stub_words
+SENTINEL = 0x4_6fff_0000        # the return address: an int3
+TLS_BASE = 0x7f00_0000_0000     # fs: the stack protector's canary at fs:0x28
+STACK_TOP = 0x7ff0_0000_0000
+STACK_SIZE = 0x10_0000
+ARG_BASE = 0x6000_0000_0000     # the buffers pointer arguments point to
+ARG_BUF = 0x1000
+ARG_BUFS = 16
+HEAP_BASE = 0x6100_0000_0000    # malloc's
+HEAP_SIZE = 0x40_0000
+ZERO_STACK = bytes(0x10_0000)
+CANARY = 0x2f8b_31a4_09c6_d500
+WORD = 8                        # a pointer's size (32-bit ARM: 4)
+MASK = 2 ** 64 - 1
+OBJ_SIZE = 0x100_0000           # room for the recompiled function and its data
+STUBS_SIZE = 0x1000_0000
+LIMIT = 200_000                 # instructions per run
+MAX_CALLS = 2_000               # calls per run
+
+INT_REGS = [UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9]
+# Windows x64: the first four arguments by position, an integer one in
+# these, a floating point one in xmm0-3; then on the stack after 32 bytes
+# the callee may keep them in.
+WIN_INT_REGS = [UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9]
+
+# AArch64 (AAPCS64): x0-x7 and d0-d7 (v0-v7) the arguments, x0 and d0 the
+# result, x30 the return address; x0-x17 and v0-v7, v16-v31 a call's.
+from unicorn import arm64_const as A64  # noqa: E402
+ARM_INT = [getattr(A64, f"UC_ARM64_REG_X{i}") for i in range(8)]
+ARM_FP = [getattr(A64, f"UC_ARM64_REG_D{i}") for i in range(8)]
+ARM_SCRATCH = [getattr(A64, f"UC_ARM64_REG_X{i}") for i in range(8, 29)]
+ARM_VEC = [getattr(A64, f"UC_ARM64_REG_Q{i}") for i in range(32)]
+ARM_CALL_CLOBBERS = [getattr(A64, f"UC_ARM64_REG_X{i}") for i in range(18)]
+
+# 32-bit ARM (AAPCS, hard float: arm-linux-gnueabihf): r0-r3 the integer
+# arguments (a 64-bit one in an even pair), s0-s15 / d0-d7 the floating
+# point ones, then the stack; r0 (r0:r1) or s0 / d0 the result, lr the
+# return address; r0-r3 and r12 a call's.
+from unicorn import arm_const as A32  # noqa: E402
+A32_INT = [getattr(A32, f"UC_ARM_REG_R{i}") for i in range(4)]
+A32_SCRATCH = [getattr(A32, f"UC_ARM_REG_R{i}") for i in range(4, 13)]
+A32_D = [getattr(A32, f"UC_ARM_REG_D{i}") for i in range(32)]
+A32_S = [getattr(A32, f"UC_ARM_REG_S{i}") for i in range(32)]
+A32_CALL_CLOBBERS = A32_INT + [A32.UC_ARM_REG_R12]
+# What stops the emulator, in either instruction set: as an ARM word
+# `bkpt #0xbe0`, its first halfword Thumb's `bkpt #0x70` (a function's
+# start, a stub, the return address reached in Thumb or ARM state).
+A32_TRAP = b"\x70\xbe\x20\xe1"
+
+# 32-bit x86 (Windows): the arguments on the stack (fastcall's first two,
+# thiscall's first, in ecx and edx), the result in eax (edx:eax), a
+# floating point one in st(0); eax, ecx, edx a call's.
+from unicorn import x86_const as X86  # noqa: E402
+X32_SCRATCH = [X86.UC_X86_REG_EAX, X86.UC_X86_REG_EBX, X86.UC_X86_REG_ECX, X86.UC_X86_REG_EDX,
+               X86.UC_X86_REG_ESI, X86.UC_X86_REG_EDI, X86.UC_X86_REG_EBP]
+X32_CALL_CLOBBERS = [X86.UC_X86_REG_EAX, X86.UC_X86_REG_ECX, X86.UC_X86_REG_EDX]
+X87 = [getattr(X86, f"UC_X86_REG_FP{i}") for i in range(8)]
+# The C runtime's DLLs: their functions cdecl; every other DLL's stdcall.
+CRT_DLLS = re.compile(r"^(msvcr\w*|msvcp\w*|ucrtbase\w*|vcruntime\w*|api-ms-win-crt-\w*|libgcc\w*|libwinpthread\w*)\.dll$")
+BRK = b"\x00\x00\x20\xd4"     # brk #0: AArch64's int3
+XMM_REGS = [UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2, UC_X86_REG_XMM3, UC_X86_REG_XMM4, UC_X86_REG_XMM5,
+            UC_X86_REG_XMM6, UC_X86_REG_XMM7]
+XMM_ALL = XMM_REGS + [UC_X86_REG_XMM8, UC_X86_REG_XMM9, UC_X86_REG_XMM10, UC_X86_REG_XMM11, UC_X86_REG_XMM12,
+                      UC_X86_REG_XMM13, UC_X86_REG_XMM14, UC_X86_REG_XMM15]
+SCRATCH = [UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RBP, UC_X86_REG_R10, UC_X86_REG_R11, UC_X86_REG_R12,
+           UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15]
+
+
+def align(x, a=PAGE):
+    return (x + a - 1) & ~(a - 1)
+
+
+# ---------------------------------------------------------------------------
+# Prototypes, from the C the decompiler wrote
+# ---------------------------------------------------------------------------
+
+INT_SIZES = {
+    "char": 1, "signed char": 1, "unsigned char": 1, "bool": 1, "_Bool": 1, "int8_t": 1, "uint8_t": 1,
+    "short": 2, "unsigned short": 2, "short int": 2, "short unsigned int": 2, "int16_t": 2, "uint16_t": 2,
+    "int": 4, "unsigned": 4, "unsigned int": 4, "int32_t": 4, "uint32_t": 4, "long int": 8, "long": 8,
+    "unsigned long": 8, "long unsigned int": 8, "long long": 8, "unsigned long long": 8, "long long int": 8,
+    "long long unsigned int": 8, "int64_t": 8, "uint64_t": 8, "size_t": 8, "ssize_t": 8, "intptr_t": 8,
+    "uintptr_t": 8, "ptrdiff_t": 8, "off_t": 8, "__int64": 8,
+}
+QUALS = {"const", "volatile", "restrict", "__restrict", "static", "inline", "extern", "struct", "union", "enum",
+         "signed", "_Atomic"}
+
+
+class CType:
+    """What a value is for calling: 'i' (integer of `size`), 'p'
+    (pointer), 'f' (float of `size`), 'v' (void), 'a' (by value
+    aggregate: can't be passed here)."""
+
+    def __init__(self, kind, size=None, boolean=False):
+        # (Unsized: a pointer's, or the machine word's.)
+        self.kind, self.size = kind, WORD if size is None else size
+        # (A `bool`: any value but 0 is true. A callee standing in returns
+        # a number that isn't 0 or 1; code that returns what it returned
+        # as a bool is right to make it 1 or not.)
+        self.boolean = boolean
+
+    def __repr__(self):
+        return f"{self.kind}{self.size}"
+
+
+class Unit:
+    """A unit's typedefs and prototypes (its declarations and the function
+    it defines)."""
+
+    def __init__(self, text):
+        # Functions declared not to return.
+        # (GCC's spelling, or MSVC's.)
+        self.noreturn = set(re.findall(r"(?:__attribute__\(\(noreturn\)\)|__declspec\(noreturn\))[^;(]*?(\w+)\(", text))
+        # (32-bit x86: a calling convention, GCC's spelling or MSVC's.)
+        text = re.sub(r"__attribute__\(\((stdcall|fastcall|thiscall|cdecl)\)\)", r"__\1", text)
+        text = re.sub(r"__attribute__\(\(regparm\((\d)\)\)\)", r"__regparm\1", text)
+        text = re.sub(r"__attribute__\(\((?:[^()]|\([^()]*\))*\)\)\s*", "", text)
+        self.conv = {}
+        self.typedefs = {}
+        self.records = set()
+        self.enums = set()
+        self.protos = {}
+        for m in re.finditer(r"^typedef\s+(.+?)\s+(\w+)\s*;", text, re.M):
+            self.typedefs[m.group(2)] = m.group(1)
+        for m in re.finditer(r"^(?:struct|union)\s+(\w+)\s*\{", text, re.M):
+            self.records.add(m.group(1))
+        for m in re.finditer(r"^enum\s+(\w+)\s*\{", text, re.M):
+            self.enums.add(m.group(1))
+        # `T name(params);` and the definition `T name(params)` (then `{`).
+        for m in re.finditer(r"^([A-Za-z_][\w\s\*]*?[\s\*])(\w+)\((.*)\)\s*;?\s*$", text, re.M):
+            ret, name, params = m.group(1).strip(), m.group(2), m.group(3)
+            if ret.startswith(("typedef", "return", "#", "//")) or name in ("if", "while", "for", "switch"):
+                continue
+            cv = re.search(r"\b_*(stdcall|fastcall|thiscall|cdecl|regparm\d)\b", ret)
+            if cv:
+                ret = re.sub(r"\b_*(stdcall|fastcall|thiscall|cdecl|regparm\d)\b", " ", ret).strip()
+                conv = cv.group(1)
+                # (MSVC's C for thiscall: fastcall with an unused second
+                # parameter for edx, kire's `int __edx_`: thiscall, without
+                # it.)
+                if conv == "fastcall" and re.match(r"[^,]*,\s*int __edx_\s*(,|$)", params):
+                    conv = "thiscall"
+                    params = re.sub(r",\s*int __edx_\s*", "", params, count=1)
+                self.conv.setdefault(name, conv)
+            self.protos.setdefault(name, (self.ctype(ret), self.params(params)))
+        # A struct returned through memory the caller gives (kire says
+        # which, `/* returned in memory: f */`): the hidden pointer before
+        # the arguments, and given back, as the calling convention has it.
+        self.in_memory = {}
+        for m in re.finditer(r"^/\* returned in memory: (\w+) (\d+) \*/$", text, re.M):
+            p = self.protos.get(m.group(1))
+            if p is not None:
+                # (Declared without its parameters, `T f();`: any after it.)
+                self.protos[m.group(1)] = (CType("p"), None if p[1] is None else [CType("p")] + p[1])
+                self.in_memory[m.group(1)] = int(m.group(2))
+
+    def ctype(self, t, depth=0):
+        t = t.strip()
+        if "*" in t or "[" in t:
+            return CType("p")
+        words = [w for w in t.split() if w not in QUALS]
+        base = " ".join(words)
+        if base == "void":
+            return CType("v", 0)
+        if base == "float":
+            return CType("f", 4)
+        if base in ("double", "long double"):
+            return CType("f", 8)
+        if base in ("bool", "_Bool"):
+            return CType("i", 1, True)
+        if base in INT_SIZES:
+            return CType("i", INT_SIZES[base])
+        if base == "__m128":
+            return CType("a", 16)
+        if t.startswith("enum") or base in self.enums:
+            return CType("i", 4)
+        if base in self.typedefs and depth < 8:
+            return self.ctype(self.typedefs[base], depth + 1)
+        if t.startswith(("struct", "union")) or base in self.records:
+            return CType("a", 0)
+        return CType("i")
+
+    def params(self, text):
+        """[CType] or None (variadic or unprototyped: any arguments)."""
+        text = text.strip()
+        if text in ("void",):
+            return []
+        if text == "" or "..." in text:
+            return None
+        out, depth, cur = [], 0, ""
+        for c in text:
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+            if c == "," and depth == 0:
+                out.append(cur)
+                cur = ""
+            else:
+                cur += c
+        out.append(cur)
+        types = []
+        for p in out:
+            p = p.strip()
+            # The type: all but the name (a function pointer: a pointer).
+            if "(*" in p:
+                types.append(CType("p"))
+                continue
+            m = re.match(r"(.*?)(\w+)\s*(\[[^\]]*\])?$", p)
+            t = m.group(1) if m and m.group(1).strip() else p
+            if m and m.group(3):
+                t += "*"
+            types.append(self.ctype(t))
+        return types
+
+
+# ---------------------------------------------------------------------------
+# The binary
+# ---------------------------------------------------------------------------
+
+class Image:
+    """An ELF binary's loadable segments, with its relocations applied:
+    imports go to stubs."""
+
+    win = False
+    arm = False
+    a32 = False
+
+    def __init__(self, path):
+        self.path = path
+        f = open(path, "rb")
+        self.elf = ELFFile(f)
+        if self.elf["e_machine"] not in ("EM_X86_64", "EM_AARCH64", "EM_ARM"):
+            raise SystemExit(f"{path}: only x86-64, AArch64 and 32-bit ARM ELF for now")
+        self.arm = self.elf["e_machine"] == "EM_AARCH64"
+        self.a32 = self.elf["e_machine"] == "EM_ARM"
+        # 32-bit ARM: the functions that are Thumb code (set by setup()).
+        self.thumb = set()
+        self.base = IMAGE_BASE if self.elf["e_type"] == "ET_DYN" else 0
+        self.segments = []   # (address, bytes, writable, executable)
+        for seg in self.elf.iter_segments():
+            if seg["p_type"] != "PT_LOAD":
+                continue
+            data = bytearray(seg.data()) + bytes(seg["p_memsz"] - seg["p_filesz"])
+            self.segments.append([self.base + seg["p_vaddr"], data, bool(seg["p_flags"] & 2),
+                                  bool(seg["p_flags"] & 1)])
+        self.imports = {}    # name -> stub address
+        self.stub_names = {}
+        self.data_slots = {}  # GOT slot -> the library data object's address
+        self.relocate()
+
+    def stub(self, name):
+        if name not in self.imports:
+            a = STUB_BASE + 16 * len(self.imports)
+            self.imports[name] = a
+            self.stub_names[a] = name
+        return self.imports[name]
+
+    def seg_of(self, a):
+        for s in self.segments:
+            if s[0] <= a < s[0] + len(s[1]):
+                return s
+        return None
+
+    def put64(self, a, v):
+        s = self.seg_of(a)
+        if s:
+            struct.pack_into("<Q", s[1], a - s[0], v & 0xFFFF_FFFF_FFFF_FFFF)
+
+    def get32(self, a):
+        s = self.seg_of(a)
+        return struct.unpack_from("<I", s[1], a - s[0])[0] if s else 0
+
+    def put32(self, a, v):
+        s = self.seg_of(a)
+        if s:
+            struct.pack_into("<I", s[1], a - s[0], v & 0xFFFF_FFFF)
+
+    def relocate32(self, dynsym):
+        """32-bit ARM's dynamic relocations (REL: the addend in place)."""
+        for sec in self.elf.iter_sections():
+            if not isinstance(sec, RelocationSection) or sec.name not in (".rel.dyn", ".rel.plt"):
+                continue
+            for r in sec.iter_relocations():
+                t, off = r["r_info_type"], self.base + r["r_offset"]
+                if t == 23:     # RELATIVE
+                    self.put32(off, self.get32(off) + self.base)
+                elif t in (2, 21, 22) and dynsym is not None:   # ABS32, GLOB_DAT, JUMP_SLOT
+                    sym = dynsym.get_symbol(r["r_info_sym"])
+                    if sym["st_shndx"] != "SHN_UNDEF" and sym["st_value"]:
+                        v = self.base + sym["st_value"]
+                    elif sym["st_info"]["bind"] == "STB_WEAK":
+                        v = 0
+                    else:
+                        v = self.stub(sym.name)
+                        if t == 21 and sym["st_info"]["type"] == "STT_OBJECT":
+                            self.data_slots[off] = v
+                    self.put32(off, v + (self.get32(off) if t == 2 else 0))
+                elif t == 160:  # IRELATIVE
+                    self.put32(off, self.stub("ifunc"))
+
+    def relocate(self):
+        dynsym = self.elf.get_section_by_name(".dynsym")
+        if self.a32:
+            return self.relocate32(dynsym)
+        for sec in self.elf.iter_sections():
+            if not isinstance(sec, RelocationSection) or sec.name not in (".rela.dyn", ".rela.plt"):
+                continue
+            # (AArch64's numbers for the same: RELATIVE, ABS64, GLOB_DAT,
+            # JUMP_SLOT, IRELATIVE.)
+            arm = {1027: 8, 257: 1, 1025: 6, 1026: 7, 1032: 37}
+            for r in sec.iter_relocations():
+                t, off = r["r_info_type"], self.base + r["r_offset"]
+                if self.arm:
+                    t = arm.get(t, -t)
+                add = r["r_addend"] if r.is_RELA() else 0
+                if t == 8:   # RELATIVE
+                    self.put64(off, self.base + add)
+                elif t in (1, 6, 7) and dynsym is not None:   # 64, GLOB_DAT, JUMP_SLOT
+                    sym = dynsym.get_symbol(r["r_info_sym"])
+                    if sym["st_shndx"] != "SHN_UNDEF" and sym["st_value"]:
+                        v = self.base + sym["st_value"]
+                    elif sym["st_info"]["bind"] == "STB_WEAK":
+                        v = 0      # a weak symbol nothing defines: null
+                    else:
+                        v = self.stub(sym.name)
+                        # A library's data object (`stderr`): the slot
+                        # holds its address (a stub's).
+                        if t == 6 and sym["st_info"]["type"] == "STT_OBJECT":
+                            self.data_slots[off] = v
+                    self.put64(off, v + (add if t == 1 else 0))
+                elif t == 37:   # IRELATIVE
+                    self.put64(off, self.stub("ifunc"))
+
+    def readonly(self, a):
+        s = self.seg_of(a)
+        return s is not None and not s[2]
+
+
+def _cstr(d, off):
+    end = d.index(b"\0", off)
+    return d[off:end].decode("latin-1")
+
+
+class PEImage:
+    """A PE binary (x86-64, MinGW's or MSVC's) as Windows would load it at
+    its preferred address: its sections, the import address table pointing
+    to stubs."""
+
+    win = True
+    arm = False
+    a32 = False
+    thumb = set()
+    x32 = False
+
+    def __init__(self, path):
+        self.path = path
+        d = open(path, "rb").read()
+        pe = struct.unpack_from("<I", d, 0x3C)[0]
+        if d[pe:pe + 4] != b"PE\0\0":
+            raise SystemExit(f"{path}: not a PE file")
+        machine, nsec, _, _, _, optsize, _ = struct.unpack_from("<HHIIIHH", d, pe + 4)
+        if machine not in (0x8664, 0x14C, 0xAA64):
+            raise SystemExit(f"{path}: only x86-64, 32-bit x86 and ARM64 PE for now")
+        self.x32 = machine == 0x14C
+        self.arm = machine == 0xAA64
+        opt = pe + 24
+        if self.x32:
+            self.image_base = struct.unpack_from("<I", d, opt + 28)[0]
+            ndirs = struct.unpack_from("<I", d, opt + 92)[0]
+            dirs = [struct.unpack_from("<II", d, opt + 96 + 8 * i) for i in range(min(ndirs, 16))]
+        else:
+            self.image_base = struct.unpack_from("<Q", d, opt + 24)[0]
+            ndirs = struct.unpack_from("<I", d, opt + 108)[0]
+            dirs = [struct.unpack_from("<II", d, opt + 112 + 8 * i) for i in range(min(ndirs, 16))]
+        # Absolute addresses throughout (the manifest's are too).
+        self.base = 0
+        self.segments = []   # (address, bytes, writable, executable)
+        self.sections = []   # (rva, raw size, file offset)
+        at = opt + optsize
+        for i in range(nsec):
+            vsize, va, rawsize, rawptr = struct.unpack_from("<IIII", d, at + 8)
+            ch = struct.unpack_from("<I", d, at + 36)[0]
+            at += 40
+            size = align(max(vsize, rawsize), 0x10) if vsize else rawsize
+            data = bytearray(d[rawptr:rawptr + min(rawsize, size)])
+            data += bytes(size - len(data))
+            self.segments.append([self.image_base + va, data, bool(ch & 0x80000000), bool(ch & 0x20000000)])
+            self.sections.append((va, rawsize, rawptr))
+        self.imports = {}    # name -> stub address
+        self.stub_names = {}
+        self.data_slots = {}
+        self.iat = {}        # import name -> its slot in the import address table
+        self.dll = {}        # import name -> its DLL (lower case)
+        self.pops = {}       # 32-bit x86: function address -> what its `ret N` takes (setup())
+        self._d = d
+        if len(dirs) > 1 and dirs[1][0]:
+            self.link_imports(dirs[1][0])
+        # Control Flow Guard's helpers the binary's pointers hold
+        # (`_guard_check_icall_nop`, a `ret`; `_guard_dispatch_icall_nop`,
+        # `jmp rax` / `br x15`), from the load configuration: run as they
+        # are, not stood in for as functions it calls (the decompiled C
+        # calls the target itself since change 472; the binary's call to
+        # the check counted as a call the C doesn't make).
+        self.guard_helpers = set()
+        if len(dirs) > 10 and dirs[10][0] and not os.environ.get("DIFFTEST_FRAME_HELPERS_TRAPPED"):
+            try:
+                o = self._off(dirs[10][0])
+                size = struct.unpack_from("<I", d, o)[0]
+                w, at = (4, (0x48, 0x4C)) if self.x32 else (8, (0x70, 0x78))
+                for k in at:
+                    if k + w <= size:
+                        cell = struct.unpack_from("<I" if w == 4 else "<Q", d, o + k)[0]
+                        s = self.seg_of(cell) if cell else None
+                        if s:
+                            v = struct.unpack_from("<I" if w == 4 else "<Q", s[1], cell - s[0])[0]
+                            if v:
+                                self.guard_helpers.add(v)
+            except (ValueError, struct.error):
+                pass
+        del self._d
+
+    def _off(self, rva):
+        for va, raw, ptr in self.sections:
+            if va <= rva < va + raw:
+                return ptr + rva - va
+        raise ValueError(f"rva {rva:#x} not in a section")
+
+    def link_imports(self, rva):
+        d = self._d
+        at = self._off(rva)
+        while True:
+            oft, _, _, name_rva, ft = struct.unpack_from("<IIIII", d, at)
+            if not (oft or name_rva or ft):
+                break
+            at += 20
+            dll = _cstr(d, self._off(name_rva))
+            names_at = self._off(oft or ft)
+            k = 0
+            w = 4 if self.x32 else 8
+            while True:
+                e = struct.unpack_from("<I" if self.x32 else "<Q", d, names_at + w * k)[0]
+                if e == 0:
+                    break
+                if e >> (8 * w - 1):
+                    name = f"{dll}#{e & 0xFFFF}"
+                else:
+                    name = _cstr(d, self._off(e & 0x7FFFFFFF) + 2)
+                slot = self.image_base + ft + w * k
+                self.iat[name] = slot
+                self.dll[name] = dll.lower()
+                if self.x32:
+                    Image.put32(self, slot, self.stub(name))
+                else:
+                    self.put64(slot, self.stub(name))
+                k += 1
+
+    def stub(self, name):
+        return Image.stub(self, name)
+
+    def seg_of(self, a):
+        return Image.seg_of(self, a)
+
+    def put64(self, a, v):
+        Image.put64(self, a, v)
+
+    def readonly(self, a):
+        return Image.readonly(self, a)
+
+
+# ---------------------------------------------------------------------------
+# A recompiled function
+# ---------------------------------------------------------------------------
+
+class Placed:
+    """An object file's allocated sections placed at `base`, relocated
+    against the binary's names: the function it defines, at `entry`."""
+
+    def __init__(self, path, cname, base, symbols, image, starts):
+        self.base = base
+        self.code = bytearray()
+        self.ro = []            # (start, end): its read-only data
+        f = open(path, "rb")
+        elf = ELFFile(f)
+        sec_addr = {}
+        layout = bytearray()
+        for i, sec in enumerate(elf.iter_sections()):
+            if not sec["sh_flags"] & 2:    # SHF_ALLOC
+                continue
+            al = max(1, sec["sh_addralign"])
+            off = (len(layout) + al - 1) & ~(al - 1)
+            layout += bytes(off - len(layout))
+            sec_addr[i] = base + off
+            data = bytes(sec["sh_size"]) if sec["sh_type"] == "SHT_NOBITS" else sec.data()
+            layout += data
+            if not sec["sh_flags"] & 1 and not sec["sh_flags"] & 4:   # not writable, not code
+                self.ro.append((base + off, base + off + len(data)))
+        # A GOT for GOTPCREL.
+        got = {}
+        got_at = (len(layout) + 7) & ~7
+        layout += bytes(got_at - len(layout))
+        got_org = base + got_at
+        a32 = elf["e_machine"] == "EM_ARM"
+        if a32:
+            # (Its first word: what GOT-relative offsets start from.)
+            layout += bytes(4)
+        symtab = elf.get_section_by_name(".symtab")
+        syms = list(symtab.iter_symbols()) if isinstance(symtab, SymbolTableSection) else []
+        self.unknown = set()
+
+        def value(sym):
+            if sym["st_shndx"] not in ("SHN_UNDEF", "SHN_ABS", "SHN_COMMON"):
+                return sec_addr.get(sym["st_shndx"], base) + sym["st_value"]
+            n = sym.name
+            # A library function or object the binary imports: where the
+            # binary's own references to it go (its stub), not its PLT
+            # entry (`data->set.fwrite_func = fwrite` stores the GOT's
+            # value in the binary, the stub).
+            if n in image.imports:
+                return image.imports[n]
+            if a32 and n == "_GLOBAL_OFFSET_TABLE_":
+                # (Its own GOT's, not the binary's: what the code finds
+                # through it is what this places there.)
+                return got_org
+            if n in symbols:
+                # (The decompiled code names a library's data object by
+                # its GOT slot: the object is where the slot points.)
+                a = image.base + symbols[n]
+                # (32-bit ARM: a Thumb function's address has the low bit
+                # set, as the binary's own pointers to it.)
+                if a in image.thumb:
+                    return a | 1
+                return image.data_slots.get(a, a)
+            self.unknown.add(n)
+            return image.stub(n)
+
+        self.entry = None
+        for s in syms:
+            if s.name == cname and s["st_shndx"] not in ("SHN_UNDEF",):
+                self.entry = value(s)
+        relocs = []
+        for sec in elf.iter_sections():
+            if not isinstance(sec, RelocationSection):
+                continue
+            target = sec["sh_info"]
+            if target not in sec_addr:
+                continue
+            for r in sec.iter_relocations():
+                relocs.append((target, r))
+        arm = elf["e_machine"] == "EM_AARCH64"
+        for target, r in relocs:
+            t = r["r_info_type"]
+            sym = syms[r["r_info_sym"]]
+            P = sec_addr[target] + r["r_offset"]
+            A = r["r_addend"] if r.is_RELA() else 0
+            S = value(sym)
+            at = P - base
+            if a32:
+                if t in (26, 96):                       # GOT_BREL, GOT_PREL
+                    if S not in got:
+                        got[S] = base + len(layout)
+                        layout += struct.pack("<I", S & 0xFFFF_FFFF)
+                    S = got[S]
+                arm32_reloc(layout, at, t, S, P, got_org)
+                continue
+            if arm:
+                if t in (311, 312):                     # GOT page, GOT low 12
+                    if S not in got:
+                        while len(layout) % 8:
+                            layout.append(0)
+                        got[S] = base + len(layout)
+                        layout += struct.pack("<Q", S)
+                    S, A = got[S], 0
+                    t = 275 if t == 311 else 286
+                arm_reloc(layout, at, t, S, A, P)
+                continue
+            if t == 1:                                  # 64
+                struct.pack_into("<Q", layout, at, (S + A) & (2 ** 64 - 1))
+            elif t in (2, 4):                           # PC32, PLT32
+                struct.pack_into("<i", layout, at, S + A - P)
+            elif t in (9, 41, 42):                      # GOTPCREL(X)
+                if S not in got:
+                    got[S] = base + len(layout)
+                    layout += struct.pack("<Q", S)
+                struct.pack_into("<i", layout, at, got[S] + A - P)
+            elif t == 24:                               # PC64
+                struct.pack_into("<q", layout, at, S + A - P)
+            elif t in (10, 11):                         # 32, 32S
+                v = S + A
+                if not (-2 ** 31 <= v < 2 ** 32):
+                    raise ValueError("absolute 32-bit relocation out of reach")
+                struct.pack_into("<I", layout, at, v & 0xFFFFFFFF)
+            else:
+                raise ValueError(f"relocation type {t}")
+        self.data = layout
+
+    def readonly(self, a):
+        return any(s <= a < e for s, e in self.ro)
+
+
+def arm32_reloc(layout, at, t, S, P, got_org):
+    """One 32-bit ARM ELF relocation (REL: the addend is what the
+    instruction or word holds) applied at `layout[at]`. A branch keeps its
+    kind (a `bl` to code of the other instruction set isn't made a `blx`):
+    what it reaches is a stand-in's trap, the same in both."""
+    def reach(v, bits):
+        if not -(1 << (bits - 1)) <= v < (1 << (bits - 1)):
+            raise ValueError(f"relative {bits}-bit relocation out of reach")
+        return v
+    word = struct.unpack_from("<I", layout, at)[0]
+    if t == 0 or t == 40:                               # NONE, V4BX
+        return
+    if t == 2:                                          # ABS32
+        struct.pack_into("<I", layout, at, (word + S) & 0xFFFF_FFFF)
+    elif t == 3:                                        # REL32
+        struct.pack_into("<I", layout, at, (word + S - P) & 0xFFFF_FFFF)
+    elif t == 25:                                       # BASE_PREL (S: the GOT's origin)
+        struct.pack_into("<I", layout, at, (word + got_org - P) & 0xFFFF_FFFF)
+    elif t == 26:                                       # GOT_BREL (S: the slot)
+        struct.pack_into("<I", layout, at, (word + S - got_org) & 0xFFFF_FFFF)
+    elif t == 24:                                       # GOTOFF32
+        struct.pack_into("<I", layout, at, (word + S - got_org) & 0xFFFF_FFFF)
+    elif t == 96:                                       # GOT_PREL
+        struct.pack_into("<I", layout, at, (word + S - P) & 0xFFFF_FFFF)
+    elif t == 42:                                       # PREL31
+        A = ((word & 0x7FFF_FFFF) ^ 0x4000_0000) - 0x4000_0000
+        v = (S + A - P) & 0x7FFF_FFFF
+        struct.pack_into("<I", layout, at, (word & 0x8000_0000) | v)
+    elif t in (1, 28, 29):                              # PC24, CALL, JUMP24 (ARM b, bl)
+        A = (((word & 0xFF_FFFF) ^ 0x80_0000) - 0x80_0000) << 2
+        v = reach((S & ~1) + A - P, 26) >> 2
+        struct.pack_into("<I", layout, at, (word & 0xFF00_0000) | (v & 0xFF_FFFF))
+    elif t in (10, 30):                                 # THM_CALL, THM_JUMP24 (Thumb bl, b.w)
+        h1, h2 = struct.unpack_from("<HH", layout, at)
+        sgn = (h1 >> 10) & 1
+        i1 = 1 - (((h2 >> 13) & 1) ^ sgn)
+        i2 = 1 - (((h2 >> 11) & 1) ^ sgn)
+        imm = (sgn << 24) | (i1 << 23) | (i2 << 22) | ((h1 & 0x3FF) << 12) | ((h2 & 0x7FF) << 1)
+        A = (imm ^ (1 << 24)) - (1 << 24)
+        v = reach((S & ~1) + A - P, 25)
+        sgn = (v >> 24) & 1
+        j1 = 1 - (((v >> 23) & 1) ^ sgn)
+        j2 = 1 - (((v >> 22) & 1) ^ sgn)
+        h1 = (h1 & 0xF800) | (sgn << 10) | ((v >> 12) & 0x3FF)
+        h2 = (h2 & 0xD000) | (j1 << 13) | (j2 << 11) | ((v >> 1) & 0x7FF)
+        struct.pack_into("<HH", layout, at, h1, h2)
+    elif t == 51:                                       # THM_JUMP19 (Thumb b<cond>.w)
+        h1, h2 = struct.unpack_from("<HH", layout, at)
+        imm = (((h1 >> 10) & 1) << 20) | (((h2 >> 11) & 1) << 19) | (((h2 >> 13) & 1) << 18) | \
+            ((h1 & 0x3F) << 12) | ((h2 & 0x7FF) << 1)
+        A = (imm ^ (1 << 20)) - (1 << 20)
+        v = reach((S & ~1) + A - P, 21)
+        h1 = (h1 & 0xFBC0) | (((v >> 20) & 1) << 10) | ((v >> 12) & 0x3F)
+        h2 = (h2 & 0xD000) | (((v >> 18) & 1) << 13) | (((v >> 19) & 1) << 11) | ((v >> 1) & 0x7FF)
+        struct.pack_into("<HH", layout, at, h1, h2)
+    elif t in (43, 44, 45, 46):                         # MOVW_ABS_NC, MOVT_ABS, MOVW_PREL_NC, MOVT_PREL (ARM)
+        A = ((word >> 4) & 0xF000) | (word & 0xFFF)
+        A = (A ^ 0x8000) - 0x8000
+        X = S + A - (P if t in (45, 46) else 0)
+        v = (X >> 16) & 0xFFFF if t in (44, 46) else X & 0xFFFF
+        struct.pack_into("<I", layout, at, (word & 0xFFF0_F000) | ((v & 0xF000) << 4) | (v & 0xFFF))
+    elif t in (47, 48, 49, 50):                         # THM_MOVW_ABS_NC, THM_MOVT_ABS, THM_MOVW_PREL_NC, THM_MOVT_PREL
+        h1, h2 = struct.unpack_from("<HH", layout, at)
+        A = ((h1 & 0xF) << 12) | (((h1 >> 10) & 1) << 11) | (((h2 >> 12) & 7) << 8) | (h2 & 0xFF)
+        A = (A ^ 0x8000) - 0x8000
+        X = S + A - (P if t in (49, 50) else 0)
+        v = (X >> 16) & 0xFFFF if t in (48, 50) else X & 0xFFFF
+        h1 = (h1 & 0xFBF0) | ((v >> 12) & 0xF) | (((v >> 11) & 1) << 10)
+        h2 = (h2 & 0x8F00) | (((v >> 8) & 7) << 12) | (v & 0xFF)
+        struct.pack_into("<HH", layout, at, h1, h2)
+    else:
+        raise ValueError(f"32-bit ARM relocation type {t}")
+
+
+def arm64_coff_reloc(layout, at, t, S, P, image_base):
+    """One ARM64 COFF relocation (MSVC's objects: the addend in the
+    instruction or word) applied at `layout[at]`, as a linker does it."""
+    w = struct.unpack_from("<I", layout, at)[0]
+
+    def reach(v, bits):
+        if not -(1 << (bits - 1)) <= v < (1 << (bits - 1)):
+            raise ValueError(f"relative {bits}-bit relocation out of reach")
+        return v
+
+    def sext(v, bits):
+        return (v ^ (1 << (bits - 1))) - (1 << (bits - 1))
+    if t in (0, 8, 9, 0xA, 0xB, 0xC, 0xD):              # ABSOLUTE, SECREL*, TOKEN, SECTION (debug information)
+        return
+    if t == 1:                                          # ADDR32
+        struct.pack_into("<I", layout, at, (w + S) & 0xFFFF_FFFF)
+    elif t == 2:                                        # ADDR32NB
+        struct.pack_into("<I", layout, at, (w + S - image_base) & 0xFFFF_FFFF)
+    elif t == 0xE:                                      # ADDR64
+        v = struct.unpack_from("<Q", layout, at)[0]
+        struct.pack_into("<Q", layout, at, (v + S) & 0xFFFF_FFFF_FFFF_FFFF)
+    elif t == 0x11:                                     # REL32
+        struct.pack_into("<I", layout, at, (w + S - (P + 4)) & 0xFFFF_FFFF)
+    elif t == 3:                                        # BRANCH26
+        v = reach(S + (sext(w & 0x3FF_FFFF, 26) << 2) - P, 28) >> 2
+        struct.pack_into("<I", layout, at, (w & 0xFC00_0000) | (v & 0x3FF_FFFF))
+    elif t == 0xF:                                      # BRANCH19
+        v = reach(S + (sext((w >> 5) & 0x7FFFF, 19) << 2) - P, 21) >> 2
+        struct.pack_into("<I", layout, at, (w & ~(0x7FFFF << 5)) | ((v & 0x7FFFF) << 5))
+    elif t == 0x10:                                     # BRANCH14
+        v = reach(S + (sext((w >> 5) & 0x3FFF, 14) << 2) - P, 16) >> 2
+        struct.pack_into("<I", layout, at, (w & ~(0x3FFF << 5)) | ((v & 0x3FFF) << 5))
+    elif t in (4, 5):                                   # PAGEBASE_REL21 (adrp), REL21 (adr)
+        imm = sext(((w >> 29) & 3) | ((w >> 3) & 0x1F_FFFC), 21)
+        X = S + imm
+        v = reach((X >> 12) - (P >> 12), 21) if t == 4 else reach(X - P, 21)
+        struct.pack_into("<I", layout, at, (w & 0x9F00_001F) | ((v & 3) << 29) | (((v >> 2) & 0x7FFFF) << 5))
+    elif t == 6:                                        # PAGEOFFSET_12A (add)
+        v = (S + ((w >> 10) & 0xFFF)) & 0xFFF
+        struct.pack_into("<I", layout, at, (w & ~(0xFFF << 10)) | (v << 10))
+    elif t == 7:                                        # PAGEOFFSET_12L (ldr, str: scaled)
+        size = w >> 30
+        if w & 0x0480_0000 == 0x0480_0000:              # (a 128-bit vector register)
+            size += 4 if size == 0 else 0
+        v = ((S & 0xFFF) + (((w >> 10) & 0xFFF) << size)) & 0xFFF
+        struct.pack_into("<I", layout, at, (w & ~(0xFFF << 10)) | ((v >> size) << 10))
+    else:
+        raise ValueError(f"ARM64 COFF relocation type {t}")
+
+
+def arm_reloc(layout, at, t, S, A, P):
+    """One AArch64 ELF relocation applied to the instruction or word at
+    `layout[at]`."""
+    def ins(mask_shift_bits, v):
+        w = struct.unpack_from("<I", layout, at)[0]
+        for shift, bits, val in mask_shift_bits:
+            m = (1 << bits) - 1
+            w = (w & ~(m << shift)) | ((val & m) << shift)
+        struct.pack_into("<I", layout, at, w)
+
+    def reach(v, bits):
+        if not -(1 << (bits - 1)) <= v < (1 << (bits - 1)):
+            raise ValueError(f"relative {bits}-bit relocation out of reach")
+        return v
+    X = S + A
+    if t == 257:                                        # ABS64
+        struct.pack_into("<Q", layout, at, X & (2 ** 64 - 1))
+    elif t == 258:                                      # ABS32
+        struct.pack_into("<I", layout, at, X & 0xFFFFFFFF)
+    elif t == 260:                                      # PREL64
+        struct.pack_into("<q", layout, at, X - P)
+    elif t == 261:                                      # PREL32
+        struct.pack_into("<i", layout, at, reach(X - P, 32))
+    elif t == 274:                                      # ADR_PREL_LO21
+        v = reach(X - P, 21)
+        ins([(29, 2, v & 3), (5, 19, v >> 2)], v)
+    elif t in (275, 276):                               # ADR_PREL_PG_HI21(_NC)
+        v = reach(((X & ~0xFFF) - (P & ~0xFFF)) >> 12, 21)
+        ins([(29, 2, v & 3), (5, 19, v >> 2)], v)
+    elif t == 277:                                      # ADD_ABS_LO12_NC
+        ins([(10, 12, X & 0xFFF)], X)
+    elif t in (278, 284, 285, 286, 299):                # LDST{8,16,32,64,128}_ABS_LO12_NC
+        sh = {278: 0, 284: 1, 285: 2, 286: 3, 299: 4}[t]
+        ins([(10, 12, (X & 0xFFF) >> sh)], X)
+    elif t == 279:                                      # TSTBR14
+        ins([(5, 14, reach(X - P, 16) >> 2)], X)
+    elif t == 280:                                      # CONDBR19
+        ins([(5, 19, reach(X - P, 21) >> 2)], X)
+    elif t in (282, 283):                               # JUMP26, CALL26
+        ins([(0, 26, reach(X - P, 28) >> 2)], X)
+    elif 263 <= t <= 269:                               # MOVW_UABS_G0..G3
+        k = (t - 263) // 2
+        ins([(5, 16, X >> (16 * k))], X)
+    else:
+        raise ValueError(f"AArch64 relocation type {t}")
+
+
+class PlacedCOFF:
+    """A COFF object file (MinGW's, MSVC's) placed at `base` and relocated
+    against a PE binary: the function it defines, at `entry`."""
+
+    # Sections the run doesn't need: unwind tables (image-relative), debug
+    # information, the linker's directives.
+    SKIP = (".pdata", ".xdata", ".drectve", ".llvm_addrsig", ".debug", ".rdata$zzz")
+
+    def __init__(self, path, cname, base, symbols, image, starts):
+        self.base = base
+        self.ro = []
+        d = open(path, "rb").read()
+        machine, nsec, _, symptr, nsym, optsize, _ = struct.unpack_from("<HHIIIHH", d, 0)
+        if machine not in (0x8664, 0x14C, 0xAA64):
+            raise ValueError(f"COFF machine {machine:#x}")
+        i386 = machine == 0x14C
+        arm64 = machine == 0xAA64
+        strtab = symptr + 18 * nsym
+
+        def sname(raw):
+            if raw[:4] == b"\0\0\0\0":
+                return _cstr(d, strtab + struct.unpack_from("<I", raw, 4)[0])
+            return raw.rstrip(b"\0").decode("latin-1")
+
+        layout = bytearray()
+        sec_addr = {}
+        secs = []
+        at = 20 + optsize
+        for i in range(nsec):
+            raw = d[at:at + 8]
+            name = sname(raw) if not raw.startswith(b"/") else _cstr(d, strtab + int(raw[1:].rstrip(b"\0")))
+            _, _, rawsize, rawptr, relptr, _, nrel, _, ch = struct.unpack_from("<IIIIIIHHI", d, at + 8)
+            at += 40
+            secs.append((name, rawsize, rawptr, relptr, nrel, ch))
+            # (32-bit x86: `.xdata` holds a `__try`'s scope table, which
+            # the function's own code points at (`push __sehtable$_f`), not
+            # unwind tables: kept. Change 468: 57 of x86 Lua's stripped
+            # functions hadn't been placed; DIFFTEST_X86_XDATA_OFF: as
+            # before.)
+            keep_xdata = i386 and name.startswith(".xdata") and not os.environ.get("DIFFTEST_X86_XDATA_OFF")
+            if ch & 0x00000A00 or ch & 0x02000000 or (any(name.startswith(x) for x in self.SKIP) and not keep_xdata):
+                continue
+            ab = (ch >> 20) & 0xF
+            al = 1 << (ab - 1) if ab else 16
+            off = (len(layout) + al - 1) & ~(al - 1)
+            layout += bytes(off - len(layout))
+            sec_addr[i] = base + off
+            data = bytes(rawsize) if ch & 0x80 else d[rawptr:rawptr + rawsize]
+            layout += data
+            if not ch & 0x80000000 and not ch & 0x20:
+                self.ro.append((base + off, base + off + len(data)))
+        syms = []
+        i = 0
+        while i < nsym:
+            raw = d[symptr + 18 * i:symptr + 18 * i + 18]
+            value, secnum, _, storage, naux = struct.unpack_from("<IhHBB", raw, 8)
+            syms.append((sname(raw[:8]), value, secnum, storage))
+            syms.extend([None] * naux)
+            i += 1 + naux
+        # Slots for `__imp_X` the binary has none of.
+        slots = {}
+        self.unknown = set()
+
+        def value(k):
+            name, val, secnum, storage = syms[k]
+            if secnum > 0:
+                if secnum - 1 not in sec_addr:
+                    raise ValueError(f"symbol {name} in a section left out")
+                return sec_addr[secnum - 1] + val
+            if secnum == 0 and val and storage == 2:     # common
+                a = (len(layout) + 15) & ~15
+                layout.extend(bytes(a - len(layout) + val))
+                syms[k] = (name, a, -99, storage)
+                return base + a
+            if secnum == -99:
+                return base + val
+            n = name
+            if n.startswith("__imp_"):
+                n = n[6:]
+                if i386:
+                    n = undecorate(n)
+                if n in image.iat:
+                    return image.iat[n]
+                if n not in slots:
+                    a = (len(layout) + 7) & ~7
+                    layout.extend(bytes(a - len(layout)))
+                    slots[n] = base + len(layout)
+                    layout.extend(struct.pack("<I" if i386 else "<Q", value_of_name(n)))
+                return slots[n]
+            if i386:
+                # (The C's name: the object's without the underscore cdecl
+                # and stdcall put before it, nor stdcall's and fastcall's
+                # `@N` after it. Kire's names keep a 32-bit binary's own
+                # underscores: `_luaO_ceillog2`, the object's
+                # `__luaO_ceillog2`.)
+                u = undecorate(n)
+                if u not in image.imports and u not in symbols and u.replace("@", "_") in symbols:
+                    u = u.replace("@", "_")
+                return value_of_name(u)
+            return value_of_name(n)
+
+        def undecorate(n):
+            if n.startswith("@"):
+                return n[1:].split("@")[0]
+            n = n[1:] if n.startswith("_") else n
+            return re.sub(r"@\d+$", "", n)
+
+        def value_of_name(n):
+            # (MSVC's jump tables and other tables of offsets: from the
+            # image's start, `__ImageBase`, the linker's name for it.)
+            if n == "__ImageBase" and hasattr(image, "image_base"):
+                return image.image_base
+            if n in image.imports:
+                return image.imports[n]
+            if n in symbols:
+                return image.base + symbols[n]
+            # Control Flow Guard's pointers (`call [__guard_dispatch_icall_fptr]`,
+            # code compiled /guard:cf) where the binary doesn't name its
+            # own (without its PDB): a word holding the stand-in that does
+            # what the check or the dispatch does (see `on_call`), not the
+            # stub's own trap bytes, called as `0xcccccccccccccccc`.
+            guard = GUARD_POINTERS.get(n)
+            if guard is not None:
+                a = image.stub(n)
+                stub_data(image)[a] = struct.pack("<Q" if WORD == 8 else "<I", image.stub(guard))
+                return a
+            # A global kire names by its address where the binary doesn't
+            # name it (`g_42e348`, a function pointer `fp_1802423e0`,
+            # without symbols or a PDB): there.
+            mm = re.fullmatch(r"(?:g|fp)_([0-9a-f]+)", n)
+            if mm and image.seg_of(image.base + int(mm.group(1), 16)):
+                return image.base + int(mm.group(1), 16)
+            self.unknown.add(n)
+            return image.stub(n)
+
+        self.entry = None
+        for k, sy in enumerate(syms):
+            if sy and sy[2] > 0 and (sy[0] == cname or i386 and sy[0] in (
+                    "_" + cname, ) or i386 and re.fullmatch(r"[_@]" + re.escape(cname) + r"@\d+", sy[0])):
+                self.entry = value(k)
+        for i, (name, rawsize, rawptr, relptr, nrel, ch) in enumerate(secs):
+            if i not in sec_addr:
+                continue
+            for r in range(nrel):
+                va, symidx, t = struct.unpack_from("<IIH", d, relptr + 10 * r)
+                P = sec_addr[i] + va
+                at = P - base
+                S = value(symidx)
+                if t == 0:
+                    continue
+                if arm64:
+                    arm64_coff_reloc(layout, at, t, S, P, image.image_base)
+                    continue
+                if i386:
+                    if t in (6, 7):                           # DIR32, DIR32NB
+                        A = struct.unpack_from("<I", layout, at)[0]
+                        v = S + A - (image.image_base if t == 7 else 0)
+                        struct.pack_into("<I", layout, at, v & 0xFFFFFFFF)
+                    elif t == 0x14:                           # REL32
+                        A = struct.unpack_from("<i", layout, at)[0]
+                        struct.pack_into("<I", layout, at, (S + A - (P + 4)) & 0xFFFFFFFF)
+                    elif t in (0xA, 0xB):                     # SECTION, SECREL (debug information)
+                        pass
+                    else:
+                        raise ValueError(f"COFF i386 relocation type {t}")
+                    continue
+                if t == 1:                                    # ADDR64
+                    A = struct.unpack_from("<Q", layout, at)[0]
+                    struct.pack_into("<Q", layout, at, (S + A) & (2 ** 64 - 1))
+                elif t == 2:                                  # ADDR32
+                    A = struct.unpack_from("<I", layout, at)[0]
+                    v = S + A
+                    if not 0 <= v < 2 ** 32:
+                        raise ValueError("absolute 32-bit relocation out of reach")
+                    struct.pack_into("<I", layout, at, v)
+                elif t == 3:                                  # ADDR32NB
+                    A = struct.unpack_from("<I", layout, at)[0]
+                    struct.pack_into("<I", layout, at, (S + A - image.image_base) & 0xFFFFFFFF)
+                elif 4 <= t <= 9:                             # REL32, REL32_1..5
+                    A = struct.unpack_from("<i", layout, at)[0]
+                    v = S + A - (P + 4 + (t - 4))
+                    if not -2 ** 31 <= v < 2 ** 31:
+                        raise ValueError("relative 32-bit relocation out of reach")
+                    struct.pack_into("<i", layout, at, v)
+                else:
+                    raise ValueError(f"COFF relocation type {t}")
+        self.data = layout
+
+    def readonly(self, a):
+        return any(s <= a < e for s, e in self.ro)
+
+
+# ---------------------------------------------------------------------------
+# Running
+# ---------------------------------------------------------------------------
+
+class Stop(Exception):
+    pass
+
+
+def frame_helper_head(b):
+    """Whether 32-bit code starting with bytes `b` is one of MSVC's shared
+    frame helpers: `__SEH_prolog4` (`push handler; push fs:[0]`),
+    `__EH_prolog3` and kin (`push eax; push fs:[0]`), or an epilogue
+    putting the SEH frame back (`mov ecx, [ebp-0x10|-0xc]; mov fs:[0],
+    ecx`)."""
+    fs0_push = bytes.fromhex("64ff3500000000")
+    if len(b) >= 12 and b[0] == 0x68 and b[5:12] == fs0_push:
+        return True
+    if len(b) >= 8 and b[0] == 0x50 and b[1:8] == fs0_push:
+        return True
+    if len(b) >= 10 and b[:2] == bytes.fromhex("8b4d") and b[2] in (0xF0, 0xF4) \
+            and b[3:10] == bytes.fromhex("64890d00000000"):
+        return True
+    return False
+
+
+def seh4_handlers(m, at):
+    """The filters and handlers of the 32-bit MSVC function at `at`'s
+    `__try` blocks, from the scope table it gives `__SEH_prolog4` (`push N;
+    push TABLE; call`): after the table's four cookie offsets, entries of
+    (enclosing level, filter, handler), a filter of 0 for `__finally`."""
+    if os.environ.get("DIFFTEST_FRAME_HELPERS_TRAPPED"):
+        return []
+    seg = m.image.seg_of(at)
+    if not seg:
+        return []
+    head = bytes(seg[1][at - seg[0]:at - seg[0] + 16])
+    if head[:1] == b"\x6a" and head[2:3] == b"\x68":
+        table = struct.unpack_from("<I", head, 3)[0]
+    elif head[:1] == b"\x68" and head[5:6] == b"\x68":
+        table = struct.unpack_from("<I", head, 6)[0]
+    else:
+        return []
+    tseg = m.image.seg_of(table)
+    if not tseg:
+        return []
+    out = []
+
+    def code(a):
+        s = m.image.seg_of(a)
+        return s is not None and s[3]
+    for k in range(16):
+        off = table - tseg[0] + 16 + 12 * k
+        if off + 12 > len(tseg[1]):
+            break
+        level, filt, handler = struct.unpack_from("<III", tseg[1], off)
+        if not (level == 0xFFFF_FFFE or level < k) or not code(handler) or (filt and not code(filt)):
+            break
+        out += [a for a in (filt, handler) if a]
+    return out
+
+
+class Machine:
+    """One emulator for a binary: the image mapped once; writable memory
+    restored before each run."""
+
+    def __init__(self, image, starts, names):
+        self.trial = 0
+        self.image = image
+        self.arm = image.arm
+        self.a32 = image.a32
+        self.x32 = getattr(image, "x32", False)
+        # (x86: the checks and probes of Windows' compilers, rax's result.)
+        self.x86 = not self.arm and not self.a32
+        if self.x32:
+            self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
+        elif self.a32:
+            # (The instruction set a run starts in: by the address's low
+            # bit, as a `bx` takes it.)
+            self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+            # (The floating point unit on, as Linux has it: else a `vpush
+            # {d8}` the recompiling compiler chose to zero two words with
+            # was an invalid instruction, gcc SQLite's
+            # `sqlite3IndexedExprLookup` on 32-bit ARM. Change 610,
+            # `KIRE_DIFFTEST_A32_VFP_OFF`.)
+            if os.environ.get("KIRE_DIFFTEST_A32_VFP_OFF") != "1":
+                self.uc.reg_write(A32.UC_ARM_REG_C1_C0_2, self.uc.reg_read(A32.UC_ARM_REG_C1_C0_2) | (0xF << 20))
+                self.uc.reg_write(A32.UC_ARM_REG_FPEXC, 0x40000000)
+        else:
+            self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM) if self.arm else Uc(UC_ARCH_X86, UC_MODE_64)
+        # What stops the emulator where a stand-in takes over.
+        self.trap = A32_TRAP if self.a32 else BRK if self.arm else b"\xcc"
+        if self.x32:
+            self.REG_RET, self.REG_SP, self.REG_PC = X86.UC_X86_REG_EAX, X86.UC_X86_REG_ESP, X86.UC_X86_REG_EIP
+            self.REG_FRET = None    # st(0)
+        elif self.a32:
+            self.REG_RET, self.REG_SP, self.REG_PC = A32.UC_ARM_REG_R0, A32.UC_ARM_REG_SP, A32.UC_ARM_REG_PC
+            self.REG_FRET = A32.UC_ARM_REG_D0
+        elif self.arm:
+            self.REG_RET, self.REG_SP, self.REG_PC = A64.UC_ARM64_REG_X0, A64.UC_ARM64_REG_SP, A64.UC_ARM64_REG_PC
+            self.REG_FRET = A64.UC_ARM64_REG_D0
+        else:
+            self.REG_RET, self.REG_SP, self.REG_PC = UC_X86_REG_RAX, UC_X86_REG_RSP, UC_X86_REG_RIP
+            self.REG_FRET = UC_X86_REG_XMM0
+        self.names = names          # address -> C name (the binary's functions)
+        lo = min(s[0] for s in image.segments) & ~(PAGE - 1)
+        hi = align(max(s[0] + len(s[1]) for s in image.segments))
+        self.uc.mem_map(lo, hi - lo, UC_PROT_ALL)
+        for s in image.segments:
+            self.uc.mem_write(s[0], bytes(s[1]))
+        # (Read-only data too: everything is mapped writable, and a
+        # function writing through a bad pointer into `.rodata`, BusyBox's
+        # `makedevs_main`, changed the `"-"` a later one passes.)
+        self.writable = [(s[0], bytes(s[1])) for s in image.segments if s[2] or not s[3]]
+        # Every other function stands in for itself: an int3 at its start.
+        self.starts = [image.base + a for a in starts]
+        self.saved = {}
+        self.heads = {}
+        # (32-bit ARM: a trap is 4 bytes, a Thumb function can be 2: the
+        # bytes saved are the image's, and as many as are its before the
+        # next function's; written in order, every start keeps its own.)
+        self.starts.sort()
+        nxt = {a: b for a, b in zip(self.starts, self.starts[1:])}
+        for a in self.starts:
+            # (A function's `.cold` part is run as part of it: no trap.)
+            n = names.get(a - image.base, "")
+            if n.endswith((".cold", "_cold")) or ".cold." in n or "_cold_" in n:
+                continue
+            # (32-bit MSVC's shared frame set-up and tear-down,
+            # `__SEH_prolog4`, `__SEH_epilog4`, `__EH_prolog3` and kin:
+            # they set the caller's ebp and SEH frame, which no stand-in
+            # does (the binary's side went on with ebp unset and faulted:
+            # 45 of x86 Lua's `__try` functions); run as they are. Change
+            # 468; DIFFTEST_FRAME_HELPERS_TRAPPED: as before.)
+            if self.x32 and image.seg_of(a) and image.seg_of(a)[3] \
+                    and not os.environ.get("DIFFTEST_FRAME_HELPERS_TRAPPED"):
+                seg = image.seg_of(a)
+                if frame_helper_head(bytes(seg[1][a - seg[0]:a - seg[0] + 16])):
+                    continue
+            if a in getattr(image, "guard_helpers", ()):
+                continue
+            if image.seg_of(a) and image.seg_of(a)[3]:
+                seg = image.seg_of(a)
+                n = max(2, min(len(self.trap), nxt.get(a, a + 16) - a)) if self.a32 else len(self.trap)
+                self.saved[a] = bytes(seg[1][a - seg[0]:a - seg[0] + n])
+                # (Its first instruction, for `thunk_target`.)
+                for n in (10, 5):
+                    try:
+                        self.heads[a] = bytes(self.uc.mem_read(a, n))
+                        break
+                    except UcError:
+                        pass
+                self.uc.mem_write(a, self.trap[:len(self.saved[a])])
+        self.uc.mem_map(STUB_BASE, STUBS_SIZE, UC_PROT_ALL)
+        self.uc.mem_write(STUB_BASE, self.trap * (0x10_0000 // len(self.trap)))
+        for a, w in stub_data(self.image).items():
+            self.uc.mem_write(a, w)
+        self.uc.mem_write(SENTINEL, self.trap)
+        # 32-bit x86: the x87 math helpers' stand-ins (`x87_thunk`).
+        self.thunks = {}
+        if getattr(image, "x32", False):
+            at = SENTINEL - 0x8000
+            for key, code in X87_THUNKS.items():
+                self.uc.mem_write(at, code)
+                self.thunks[key] = at
+                at += 128
+        self.uc.mem_map(OBJ_BASE, OBJ_SIZE, UC_PROT_ALL)
+        self.uc.mem_map(TLS_BASE, 0x10000, UC_PROT_ALL)
+        self.uc.mem_map(STACK_TOP - STACK_SIZE, STACK_SIZE, UC_PROT_ALL)
+        # (Data, not code: a function pointer read from random bytes is
+        # called as a stand-in, not run; see on_fetch.)
+        self.uc.mem_map(ARG_BASE, ARG_BUF * ARG_BUFS, UC_PROT_READ | UC_PROT_WRITE)
+        self.uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+        if self.a32:
+            self.uc.reg_write(A32.UC_ARM_REG_C13_C0_3, TLS_BASE + 0x8000)
+        elif self.arm:
+            self.uc.reg_write(A64.UC_ARM64_REG_TPIDR_EL0, TLS_BASE + 0x8000)
+        elif self.x32:
+            # fs: the thread's block (TEB), through a descriptor table
+            # (32-bit mode has no base register to set).
+            # (And a flat one for ss: with a table, the stack's segment
+            # would be taken for a 16-bit one.)
+            gdt = self.gdt()
+            self.uc.mem_write(TLS_BASE, gdt)
+            self.uc.reg_write(X86.UC_X86_REG_GDTR, (0, TLS_BASE, len(gdt) - 1, 0))
+            self.uc.reg_write(X86.UC_X86_REG_FS, 1 << 3)
+            self.uc.reg_write(X86.UC_X86_REG_SS, 2 << 3)
+        else:
+            self.uc.reg_write(UC_X86_REG_FS_BASE, TLS_BASE + 0x8000)
+            self.uc.reg_write(UC_X86_REG_GS_BASE, TLS_BASE + 0x8000)
+        self.write_ctype()
+        self.win = image.win
+        self.int_regs = [] if self.x32 else A32_INT if self.a32 else ARM_INT if self.arm else \
+            WIN_INT_REGS if self.win else INT_REGS
+        self.uc.hook_add(UC_HOOK_INTR, self.on_intr)
+        # (--coverage: the binary's blocks that ran, the recompiled code's
+        # not: from where the image starts to where that is put.)
+        self.coverage = None
+        if COVERAGE is not None:
+            self.coverage = {}
+            self.cov_base = image.image_base if hasattr(image, "image_base") else \
+                min(s[0] for s in image.segments) & ~0xfff
+            self.uc.hook_add(UC_HOOK_BLOCK, self.on_block, begin=self.cov_base, end=OBJ_BASE - 1)
+        self.uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED, self.on_fault)
+        self.uc.hook_add(UC_HOOK_MEM_FETCH_UNMAPPED | UC_HOOK_MEM_FETCH_PROT, self.on_fetch)
+        # Writes where `reset` doesn't write again: the image's code and
+        # what lies between its parts, and the page the runs return to.
+        # Each page written is put back as it was before the first write
+        # (a function writing through a garbage pointer onto the return's
+        # trap, 32-bit SQLite's `winFileSize`, made every function run
+        # after it on that machine end the other way: their verdicts
+        # depended on which functions ran before them, hundreds changed
+        # between two runs of the same code).
+        self.clean = {}             # page -> its bytes before the first write
+        self.dirty = set()
+        kept = sorted((a, a + len(d)) for a, d in self.writable)
+        spans, at = [], lo
+        for a, b in kept:
+            if a > at:
+                spans.append((at, a))
+            at = max(at, b)
+        if at < hi:
+            spans.append((at, hi))
+        spans.append((SENTINEL & ~(PAGE - 1), (SENTINEL & ~(PAGE - 1)) + PAGE))
+        for a, b in spans:
+            self.uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write, begin=a, end=b - 1)
+        self.protos = {}
+        self.conv = {}              # name -> 32-bit x86 calling convention the C declares
+        self.decorated = {}         # import -> stdcall's bytes, from its import library's name
+        self.api_pops = {}          # import -> stdcall's bytes, from Kire's table (manifest)
+        self.noreturn = set()
+        self.in_memory = {}         # name -> the size of the struct it returns through memory
+        self.placed = None
+
+    def on_write(self, uc, access, address, size, value, _):
+        # (Before the write: the page as it is.)
+        for page in {address & ~(PAGE - 1), (address + size - 1) & ~(PAGE - 1)}:
+            if page not in self.clean:
+                try:
+                    clean = bytearray(uc.mem_read(page, PAGE))
+                except UcError:
+                    continue
+                # (Where the page holds the binary's data, its bytes as
+                # loaded, not as this run has left them: a write across the
+                # end of the data (into the page after it, unmapped: a
+                # fault) took the data's last page as it was then, and each
+                # reset after put that back over the data, for every
+                # function run after it on that machine: one gcc BusyBox
+                # function differed in each readable check, a different one
+                # each time, BusyBox's `bb_common_bufsiz1`. Change 581.)
+                for a, data in self.writable:
+                    lo, hi = max(a, page), min(a + len(data), page + PAGE)
+                    if lo < hi:
+                        clean[lo - page:hi - page] = data[lo - a:hi - a]
+                self.clean[page] = bytes(clean)
+            self.dirty.add(page)
+
+    def on_block(self, uc, address, size, _):
+        k = (address & ~1, size)
+        self.coverage[k] = self.coverage.get(k, 0) + 1
+
+    def write_drcov(self, path, binary):
+        """The blocks that ran, as a drcov file (version 2, its blocks as
+        binary records): one module, the binary, where it was put."""
+        top = max(s[0] + len(s[1]) for s in self.image.segments)
+        blocks = sorted(self.coverage)
+        head = (f"DRCOV VERSION: 2\nDRCOV FLAVOR: difftest\nModule Table: version 2, count 1\n"
+                f"Columns: id, base, end, entry, checksum, timestamp, path\n"
+                f"  0, {self.cov_base:#x}, {top:#x}, 0x0, 0x0, 0x0, {os.path.abspath(binary)}\n"
+                f"BB Table: {len(blocks)} bbs\n").encode()
+        body = b"".join(struct.pack("<IHH", a - self.cov_base, min(n, 0xffff), 0) for a, n in blocks)
+        with open(path, "wb") as f:
+            f.write(head + body)
+
+    # -- stand-ins -----------------------------------------------------------
+
+    def read_cstr(self, a, n=256):
+        try:
+            b = bytes(self.uc.mem_read(a, n))
+        except UcError:
+            return None
+        return b.split(b"\0")[0]
+
+    def norm(self, v, kind="p"):
+        """A value as it compares: pointers to the stack or to constant
+        strings by what they are, not where."""
+        # The function's own address (stored, passed on): the binary's,
+        # or the recompiled copy's. (Whatever the type says: a pointer to
+        # a function may be declared through a typedef taken for a
+        # number.)
+        if self.placed and v in (self.placed.entry, getattr(self, "orig", None)):
+            return "itself"
+        if kind == "i":
+            return v
+        if STACK_TOP - STACK_SIZE <= v < STACK_TOP:
+            return "stack"
+        if self.image.readonly(v) or (self.placed and self.placed.readonly(v)):
+            s = self.read_cstr(v, 64)
+            return ("str", s)
+        return v
+
+    def arg_raw(self, k, p, ints, floats):
+        """The k-th argument at a call (the callee's first instruction):
+        its bits, or None where it isn't read."""
+        uc = self.uc
+        if self.win and not self.arm:
+            if k >= 4:
+                rsp = uc.reg_read(UC_X86_REG_RSP)
+                return struct.unpack("<Q", uc.mem_read(rsp + 0x28 + 8 * (k - 4), 8))[0]
+            if p.kind == "f":
+                return uc.reg_read(XMM_REGS[k])
+            return uc.reg_read(WIN_INT_REGS[k])
+        if self.arm:
+            if p.kind == "f":
+                return uc.reg_read(ARM_FP[floats]) if floats < 8 else None
+            return uc.reg_read(ARM_INT[ints]) if ints < 8 else None
+        if p.kind == "f":
+            return uc.reg_read(XMM_REGS[floats]) if floats < 8 else None
+        return uc.reg_read(INT_REGS[ints]) if ints < 6 else None
+
+    def read_slot(self, slot, sp):
+        """32-bit ARM: an argument's bits where `a32_slots` put it."""
+        uc, kind, i = self.uc, slot[0], slot[1]
+        if kind == "x":
+            return uc.reg_read(i) & 0xFFFF_FFFF
+        if kind == "r":
+            return uc.reg_read(A32_INT[i]) & 0xFFFF_FFFF
+        if kind == "rr":
+            return (uc.reg_read(A32_INT[i]) & 0xFFFF_FFFF) | (uc.reg_read(A32_INT[i + 1]) & 0xFFFF_FFFF) << 32
+        if kind == "s":
+            return uc.reg_read(A32_S[i]) & 0xFFFF_FFFF
+        if kind == "d":
+            return uc.reg_read(A32_D[i])
+        try:
+            return int.from_bytes(bytes(uc.mem_read(sp + i, slot[2])), "little")
+        except UcError:
+            return None
+
+    def write_slot(self, slot, sp, v):
+        uc, kind, i = self.uc, slot[0], slot[1]
+        if kind == "x":
+            uc.reg_write(i, v & 0xFFFF_FFFF)
+        elif kind == "r":
+            uc.reg_write(A32_INT[i], v & 0xFFFF_FFFF)
+        elif kind == "rr":
+            uc.reg_write(A32_INT[i], v & 0xFFFF_FFFF)
+            uc.reg_write(A32_INT[i + 1], (v >> 32) & 0xFFFF_FFFF)
+        elif kind == "s":
+            uc.reg_write(A32_S[i], v & 0xFFFF_FFFF)
+        elif kind == "d":
+            uc.reg_write(A32_D[i], v & 0xFFFF_FFFF_FFFF_FFFF)
+        else:
+            uc.mem_write(sp + i, (v & ((1 << (8 * slot[2])) - 1)).to_bytes(slot[2], "little"))
+
+    def args(self, params, n=6, conv=None):
+        out = []
+        ints = floats = 0
+        slots = None
+        if params is not None and self.a32:
+            slots = a32_slots(params[:n])
+        elif params is not None and self.x32:
+            # (At the callee's first instruction: the return address at
+            # esp, the arguments after it.)
+            slots = [s if s[0] == "x" else ("m", s[1] + 4, s[2]) for s in x32_slots(params, conv)[:n]]
+        sp = self.uc.reg_read(self.REG_SP) if slots else 0
+        for k, p in enumerate(params[:n] if params is not None else []):
+            if slots:
+                raw = self.read_slot(slots[k], sp)
+                if p.kind == "f" and raw is not None:
+                    raw = raw & ((1 << (8 * p.size)) - 1)
+                out.append(raw if p.kind == "f" or raw is None else self.arg_value(p, raw))
+                continue
+            if p.kind == "f":
+                raw = self.arg_raw(k, p, ints, floats)
+                if raw is not None:
+                    raw = int.from_bytes((raw & ((1 << 128) - 1)).to_bytes(16, "little")[:p.size], "little")
+                floats += 1
+                out.append(raw)
+            else:
+                v = self.arg_raw(k, p, ints, floats)
+                ints += 1
+                if v is None:
+                    out.append(None)
+                    continue
+                out.append(self.arg_value(p, v))
+        return out
+
+    def arg_value(self, p, v):
+        """An integer or pointer argument's bits as they compare."""
+        if p.kind == "i":
+            # (A register never set, the starting value still: 0.
+            # A callee that doesn't read the parameter isn't
+            # passed one; the recompiled code's compiler passes
+            # what it likes for a variable never set.)
+            if v in (FILL, FILL & 0xFFFF_FFFF):
+                v = 0
+            v &= (1 << (8 * p.size)) - 1
+            return int(v != 0) if p.boolean else self.norm(v, "i")
+        return self.norm(v)
+
+    def ret_to_caller(self, value, library=False, pops=0):
+        uc = self.uc
+        if self.x32:
+            sp = uc.reg_read(X86.UC_X86_REG_ESP)
+            ra = struct.unpack("<I", uc.mem_read(sp, 4))[0]
+            uc.reg_write(X86.UC_X86_REG_ESP, sp + 4 + pops)
+            if library:
+                for r in X32_CALL_CLOBBERS:
+                    uc.reg_write(r, FILL & 0xFFFF_FFFF)
+            uc.reg_write(X86.UC_X86_REG_EAX, value & 0xFFFF_FFFF)
+            uc.reg_write(X86.UC_X86_REG_EIP, ra)
+            return
+        if self.a32:
+            ra = uc.reg_read(A32.UC_ARM_REG_LR)
+            if library:
+                for r in A32_CALL_CLOBBERS:
+                    uc.reg_write(r, FILL & 0xFFFF_FFFF)
+            uc.reg_write(A32.UC_ARM_REG_R0, value & 0xFFFF_FFFF)
+            self.goto(ra)
+            return
+        if self.arm:
+            ra = uc.reg_read(A64.UC_ARM64_REG_X30)
+            if library:
+                for r in ARM_CALL_CLOBBERS:
+                    uc.reg_write(r, FILL)
+            uc.reg_write(A64.UC_ARM64_REG_X0, value & 0xFFFF_FFFF_FFFF_FFFF)
+            uc.reg_write(A64.UC_ARM64_REG_PC, ra)
+            return
+        rsp = uc.reg_read(UC_X86_REG_RSP)
+        ra = struct.unpack("<Q", uc.mem_read(rsp, 8))[0]
+        uc.reg_write(UC_X86_REG_RSP, rsp + 8)
+        # A library function: the registers it may change, changed, to the
+        # value they all start with (an argument passed in one nothing set
+        # after the call counts as anything). (Not the binary's own: GCC
+        # knows which registers those keep, `-fipa-ra`, and counts on it.)
+        if library:
+            for r in self.int_regs + [UC_X86_REG_R10, UC_X86_REG_R11]:
+                uc.reg_write(r, FILL)
+        uc.reg_write(UC_X86_REG_RAX, value & 0xFFFF_FFFF_FFFF_FFFF)
+        uc.reg_write(UC_X86_REG_RIP, ra)
+
+    def goto(self, a):
+        """32-bit ARM: on at `a`, in the instruction set its low bit says
+        (as `bx`)."""
+        # (Unicorn takes the state from the low bit of what pc is set to.)
+        self.uc.reg_write(A32.UC_ARM_REG_PC, a)
+
+    def at_pc(self):
+        """Where the emulator stopped, to start it again there (32-bit
+        ARM: the low bit set in Thumb state)."""
+        pc = self.uc.reg_read(self.REG_PC)
+        if self.a32 and self.uc.reg_read(A32.UC_ARM_REG_CPSR) & 0x20:
+            pc |= 1
+        return pc
+
+    def aeabi(self, name, a):
+        """32-bit ARM's run-time helpers (division, 64-bit shifts and
+        conversions: in the binary, called by both sides; done for real,
+        not stood in for): r0's result, the other registers in
+        `self.extra`. (Their convention is the base one, no floating point
+        registers, hard float or not.)"""
+        M32, M64 = 0xFFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+
+        def s(x, bits):
+            return x - (1 << bits) if x >> (bits - 1) & 1 else x
+
+        def tdiv(x, y):
+            q = abs(x) // abs(y)
+            return q if (x < 0) == (y < 0) else -q
+
+        def pair(v, at=0):
+            self.extra[A32_INT[at + 1]] = (v >> 32) & M32
+            return v & M32
+        x64, y64 = a[0] | a[1] << 32, a[2] | a[3] << 32
+        if name in ("__aeabi_idiv", "__divsi3", "__aeabi_idivmod", "__modsi3"):
+            x, y = s(a[0], 32), s(a[1], 32)
+            q = tdiv(x, y) if y else 0
+            self.extra[A32_INT[1]] = (x - q * y) & M32 if y else 0
+            return (x - q * y) & M32 if name == "__modsi3" else q & M32
+        if name in ("__aeabi_uidiv", "__udivsi3", "__aeabi_uidivmod", "__umodsi3"):
+            q = a[0] // a[1] if a[1] else 0
+            self.extra[A32_INT[1]] = (a[0] - q * a[1]) if a[1] else 0
+            return (a[0] - q * a[1]) & M32 if name == "__umodsi3" else q
+        if name in ("__aeabi_ldivmod", "__divdi3", "__moddi3"):
+            x, y = s(x64, 64), s(y64, 64)
+            q = tdiv(x, y) if y else 0
+            r = x - q * y if y else 0
+            self.extra[A32_INT[2]], self.extra[A32_INT[3]] = r & M32, (r >> 32) & M32
+            return pair((r if name == "__moddi3" else q) & M64)
+        if name in ("__aeabi_uldivmod", "__udivdi3", "__umoddi3"):
+            q = x64 // y64 if y64 else 0
+            r = x64 - q * y64 if y64 else 0
+            self.extra[A32_INT[2]], self.extra[A32_INT[3]] = r & M32, (r >> 32) & M32
+            return pair(r if name == "__umoddi3" else q)
+        if name in ("__aeabi_lmul", "__muldi3"):
+            return pair((x64 * y64) & M64)
+        if name in ("__aeabi_llsl", "__ashldi3"):
+            return pair((x64 << (a[2] & 63)) & M64)
+        if name in ("__aeabi_llsr", "__lshrdi3"):
+            return pair(x64 >> (a[2] & 63))
+        if name in ("__aeabi_lasr", "__ashrdi3"):
+            return pair((s(x64, 64) >> (a[2] & 63)) & M64)
+
+        def to_int(f, lo, hi):
+            if f != f:
+                return 0
+            return max(lo, min(hi, int(f))) if f not in (float("inf"), float("-inf")) else (hi if f > 0 else lo)
+        dbl = struct.unpack("<d", struct.pack("<Q", x64 & M64))[0]
+        flt = struct.unpack("<f", struct.pack("<I", a[0]))[0]
+        if name in ("__aeabi_d2lz", "__fixdfdi"):
+            return pair(to_int(dbl, -2 ** 63, 2 ** 63 - 1) & M64)
+        if name in ("__aeabi_d2ulz", "__fixunsdfdi"):
+            return pair(to_int(dbl, 0, 2 ** 64 - 1))
+        if name in ("__aeabi_f2lz", "__fixsfdi"):
+            return pair(to_int(flt, -2 ** 63, 2 ** 63 - 1) & M64)
+        if name in ("__aeabi_f2ulz", "__fixunssfdi"):
+            return pair(to_int(flt, 0, 2 ** 64 - 1))
+        if name in ("__aeabi_l2d", "__floatdidf", "__aeabi_ul2d", "__floatundidf"):
+            v = s(x64, 64) if name in ("__aeabi_l2d", "__floatdidf") else x64
+            return pair(struct.unpack("<Q", struct.pack("<d", float(v)))[0])
+        if name in ("__aeabi_l2f", "__floatdisf", "__aeabi_ul2f", "__floatundisf"):
+            v = s(x64, 64) if name in ("__aeabi_l2f", "__floatdisf") else x64
+            return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+        return None
+
+    def gdt(self):
+        """32-bit x86's descriptor table: null, fs (the TEB), a flat ss."""
+        teb = TLS_BASE + 0x8000
+        return bytes(8) + struct.pack("<HHBBBB", 0xFFFF, teb & 0xFFFF, (teb >> 16) & 0xFF, 0x92, 0x4F, teb >> 24) + \
+            struct.pack("<HHBBBB", 0xFFFF, 0, 0, 0x92, 0xCF, 0)
+
+    def push_st0(self, f):
+        """32-bit x86: `f` pushed on the x87 stack (a callee's floating
+        point result)."""
+        uc = self.uc
+        sw = uc.reg_read(X86.UC_X86_REG_FPSW)
+        top = (((sw >> 11) & 7) - 1) & 7
+        uc.reg_write(X86.UC_X86_REG_FPSW, (sw & ~0x3800) | (top << 11))
+        uc.reg_write(X87[top], to_x87(f))
+        tag = uc.reg_read(X86.UC_X86_REG_FPTAG)
+        uc.reg_write(X86.UC_X86_REG_FPTAG, tag & ~(3 << (2 * top)))
+
+    def st0(self):
+        """32-bit x86: st(0) as a Python float (None: the stack empty)."""
+        uc = self.uc
+        top = (uc.reg_read(X86.UC_X86_REG_FPSW) >> 11) & 7
+        if (uc.reg_read(X86.UC_X86_REG_FPTAG) >> (2 * top)) & 3 == 3:
+            return None
+        return from_x87(uc.reg_read(X87[top]))
+
+    def x86_helper(self, name):
+        """32-bit x86's 64-bit arithmetic helpers (libgcc's `__divdi3`,
+        MSVC's `_alldiv`, ...), done for real: (eax, edx, what the callee
+        takes off the stack), or None."""
+        uc = self.uc
+        n = name.lstrip("_").split("@")[0]
+        if n not in X86_HELPERS:
+            return None
+        M32, M64 = 0xFFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+        sp = uc.reg_read(X86.UC_X86_REG_ESP)
+        try:
+            x, y = struct.unpack("<QQ", uc.mem_read(sp + 4, 16))
+        except UcError:
+            x = y = 0
+
+        def s64(v):
+            return v - (1 << 64) if v >> 63 else v
+
+        def tdiv(a, b):
+            q = abs(a) // abs(b)
+            return q if (a < 0) == (b < 0) else -q
+        eax = uc.reg_read(X86.UC_X86_REG_EAX) & M32
+        edx = uc.reg_read(X86.UC_X86_REG_EDX) & M32
+        cl = uc.reg_read(X86.UC_X86_REG_ECX) & 0xFF
+        pops = 16 if n.startswith(("all", "aull")) and n not in ("allshl", "allshr", "aullshr") else 0
+        # MSVC's conversions (SSE2, their own convention): edx:ecx to
+        # xmm0's double; xmm0's double to edx:eax, truncated, out of range
+        # (and NaN) the helpers' own answers (change 451).
+        if n in ("ltod3", "ultod3"):
+            ecx = uc.reg_read(X86.UC_X86_REG_ECX) & M32
+            v = ecx | edx << 32
+            d = float(s64(v) if n == "ltod3" else v)
+            bits = struct.unpack("<Q", struct.pack("<d", d))[0]
+            x0 = uc.reg_read(X86.UC_X86_REG_XMM0)
+            uc.reg_write(X86.UC_X86_REG_XMM0, (x0 & ~M64) | bits)
+            return eax, edx, 0
+        if n in ("dtol3", "dtoul3"):
+            d = struct.unpack("<d", struct.pack("<Q", uc.reg_read(X86.UC_X86_REG_XMM0) & M64))[0]
+            if d != d:
+                v = 1 << 63 if n == "dtol3" else M64
+            elif n == "dtol3":
+                v = int(d) if -(2.0 ** 63) <= d < 2.0 ** 63 else 1 << 63
+            else:
+                v = int(d) if -1.0 < d < 2.0 ** 64 else M64
+            v &= M64
+            return v & M32, v >> 32, 0
+        if n in ("allshl", "allshr", "aullshr"):
+            v = eax | edx << 32
+            v = (v << (cl & 63)) & M64 if n == "allshl" else \
+                (s64(v) >> (cl & 63)) & M64 if n == "allshr" else v >> (cl & 63)
+            return v & M32, v >> 32, 0
+        if n in ("divdi3", "alldiv", "moddi3", "allrem", "alldvrm"):
+            q = tdiv(s64(x), s64(y)) if y else 0
+            r = s64(x) - q * s64(y) if y else 0
+            if n == "alldvrm":
+                uc.reg_write(X86.UC_X86_REG_ECX, r & M32)
+                uc.reg_write(X86.UC_X86_REG_EBX, (r >> 32) & M32)
+            v = (r if n in ("moddi3", "allrem") else q) & M64
+        elif n in ("udivdi3", "aulldiv", "umoddi3", "aullrem", "aulldvrm"):
+            q = x // y if y else 0
+            r = x - q * y if y else 0
+            if n == "aulldvrm":
+                uc.reg_write(X86.UC_X86_REG_ECX, r & M32)
+                uc.reg_write(X86.UC_X86_REG_EBX, (r >> 32) & M32)
+            v = r if n in ("umoddi3", "aullrem") else q
+        elif n in ("muldi3", "allmul"):
+            v = (x * y) & M64
+        else:
+            return None
+        return v & M32, v >> 32, pops
+
+    def write_ctype(self):
+        """The C library's character tables in the thread's memory (change
+        560), on 64-bit code: written at the start and again after each
+        run's reset, which clears that memory (before change 573 only the
+        machine's first run had them: the first function a job ran could
+        differ in its first run, a BusyBox function in each readable
+        check, another each time)."""
+        if self.a32 or self.x32:
+            return
+        cb, clo, cup = ctype_tables()
+        self.uc.mem_write(TLS_BASE + CTYPE_B, cb)
+        self.uc.mem_write(TLS_BASE + CTYPE_LOWER, clo)
+        self.uc.mem_write(TLS_BASE + CTYPE_UPPER, cup)
+        self.uc.mem_write(TLS_BASE + CTYPE_SLOTS, struct.pack(
+            "<3Q", TLS_BASE + CTYPE_B + 256, TLS_BASE + CTYPE_LOWER + 512, TLS_BASE + CTYPE_UPPER + 512))
+
+    def libc(self, name, r):
+        """Some C library functions done for real (by name): their result,
+        or None."""
+        uc = self.uc
+        # (Nothing left from an earlier call for the registers after this
+        # one: unset before, the first call of a 32-bit ARM function being
+        # `__errno_location` stopped the run, "no attribute 'extra'":
+        # SQLite's `unixGetLastError`. Change 621.)
+        self.extra = {}
+        # (errno's place, as the C library gives it: the same address every
+        # call, in the thread's memory. Before change 540 an unknown call,
+        # each result another number: a decompiled `errno` read again
+        # where the binary kept the pointer was another call, and moved
+        # what every later call returned.)
+        if name in ERRNO_FUNCS:
+            return TLS_BASE + 0x7000
+        if not self.x32 and not self.a32 and not self.win:
+            self.extra = {}
+            if name == "__ctype_b_loc":
+                return TLS_BASE + CTYPE_SLOTS
+            if name == "__ctype_tolower_loc":
+                return TLS_BASE + CTYPE_SLOTS + 8
+            if name == "__ctype_toupper_loc":
+                return TLS_BASE + CTYPE_SLOTS + 16
+            if name in CTYPE_BITS or name in ("tolower", "toupper"):
+                c = self.uc.reg_read(self.int_regs[0]) & 0xFFFF_FFFF
+                c = c - (1 << 32) if c >= 1 << 31 else c
+                if not -128 <= c < 256:
+                    return 0
+                if name == "tolower":
+                    return (ord(chr(c & 0xFF).lower()) if 0 <= c < 128 else c) & 0xFFFF_FFFF
+                if name == "toupper":
+                    return (ord(chr(c & 0xFF).upper()) if 0 <= c < 128 else c) & 0xFFFF_FFFF
+                return (ctype_class(c & 0xFF) if c >= 0 else 0) & CTYPE_BITS[name]
+        if self.x32:
+            # (The arguments on the stack, after the return address.)
+            sp = uc.reg_read(X86.UC_X86_REG_ESP)
+            try:
+                a = list(struct.unpack("<4I", uc.mem_read(sp + 4, 16)))
+            except UcError:
+                a = [0, 0, 0, 0]
+            name = name.lstrip("_") if name.lstrip("_") in LIBC_NAMES else name
+        else:
+            a = [uc.reg_read(x) for x in self.int_regs]
+        self.extra = {}
+        if self.a32 and name in AEABI:
+            return self.aeabi(name, a)
+        if self.a32 and name.startswith("__aeabi_mem"):
+            # (The run-time's own memcpy and memset: `__aeabi_memset(p, n,
+            # c)`, the size before the byte.)
+            base = name[len("__aeabi_"):].rstrip("48")
+            if base == "memclr":
+                name, a = "memset", [a[0], 0, a[1]]
+            elif base == "memset":
+                name, a = "memset", [a[0], a[2], a[1]]
+            else:
+                name = base
+            if name in ("memset", "memcpy", "memmove"):
+                try:
+                    if a[2] < 0x10_0000:
+                        data = bytes([a[1] & 0xFF]) * a[2] if name == "memset" else bytes(uc.mem_read(a[1], a[2]))
+                        uc.mem_write(a[0], data)
+                except UcError:
+                    pass
+                return a[0]
+        try:
+            if name in ("memcpy", "memmove", "__memcpy_chk", "__memmove_chk"):
+                if a[2] < 0x10_0000:
+                    uc.mem_write(a[0], bytes(uc.mem_read(a[1], a[2])))
+                return a[0]
+            if name in ("memset", "__memset_chk"):
+                if a[2] < 0x10_0000:
+                    uc.mem_write(a[0], bytes([a[1] & 0xFF]) * a[2])
+                return a[0]
+            if name == "strlen":
+                s = self.read_cstr(a[0], 0x10000)
+                return len(s) if s is not None else 0
+            if name in ("strcmp", "strncmp", "memcmp"):
+                n = a[2] if name != "strcmp" else 0x10000
+                x = bytes(uc.mem_read(a[0], min(n, 0x10000)))
+                y = bytes(uc.mem_read(a[1], min(n, 0x10000)))
+                if name != "memcmp":
+                    x, y = x.split(b"\0")[0], y.split(b"\0")[0]
+                # (An `int`: the 32 bits, the rest 0 as the C library's
+                # `sub eax, ecx` leaves them, not -1 in all 64.)
+                return ((x > y) - (x < y)) & 0xFFFF_FFFF
+            if name in ("malloc", "calloc", "realloc"):
+                size = a[0] * a[1] if name == "calloc" else (a[1] if name == "realloc" else a[0])
+                if size > 0x10_0000:
+                    return 0
+                p = HEAP_BASE + self.heap
+                self.heap = align(self.heap + max(size, 1), 16)
+                if self.heap > HEAP_SIZE:
+                    return 0
+                if name == "realloc" and a[0]:
+                    uc.mem_write(p, bytes(uc.mem_read(a[0], min(size, 0x1000))))
+                return p
+            if name == "free":
+                # (What it pointed to is gone: what is left there isn't
+                # compared, a compiler leaving out stores to it before.)
+                if a[0]:
+                    self.freed.add(a[0])
+                return 0
+        except UcError:
+            # (memcpy and memset return where they wrote, whatever the
+            # bytes were: a compiler keeps that, not its own copy.)
+            return a[0] if name in MEM_FUNCS else 0
+        return None
+
+    def out_params(self, name):
+        """What a C library function stood in for writes through a
+        pointer it is given, made the same way on both sides: `frexp`'s
+        exponent, `modf`'s whole part (before change 620 nothing, and each
+        side read what its own stack slot held: Lua's `l_hashfloat` in
+        Thumb `mainpositionTV`)."""
+        n = name.lstrip("_").split("@")[0]
+        kind = {"frexp": ("i", 8), "frexpf": ("i", 4), "modf": ("d", 8), "modff": ("f", 4)}.get(n)
+        if kind is None:
+            return
+        out, xsize = kind
+        uc = self.uc
+        try:
+            if self.x32:
+                sp = uc.reg_read(X86.UC_X86_REG_ESP)
+                ptr = struct.unpack("<I", uc.mem_read(sp + 4 + xsize, 4))[0]
+            else:
+                ptr = uc.reg_read(self.int_regs[0])
+            seed = zlib.crc32(repr((name, self.order(), "out")).encode())
+            big = getattr(self, "big", False)
+            e = ">" if big else "<"
+            if out == "i":
+                data = struct.pack(e + "i", seed % 64 - 32)
+            elif out == "d":
+                data = struct.pack(e + "d", float(seed % 1000))
+            else:
+                data = struct.pack(e + "f", float(seed % 1000))
+            uc.mem_write(ptr, data)
+        except (UcError, struct.error):
+            pass
+
+    def x87_thunk(self, at, name):
+        """32-bit x86: where a call of an x87 math helper goes instead:
+        code that does what it does with the FPU itself, on both sides
+        (`fmod` by `fprem`, `atan2` by `fpatan`, ...). MSVC's helpers
+        (`__CIfmod`, by name, or by their code without one: `mov edx, T;
+        jmp __cintrindisp2`, T starting with the function's name, its
+        length first) take their arguments on the x87 stack; the C
+        library's functions (`fmod`, which the decompiled code calls for
+        them) on the stack. Not recorded as calls: what they return is
+        compared where it is used."""
+        if not self.thunks:
+            return None
+        n = name.lstrip("_@").split("@")[0]
+        if n in ("ftol2", "ftol", "ftol2_pentium4") and ("ftol", "conv") in self.thunks:
+            return self.thunks[("ftol", "conv")]
+        if n in ("ftoi2", "ftol2_sse") and ("ftoi", "conv") in self.thunks:
+            return self.thunks[("ftoi", "conv")]
+        if self.ftoi2_code(at):
+            return self.thunks.get(("ftoi", "conv"))
+        # (A binary without names: the call reaches a stub named after the
+        # function's address, `sub_10156690`; its code is there.)
+        m = re.match(r"sub_([0-9a-f]+)$", n)
+        if m and self.ftoi2_code(int(m[1], 16)):
+            return self.thunks.get(("ftoi", "conv"))
+        if n.startswith("CI") and (n[2:], "x87") in self.thunks:
+            return self.thunks[(n[2:], "x87")]
+        m = re.match(r"libm_sse2_(\w+?)(_precise)?$", n)
+        if m and (m[1], "sse2") in self.thunks:
+            return self.thunks[(m[1], "sse2")]
+        if (n, "stack") in self.thunks and at in self.image.stub_names:
+            return self.thunks[(n, "stack")]
+        h = self.heads.get(at)
+        if h and len(h) >= 7 and h[0] == 0xBA and h[5] in (0xE9, 0xEB):
+            try:
+                head = bytes(self.uc.mem_read(struct.unpack("<I", h[1:5])[0], 9))
+            except UcError:
+                return None
+            k = head[0]
+            if 0 < k < 8:
+                fn = head[1:1 + k].decode("ascii", "replace")
+                return self.thunks.get((fn, "x87"))
+        return None
+
+    def ftoi2_code(self, at):
+        """Whether `at` is MSVC's `__ftoi2` by its code, or a `jmp` to it
+        (`__ftol2_sse` in a binary without names). From the image's bytes:
+        in memory the functions' first bytes are traps."""
+        def code(a):
+            seg = self.image.seg_of(a)
+            return bytes(seg[1][a - seg[0]:a - seg[0] + 17]) if seg else b""
+        head = code(at)
+        if len(head) >= 5 and head[0] == 0xE9:
+            head = code((at + 5 + struct.unpack("<i", head[1:5])[0]) & 0xFFFFFFFF)
+        return len(head) >= 17 and all(b == "??" or head[i] == int(b, 16) for i, b in enumerate(_FTOI2.split()))
+
+    def thunk_target(self, at, name):
+        """The name of the function `at` jumps on to, when all it does is
+        jump (`jmp rel32`, x86); else `name`."""
+        h = self.heads.get(at)
+        if not self.x86 or not h or h[0] != 0xE9:
+            return name
+        to = at + 5 + struct.unpack("<i", h[1:5])[0]
+        return self.names.get(to - self.image.base) or name
+
+    def order(self):
+        # A call's place among the calls, the ones a compiler adds or
+        # leaves out as it likes (memset, memcpy: compared by what they
+        # leave in memory) not counted: the zeroing GCC writes as a
+        # `memset` after a call through `Curl_ccalloc`, a pointer it can't
+        # know gives zeroed memory, as `calloc` does, didn't change what
+        # the calls after it return.
+        return sum(1 for c in self.calls if not quiet(c[0]))
+
+    def on_intr(self, uc, intno, _):
+        if intno != (3 if self.x86 else 7):
+            # Which one is not compared: the emulator can give the same
+            # division by zero as 0 (#DE) on one side and 8 (a double
+            # fault) on the other. (But a `div`/`idiv` that trapped is
+            # told apart: C leaves division by zero undefined; change
+            # 476, DIFFTEST_DIVIDE_TRAP_COMPARED.)
+            what = None
+            if self.x86 and intno in (0, 8) and not os.environ.get("DIFFTEST_DIVIDE_TRAP_COMPARED"):
+                try:
+                    code = bytes(uc.mem_read(uc.reg_read(self.REG_PC), 16))
+                except Exception:
+                    code = b""
+                i = 0
+                while i < len(code) and (code[i] in (0x66, 0x67, 0xF2, 0xF3) or (0x40 <= code[i] <= 0x4F and not self.x32)):
+                    i += 1
+                if i + 1 < len(code) and code[i] in (0xF6, 0xF7) and (code[i + 1] >> 3) & 7 in (6, 7):
+                    what = "divide"
+            self.result = ("trap", what)
+            uc.emu_stop()
+            return
+        at = uc.reg_read(self.REG_PC) - (1 if self.x86 else 0)
+        if at == SENTINEL:
+            self.done = True
+            uc.emu_stop()
+            return
+        name = self.image.stub_names.get(at) or self.names.get(at - self.image.base) or hex(at)
+        # A function that only jumps on (MSVC's CRT `free` to `_free_base`):
+        # the call is the one it jumps to, which decompiled code may name
+        # instead.
+        name = self.thunk_target(at, name)
+        if self.x32:
+            t = self.x87_thunk(at, name)
+            if t is not None:
+                uc.reg_write(X86.UC_X86_REG_EIP, t)
+                return
+        # MSVC's checks the compiler adds: the stack protector's (decided
+        # by each compiler for its own frame, so in one side and not the
+        # other) returns; Control Flow Guard's dispatch calls through rax.
+        # (Without decoration: `@__security_check_cookie@4`, which Kire's
+        # names give as `_security_check_cookie_4` too.)
+        bare = re.sub(r"_\d+$", "", name.lstrip("_@").split("@")[0]) if self.x32 else name
+        if self.x32 and bare in ("security_check_cookie", "guard_check_icall", "guard_check_icall_nop"):
+            # (32-bit: fastcall, the cookie in ecx; nothing to take off.)
+            sp = uc.reg_read(X86.UC_X86_REG_ESP)
+            uc.reg_write(X86.UC_X86_REG_ESP, sp + 4)
+            uc.reg_write(X86.UC_X86_REG_EIP, struct.unpack("<I", uc.mem_read(sp, 4))[0])
+            return
+        if self.x32 and bare in ("chkstk", "alloca_probe", "alloca_probe_16", "alloca_probe_8", "chkstk_ms", "alloca"):
+            # The stack probe, 32-bit: MSVC's `_chkstk` and MinGW's
+            # `___chkstk`/`__alloca` take eax's bytes off esp themselves
+            # (`_alloca_probe_16`: esp then 16-aligned); MinGW's
+            # `___chkstk_ms` leaves esp to the caller.
+            sp = uc.reg_read(X86.UC_X86_REG_ESP)
+            ra = struct.unpack("<I", uc.mem_read(sp, 4))[0]
+            new = sp + 4
+            if bare != "chkstk_ms":
+                new -= uc.reg_read(X86.UC_X86_REG_EAX) & 0xFFFF_FFFF
+                if name.endswith(("_16", "_8")):
+                    new &= ~(15 if name.endswith("_16") else 7)
+            uc.reg_write(X86.UC_X86_REG_ESP, new & 0xFFFF_FFFF)
+            uc.reg_write(X86.UC_X86_REG_EIP, ra)
+            return
+        # (32-bit Windows: a call recorded by the name without the
+        # underscores and `@N` a binary's names keep, `___getmainargs` the
+        # import `__getmainargs`, `_strchr` `strchr`; the prototype by
+        # either.)
+        rec = name
+        if self.x32:
+            rec = name.lstrip("_@").split("@")[0] or name
+            if name not in self.protos:
+                for alt in (rec, "_" + rec, "__" + rec):
+                    if alt in self.protos:
+                        name = alt
+                        break
+        if self.x32:
+            h = self.x86_helper(name)
+            if h is not None:
+                self.ret_to_caller(h[0], False, h[2])
+                uc.reg_write(X86.UC_X86_REG_EDX, h[1])
+                return
+        if self.arm and self.win and name in ("__security_check_cookie", "_guard_check_icall", "_guard_check_icall_nop",
+                                               "__chkstk", "__security_push_cookie", "__security_pop_cookie"):
+            # (Windows on ARM64: the stack protector's check, Control
+            # Flow Guard's, and the stack probe, x15 sixteenths, every
+            # register kept: back to x30.)
+            uc.reg_write(self.REG_PC, uc.reg_read(A64.UC_ARM64_REG_X30))
+            return
+        if name in ("__security_check_cookie", "_guard_check_icall", "_guard_check_icall_nop") and self.x86:
+            sp = uc.reg_read(UC_X86_REG_RSP)
+            uc.reg_write(UC_X86_REG_RSP, sp + 8)
+            uc.reg_write(UC_X86_REG_RIP, struct.unpack("<Q", uc.mem_read(sp, 8))[0])
+            return
+        if name in ("_guard_dispatch_icall", "_guard_dispatch_icall_nop") and self.x86:
+            uc.reg_write(UC_X86_REG_RIP, uc.reg_read(UC_X86_REG_RAX))
+            return
+        # GCC's `.cold` part of a function (jumped to, not called): part of
+        # the function, as the decompiled code has it (the rarely taken
+        # paths written where they go); run on into it.
+        if name.endswith("_cold") or "_cold_" in name or name.endswith(".cold") or ".cold." in name:
+            return
+        # The stack probe before a big frame (MSVC's `__chkstk`, MinGW's
+        # `___chkstk_ms`): touches the pages and returns with every
+        # register as it was (rax the frame's size, which the caller then
+        # takes off rsp); not a call the C makes.
+        if name in ("__chkstk", "__chkstk_ms", "___chkstk_ms", "_alloca_probe", "__alloca_probe") and self.x86 \
+                and not self.x32:
+            sp = uc.reg_read(UC_X86_REG_RSP)
+            ra = struct.unpack("<Q", uc.mem_read(sp, 8))[0]
+            uc.reg_write(UC_X86_REG_RSP, sp + 8)
+            uc.reg_write(UC_X86_REG_RIP, ra)
+            return
+        if name in self.noreturn or rec in ("__stack_chk_fail", "abort", "exit", "_exit", "__assert_fail", "longjmp", "__longjmp_chk",
+                    "siglongjmp", "__cxa_throw", "_Unwind_Resume", "__fortify_fail", "__chk_fail",
+                    "ExitProcess", "_assert", "_wassert", "__report_gsfailure", "RaiseException",
+                    "_invalid_parameter_noinfo_noreturn", "__report_rangecheckfailure", "_CxxThrowException",
+                    "terminate", "_exit", "quick_exit"):
+            self.calls.append((rec, self.args(self.protos.get(name, (None, None))[1] or [],
+                                              conv=self.conv.get(name))))
+            self.result = ("noreturn", rec)
+            uc.emu_stop()
+            return
+        proto = self.protos.get(name)
+        params = proto[1] if proto else None
+        if len(self.calls) >= MAX_CALLS:
+            self.result = ("limit", None)
+            uc.emu_stop()
+            return
+        conv = self.conv.get(name)
+        args = self.args(params, conv=conv) if params is not None else "?"
+        # (`calloc(n, m)` as `malloc(n * m)`: a compiler makes `malloc`
+        # then `memset(p, 0, n)` one `calloc`, undeclared in the C, and the
+        # heap starts zeroed.)
+        if rec == "calloc":
+            if self.x32:
+                sp = self.uc.reg_read(X86.UC_X86_REG_ESP)
+                n, m = struct.unpack("<II", self.uc.mem_read(sp + 4, 8))
+            else:
+                n, m = (self.uc.reg_read(r) for r in self.int_regs[:2])
+            self.calls.append(("malloc", [(n * m) & MASK]))
+        else:
+            self.calls.append((rec, args))
+        fret = None
+        v = self.libc(rec if self.x32 else name, None)
+        if v is None:
+            # The same for the same callee and arguments: its order among
+            # the calls, and the arguments.
+            # (An argument never set, the starting value still: as 0, so
+            # a callee declared with a parameter it doesn't take returns
+            # the same to code that sets it.)
+            args = self.calls[-1][1]
+            if isinstance(args, list):
+                args = [0 if isinstance(u, int) and u in (FILL, FILL & 0xFFFF_FFFF) else u for u in args]
+            v = zlib.crc32(repr((name, self.order(), args)).encode())
+            self.out_params(name)
+            if proto and proto[0].kind == "v":
+                # (A void function leaves rax as it found it: what the
+                # call found there, which a caller GCC's `-fipa-ra` knows
+                # the callee keeps reads after it (32-bit ARM SQLite's
+                # `sqlite3SrcListIndexedBy` stored r0 after
+                # `sqlite3Dequote(z)`: `z`); compiled C never reads it
+                # after a void call. Before change 720, the starting value,
+                # FILL: `DIFFTEST_VOID_FILL`.)
+                v = FILL if os.environ.get("DIFFTEST_VOID_FILL") else self.uc.reg_read(self.REG_RET)
+                # (A result of the binary's that is still just that is none,
+                # as FILL was: a function void in the binary, a GCC `.isra`
+                # clone that dropped its result and ends calling
+                # `sqlite3_free`, whose C says it returns a value. Change
+                # 725; the binary's side only since 726: the recompiled
+                # code's constant 0 equal to it had been "unset".)
+                self.void_left = v
+            elif proto and proto[0].boolean:
+                # A `bool` is 0 or 1: the compiler counts on it (`(b | x)
+                # != 1` taken for `!(b | x)`).
+                v &= 1
+            elif name in self.in_memory and not self.x32:
+                # A struct returned through memory the caller gives: the
+                # struct (its bytes made the same way) where the hidden
+                # pointer points, and the pointer given back, as the
+                # convention has it (else code that gets the struct into
+                # a place of its own and copies it on, as C may, copied
+                # what was there before).
+                hidden = self.uc.reg_read(self.int_regs[0] if not self.arm else A64.UC_ARM64_REG_X8)
+                n = self.in_memory[name]
+                if 0 < n <= 0x10000:
+                    seed = zlib.crc32(repr((name, self.order(), "struct")).encode())
+                    data = bytes((seed >> (8 * (i % 4)) ^ i) & 0xFF for i in range(n))
+                    try:
+                        self.uc.mem_write(hidden, data)
+                    except UcError:
+                        pass
+                v = hidden
+            elif proto and proto[0].kind == "p":
+                # A null pointer (the caller's error path) on some trials,
+                # a buffer of the arguments' on others (the path on).
+                if self.trial % 2 == 0:
+                    v = 0
+                else:
+                    v = ARG_BASE + ARG_BUF * (v % ARG_BUFS) + 0x100
+            elif proto and proto[0].kind == "f":
+                # A `double` (or `float`) in xmm0: a small number made the
+                # same way, not what was left there (`asin` on Windows).
+                f = float(v % 1000) / 8
+                bits = struct.unpack("<Q", struct.pack("<d", f))[0] if proto[0].size == 8 else \
+                    struct.unpack("<I", struct.pack("<f", f))[0]
+                if self.x32:
+                    fret = f
+                else:
+                    self.uc.reg_write(self.REG_FRET, bits)
+        if self.x32:
+            self.ret_to_caller(v, at in self.image.stub_names, self.pops_of(name, at, params, conv))
+            if fret is not None:
+                self.push_st0(fret)
+            if proto and proto[0].kind == "i" and proto[0].size == 8:
+                self.uc.reg_write(X86.UC_X86_REG_EDX, zlib.crc32(repr((name, self.order(), "high")).encode()))
+        else:
+            self.ret_to_caller(v, at in self.image.stub_names)
+        for r, x in (self.extra or {}).items():
+            self.uc.reg_write(r, x)
+        self.extra = {}
+        if self.a32 and proto and proto[0].kind == "i" and proto[0].size == 8 and name not in AEABI:
+            # (32-bit ARM: a 64-bit result in r0:r1, the high half made
+            # the same way.)
+            self.uc.reg_write(A32.UC_ARM_REG_R1, zlib.crc32(repr((name, self.order(), "high")).encode()))
+        if proto and proto[0].kind == "a" and (8 < proto[0].size <= 16 or proto[0].size == 0) \
+                and (self.arm or not self.win) and not self.a32 and not self.x32:
+            # A struct of up to 16 bytes comes back in two registers (rax
+            # and rdx, x0 and x1): the second made the same way too, not
+            # what the caller happened to leave there. (Size 0: a system
+            # header's, `struct timeval`, which the C doesn't define.)
+            w = zlib.crc32(repr((name, self.order(), "second")).encode())
+            self.uc.reg_write(A64.UC_ARM64_REG_X1 if self.arm else UC_X86_REG_RDX, w)
+
+    def pops_of(self, name, at, params, conv):
+        """32-bit x86: what a callee standing in takes off the stack as it
+        returns: the binary's own function what its `ret N` does (the
+        manifest's `pops`), whatever the C declares; an import from a
+        DLL that isn't the C runtime's stdcall's arguments (the number
+        its import library's name says, or the prototype's)."""
+        if at in self.image.pops:
+            return self.image.pops[at]
+        if at not in self.image.stub_names:
+            return 0
+        if conv == "cdecl" or CRT_DLLS.match(self.image.dll.get(name, "")):
+            return 0
+        if name in self.decorated:
+            return self.decorated[name]
+        # A Windows API function the unit declares stdcall (Kire does where
+        # its calls pass as many arguments as it takes off): as many off,
+        # on both sides. Declared otherwise (a thunk that jumps on with its
+        # caller's arguments, `return FlsGetValue();`): as before, none.
+        if conv == "stdcall" and name in self.api_pops:
+            return self.api_pops[name]
+        if params is None:
+            return 0
+        n = sum(8 if p.size == 8 else 4 for p in params)
+        return max(0, n - (8 if conv == "fastcall" else 4 if conv == "thiscall" else 0))
+
+    def ret_bits(self):
+        """The integer result's bits (32-bit ARM: r0:r1; 32-bit x86:
+        edx:eax)."""
+        if self.x32:
+            return (self.uc.reg_read(X86.UC_X86_REG_EAX) & 0xFFFF_FFFF) | \
+                (self.uc.reg_read(X86.UC_X86_REG_EDX) & 0xFFFF_FFFF) << 32
+        if self.a32:
+            return (self.uc.reg_read(A32.UC_ARM_REG_R0) & 0xFFFF_FFFF) | \
+                (self.uc.reg_read(A32.UC_ARM_REG_R1) & 0xFFFF_FFFF) << 32
+        return self.uc.reg_read(self.REG_RET)
+
+    def on_fault(self, uc, access, address, size, value, _):
+        self.result = ("fault", self.norm(address))
+        return False
+
+    def on_fetch(self, uc, access, address, size, value, _):
+        # Code run from where there is none: a call through a function
+        # pointer the random bytes of a buffer gave (a callback member of
+        # a struct). Running those bytes as code made the two sides differ
+        # by whatever was left in the registers; it stands in for a callee
+        # instead (run() does the call, once the emulator has stopped).
+        # (A call through a null pointer, or near one, is the fault it is.)
+        if address < 0x10000:
+            self.result = ("fault", address)
+            return False
+        self.fetched = address
+        return False
+
+    # -- a run ---------------------------------------------------------------
+
+    def reset(self):
+        uc = self.uc
+        # The processor as it was before the first run: all its state, not
+        # only the registers the runs set (flags, MXCSR, the x87 unit, and
+        # what an exception left: after a division by zero that the
+        # emulator raised as a double fault, the next function ran out of
+        # steps on both sides, and its verdict depended on the function
+        # run before it; change 477, DIFFTEST_CONTEXT_KEPT).
+        if not os.environ.get("DIFFTEST_CONTEXT_KEPT"):
+            if getattr(self, "fresh", None) is None:
+                self.fresh = uc.context_save()
+            else:
+                uc.context_restore(self.fresh)
+        for a, data in self.writable:
+            uc.mem_write(a, data)
+        if self.dirty:
+            # The pages written where nothing else puts them back, as they
+            # were; the functions' traps on them again (but the function
+            # run, whose own bytes are its code).
+            run = getattr(self, "orig", None)
+            for page in self.dirty:
+                uc.mem_write(page, self.clean[page])
+                for a, b in self.saved.items():
+                    if page <= a < page + PAGE or page <= a + len(b) - 1 < page + PAGE:
+                        uc.mem_write(a, b if run is not None and a == run & ~1 else self.trap[:len(b)])
+            if SENTINEL & ~(PAGE - 1) in self.dirty:
+                uc.mem_write(SENTINEL, self.trap)
+            self.dirty = set()
+            uc.ctl_flush_tb()
+        if self.placed:
+            uc.mem_write(OBJ_BASE, bytes(self.placed.data))
+        uc.mem_write(TLS_BASE, bytes(0x10000))
+        self.write_ctype()
+        uc.mem_write(TLS_BASE + 0x8000 + 0x28, struct.pack("<Q", CANARY))
+        # (glibc's thread block: %fs:0 and %fs:0x10 point at itself; C that
+        # reads the canary through the thread pointer, Ghidra's
+        # `in_FS_OFFSET + 0x28`, finds it there.)
+        tp = struct.pack("<Q", TLS_BASE + 0x8000)
+        if self.x32:
+            # (32-bit Windows' TEB: the exception list's end at fs:0, the
+            # stack's base and limit, itself at fs:0x18; and the
+            # descriptor table fs comes from, at TLS_BASE.)
+            teb = TLS_BASE + 0x8000
+            uc.mem_write(teb, struct.pack("<IIII", 0xFFFF_FFFF, STACK_TOP, STACK_TOP - STACK_SIZE, 0))
+            uc.mem_write(teb + 0x18, struct.pack("<I", teb))
+            uc.mem_write(TLS_BASE, self.gdt())
+        else:
+            uc.mem_write(TLS_BASE + 0x8000, tp)
+            uc.mem_write(TLS_BASE + 0x8000 + 0x10, tp)
+        uc.mem_write(ARG_BASE, self.arg_mem)
+        # The heap as far as the last run took it, and the whole stack: a
+        # function with a big frame, or one that allocated much, left its
+        # bytes for the next one to read uninitialized (BusyBox's
+        # `cat_main` differed after `makedevs_main`, agreed alone).
+        self.heap_top = max(getattr(self, "heap_top", 0), getattr(self, "heap", 0))
+        uc.mem_write(HEAP_BASE, bytes(max(0x10000, min(self.heap_top, HEAP_SIZE))))
+        uc.mem_write(STACK_TOP - STACK_SIZE, ZERO_STACK)
+        # The imports' stand-ins as loaded, a library's data objects among
+        # them (`optind`, `stdout`): what a function before (or the
+        # binary's run before the recompiled code's) wrote there is gone.
+        uc.mem_write(STUB_BASE, self.trap * (16 * len(self.image.imports) // len(self.trap)))
+        for a, w in stub_data(self.image).items():
+            uc.mem_write(a, w)
+        self.heap = 0
+        self.calls = []
+        # (What the last void callee left in the result register: change 725.)
+        self.void_left = None
+        self.freed = set()
+        self.result = None
+        self.done = False
+
+    def run(self, entry, inputs, params, ret, conv=None, binary=False):
+        uc = self.uc
+        self.reset()
+        rsp = STACK_TOP - 0x8000
+        if self.x32:
+            uc.mem_write(rsp, struct.pack("<I", SENTINEL))
+            for r in X32_SCRATCH:
+                uc.reg_write(r, FILL & 0xFFFF_FFFF)
+            for r in XMM_REGS:
+                uc.reg_write(r, 0)
+            # (The x87 stack empty.)
+            uc.reg_write(X86.UC_X86_REG_FPSW, 0)
+            uc.reg_write(X86.UC_X86_REG_FPTAG, 0xFFFF)
+            # (The x87's precision as Windows starts a program: doubles,
+            # 53 bits, exceptions masked. Unicorn's 0 rounded to floats'
+            # 24 bits: x87 code on one side and SSE2 on the other differed
+            # in the low bits of a double; DIFFTEST_FPCW0=1: as before
+            # change 451.)
+            if not os.environ.get("DIFFTEST_FPCW0"):
+                uc.reg_write(X86.UC_X86_REG_FPCW, 0x27F)
+            uc.reg_write(X86.UC_X86_REG_ESP, rsp)
+            for slot, v in zip(x32_slots(params, conv), inputs):
+                self.write_slot(slot if slot[0] == "x" else ("m", slot[1] + 4, slot[2]), rsp, v)
+        elif self.x86:
+            uc.mem_write(rsp, struct.pack("<Q", SENTINEL))
+        # Every register the same on both sides and in every run: the
+        # argument registers no parameter takes too (left as the last run
+        # had them, the binary and the recompiled code would start from
+        # different values, and a function's verdict would depend on the
+        # function run before it).
+        if self.x32:
+            pass
+        elif self.a32:
+            for r in A32_INT + A32_SCRATCH:
+                uc.reg_write(r, FILL & 0xFFFF_FFFF)
+            for r in A32_D:
+                uc.reg_write(r, 0)
+        else:
+            for r in (ARM_SCRATCH + ARM_INT) if self.arm else (SCRATCH + INT_REGS):
+                uc.reg_write(r, 0x5a5a_5a5a_5a5a_5a5a)
+            for r in ARM_VEC if self.arm else XMM_ALL:
+                uc.reg_write(r, 0)
+        uc.reg_write(self.REG_SP, rsp)
+        if self.a32:
+            uc.reg_write(A32.UC_ARM_REG_LR, SENTINEL)
+            for k, (slot, v) in enumerate(zip(a32_slots(params), inputs)):
+                self.write_slot(slot, rsp, v)
+        if self.arm:
+            uc.reg_write(A64.UC_ARM64_REG_X30, SENTINEL)
+            uc.reg_write(A64.UC_ARM64_REG_X29, 0)
+            if self.win:
+                # (Windows on ARM64: x18 the thread's block.)
+                uc.reg_write(A64.UC_ARM64_REG_X18, TLS_BASE + 0x8000)
+        ints = floats = 0
+        stack_args = []
+        for k, (p, v) in enumerate(zip(params, inputs) if not self.a32 and not self.x32 else []):
+            if self.arm:
+                if p.kind == "f" and floats < 8:
+                    uc.reg_write(ARM_FP[floats], v)
+                    floats += 1
+                elif p.kind != "f" and ints < 8:
+                    uc.reg_write(ARM_INT[ints], v)
+                    ints += 1
+                else:
+                    stack_args.append(v)
+            elif self.win:
+                if k >= 4:
+                    stack_args.append(v)
+                elif p.kind == "f":
+                    uc.reg_write(XMM_REGS[k], v)
+                else:
+                    uc.reg_write(WIN_INT_REGS[k], v)
+            elif p.kind == "f":
+                if floats < 8:
+                    uc.reg_write(XMM_REGS[floats], v)
+                floats += 1
+            elif ints < 6:
+                uc.reg_write(INT_REGS[ints], v)
+                ints += 1
+            else:
+                stack_args.append(v)
+        # (Windows: after the 32 bytes the callee may keep its register
+        # arguments in.)
+        first = rsp + (0 if self.arm else 0x28 if self.win else 8)
+        for i, v in enumerate(stack_args):
+            uc.mem_write(first + 8 * i, struct.pack("<Q", v & 0xFFFF_FFFF_FFFF_FFFF))
+        if not self.a32 and not self.x32:
+            uc.reg_write(self.REG_RET, 0)
+        start = entry
+        while True:
+            self.fetched = None
+            try:
+                uc.emu_start(start, SENTINEL + 1, count=LIMIT)
+            except UcError as e:
+                if self.result is None and self.fetched is None:
+                    self.result = ("error", str(e))
+            if self.fetched is None or self.result is not None:
+                break
+            # A call (or a jump, as a tail call) to data: the callee, by
+            # its address, made no difference to the arguments it was
+            # passed, which nothing says; its result as for any callee.
+            if len(self.calls) >= MAX_CALLS:
+                self.result = ("limit", None)
+                break
+            name = "(code at %s)" % fmt(self.norm(self.fetched))
+            self.calls.append((name, "?"))
+            self.ret_to_caller(zlib.crc32(repr((name, self.order())).encode()))
+            start = self.at_pc()
+        if self.done:
+            if ret.kind == "f" and self.x32:
+                # (st(0), as the declared type's bits.)
+                f = self.st0()
+                if f is None:
+                    self.result = ("return", "unset")
+                else:
+                    try:
+                        bits = struct.unpack("<Q", struct.pack("<d", f))[0] if ret.size == 8 else \
+                            struct.unpack("<I", struct.pack("<f", f))[0]
+                    except OverflowError:
+                        bits = "overflow"
+                    self.result = ("return", bits)
+            elif ret.kind == "f":
+                bits = uc.reg_read(self.REG_FRET) & ((1 << (8 * ret.size)) - 1)
+                self.result = ("return", bits)
+            elif ret.kind == "v":
+                self.result = ("return", None)
+            elif self.ret_bits() & ((1 << (8 * max(ret.size, 1))) - 1) in (
+                    FILL & ((1 << (8 * max(ret.size, 1))) - 1),) or (
+                    binary
+                    and self.void_left is not None
+                    and self.ret_bits() & ((1 << (8 * max(ret.size, 1))) - 1)
+                    == self.void_left & ((1 << (8 * max(ret.size, 1))) - 1)):
+                # What a void callee left, or rax never set: a result no
+                # caller reads (a compiler drops a static function's
+                # result nobody uses, `closeUnixFile`), whatever the
+                # prototype says.
+                self.result = ("return", "unset")
+            elif ret.kind == "p":
+                self.result = ("return", self.norm(self.ret_bits() & MASK))
+            else:
+                v = self.ret_bits() & ((1 << (8 * max(ret.size, 1))) - 1)
+                if ret.boolean:
+                    v = int(v != 0)
+                # (A 64-bit number that points to a string or the stack is
+                # one: a function without a prototype, `int64_t`, returning
+                # a string the recompiled code keeps in its own data.)
+                n = self.norm(v) if ret.size == WORD else v
+                self.result = ("return", n if not isinstance(n, int) else v)
+        elif self.result is None:
+            self.result = ("limit", None)
+        # What it left in memory: the binary's data, the buffers, the heap.
+        mem = []
+        for a, data in self.writable:
+            mem.append((a, bytes(uc.mem_read(a, len(data)))))
+        mem.append((ARG_BASE, bytes(uc.mem_read(ARG_BASE, ARG_BUF * ARG_BUFS))))
+        mem.append((HEAP_BASE, bytes(uc.mem_read(HEAP_BASE, 0x10000))))
+        return self.result, list(self.calls), mem, set(self.freed)
+
+
+# What compilers call or leave out as they like (`rep stosq` or memset):
+# compared by what they leave in memory, not as calls.
+MEM_FUNCS = {"memset", "memcpy", "memmove", "__memset_chk", "__memcpy_chk", "__memmove_chk",
+             # (And what only reads memory, done for real here: a compiler
+             # moves `strlen(p)` after another call, the result being the
+             # same, AArch64 Lua's `luaL_addgsub`.)
+             "strlen", "strcmp", "strncmp", "memcmp"}
+
+
+# 32-bit ARM's run-time helpers (`Machine.aeabi`): what a compiler calls
+# or does inline as it likes (a division by a constant), done for real.
+AEABI = {"__aeabi_idiv", "__divsi3", "__aeabi_idivmod", "__modsi3", "__aeabi_uidiv", "__udivsi3",
+         "__aeabi_uidivmod", "__umodsi3", "__aeabi_ldivmod", "__divdi3", "__moddi3", "__aeabi_uldivmod",
+         "__udivdi3", "__umoddi3", "__aeabi_lmul", "__muldi3", "__aeabi_llsl", "__ashldi3", "__aeabi_llsr",
+         "__lshrdi3", "__aeabi_lasr", "__ashrdi3", "__aeabi_d2lz", "__fixdfdi", "__aeabi_d2ulz", "__fixunsdfdi",
+         "__aeabi_f2lz", "__fixsfdi", "__aeabi_f2ulz", "__fixunssfdi", "__aeabi_l2d", "__floatdidf",
+         "__aeabi_ul2d", "__floatundidf", "__aeabi_l2f", "__floatdisf", "__aeabi_ul2f", "__floatundisf"}
+
+
+# The functions giving errno's address (glibc, macOS, MSVC, bionic and
+# newlib): done here (`Machine.libc`), and not compared as calls, as
+# reading errno twice or once is the same.
+ERRNO_FUNCS = {"__errno_location", "__error", "_errno", "__errno"}
+
+
+def quiet(name):
+    """A call compared by what it leaves (memory, a result), not as a
+    call."""
+    return name in MEM_FUNCS or name in AEABI or name.startswith("__aeabi_mem") or name in ERRNO_FUNCS \
+        or name in CTYPE_FUNCS
+
+
+def quiet_calls(calls):
+    # (`free(NULL)` does nothing: a compiler that knows the pointer is
+    # null leaves it out.)
+    return [c for c in calls if not quiet(c[0]) and not (c[0] == "free" and c[1] == [0])]
+
+
+# 32-bit ARM's run-time library (libgcc's division and soft float
+# helpers, linked into the binary).
+RUNTIME_A32 = re.compile(r"^__(aeabi_\w+|[a-z]+(sf|df|tf|si|di|ti)[234]?|(clz|ctz|ffs|popcount|parity|bswap)\w+)$")
+
+
+# 32-bit x86's 64-bit arithmetic helpers (`Machine.x86_helper`), by name
+# without underscores: libgcc's (cdecl) and MSVC's (`_alldiv`: the callee
+# takes its 16 bytes off; `_allshl`: edx:eax by cl).
+X86_HELPERS = {"divdi3", "udivdi3", "moddi3", "umoddi3", "muldi3", "alldiv", "aulldiv", "allrem", "aullrem",
+               "allmul", "alldvrm", "aulldvrm", "allshl", "allshr", "aullshr",
+               "ltod3", "ultod3", "dtol3", "dtoul3"}
+# C library functions `Machine.libc` does, as 32-bit Windows binaries may
+# name them (`_memcpy`).
+# The x87 math helpers' stand-ins (`Machine.x87_thunk`), 32-bit x86 code
+# ending in `ret`: by (the C function, where its arguments are). "x87":
+# on the x87 stack as MSVC's `__CI` helpers take them (the first in
+# st(1)); "stack": a cdecl call's doubles (the first at [esp+4]).
+_FPREM = bytes.fromhex("d9f8 dfe0 9e 7af9 ddd9")     # fprem loop; fstp st(1)
+_LD2 = bytes.fromhex("dd44240c dd442404")           # fld [esp+12]; fld [esp+4]: st0 the first
+_LD2R = bytes.fromhex("dd442404 dd44240c")          # st0 the second, st1 the first
+_LD1 = bytes.fromhex("dd442404")
+_POW2 = bytes.fromhex("d9c0 d9fc dce9 d9c9 d9f0 d9e8 dec1 d9fd ddd9")  # fld st0; frndint; fsub st1, st0; fxch; f2xm1; fld1; faddp; fscale; fstp st1
+_ROOT1 = bytes.fromhex("d9c0 d8c8 d9e8 dee1 d9fa")  # fld st0; fmul st0, st0; fld1; fsubrp; fsqrt
+_EXP_INV = bytes.fromhex("d9ea dec9") + _POW2 + bytes.fromhex("d9e8 d8f1")  # exp(x); fld1; fdiv st0, st1: 1/e, e
+_HALF = bytes.fromhex("d9e8 d8c0 def9")  # fld1; fadd st0, st0; fdivp st1, st0
+X87_THUNKS = {
+    ("fmod", "x87"): bytes.fromhex("d9c9") + _FPREM + b"\xc3",
+    ("fmod", "stack"): _LD2 + _FPREM + b"\xc3",
+    ("atan2", "x87"): bytes.fromhex("d9f3 c3"),
+    ("atan2", "stack"): _LD2R + bytes.fromhex("d9f3 c3"),
+    ("sin", "x87"): bytes.fromhex("d9fe c3"),
+    ("sin", "stack"): _LD1 + bytes.fromhex("d9fe c3"),
+    ("cos", "x87"): bytes.fromhex("d9ff c3"),
+    ("cos", "stack"): _LD1 + bytes.fromhex("d9ff c3"),
+    ("sqrt", "x87"): bytes.fromhex("d9fa c3"),
+    ("sqrt", "stack"): _LD1 + bytes.fromhex("d9fa c3"),
+    # (fptan pushes 1 after the tangent, unless out of its range, 2**63
+    # and more: then it leaves the argument, and pushes nothing.)
+    ("tan", "x87"): bytes.fromhex("d9f2 dfe0 f6c404 7502 ddd8 c3"),
+    ("tan", "stack"): _LD1 + bytes.fromhex("d9f2 dfe0 f6c404 7502 ddd8 c3"),
+    ("atan", "x87"): bytes.fromhex("d9e8 d9f3 c3"),
+    ("atan", "stack"): _LD1 + bytes.fromhex("d9e8 d9f3 c3"),
+    ("log", "x87"): bytes.fromhex("d9ed d9c9 d9f1 c3"),
+    ("log", "stack"): _LD1 + bytes.fromhex("d9ed d9c9 d9f1 c3"),
+    ("log10", "x87"): bytes.fromhex("d9ec d9c9 d9f1 c3"),
+    ("log10", "stack"): _LD1 + bytes.fromhex("d9ec d9c9 d9f1 c3"),
+    # (2 to the power of st0: its whole part by fscale, the rest by f2xm1.)
+    ("exp", "x87"): bytes.fromhex("d9ea dec9") + _POW2 + b"\xc3",
+    ("exp", "stack"): _LD1 + bytes.fromhex("d9ea dec9") + _POW2 + b"\xc3",
+    ("pow", "x87"): bytes.fromhex("d9c9 d9f1") + _POW2 + b"\xc3",
+    ("pow", "stack"): _LD2 + bytes.fromhex("d9f1") + _POW2 + b"\xc3",
+    # (asin(x) = atan2(x, sqrt(1 - x * x)), acos(x) the other way round.)
+    ("asin", "x87"): _ROOT1 + bytes.fromhex("d9f3 c3"),
+    ("asin", "stack"): _LD1 + _ROOT1 + bytes.fromhex("d9f3 c3"),
+    ("acos", "x87"): _ROOT1 + bytes.fromhex("d9c9 d9f3 c3"),
+    ("acos", "stack"): _LD1 + _ROOT1 + bytes.fromhex("d9c9 d9f3 c3"),
+    # (From e = exp(x) and 1/e: sinh (e - 1/e) / 2, cosh (e + 1/e) / 2,
+    # tanh (e - 1/e) / (e + 1/e).)
+    ("sinh", "x87"): _EXP_INV + bytes.fromhex("dee9") + _HALF + b"\xc3",
+    ("sinh", "stack"): _LD1 + _EXP_INV + bytes.fromhex("dee9") + _HALF + b"\xc3",
+    ("cosh", "x87"): _EXP_INV + bytes.fromhex("dec1") + _HALF + b"\xc3",
+    ("cosh", "stack"): _LD1 + _EXP_INV + bytes.fromhex("dec1") + _HALF + b"\xc3",
+    ("tanh", "x87"): _EXP_INV + bytes.fromhex("d9c1 d8e1 d9ca dec1 def9 c3"),
+    ("tanh", "stack"): _LD1 + _EXP_INV + bytes.fromhex("d9c1 d8e1 d9ca dec1 def9 c3"),
+}
+# MSVC's SSE2 math functions (`__libm_sse2_sin_precise`: xmm0, and xmm1
+# for a second, in; xmm0 out; change 457): the "stack" stand-in with its
+# arguments put where it reads them, its result back in xmm0.
+_SSE2_IN = bytes.fromhex("83ec14 f20f11442404 f20f114c240c")    # sub esp, 20; movsd [esp+4], xmm0; [esp+12], xmm1
+_SSE2_OUT = bytes.fromhex("dd5c2404 f20f10442404 83c414 c3")     # fstp [esp+4]; movsd xmm0, [esp+4]; add esp, 20
+for (_f, _how), _code in list(X87_THUNKS.items()):
+    if _how == "stack":
+        X87_THUNKS[(_f, "sse2")] = _SSE2_IN + _code[:-1] + _SSE2_OUT
+# MSVC's x87 conversions to integers (change 656 decompiles them as the
+# conversions): st(0) truncated and popped; `__ftol2` and `_ftol` give 64
+# bits in edx:eax, `__ftoi2` (and `__ftol2_sse`, which jumps to it) 32 in
+# eax. Stood in for on both sides, as the math helpers are: as stubs they
+# had returned a made-up number, which decompiled code calling `__ftoi2()`
+# for nothing had matched.
+X87_THUNKS[("ftol", "conv")] = bytes.fromhex("83ec08 dd0c24 58 5a c3")    # sub esp, 8; fisttp qword [esp]; pop eax; pop edx
+# (32 bits by SSE2's cvttsd2si, which gives 0x80000000 out of range as
+# the processor's x87 does; the emulator's fisttp gave 0x7fffffff, x86
+# SDL3's `RotatePad`.)
+X87_THUNKS[("ftoi", "conv")] = bytes.fromhex("83ec08 dd1c24 f20f2c0424 83c408 c3")  # sub esp, 8; fstp qword [esp]; cvttsd2si eax, [esp]; add esp, 8
+_FTOI2 = "83 3d ?? ?? ?? ?? 02 7c 08 83 ec 04 db 0c 24 58 c3"
+
+# The C library's character classes in the "C" locale, as glibc gives
+# them (little-endian bit values): `__ctype_b_loc()` points at a pointer to
+# 384 shorts, indexed from -128; `__ctype_tolower_loc()` and
+# `__ctype_toupper_loc()` at pointers to 384 ints. `isalpha(c)` and the
+# rest give the bits glibc's own functions give. (Change 560: before, the
+# binary's table read went through an unknown call's random pointer and
+# faulted where the decompiled `isalpha(c)` returned a number.)
+CTYPE_BITS = {"isupper": 0x100, "islower": 0x200, "isalpha": 0x400, "isdigit": 0x800, "isxdigit": 0x1000,
+              "isspace": 0x2000, "isprint": 0x4000, "isgraph": 0x8000, "isblank": 0x1, "iscntrl": 0x2,
+              "ispunct": 0x4, "isalnum": 0x8}
+# (Quiet calls too: the binary reads the table where the C calls the
+# function, and both give the same.)
+CTYPE_FUNCS = set(CTYPE_BITS) | {"tolower", "toupper", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc"}
+CTYPE_B, CTYPE_LOWER, CTYPE_UPPER = 0x2000, 0x3000, 0x3800   # tables' places in the thread's memory
+CTYPE_SLOTS = 0x7100                                       # the three pointers the *_loc functions return
+
+
+def ctype_class(c):
+    """glibc's "C" locale bits for a byte (0..255; none above 127)."""
+    if c >= 128:
+        return 0
+    ch = chr(c)
+    bits = 0
+    if ch.isupper(): bits |= 0x100 | 0x400 | 0x8
+    if ch.islower(): bits |= 0x200 | 0x400 | 0x8
+    if ch.isdigit(): bits |= 0x800 | 0x8
+    if ch in "0123456789abcdefABCDEF": bits |= 0x1000
+    if ch in " \t\n\v\f\r": bits |= 0x2000
+    if 32 <= c < 127: bits |= 0x4000
+    if 33 <= c < 127: bits |= 0x8000
+    if ch in " \t": bits |= 0x1
+    if c < 32 or c == 127: bits |= 0x2
+    if 33 <= c < 127 and not ch.isalnum(): bits |= 0x4
+    return bits
+
+
+def ctype_tables():
+    """The three tables' bytes, each from -128."""
+    b = bytearray()
+    lo = bytearray()
+    up = bytearray()
+    for i in range(-128, 256):
+        c = i & 0xFF
+        b += struct.pack("<H", ctype_class(c) if i >= 0 else 0)
+        lo += struct.pack("<i", (ord(chr(c).lower()) if c < 128 else c) if i >= 0 else i)
+        up += struct.pack("<i", (ord(chr(c).upper()) if c < 128 else c) if i >= 0 else i)
+    return bytes(b), bytes(lo), bytes(up)
+
+
+LIBC_NAMES = {"memcpy", "memmove", "memset", "strlen", "strcmp", "strncmp", "memcmp", "malloc", "calloc",
+              "realloc", "free"}
+
+
+def x32_slots(params, conv=None):
+    """32-bit x86: where each argument is at a call, from esp after the
+    call pushed its return address minus 4 (so the first stack argument
+    is ("m", 0, size), the caller's view): fastcall's first two 32-bit
+    integers in ecx and edx, thiscall's first in ecx ("x", register)."""
+    regs = [X86.UC_X86_REG_ECX, X86.UC_X86_REG_EDX] if conv == "fastcall" else \
+        [X86.UC_X86_REG_ECX] if conv == "thiscall" else []
+    if conv and conv.startswith("regparm"):
+        # (GCC's regparm(N): eax, edx, ecx.)
+        regs = [X86.UC_X86_REG_EAX, X86.UC_X86_REG_EDX, X86.UC_X86_REG_ECX][:int(conv[7:])]
+    out = []
+    off = 0
+    for p in params:
+        if regs and p.kind != "f" and p.size <= 4:
+            out.append(("x", regs.pop(0)))
+            continue
+        n = 8 if p.size == 8 else 4
+        out.append(("m", off, p.size if p.kind == "f" else n))
+        off += n
+    return out
+
+
+def to_x87(f):
+    """A float as the x87's 80 bits: (mantissa, sign and exponent)."""
+    import math
+    if f == 0:
+        return (0, 0x8000 if math.copysign(1, f) < 0 else 0)
+    sign = 0x8000 if f < 0 else 0
+    m, e = math.frexp(abs(f))
+    return (int(m * (1 << 64)) & 0xFFFF_FFFF_FFFF_FFFF, sign | (e - 1 + 16383))
+
+
+def from_x87(v):
+    mant, se = v
+    e = se & 0x7FFF
+    if e == 0 and mant == 0:
+        return -0.0 if se & 0x8000 else 0.0
+    if e == 0x7FFF:
+        return float("nan") if mant & 0x7FFF_FFFF_FFFF_FFFF else (float("-inf") if se & 0x8000 else float("inf"))
+    try:
+        f = mant * 2.0 ** (e - 16383 - 63)
+    except OverflowError:
+        f = float("inf")
+    return -f if se & 0x8000 else f
+
+
+# 32-bit x86's 64-bit helpers in the binary (names without underscores).
+RUNTIME_X32 = re.compile(r"^(u?(div|mod|divmod)di[34]|muldi3|(ash|lsh)[lr]di3|ashrdi3|all\w+|aull\w+|u?ltod3|dtou?l3)$")
+
+
+def a32_slots(params):
+    """32-bit ARM (AAPCS, hard float): where each argument goes, ("r",
+    n), ("rr", n) (a 64-bit one: an even pair), ("s", n), ("d", n), or
+    ("m", offset, size) (the stack, from sp)."""
+    out = []
+    ncrn = nsaa = 0
+    free = [True] * 16      # s0-s15
+    vfp_stack = False
+    for p in params:
+        if p.kind == "f":
+            slot = None
+            if not vfp_stack:
+                if p.size == 4:
+                    i = next((i for i in range(16) if free[i]), None)
+                    if i is not None:
+                        free[i] = False
+                        slot = ("s", i)
+                else:
+                    i = next((i for i in range(0, 16, 2) if free[i] and free[i + 1]), None)
+                    if i is not None:
+                        free[i] = free[i + 1] = False
+                        slot = ("d", i // 2)
+            if slot is None:
+                vfp_stack = True
+                nsaa = (nsaa + p.size - 1) & ~(p.size - 1)
+                slot = ("m", nsaa, p.size)
+                nsaa += p.size
+            out.append(slot)
+        elif p.size == 8:
+            ncrn += ncrn & 1
+            if ncrn <= 2:
+                out.append(("rr", ncrn))
+                ncrn += 2
+            else:
+                ncrn = 4
+                nsaa = (nsaa + 7) & ~7
+                out.append(("m", nsaa, 8))
+                nsaa += 8
+        elif ncrn < 4:
+            out.append(("r", ncrn))
+            ncrn += 1
+        else:
+            out.append(("m", nsaa, 4))
+            nsaa += 4
+    return out
+
+
+FILL = 0x5a5a_5a5a_5a5a_5a5a
+
+
+# Calls a compiler turns into one another (`printf("done\n")` is
+# `puts("done")`, `fprintf(f, "x")` `fwrite("x", 1, 1, f)`): the same
+# call, the recompiling compiler having done it where the binary's didn't
+# (or the other way round).
+SAME_CALLS = [{"printf", "puts", "putchar"}, {"fprintf", "fputs", "fwrite", "fputc", "putc"}]
+
+
+def same_call(x, y):
+    """Two recorded calls the same: an argument the binary never set
+    (still the value every register starts with: a parameter the callee's
+    declaration has and a clone of it, `findfile.constprop.0`, doesn't
+    take) counting as the same as anything."""
+    if x == y:
+        return True
+    if x is not None and y is not None and x[0] != y[0] and any(x[0] in g and y[0] in g for g in SAME_CALLS):
+        return True
+    if x is None or y is None or x[0] != y[0] or not isinstance(x[1], list) or not isinstance(y[1], list):
+        return False
+    return len(x[1]) == len(y[1]) and all(
+        u == v or (isinstance(u, int) and u in (FILL, FILL & 0xFFFF_FFFF)) for u, v in zip(x[1], y[1]))
+
+
+def same_calls(a, b):
+    return len(a) == len(b) and all(same_call(x, y) for x, y in zip(a, b))
+
+
+def memory_diff(m, a, b, freed=()):
+    """The first word that differs between two memories (after the same
+    run), pointers to the same string counting as the same; not in what
+    was freed (from the pointer to the end of its page)."""
+    gone = [(p, (p | 0xFFF) + 1) for p in freed]
+    for (addr, x), (_, y) in zip(a, b):
+        if x == y:
+            continue
+        for i in range(0, len(x) - WORD + 1, WORD):
+            if any(lo <= addr + i < hi for lo, hi in gone):
+                continue
+            if x[i:i + WORD] != y[i:i + WORD]:
+                vx, vy = struct.unpack("<QQ" if WORD == 8 else "<II", x[i:i + WORD] + y[i:i + WORD])
+                if m.norm(vx) == m.norm(vy) and not isinstance(m.norm(vx), int):
+                    continue
+                return addr + i, vx, vy
+    return None
+
+
+def inputs_for(params, rng, trial):
+    """One set of arguments: the first runs with simple values."""
+    out = []
+    for k, p in enumerate(params):
+        if p.kind == "p":
+            out.append(ARG_BASE + ARG_BUF * (k % ARG_BUFS) + 0x100)
+        elif p.kind == "f":
+            x = [0.0, 1.0, -2.5, 3.75e10][trial] if trial < 4 else rng.uniform(-1e6, 1e6)
+            bits = struct.unpack("<Q", struct.pack("<d", x))[0] if p.size == 8 else \
+                struct.unpack("<I", struct.pack("<f", x))[0]
+            out.append(bits)
+        else:
+            simple = [0, 1, 2, 7, 0xFF, 0x7FFFFFFF, 0xFFFFFFFF, 0x1000]
+            v = simple[(trial + k) % len(simple)] if trial < 3 else rng.choice(
+                [rng.randrange(0, 16), rng.randrange(0, 1 << 16), rng.getrandbits(8 * p.size), (1 << (8 * p.size)) - 1])
+            # (A `bool` is 0 or 1: the compiler counts on it.)
+            out.append(int(v != 0) if p.boolean else v & ((1 << (8 * p.size)) - 1))
+    return out
+
+
+_ARG_MEMORY = {}
+
+
+# How many of the buffers' words point to another buffer, by trial: a
+# third (the random bytes and zeros take the code down its error paths),
+# then most and nearly all (structs of pointers followed deeper: a third
+# made most runs of code that follows pointers fault on both sides).
+DENSITY = [0.3, 0.7, 0.95]
+
+
+def arg_memory_for(seed, trial):
+    """The buffers of one run (the same for every function: made once)."""
+    k = (seed, trial)
+    if k not in _ARG_MEMORY:
+        _ARG_MEMORY[k] = arg_memory(random.Random(seed * 1000 + trial), DENSITY[trial % len(DENSITY)])
+    return _ARG_MEMORY[k]
+
+
+def arg_memory(rng, density=0.3):
+    """The buffers: random bytes, a share of the words (`density`)
+    pointers to (the middle of) another buffer, some zeros and small
+    numbers."""
+    b = bytearray(rng.randbytes(ARG_BUF * ARG_BUFS))
+    rest = 1.0 - density
+    w = "<Q" if WORD == 8 else "<I"
+    for i in range(0, len(b), WORD):
+        r = rng.random()
+        if r < density:
+            struct.pack_into(w, b, i, ARG_BASE + ARG_BUF * rng.randrange(ARG_BUFS) + 0x100)
+        elif r < density + rest * 0.3:
+            struct.pack_into(w, b, i, 0)
+        elif r < density + rest * 0.45:
+            struct.pack_into(w, b, i, rng.randrange(0, 64))
+    return bytes(b)
+
+
+# The C runtime's own (startup and teardown): not the program's.
+CRT = {"_init", "_fini", "_start", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux",
+       "frame_dummy", "__libc_csu_init", "__libc_csu_fini"}
+
+
+def fault_kind(x):
+    """Where a fault was: in the arguments' buffers, the heap, the stack,
+    near null, or elsewhere (a garbage pointer)."""
+    if not isinstance(x, int):
+        return "at " + str(x)[:20]
+    if x < 0x10000:
+        return "near null"
+    if ARG_BASE <= x < ARG_BASE + ARG_BUF * ARG_BUFS + 0x10000:
+        return "past the argument buffers"
+    if HEAP_BASE <= x < HEAP_BASE + 0x20000:
+        return "in the heap"
+    if STACK_TOP - 0x20000 <= x <= STACK_TOP + 0x1000:
+        return "on the stack"
+    return "elsewhere"
+
+
+def test_function(m, man_dir, f, symbols, trials, seed):
+    """Run one function both ways: (verdict, details)."""
+    # Kept as assembly (kire's `export-c --asm`: the C would hold an
+    # instruction it doesn't translate): counted apart, not run (the
+    # assembly is the binary's own code). DIFFTEST_ASM_RUN runs its C.
+    if f.get("asm") and not os.environ.get("DIFFTEST_ASM_RUN"):
+        return "asm", "kept as assembly"
+    if f["name"] in CRT:
+        return "skipped", "the C runtime's"
+    if f["name"].endswith(".cold") or ".cold." in f["name"]:
+        return "skipped", "a part of another function (.cold)"
+    if m.x32 and RUNTIME_X32.match(f["name"].lstrip("_").split("@")[0]):
+        # (libgcc's and MSVC's 64-bit helpers in the binary: their C is
+        # `a / b`, which the compiler makes a call of the helper itself.)
+        return "skipped", "the run-time's 64-bit helper"
+    if m.x32 and re.match(r"_*libm_sse2_\w+$", f["name"]):
+        # (MSVC's SSE2 math functions: their arguments in xmm0 and xmm1,
+        # which no C function takes; change 457.)
+        return "skipped", "the run-time's SSE2 math function"
+    if m.a32 and RUNTIME_A32.match(f["name"]):
+        # (Hand-written, in the run-time's own convention: floating
+        # point in integer registers, results in several.)
+        return "skipped", "the run-time's (its own convention)"
+    obj = os.path.join(man_dir, f["object"])
+    src = open(os.path.join(man_dir, f["source"]), encoding="utf-8", errors="replace").read()
+    unit = Unit(src)
+    proto = unit.protos.get(f["cname"])
+    if proto is None:
+        return "skipped", "no prototype in its C"
+    ret, params = proto
+    if params is None:
+        return "skipped", "variadic"
+    if any(p.kind == "a" for p in params) or ret.kind == "a":
+        return "skipped", "a struct passed or returned by value"
+    try:
+        placer = PlacedCOFF if m.win else Placed
+        placed = placer(obj, f["cname"], OBJ_BASE, symbols, m.image, None)
+    except (ValueError, KeyError) as e:
+        return "skipped", f"can't place its object file: {e}"
+    if placed.entry is None:
+        return "skipped", "its object file doesn't define it"
+    if len(placed.data) > OBJ_SIZE:
+        return "skipped", "too big"
+    m.placed = placed
+    m.protos = {n: p for n, p in unit.protos.items()}
+    m.in_memory = dict(unit.in_memory)
+    m.conv = unit.conv
+    m.noreturn = unit.noreturn
+    conv = unit.conv.get(f["cname"])
+    orig = m.image.base + f["address"]
+    # (32-bit ARM: a Thumb function is run, and pointed to, with the low
+    # bit set.)
+    run_at = orig | 1 if orig in m.image.thumb else orig
+    m.orig = run_at
+    # The function itself runs: no stand-in at its start. (New code where
+    # other code was: the emulator's translations of it dropped.)
+    if orig in m.saved:
+        m.uc.mem_write(orig, m.saved[orig])
+    # (32-bit MSVC: its `__try` blocks' handlers and `__finally` code,
+    # which it calls itself and the decompiled C has in place, run as
+    # part of it, not as other functions' stand-ins. Change 468;
+    # DIFFTEST_FRAME_HELPERS_TRAPPED: as before.)
+    # (A start a few bytes on, too: the `__finally` code the function
+    # calls can start after its handler's first instruction.)
+    hs = seh4_handlers(m, orig) if m.x32 else []
+    own = [a for a in m.saved if any(h <= a < h + 8 for h in hs) and a != orig]
+    for a in own:
+        m.uc.mem_write(a, m.saved[a])
+    m.uc.mem_write(OBJ_BASE, bytes(placed.data))
+    # (What the last function's bigger object left after it: zeros, as
+    # for the first function.)
+    left = getattr(m, "placed_len", 0) - len(placed.data)
+    if left > 0:
+        m.uc.mem_write(OBJ_BASE + len(placed.data), bytes(left))
+    m.placed_len = max(getattr(m, "placed_len", 0), len(placed.data))
+    m.uc.ctl_flush_tb()
+    rng = random.Random(seed ^ f["address"])
+    agreed = ran = 0
+    first = None
+    # Why runs gave no verdict: (binary's end, recompiled's end) kinds.
+    why = {}
+    try:
+        for t in range(trials):
+            m.trial = t
+            m.arg_mem = arg_memory_for(seed, t)
+            inputs = inputs_for(params, rng, t)
+            a = m.run(run_at, inputs, params, ret, conv, binary=True)
+            b = m.run(placed.entry, inputs, params, ret, conv)
+            ends = (a[0][0], b[0][0])
+            # Runs that didn't finish, or faulted on both sides (garbage
+            # pointers read in another order): no verdict.
+            # (The stack protector firing: the binary wrote past a buffer
+            # on these inputs, which the decompiled code doesn't check.)
+            chk = ("noreturn", "__stack_chk_fail")
+            # Both faulting at the same place after the same calls: the
+            # recompiled code did what the binary did up to there (a
+            # garbage pointer followed the same way); compared as a run.
+            same_fault = ends == ("fault", "fault") and a[0] == b[0] and same_calls(quiet_calls(a[1]), quiet_calls(b[1]))
+            # The binary faulting where the recompiled code went on, after
+            # the same calls: a read whose value nothing used, which C lets
+            # a compiler leave out or move after a test (`isDupColumn`
+            # reading `pPk->aiColumn[iCol]` before `nKey > 0`); no verdict.
+            qa, qb = quiet_calls(a[1]), quiet_calls(b[1])
+            unread = (ends[0] == "fault" and ends[1] != "fault" and len(qb) >= len(qa)
+                      and same_calls(qa, qb[:len(qa)]))
+            if unread:
+                why["fault/" + ends[1]] = why.get("fault/" + ends[1], 0) + 1
+                continue
+            # The binary dividing by zero where the recompiled code went on,
+            # after the same calls: C leaves that undefined, and a compiler
+            # may move the division to where it is used (SDL3's blits:
+            # `incy = (src_h << 16) / dst_h` before a loop that doesn't run
+            # when `dst_h` is 0, which MSVC put in the loop); no verdict.
+            if (a[0] == ("trap", "divide") and ends[1] != "trap" and len(qb) >= len(qa)
+                    and same_calls(qa, qb[:len(qa)])):
+                why["divide by zero/" + ends[1]] = why.get("divide by zero/" + ends[1], 0) + 1
+                continue
+            if not same_fault and ("limit" in ends or "error" in ends or ends == ("fault", "fault") or chk in (a[0], b[0])):
+                k = "stack protector" if chk in (a[0], b[0]) else "/".join(ends)
+                if "fault" in ends and ends == ("fault", "fault"):
+                    # Where: an address of the arguments' buffers, the
+                    # image, the stack, or other (a garbage pointer).
+                    k += " " + fault_kind(a[0][1])
+                why[k] = why.get(k, 0) + 1
+                continue
+            ran += 1
+            diff = None
+            if a[0] != b[0] and a[0] != ("return", "unset"):
+                diff = f"result: binary {fmt(a[0])}, recompiled {fmt(b[0])}"
+            elif not same_calls(quiet_calls(a[1]), quiet_calls(b[1])):
+                qa, qb = quiet_calls(a[1]), quiet_calls(b[1])
+                k = next((i for i, (x, y) in enumerate(zip(qa, qb)) if not same_call(x, y)), min(len(qa), len(qb)))
+                ca = qa[k] if k < len(qa) else None
+                cb = qb[k] if k < len(qb) else None
+                diff = f"call {k + 1}: binary {fmt(ca)}, recompiled {fmt(cb)}"
+            elif not same_fault:
+                # (Up to a fault, the memory written isn't compared: a store
+                # before the faulting load in one and after it in the other
+                # is the same code, the order free where they don't overlap.)
+                d = memory_diff(m, a[2], b[2], a[3] | b[3])
+                if d:
+                    where = d[0] - m.image.base if d[0] < OBJ_BASE else d[0]
+                    diff = f"memory at {where:#x}: binary {d[1]:#x}, recompiled {d[2]:#x}"
+            if diff is None:
+                agreed += 1
+            elif first is None:
+                first = f"run {t + 1} (arguments {', '.join(hex(x) if isinstance(x, int) else str(x) for x in inputs)}): {diff}"
+    finally:
+        if orig in m.saved:
+            m.uc.mem_write(orig, m.trap[:len(m.saved[orig])])
+        for a in own:
+            m.uc.mem_write(a, m.trap[:len(m.saved[a])])
+        m.uc.ctl_flush_tb()
+        m.placed = None
+    if ran == 0:
+        kinds = ", ".join(f"{k} {n}" for k, n in sorted(why.items(), key=lambda x: -x[1]))
+        return "inconclusive", f"no run finished on both sides ({kinds})"
+    if first:
+        return "differs", first
+    return "agrees", f"{agreed} runs"
+
+
+def fmt(x):
+    if isinstance(x, tuple):
+        return "(" + ", ".join(fmt(y) for y in x) + ")"
+    if isinstance(x, list):
+        return "[" + ", ".join(fmt(y) for y in x) + "]"
+    if isinstance(x, int):
+        return hex(x)
+    return repr(x)
+
+
+def setup(man):
+    """The machine for the manifest's binary (and where the recompiled
+    code and the stubs go): in the main process and in each worker."""
+    global OBJ_BASE, STUB_BASE, SENTINEL, IMAGE_BASE, TLS_BASE, STACK_TOP, ARG_BASE, HEAP_BASE, WORD, MASK
+    global OBJ_SIZE, STUBS_SIZE
+    arm = man["arch"] == "aarch64" and man["format"].startswith(("elf", "pei-aarch64"))
+    a32 = man["arch"] == "arm" and man["format"].startswith("elf32-little")
+    x32 = man["arch"] == "x86" and man["format"] == "pei-i386"
+    if not arm and not a32 and not x32 and (man["arch"] != "x86_64"
+                                            or not man["format"].startswith(("elf", "pei-x86-64"))):
+        sys.exit(f"{man['binary']}: {man['format']} {man['arch']}: only x86-64 ELF and PE, 32-bit x86 PE, "
+                 "AArch64 ELF and PE, and 32-bit ARM ELF, for now")
+    if a32:
+        # A 32-bit address space: everything below 4 GB, the recompiled
+        # code and the stubs within a Thumb `bl`'s reach (16 MB) of the
+        # binary.
+        WORD, MASK = 4, 0xFFFF_FFFF
+        INT_SIZES.update({n: 4 for n in ("long", "long int", "unsigned long", "long unsigned int", "size_t",
+                                         "ssize_t", "intptr_t", "uintptr_t", "ptrdiff_t", "off_t")})
+        IMAGE_BASE = 0x1000_0000
+        TLS_BASE, STACK_TOP = 0xE000_0000, 0xD000_0000
+        ARG_BASE, HEAP_BASE = 0x6000_0000, 0x6100_0000
+        e = ELFFile(open(man["binary"], "rb"))
+        base = IMAGE_BASE if e["e_type"] == "ET_DYN" else 0
+        top = max(seg["p_vaddr"] + seg["p_memsz"] for seg in e.iter_segments() if seg["p_type"] == "PT_LOAD")
+        OBJ_SIZE = STUBS_SIZE = 0x40_0000
+        OBJ_BASE = align(base + top + 0x10_0000, 0x10_0000)
+        STUB_BASE = OBJ_BASE + OBJ_SIZE
+        SENTINEL = STUB_BASE + STUBS_SIZE - 0x1_0000
+    if arm and man["format"].startswith("elf"):
+        # The recompiled code and the stubs within a branch's reach (128
+        # MB) of the binary.
+        e = ELFFile(open(man["binary"], "rb"))
+        base = IMAGE_BASE if e["e_type"] == "ET_DYN" else 0
+        top = max(seg["p_vaddr"] + seg["p_memsz"] for seg in e.iter_segments() if seg["p_type"] == "PT_LOAD")
+        OBJ_BASE = align(base + top + 0x100_0000, 0x100_0000)
+        STUB_BASE = OBJ_BASE + 0x200_0000
+        SENTINEL = STUB_BASE + 0xfff_0000
+    if man["arch"] == "x86_64" and man["format"].startswith("elf") and os.environ.get("DIFFTEST_EXEC_FAR") is None:
+        # A binary not position-independent stays where it was linked (low,
+        # 0x400000): the recompiled code and the stubs within reach of a
+        # 32-bit offset from it (the recompiled code reaches the binary's
+        # globals PC-relative), not 17 GB away.
+        e = ELFFile(open(man["binary"], "rb"))
+        if e["e_type"] == "ET_EXEC":
+            top = max(seg["p_vaddr"] + seg["p_memsz"] for seg in e.iter_segments() if seg["p_type"] == "PT_LOAD")
+            OBJ_BASE = align(top + 0x100_0000, 0x100_0000)
+            STUB_BASE = OBJ_BASE + 0x200_0000
+            SENTINEL = STUB_BASE + 0xfff_0000
+    if man["format"].startswith("pei"):
+        # The binary stays where it was linked; the recompiled code and the
+        # imports' stubs within reach of 32-bit offsets from it (a call to
+        # an import in the recompiled code is a direct one).
+        d = open(man["binary"], "rb").read(0x400)
+        pe = struct.unpack_from("<I", d, 0x3C)[0]
+        x32 = struct.unpack_from("<H", d, pe + 4)[0] == 0x14C
+        image_base = struct.unpack_from("<I" if x32 else "<Q", d, pe + 24 + (28 if x32 else 24))[0]
+        size = struct.unpack_from("<I", d, pe + 24 + 56)[0]
+        OBJ_BASE = align(image_base + size + 0x100_0000, 0x100_0000)
+        STUB_BASE = OBJ_BASE + 0x200_0000
+        SENTINEL = STUB_BASE + 0xfff_0000
+        if x32:
+            # A 32-bit address space (as for 32-bit ARM).
+            WORD, MASK = 4, 0xFFFF_FFFF
+            INT_SIZES.update({n: 4 for n in ("long", "long int", "unsigned long", "long unsigned int", "size_t",
+                                             "ssize_t", "intptr_t", "uintptr_t", "ptrdiff_t", "off_t")})
+            TLS_BASE, STACK_TOP = 0xE000_0000, 0xD000_0000
+            ARG_BASE, HEAP_BASE = 0x6000_0000, 0x6100_0000
+            OBJ_SIZE = STUBS_SIZE = 0x40_0000
+            OBJ_BASE = align(image_base + size + 0x10_0000, 0x10_0000)
+            STUB_BASE = OBJ_BASE + OBJ_SIZE
+            SENTINEL = STUB_BASE + STUBS_SIZE - 0x1_0000
+        image = PEImage(man["binary"])
+        if image.x32:
+            image.pops = {int(a): n for a, n in man.get("pops", {}).items()}
+    else:
+        image = Image(man["binary"])
+        if image.a32:
+            image.thumb = {image.base + a for a in man.get("thumb", [])}
+    symbols = man["symbols"]
+    names = {}
+    for n, addr in symbols.items():
+        names.setdefault(addr, n)
+    m = Machine(image, man["starts"], names)
+    if getattr(image, "x32", False):
+        # (MinGW's import libraries name a stdcall function with its
+        # arguments' bytes, `_Sleep@4`, which the binary's names keep:
+        # `_Sleep_4`.)
+        for n in symbols:
+            mm = re.fullmatch(r"_(\w+?)_(\d+)", n)
+            if mm and mm.group(1) in image.iat:
+                m.decorated[mm.group(1)] = int(mm.group(2))
+        # (And the Windows API functions Kire's table says are stdcall:
+        # change 501.)
+        m.api_pops = {n: int(k) for n, k in man.get("import_pops", {}).items()}
+    return m
+
+
+# --coverage's file (None: no coverage kept).
+COVERAGE = None
+
+# A worker's machine and what it was started with (--jobs).
+_WORKER = {}
+
+
+def _worker_init(man, man_dir, symbols, trials, seed):
+    _WORKER.update(m=setup(man), man_dir=man_dir, symbols=symbols, trials=trials, seed=seed)
+
+
+def _worker_run(f):
+    w = _WORKER
+    try:
+        return test_function(w["m"], w["man_dir"], f, w["symbols"], w["trials"], w["seed"])
+    except Exception as e:      # a bug here, not in the decompiler
+        return "skipped", f"{type(e).__name__}: {e}"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("dir", help="what `db recompile --objects DIR` wrote")
+    ap.add_argument("--only", help="comma-separated function names (or addresses)")
+    ap.add_argument("--trials", type=int, default=12, help="runs per function (default 12)")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--json", help="write the results to this file")
+    ap.add_argument("--quiet", action="store_true", help="only the summary")
+    ap.add_argument("--sample", type=int, help="at most N functions, chosen by a hash of their address "
+                    "(DIFFTEST_STRIDE_SAMPLE=1: every n-th, as before)")
+    ap.add_argument("--cache", default=os.environ.get("KIRE_DIFFTEST_CACHE"),
+                    help="keep each verdict here, by what decides it (this script, the binary, the "
+                         "function's object file and C, the runs), and take it from there next time "
+                         "(default: $KIRE_DIFFTEST_CACHE)")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="functions run at a time, each set in a process of its own (default 1)")
+    ap.add_argument("--coverage", metavar="FILE",
+                    help="write the binary's blocks that ran (on its side of every run) as a drcov file, "
+                         "for `kire db PROJECT coverage` (the functions run one at a time, none from the cache)")
+    a = ap.parse_args()
+    global COVERAGE
+    if a.coverage:
+        COVERAGE = a.coverage
+        a.jobs, a.cache = 1, None
+    man = json.load(open(os.path.join(a.dir, "manifest.json")))
+    m = setup(man)
+    symbols = man["symbols"]
+    funcs = man["functions"]
+    if a.only:
+        want = set(a.only.split(","))
+        funcs = [f for f in funcs if f["name"] in want or f["cname"] in want or hex(f["address"]) in want]
+    funcs = sorted(funcs, key=lambda f: f["address"])
+    if a.sample and len(funcs) > a.sample:
+        # Chosen by each function's own address (a hash of it), so one
+        # more function compiling changes the sample by at most one, where
+        # taking every n-th moved the whole stride (and two runs of the
+        # corpus compared different functions).
+        if os.environ.get("DIFFTEST_STRIDE_SAMPLE"):
+            step = len(funcs) / a.sample
+            funcs = [funcs[int(i * step)] for i in range(a.sample)]
+        else:
+            rank = lambda f: hashlib.sha256(f"{f['address']:x}".encode()).digest()
+            funcs = sorted(sorted(funcs, key=rank)[:a.sample], key=lambda f: f["address"])
+    results = []
+    counts = {}
+    t0 = time.time()
+    # What every verdict here depends on besides the function's own files.
+    common = None
+    if a.cache:
+        h = hashlib.sha256()
+        h.update(b"difftest cache 1\0")
+        h.update(open(os.path.abspath(__file__), "rb").read())
+        h.update(open(man["binary"], "rb").read())
+        h.update(json.dumps([symbols, man["starts"], a.trials, a.seed], sort_keys=True).encode())
+        common = h.digest()
+    hits = 0
+    funcs = sorted(funcs, key=lambda f: f["address"])
+    # The verdicts the cache has; the others run (on --jobs processes).
+    found, keys = {}, {}
+    for i, f in enumerate(funcs):
+        if common is None:
+            continue
+        h = hashlib.sha256(common)
+        h.update(json.dumps(f, sort_keys=True).encode())
+        for k in ("object", "source"):
+            p = os.path.join(a.dir, f.get(k) or "")
+            h.update(open(p, "rb").read() if f.get(k) and os.path.isfile(p) else b"-")
+        keys[i] = h.hexdigest()
+        path = os.path.join(a.cache, keys[i][:2], keys[i])
+        try:
+            with open(path) as cf:
+                found[i] = tuple(json.load(cf))
+            hits += 1
+            # (Used now: the corpus's pruning keeps it.)
+            try:
+                os.utime(path)
+            except OSError:
+                pass
+        except (OSError, ValueError):
+            pass
+    todo = [i for i in range(len(funcs)) if i not in found]
+    if a.jobs > 1 and len(todo) > 1:
+        # (Each function runs on its own machine state, as the cache
+        # assumes: the order doesn't change a verdict.)
+        with multiprocessing.Pool(min(a.jobs, len(todo)), _worker_init,
+                                  (man, a.dir, symbols, a.trials, a.seed)) as pool:
+            for i, v in zip(todo, pool.imap(_worker_run, [funcs[i] for i in todo], chunksize=4)):
+                found[i] = v
+    else:
+        for i in todo:
+            try:
+                found[i] = test_function(m, a.dir, funcs[i], symbols, a.trials, a.seed)
+            except Exception as e:      # a bug here, not in the decompiler
+                found[i] = ("skipped", f"{type(e).__name__}: {e}")
+    for i in todo:
+        if i in keys:
+            path = os.path.join(a.cache, keys[i][:2], keys[i])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.tmp{os.getpid()}"
+            with open(tmp, "w") as cf:
+                json.dump(list(found[i]), cf)
+            os.replace(tmp, path)
+    for i, f in enumerate(funcs):
+        verdict, detail = found[i]
+        counts[verdict] = counts.get(verdict, 0) + 1
+        results.append({"name": f["name"], "address": f["address"], "verdict": verdict, "detail": detail})
+        if not a.quiet and (verdict == "differs" or a.only):
+            print(f"  {verdict:<12} {f['name']} @{f['address']:x}: {detail}")
+    n = len(results)
+    tested = counts.get("agrees", 0) + counts.get("differs", 0)
+    why = {}
+    for r in results:
+        if r["verdict"] == "skipped":
+            k = re.sub(r"0x[0-9a-f]+|\d+", "N", r["detail"])[:70]
+            why[k] = why.get(k, 0) + 1
+    if why and not a.quiet:
+        print("  skipped: " + "; ".join(f"{v} {k}" for k, v in sorted(why.items(), key=lambda x: -x[1])))
+    print(f"{os.path.basename(man['binary'])}: {n} functions, {tested} run on both sides: "
+          f"{counts.get('agrees', 0)} agree, {counts.get('differs', 0)} differ; "
+          f"{counts.get('inconclusive', 0)} inconclusive, {counts.get('skipped', 0)} skipped"
+          + (f", {counts['asm']} kept as assembly" if counts.get("asm") else "")
+          + f" ({time.time() - t0:.0f} s"
+          + (f"; {hits} from the cache)" if common is not None else ")"))
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump({"binary": man["binary"], "counts": counts, "results": results}, f, indent=1)
+    if a.coverage:
+        m.write_drcov(a.coverage, man["binary"])
+        print(f"coverage: {len(m.coverage)} blocks written to {a.coverage}")
+
+
+if __name__ == "__main__":
+    main()

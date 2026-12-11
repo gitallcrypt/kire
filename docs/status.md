@@ -1,0 +1,103 @@
+# What works and what doesn't yet
+
+An honest map for a first-time user (as of 0.1.220, 2 December 2026; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
+
+## Latest measures
+
+How the measures are made: [Measuring](measuring.md). "Behave the same" counts the functions whose decompiled C compiled and ran to a verdict side by side with the binary's own code (difftest: 8 runs on the same inputs, no difference; not a proof).
+
+| Measure | Value |
+|---|---|
+| The corpus (zlib, bzip2, Lua, SQLite, tinyxml2, BusyBox, curl, OpenSSL; gcc, clang, MinGW, 32-bit ARM, MIPS), c616 | decompiled C compiles for 97.7% of functions with debug information, 99.0% with symbols only, 99.1% stripped; of those run, 99.1% (21,509), 99.1% (21,566) and 98.8% (21,262) behave the same (32-bit ARM's float code runs since c610); stripped copies find 99.7% of the named functions (85,774 of 86,064) and 2,764 more; the readable view 45.9 marks per 100 lines symbols-only, 44.3 stripped, and of the agreeing functions 2 differ when their readable view is compiled instead; the solver proves 82 (symbols only) and 90 (stripped) of the functions difftest can't settle the same |
+| The hold-out set (jq, zstd, nginx, fd; never tuned on), c614 | stripped: 97.3% compile, 97.7% behave the same (5,213 of 5,334); 100% of the named functions found |
+| MSVC builds without their PDB (the corpus's programs with cl 14.50 for x86, x64 and ARM64, and SDL3 as released), c614 | 99.3% compile, 97.2% behave the same (18,661 of 19,193); 99.2% of the PDB's functions found; the readable view 59.5 marks per 100 lines; at c513: the programs' own functions 97.3% (32-bit x86 95.0% at c504), the statically linked C library's 96.7%, the compiler's funclets 99.6% |
+| Library code told from the program's own without the PDB (MSVC builds of tinyxml2 and Lua x86, SDL3 x86 and x64, against their PDBs), c509 | 98.6-99.5% of the library functions found (by signature sets and where they lie), 0.04-0.9% of the program's functions taken for library code (most of them compiler-made destructors or UCRT code the PDB's folders count as the program's) |
+| MSVC builds with their PDB, c572 | 90.5% compile, 95.0% behave the same (94.0% at c513; 544's MSVC bitfield padding) |
+| Against IDA 9.3 and Ghidra 12.2 (2026-11-06; five programs kept apart from tuning, gcc, clang and MSVC, 19,803 functions) | on the symbols-only copies Kire's C compiles for 81.6% of functions (IDA 60.4%, Ghidra 40.4%) and has the right parameter types for 58% (36%, 40%); IDA finds more functions in stripped MSVC binaries (86% against 54%) and writes control flow closer to the source |
+
+## Programs tried once (one-off tests, 2026-12-01)
+
+Programs Kire had never seen, run once to see what breaks (not part of the corpus): Ubuntu's own binaries and libraries (x86-64; python3, perl, git, bash, OpenSSL, curl, ...), the cross toolchains' ARM, AArch64 and MIPS C libraries, MinGW's runtime DLLs (64- and 32-bit), Rust binaries. No crashes. x86-64 programs compile 93-100%; the C libraries of other architectures and the quad-precision and Ada runtimes less (libquadmath 50%, libgnarl 50%, MIPS libm 70% before change 601). The causes found that several programs share were fixed in changes 590-601.
+
+## File formats
+
+| Format | State |
+|---|---|
+| ELF (Linux, BSD), PE/COFF (Windows EXE, DLL, OBJ), Mach-O (and universal binaries, per slice), `ar` archives | Read in full: headers, symbols, relocations, imports and exports, debug information. The objdump views match GNU objdump's output almost line for line on x86. |
+| OS/2 LX (32-bit OS/2 programs and DLLs) | Read by rebuilding them as a PE image in memory: objects, fixups, imports by ordinal named for the system DLLs. 16-bit objects are kept as data. Self-extractors run in the emulator with OS/2's functions as stand-ins. |
+| DOS MZ (16-bit real mode) | Read as a file without code: the header, the load module and the overlay, strings, and `unpack` of an archive after it. Its code isn't disassembled or decompiled. |
+| NE (16-bit Windows, OS/2 1.x), LE (VxDs, DOS extenders) | Not read: recognized and named in the error. |
+| .NET assemblies | Recognized, with the metadata's strings. The managed code (IL) isn't decompiled. |
+
+## Architectures
+
+| | Disassembly | Decompiler | Emulator (`run`, `unpack`) |
+|---|---|---|---|
+| x86-64 | yes | yes, the best tested | yes |
+| x86 (32-bit) | yes | yes (cdecl, stdcall, thiscall, fastcall, GCC's regparm, MSVC and GCC; 64-bit numbers in edx:eax and their helpers as operators) | yes |
+| AArch64 | yes | yes | `run`: Linux, Windows on ARM, macOS; `unpack`: Linux (UPX) |
+| 32-bit ARM (ARM and Thumb) | yes (no NEON) | first version (the whole-program analysis; 64-bit numbers in pairs; the division helpers as `/` and `%`) | `run`: Linux (its system calls too); `unpack`: no |
+| MIPS (32-bit, MIPS I to MIPS32r2) | yes (no ASEs), from a description (`isa/mips.isa`) | first version (o32; the whole-program analysis; 64-bit numbers in pairs) | `run`: Linux, o32, both byte orders (system calls; the C library's stand-ins, its libraries not loaded); `unpack`: no |
+| 16-bit x86, PowerPC, others | no | no | no |
+
+Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db coverage`) is kept per binary and shown on the code: how much of each function ran, and the instructions and decompiled lines that did. The emulator runs x86's SSE instructions (SSE2 to SSE4.1; AVX's 256-bit ones not yet), 32-bit ARM's Linux system calls, and MIPS programs (o32, both byte orders). The viewer's Run tab steps through a function in the emulator (registers, flags, stack, memory at each instruction), also on memory dumps (core files, minidumps, raw memory) or from a dump's thread. The emulator also runs code that isn't in a project (`kire --run=SPEC FILE`): an executable, an object file a compiler made (laid out as a program first; x86-64, 32-bit x86, AArch64, 32-bit ARM) or raw machine code.
+
+## The decompiler
+
+**Strong:**
+- C from gcc, clang and MSVC at -O2, with or without debug information. On five programs kept apart from tuning and without debug information, its C compiled for 81.6% of the functions (IDA 9.3: 60.4%, Ghidra 12.2: 40.4%) and had the right parameter types for 58% (IDA 36%, Ghidra 40%).
+- Shown the same with a solver (`db same`): two functions (two builds of one, a function and a variant) run symbolically and an SMT solver (z3, cvc5, Python's z3 module, found on the machine) asked for an input telling them apart; integer code, loops to a bound.
+- Checked by running: each function and its decompiled C compiled again, run side by side in an independent emulator (Unicorn) on the same inputs, for x86-64, 32-bit x86 (PE), AArch64 (ELF and PE) and 32-bit ARM ([Latest measures](#latest-measures)).
+- Types from debug information and from the whole program: structs recovered from how pointers are used, prototypes from library headers, Windows API constants by name.
+- C++: classes from RTTI and vtables, virtual calls, `this`, mangled names.
+- Windows GUI programs: window procedures, dialogs, menus and their handlers (`events`, `event_map`).
+- Reading from the binary alone: file formats a program parses, decoders of obfuscated strings run, control-flow flattening put back, functions looked up with `GetProcAddress` (by name or by ordinal) or `dlsym` (x86-64 and AArch64 ELF) and kept in globals named and called with their prototypes.
+
+**Usable with care:**
+- Control flow against the source: more `goto`s and different loop shapes than IDA writes.
+- Rust and Go: names, crates and modules are read; the code reads like their compilers' output, not like Rust or Go.
+- Stripped MSVC programs: IDA finds more of the functions.
+- Exception handling written as `try`/`catch`, `__try`/`__except` and `__finally` with each clause's code: MSVC x64 (FuncInfo, FuncInfo4, scope tables) and 32-bit (handlers registered by the prologue), with or without a PDB, and GCC/Clang's landing pads on ELF and Mach-O.
+
+- Code whose basic blocks are reordered across the binary (Office 97's BBT layout, GCC's `.cold` parts, POGO): the pieces are joined into one function in the decompiled code and in the whole-program analysis, and a project marks the pieces found as functions and counts their calls as the whole function's (its call graph).
+- A program's own calling conventions (Office's arguments in ecx and edx, and a window procedure passed in edx to its own wrapper of RegisterClass): found, but less tested than the standard ones.
+
+**Weak:**
+- A parameter's stack slot reused for another value (a window procedure's `msg` slot taking a hook's result): the slot keeps the parameter's name; the copy kept of the parameter is named after it (`msg_2`) and read as the message.
+- Code virtualised by a protector. Hand-written assembly (the C library's x87 routines) is left as asm in the C; `export-c --asm FILE.S` keeps those functions as assembly that assembles again instead (x86, x86-64, AArch64; GNU as and clang).
+
+## Packed, protected and self-extracting programs
+
+| | State |
+|---|---|
+| UPX (PE 32/64-bit, x86-64 and AArch64 Linux ELF) | Unpacked by running its stub in the emulator; the imports are rebuilt. |
+| A packer of the program's own | Unpacked the same way, if its stub only uses the Windows functions that have stand-ins (memory, libraries, files, resources). It stops and says where if it needs more. |
+| Self-extractors writing files | The files are kept and the programs among them added. RAR 1.5-4 archives after a program are read directly (RAR 2.0's method and stored files); zlib, gzip and deflate streams in an overlay are found and inflated by `file --scan` and `carve`. |
+| Self-extractors on MSVC's C library | msvcrt.dll's start-up runs in the emulator, and a DLL the stub writes and loads is loaded and run (the Ardamax keylogger's installer: its seven files taken out). |
+| ASPack, ASProtect, MPRESS, PECompact, Themida, VMProtect and others | Detected by their marks; not unpacked. ASProtect (Ardamax's DPBJ.exe): unpacked by running its loader in the emulator, 146.9 million instructions to the program's entry point (MSVC's `mainCRTStartup`), its 384 imports rebuilt; the loader finds a kernel32 of the emulator's, checks ntdll's functions for hooks and runs copies of their first instructions, writes its trial marks in the registry (kept nowhere). VMProtect (Linux): its code is read from the segments, and `unpack` runs its stub to the end of its decryption and writes the program as decrypted in place (the demo program: 452.7 million instructions, about 5 minutes); functions it virtualised stay the virtual machine's bytecode (not decoded yet). |
+
+## Projects, the viewer and MCP
+
+- **Projects:** large programs with their libraries are routine. A test project holds Access 97, Office 97's DLLs and Windows' system DLLs: 42 binaries, 96,000 functions.
+- **Viewer:** browsing, naming, comments and bookmarks; a type's page says where the type is used (members, globals, functions, the fields read and written through its pointers), and can be linked by its binary and name (`#/b/BID/t/NAME`); a global of a struct type is shown on the Data tab with the type laid over its bytes, field by field.
+- **Names guessed for stripped binaries** (by `add` since change 520; `guess-names`, `guess_names`): from a function's own message naming it (right for 13 of 13 functions on SDL3), tables of names and functions in the data (Lua's `luaL_Reg`: 145 of gcc's stripped Lua, all as Lua registers them) and wrappers of one import (named as wrappers: `guess_CloseHandleWrapper`). Few functions get one in programs without such tables: 41 of SDL3's 6,872 without a name. Each starts `guess_` and says in its comment what it came from.
+- **MCP server:** about 60 tools, with each call on a thread of its own. Long calls (`search_code` over a big program) report their progress, and `decompile_status` gives the answer if the client stopped waiting.
+- **Debug information:** PDB (also from symbol servers), DWARF (also from debuginfod) and dSYM bundles.
+
+## Known rough edges
+
+- Analysing a large program takes a while the first time (the whole-program analysis and the decompiled code of every function are worked out then); after that it is kept, and opening the project is quick. Each run is recorded with how long it took (`db info`, `binary_info`). A newer Kire analyses a project again once; the MCP server and the viewer answer meanwhile, with the older analysis.
+- A project file holds the binaries' bytes: sharing it shares them.
+- Messages and output are in English only.
+- Libraries that export only ordinals (MSJET35) keep `#101` names: the file holds no others (decompiled code calls them `msjet35_ordinal_101`). (Common Windows DLLs imported by ordinal, ws2_32, wsock32, oleaut32, xinput and the ordinal-only functions of comctl32, shell32 and shlwapi, are named from a table: `src/decompile/ordinals.txt`.) A PDB (also from a symbol server) names them, and so does a name given once by hand (`rename_functions` with `msjet35.dll#101`), at every caller.
+
+## Where it is going
+
+The themes, in priority order.
+
+1. **Decompiled code that does what the binary does,** first without debug information: 32-bit x86 without a PDB at 95% of the programs' own functions behaving the same (reached, c502), then the functions stripped copies miss, then the solver as a second judge beside running side by side.
+2. **The program apart from what was linked in.** Library code and the compiler's code (funclets, startup, stack probes, cookie checks) told from the program's own, by signature sets and by the binary's tables, layout and call graph; a whole-program export of the program alone (`export-c` since change 504), which builds against the real libraries.
+3. **Readable structure and types without debug information:** names from what values are passed to, types from their uses, switch cases as the source writes them, C++ `this`; fewer `goto`s and control flow as close to the source as IDA's; struct recovery that doesn't join unrelated things through reused stack slots.
+4. **The hardest binaries:** stripped (functions reached only through pointers), optimized, C++, statically linked; obfuscated and packed code (VMProtect's virtual machine); other architectures and formats (16-bit code, NE executables, DOS programs).
+5. **Telling what a program does:** library code by its code, names from debug files, strings built by code, behaviour from API calls, known constants, two builds compared function by function.
+6. **The viewer, the MCP server and the tools around them;** **code health** (the code review's checks kept in `tools/review/`).

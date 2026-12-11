@@ -1,0 +1,43 @@
+
+ustr.o:     file format elf64-x86-64
+
+Strings (minimum length 4; encodings: ascii, utf-8, utf-16le, utf-32le):
+Address           File off  Encoding  Origin          String
+000000000000000e  0000004e  ascii     .text           "VUUUH"
+0000000000000000  000000a8  ascii     .rodata.str1.1  "%s %ls\n"
+                  xrefs: 3a <main+0x3a>
+0000000000000008  000000b0  ascii     .rodata.str1.1  "first entry"
+                  xrefs: 0 <table> (reloc)
+0000000000000014  000000bc  ascii     .rodata.str1.1  "second entry"
+                  xrefs: 8 <table+0x8> (reloc)
+0000000000000021  000000c9  ascii     .rodata.str1.1  "third entry"
+                  xrefs: 10 <table+0x10> (reloc)
+000000000000002d  000000d5  utf-8     .rodata.str1.1  "café crème brûlée"
+                  xrefs: 0 <u8s> (reloc)
+0000000000000000  00000120  utf-16le  .rodata.str2.8  "utf-16 literal here"
+                  xrefs: 8 <w16> (reloc)
+0000000000000000  00000148  utf-32le  .rodata.str4.8  "utf-32 wide literal"
+                  xrefs: 10 <w32> (reloc)
+-                 00000199  ascii     .comment        "GCC: (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+-                 00000381  ascii     .strtab         "ustr.c"
+-                 00000388  ascii     .strtab         "table"
+-                 0000038e  ascii     .strtab         ".LC0"
+-                 00000393  ascii     .strtab         "main"
+-                 0000039c  ascii     .strtab         "__printf_chk"
+-                 000003ad  ascii     .strtab         "puts"
+-                 00000509  ascii     .shstrtab       ".symtab"
+-                 00000511  ascii     .shstrtab       ".strtab"
+-                 00000519  ascii     .shstrtab       ".shstrtab"
+-                 00000523  ascii     .shstrtab       ".rela.text"
+-                 0000052e  ascii     .shstrtab       ".data"
+-                 00000534  ascii     .shstrtab       ".bss"
+-                 00000539  ascii     .shstrtab       ".rodata.str1.1"
+-                 00000548  ascii     .shstrtab       ".rela.data.rel.ro.local"
+-                 00000560  ascii     .shstrtab       ".rela.data.rel.local"
+-                 00000575  ascii     .shstrtab       ".rodata.str2.8"
+-                 00000584  ascii     .shstrtab       ".rodata.str4.8"
+-                 00000593  ascii     .shstrtab       ".comment"
+-                 0000059c  ascii     .shstrtab       ".note.GNU-stack"
+-                 000005ac  ascii     .shstrtab       ".note.gnu.property"
+-                 000005bf  ascii     .shstrtab       ".rela.eh_frame"
+
