@@ -422,6 +422,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// A context for another thread: the same binary, prototypes, types
+    /// Whether the binary is big-endian (e.g. big-endian MIPS).
+    pub fn is_big_endian(&self) -> bool {
+        self.mips.as_ref().is_some_and(|m| m.big)
+    }
+
     /// and analysis results (shared), caches of its own.
     pub fn fork(&self) -> Ctx<'a> {
         Ctx {
@@ -543,11 +548,7 @@ impl<'a> Ctx<'a> {
                 let Some(b) = (self.read)(vt + k * full, full as usize) else {
                     break;
                 };
-                let a = if full == 8 {
-                    u64::from_le_bytes(b[..8].try_into().unwrap_or_default())
-                } else {
-                    u32::from_le_bytes(b[..4].try_into().unwrap_or_default()) as u64
-                };
+                let a = read_ptr_endian(&b, full, self.is_big_endian());
                 if !(self.is_code)(a) {
                     break;
                 }
@@ -1839,7 +1840,7 @@ pub(crate) fn summarize_with(
     let slots = passes::slot_uses(&f, &*ctx.is_code);
     let sets = passes::args_set_at_calls(&f, false);
     let sets_more = passes::args_set_at_calls(&f, true);
-    let sets_fresh = passes::args_set_fresh(&f);
+    let sets_fresh = passes::args_set_fresh(&f, &|t| callee(t).map(|s| s.args));
     let ext_pairs = passes::sign_extended_pairs(&f);
     // Passed as a callback (to `qsort`, `pthread_create`, ...): the
     // prototype the function pointer's type gives it.
@@ -1870,6 +1871,7 @@ pub(crate) fn summarize_with(
     );
     passes::narrow_call_args(&mut f, callee, &|c| ctx.callee_proto(c), &|c| ctx.via(c));
     passes::unread_args(&mut f, callee, &|c| ctx.via(c));
+    passes::choices_branched_on(&mut f);
     simplify::FULL.with(|x| x.set((bits / 8) as u8));
     // Callers read a result it seemed not to have: what it tail-calls (a
     // function through a pointer, or one like it) gives it.
@@ -2290,11 +2292,8 @@ pub(crate) fn summarize_with(
                 None if ctx.cpp
                     && !(ctx.is_code)(a)
                     && (ctx.fixed)(a)
-                    && (ctx.read)(a, full as usize).is_some_and(|b| {
-                        let mut x = [0u8; 8];
-                        x[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
-                        (ctx.is_code)(u64::from_le_bytes(x))
-                    }) =>
+                    && (ctx.read)(a, full as usize)
+                        .is_some_and(|b| (ctx.is_code)(read_ptr_endian(&b, full, ctx.is_big_endian()))) =>
                 {
                     (unnamed_class(a), 0)
                 }
@@ -2309,9 +2308,7 @@ pub(crate) fn summarize_with(
                 let Some(b) = (ctx.read)(a + n as u64 * full, full as usize) else {
                     break;
                 };
-                let mut x = [0u8; 8];
-                x[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
-                if !(ctx.is_code)(u64::from_le_bytes(x)) {
+                if !(ctx.is_code)(read_ptr_endian(&b, full, ctx.is_big_endian())) {
                     break;
                 }
                 n += 1;
@@ -2390,9 +2387,7 @@ pub(crate) fn summarize_with(
                         return None;
                     }
                     let b = (ctx.read)(a, full as usize)?;
-                    let mut x = [0u8; 8];
-                    x[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
-                    let v = u64::from_le_bytes(x);
+                    let v = read_ptr_endian(&b, full, ctx.is_big_endian());
                     Some(if fixed || (ctx.is_code)(v) { v } else { 0 })
                 },
             },
@@ -3394,17 +3389,25 @@ fn code_addresses(ctx: &Ctx, a: &ir::Expr) -> Vec<u64> {
         let Some(b) = (ctx.read)(t + k * ptr, ptr as usize) else {
             break;
         };
-        let v = if ptr == 8 {
-            u64::from_le_bytes(b[..8].try_into().unwrap_or_default())
-        } else {
-            u32::from_le_bytes(b[..4].try_into().unwrap_or_default()) as u64
-        };
+        let v = read_ptr_endian(&b, ptr, ctx.is_big_endian());
         if !(ctx.is_code)(v) {
             break;
         }
         out.push(v);
     }
     out
+}
+
+fn read_ptr_endian(b: &[u8], full: u64, big: bool) -> u64 {
+    if full == 8 && b.len() >= 8 {
+        let arr: [u8; 8] = b[..8].try_into().unwrap_or_default();
+        if big { u64::from_be_bytes(arr) } else { u64::from_le_bytes(arr) }
+    } else if b.len() >= 4 {
+        let arr: [u8; 4] = b[..4].try_into().unwrap_or_default();
+        (if big { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }) as u64
+    } else {
+        0
+    }
 }
 
 fn code_address(ctx: &Ctx, a: &ir::Expr) -> Option<u64> {
@@ -4073,6 +4076,9 @@ pub fn summary_json(s: &passes::Summary) -> serde_json::Value {
     if !s.floats4.is_empty() {
         v["floats4"] = serde_json::json!(s.floats4);
     }
+    if !s.wfloats.is_empty() {
+        v["wfloats"] = serde_json::json!(s.wfloats);
+    }
     if !s.floats16.is_empty() {
         v["floats16"] = serde_json::json!(s.floats16);
     }
@@ -4175,6 +4181,11 @@ pub fn summary_from_json(v: &serde_json::Value) -> Option<passes::Summary> {
         ret_mem: v.get("retmem").and_then(serde_json::Value::as_u64).map(|n| n as u32),
         unread: v
             .get("unread")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect())
+            .unwrap_or_default(),
+        wfloats: v
+            .get("wfloats")
             .and_then(serde_json::Value::as_array)
             .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect())
             .unwrap_or_default(),
@@ -4374,6 +4385,7 @@ fn go_special(ctx: &Ctx, t: u64) -> Option<passes::Summary> {
         stack_args: None,
         regs: Vec::new(),
         fargs: 0,
+        wfloats: Vec::new(),
         alloc: None,
         ret_bits: None,
         returned: Vec::new(),
@@ -4570,6 +4582,11 @@ pub fn context_with<'a>(
     let mut relocated: std::collections::BTreeMap<u64, u64> = Default::default();
     let mut data_slots: crate::hmap::HashSet<u64> = Default::default();
     let mut slot_init: HashMap<u64, String> = Default::default();
+    let mips_info = if obj.arch == Arch::Mips {
+        mips::info(obj).map(std::sync::Arc::new)
+    } else {
+        None
+    };
     if obj.is_elf() {
         let got = crate::symbols::got_info(obj);
         data_slots = got
@@ -4593,16 +4610,20 @@ pub fn context_with<'a>(
             // then turned into `calloc` before a `memset`). A GOT entry, or
             // a table in `.data.rel.ro`, which the loader makes read-only
             // once relocated, is.
-            let writable = obj
-                .sections
-                .iter()
-                .find(|s| s.alloc && s.contains(a))
-                .is_some_and(|s| {
-                    !s.name.starts_with(".got")
-                        && !s.name.starts_with(".data.rel.ro")
-                        && !s.flags.iter().any(|f| f == "READONLY")
-                        && !s.code
-                });
+            let in_mips_got = mips_info
+                .as_ref()
+                .is_some_and(|m| a >= m.global_got.0 && a < m.global_got.1);
+            let writable = !in_mips_got
+                && obj
+                    .sections
+                    .iter()
+                    .find(|s| s.alloc && s.contains(a))
+                    .is_some_and(|s| {
+                        !s.name.starts_with(".got")
+                            && !s.name.starts_with(".data.rel.ro")
+                            && !s.flags.iter().any(|f| f == "READONLY")
+                            && !s.code
+                    });
             // (A copy relocation's address is the object itself: `stdout`
             // in `.bss`, named by its symbol, `stdout@GLIBC_2.2.5`.)
             let base = n.split('@').next().unwrap_or(&n);
@@ -4688,11 +4709,14 @@ pub fn context_with<'a>(
         // strings: `mov eax, [lit]; mov [esp+x], eax` copies one.)
         let pe_code = (obj.format_name.starts_with("pe") || obj.format_name.starts_with("lx"))
             && !crate::switches::on("KIRE_CODE_STRINGS_OFF");
+        let elf_segments = obj.is_elf()
+            && !crate::switches::on("KIRE_CODE_STRINGS_OFF")
+            && obj.sections.iter().all(|s| !s.code || s.name.starts_with("segment"));
         let s = obj.sections.iter().find(|s| {
             s.contents
                 && s.alloc
                 && (if s.code {
-                    pe_code
+                    pe_code || (elf_segments && s.flags.iter().any(|f| f == "READONLY"))
                 } else {
                     s.flags.iter().any(|f| f == "READONLY") || named_ro(&s.name)
                 })
@@ -4740,16 +4764,20 @@ pub fn context_with<'a>(
     // first error code's bytes read "d".)
     let object_sizes = sizes.clone();
     let code_text = !crate::switches::on("KIRE_CODE_STRINGS_OFF");
+    // Section-header-stripped ELFs (`sstrip`, e.g. OpenWrt firmware) merge
+    // `.text` and `.rodata` into a single `r-x` `PT_LOAD` segment (`segment*`).
+    let elf_merged_rodata = obj.is_elf()
+        && obj.sections.iter().all(|s| !s.code || s.name.starts_with("segment"));
     let string_at = move |a: u64| -> Option<(String, bool)> {
         let Some(s) = obj.sections.iter().find(|s| {
             s.contents && s.alloc && !s.code && a >= s.vma && a < s.vma + s.data.len() as u64
         }) else {
             // Text kept in a PE's code section (Office 97 keeps its strings
-            // and records there): plain ASCII of four characters or more,
-            // a letter among them, after a NUL (or padding of NULs), where
-            // no function starts (`push ebx; push esi; push edi; push 0`
+            // and records there) or a section-header-stripped ELF's merged
+            // `r-x` segment: plain ASCII after a NUL (or padding of NULs),
+            // where no function starts (`push ebx; push esi; push edi; push 0`
             // reads "SVWj" too).
-            if !code_text || !pe_strings || object_sizes.contains_key(&a) {
+            if !code_text || (!pe_strings && !elf_merged_rodata) || object_sizes.contains_key(&a) {
                 return None;
             }
             let s = obj
@@ -4763,6 +4791,15 @@ pub fn context_with<'a>(
             let rest = &s.data[off..];
             let end = rest.iter().take(256).position(|&b| b == 0)?;
             let t = &rest[..end];
+            if elf_merged_rodata {
+                let ascii_ok = |&c: &u8| (0x20..0x7f).contains(&c) || matches!(c, b'\n' | b'\r' | b'\t');
+                let ok = end >= 1
+                    && t.iter().all(ascii_ok)
+                    && (end >= 4
+                        && t.iter().any(|c| c.is_ascii_alphabetic())
+                        || (end < 4 && crate::functions::looks_like_text(rest)));
+                return ok.then(|| (String::from_utf8_lossy(t).into_owned(), false));
+            }
             // (Or two or three characters with more text after them, as
             // the function finder reads them: Access's `"PCR"`.)
             return (end >= 2
@@ -5049,11 +5086,7 @@ pub fn context_with<'a>(
         string_at: std::sync::Arc::new(string_at),
         is_code: std::sync::Arc::new(is_code),
         thumb: std::sync::Arc::new(thumb_marks(obj)),
-        mips: if obj.arch == Arch::Mips {
-            mips::info(obj).map(std::sync::Arc::new)
-        } else {
-            None
-        },
+        mips: mips_info,
         in_image: std::sync::Arc::new(move |a: u64| {
             !obj.relocatable
                 && obj
@@ -5321,6 +5354,28 @@ fn decompile_with_reroot(
     name: &str,
     allow_reroot: bool,
 ) -> Result<Output, String> {
+    // .NET managed method: decompile CIL to C# directly.
+    if let Some(asm) = obj.dotnet()
+        && let Some(method) = asm.method_at_va(start)
+    {
+        let dec = crate::dotnet::decompile::decompile_method(obj, asm, method);
+        let map = dec
+            .line_addrs
+            .into_iter()
+            .map(|(line, va)| (va, line as u32))
+            .collect();
+        return Ok(Output {
+            text: dec.code,
+            map,
+            vars: Vec::new(),
+            data: Vec::new(),
+            tables: Vec::new(),
+            cfg_loops: 0,
+            low_sp: None,
+            dispatch: Vec::new(),
+            decoded: Vec::new(),
+        });
+    }
     // (Its source file's types, where they differ: change 744.)
     ctx.enter_fn(start);
     // The PLT's header and lazy-binding entries: the linker's code, with
@@ -7329,6 +7384,7 @@ pub(crate) fn final_ir(
     );
     passes::narrow_call_args(&mut f, &summary, &|c| ctx.callee_proto(c), &|c| ctx.via(c));
     passes::unread_args(&mut f, &summary, &|c| ctx.via(c));
+    passes::choices_branched_on(&mut f);
     passes::struct_results(&mut f, &|c| ctx.callee_proto(c));
     passes::div32_helpers(&mut f, &|c| match c {
         ir::Callee::Named(n) => Some(n.clone()),
@@ -10664,11 +10720,14 @@ pub fn decompile_many(
     ctx: &Ctx,
     funcs: &[(u64, u64, String)],
 ) -> Vec<Result<String, String>> {
-    let threads = std::thread::available_parallelism()
+    let mut threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 16)
         .min(funcs.len().max(1));
+    if let Some(cap) = crate::util::active_thread_cap() {
+        threads = threads.min(cap).max(1);
+    }
     // The next one to do (sizes vary too much to split them evenly).
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<(usize, Result<String, String>)> = std::thread::scope(|sc| {

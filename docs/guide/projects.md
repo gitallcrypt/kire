@@ -1361,6 +1361,23 @@ names, comments and bookmarks shows up in the web viewer, and the other way
 round; `annotations` shows all of it at once, by binary and function, to
 see where the work stands.
 
+The live debugger, the same session as the viewer's Debug tab:
+`debug_status` (the session's state, its stop reason, registers, stack,
+breakpoints, threads and modules; it can wait for the next stop), and,
+unless `--read-only` is given, `debug_connect` and `debug_disconnect`,
+`debug_control` (continue, interrupt, step, run to an address, restart),
+`debug_breakpoint`, `debug_memory`, `debug_register`, `debug_thread` and
+`debug_command` (the debugger's own command). These run the program for
+real, unlike everything else in Kire: `debug_connect` with the WinDbg
+backend and no process, remote session or crash dump to open launches
+`program` under `cdb.exe`, or the project's binary when none is given,
+and a `gdbserver` started with `--multi` runs the `program` it is given
+(`debug_control`'s `restart` again); with `gdb` and a `gdbserver` you
+started yourself, it debugs what that runs. So an assistant can start
+the program it is looking at. Serve the project with `--read-only`
+where that mustn't happen, and debug only where running the program is
+safe, such as a virtual machine.
+
 A function is given to the tools by its id, or by its name or address: the
 name `list_functions` shows, its symbol, its demangled name, a C++ name
 without its parameters (`Parser::parse`, which names all its overloads) or

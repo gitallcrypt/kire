@@ -82,3 +82,6 @@ arm-linux-gnueabihf-gcc -O2 -mthumb -s -o $out/schar-stripped schar.c
 arm-linux-gnueabihf-gcc -O2 -mthumb -s -o $out/eabi-stripped eabi.c
 # An unsigned member's bit tested with `lsls #27; bmi` (change 721).
 arm-linux-gnueabihf-gcc -O2 -g -mthumb -o $out/ubits ubits.c
+# A stack argument stored by two conditional instructions before the call
+# (`strlt ip, [sp]; strge ip, [sp]; bl take5`, change 783), ARM mode.
+arm-linux-gnueabihf-gcc -O2 -marm -o $out/stackargs-arm ../decompile/stackargs.c

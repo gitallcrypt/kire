@@ -79,6 +79,27 @@ fn build(root: &Path) -> String {
     }
 }
 
+/// The version as shown: Cargo.toml's date (`2026.1.5`, as Cargo wants
+/// it, without leading zeros) as `2026.01.05`, and a second release the
+/// same day (`2026.1.5+2`) as `2026.01.05.2`. Set by tools/publish.
+fn shown_version() -> String {
+    let v = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let (date, n) = match v.split_once('+') {
+        Some((d, n)) => (d.to_string(), Some(n.to_string())),
+        None => (v.clone(), None),
+    };
+    let parts: Vec<&str> = date.split('.').collect();
+    let mut out = match parts.as_slice() {
+        [y, m, d] if m.len() <= 2 && d.len() <= 2 => format!("{y}.{m:0>2}.{d:0>2}"),
+        _ => date.clone(),
+    };
+    if let Some(n) = n {
+        out.push('.');
+        out.push_str(&n);
+    }
+    out
+}
+
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
     let mut all = Vec::new();
@@ -122,6 +143,7 @@ fn main() {
     }
     println!("cargo:rustc-env=KIRE_SOURCE={:016x}{:016x}", h[0], h[1]);
     println!("cargo:rustc-env=KIRE_BUILD={}", build(&root));
+    println!("cargo:rustc-env=KIRE_VERSION={}", shown_version());
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=isa");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));

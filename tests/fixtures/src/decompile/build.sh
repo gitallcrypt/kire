@@ -560,3 +560,6 @@ gcc -O2 -g -fno-stack-protector -fcf-protection=none in6.c -o "$out/in6"
 # `mov al, ah; shl al, 2; or al, ah` (changes 753 and 754): the first
 # byte write keeps ah.
 gcc -O2 -g -fno-stack-protector -fcf-protection=none ahbits.c -o "$out/ahbits"
+# A seventh argument in the slot `push rax` made, the slot read back after
+# the call (change 784); stackargs.c's ARM build is arm/stackargs-arm.
+clang -O2 -s stackargs.c -o "$out/stackargs-stripped"

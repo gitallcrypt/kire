@@ -1000,7 +1000,7 @@ fn projects_from_the_previous_version_are_upgraded() {
     assert_has(&p.run(&["info", "zoo"]), "-O1  [DWARF producer]");
     assert_eq!(
         scalar(&p, "SELECT value FROM meta WHERE key = 'schema_version'"),
-        "19"
+        "20"
     );
     assert_ne!(scalar(&p, "SELECT COUNT(*) FROM build_facts"), "0");
 }
@@ -1068,7 +1068,7 @@ fn projects_from_version_1_are_upgraded() {
     assert_has(&p.run(&["list"]), "hello");
     assert_eq!(
         scalar(&p, "SELECT value FROM meta WHERE key = 'schema_version'"),
-        "19"
+        "20"
     );
     let out = p.run(&["add", "--no-deps", &fx("hello")]);
     assert_has(&out, "unchanged, 13 functions found");
@@ -1442,11 +1442,7 @@ fn mcp_answers_while_an_old_analysis_is_made_again() {
         r[&1]["result"]["content"][0]["text"].as_str().unwrap(),
         "\"analysis\"",
     );
-    let version = env!("CARGO_PKG_VERSION")
-        .rsplit('.')
-        .next()
-        .unwrap()
-        .to_string();
+    let version = analysis_version();
     assert_eq!(
         scalar(&p, "SELECT value FROM meta WHERE key = 'analysis_version'"),
         version
@@ -6193,7 +6189,7 @@ fn analysis_again_after_changes() {
             "SELECT kind, why, changed IS NOT NULL, analysis_version FROM analysis_runs ORDER BY id",
         ],
     );
-    let version = env!("CARGO_PKG_VERSION").rsplit('.').next().unwrap();
+    let version = analysis_version();
     assert_has(&runs, &format!("full\tadded\t0\t{version}\n"));
     assert_has(
         &runs,
@@ -8781,17 +8777,35 @@ fn message_tested_by_a_chain_of_subtractions() {
     }
 }
 
+/// The analysis version, as `--version` says it.
+fn analysis_version() -> String {
+    let out = objdump(&["--version"]);
+    let first = out.lines().next().unwrap_or("").to_string();
+    first.rsplit_once(", analysis ").expect(&first).1.to_string()
+}
+
 #[test]
 fn version_names_the_analysis_and_the_commit() {
-    // `kire 0.1.213 (72c565f, 2026-11-11 08:20)`: the third number is
-    // the analysis version (a project another analysed is analysed
-    // again), then the commit built.
+    // `kire 2026.12.12 (72c565f, 2026-12-12 22:10), analysis 220`: the
+    // release's date (change 802; `.2` for a second one that day), the
+    // commit built, the analysis version (a project another analysed is
+    // analysed again).
     let out = objdump(&["--version"]);
     let first = out.lines().next().unwrap_or("");
-    let v = first.strip_prefix("kire 0.1.").expect(first);
-    let (n, rest) = v.split_once(' ').expect(first);
-    assert!(n.parse::<u32>().is_ok(), "{first}");
-    assert!(rest.starts_with('(') && rest.ends_with(')'), "{first}");
+    let v = first.strip_prefix("kire ").expect(first);
+    let (date, rest) = v.split_once(' ').expect(first);
+    let parts: Vec<&str> = date.split('.').collect();
+    assert!(
+        matches!(parts.len(), 3 | 4)
+            && parts[0].len() == 4
+            && parts[1].len() == 2
+            && parts[2].len() == 2
+            && parts.iter().all(|p| p.parse::<u32>().is_ok()),
+        "{first}"
+    );
+    let (build, analysis) = rest.rsplit_once(", analysis ").expect(first);
+    assert!(build.starts_with('(') && build.ends_with(')'), "{first}");
+    assert!(analysis.parse::<u32>().is_ok(), "{first}");
 }
 
 #[test]

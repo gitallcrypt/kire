@@ -921,28 +921,9 @@ pub struct Outcome {
 /// the decompiler keeps there or works out from it. A project analysed
 /// under another is analysed again in full when it is opened to write
 /// (`refresh_old_analysis`), and never worked out incrementally from.
-pub const ANALYSIS_VERSION: &str = "220";
-
-/// The version's third number is the analysis version.
-const _: () = assert!(
-    const_str_eq(env!("CARGO_PKG_VERSION_PATCH"), ANALYSIS_VERSION),
-    "Cargo.toml's version must end in ANALYSIS_VERSION"
-);
-
-const fn const_str_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+/// Raised by hand, apart from the version (a date since change 802; until
+/// then its third number): the number is in main.rs's `analysis_version!`.
+pub const ANALYSIS_VERSION: &str = analysis_version!();
 
 /// The analysis version a project's stored analysis has (none: from
 /// before versions were kept).

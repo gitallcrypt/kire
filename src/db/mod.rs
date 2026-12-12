@@ -19,6 +19,7 @@ mod consts;
 pub mod coverage;
 mod data;
 pub mod debug;
+pub mod debug_facts;
 mod decls;
 mod diff;
 mod events;
@@ -47,6 +48,8 @@ mod resolve;
 pub mod run;
 mod serve;
 mod store;
+pub mod sync;
+pub mod yara;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -59,7 +62,7 @@ use crate::model::Obj;
 use extract::Facts;
 use resolve::{Lookup, Searcher};
 
-pub const SCHEMA_VERSION: &str = "19";
+pub const SCHEMA_VERSION: &str = "20";
 
 #[derive(Args, Debug)]
 pub struct DbArgs {
@@ -244,6 +247,20 @@ pub enum DbAction {
         /// they are every 30 seconds (as `KIRE_PROGRESS=1`)
         #[arg(long)]
         progress: bool,
+        /// Treat input file(s) as raw firmware blobs (or U-Boot uImage / ARM Cortex-M),
+        /// wrapping them as ELF at `--base` so all Kire views, decompiler, and emulator work
+        #[arg(long)]
+        raw: bool,
+        /// Target architecture for `--raw` (x86_64, x86, aarch64, arm, armeb, mips, mipsbe;
+        /// auto-detected for U-Boot uImage and ARM Cortex-M)
+        #[arg(long, value_name = "ARCH")]
+        arch: Option<String>,
+        /// Load base address in hex for `--raw` (e.g. 0x80000000; auto-detected for uImage/Cortex-M)
+        #[arg(long, value_name = "HEX")]
+        base: Option<String>,
+        /// Entry point address in hex for `--raw` (defaults to `--base` or header entry)
+        #[arg(long, value_name = "HEX")]
+        entry: Option<String>,
     },
     /// Keep binaries' own bytes in the project (compressed, by SHA-256):
     /// disassembly and decompiled code work on another computer without
@@ -369,6 +386,21 @@ pub enum DbAction {
     /// comments, bookmarks, prototypes, variables, jump tables, structs
     /// renamed (BINARY: only that one)
     Annotations { binary: Option<String> },
+    /// Export annotations (names, comments, prototypes, variables, bookmarks,
+    /// struct names, debugger facts) as git-mergeable JSONL (BinSync-style)
+    ExportAnnotations {
+        binary: Option<String>,
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Import annotations from a `kire-annotations-v1` JSONL file by binary SHA-256
+    ImportAnnotations { file: PathBuf },
+    /// Generate a masked YARA rule from a function's machine code
+    Yara {
+        function: String,
+        #[arg(long = "max-bytes", default_value_t = 256)]
+        max_bytes: usize,
+    },
     /// Run a function: its code on an emulated machine (its calls to the
     /// binary's functions run too; the C library's common ones have
     /// stand-ins), and what it returns, writes and prints. ARGS: numbers
@@ -922,11 +954,57 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
             no_run_time_libraries,
             run_time_max_mb,
             progress,
+            raw,
+            arch,
+            base,
+            entry,
         } => {
             if *progress {
                 crate::progress::force();
             }
             let mut conn = open(&args.project, true)?;
+            let parse_hex_opt = |s: &Option<String>, label: &str| -> Result<Option<u64>, String> {
+                match s {
+                    None => Ok(None),
+                    Some(v) => {
+                        let clean = v.trim().strip_prefix("0x").or_else(|| v.trim().strip_prefix("0X")).unwrap_or(v.trim());
+                        u64::from_str_radix(clean, 16)
+                            .map(Some)
+                            .map_err(|_| format!("invalid hex {label}: `{v}`"))
+                    }
+                }
+            };
+            let base_addr = parse_hex_opt(base, "--base")?;
+            let entry_addr = parse_hex_opt(entry, "--entry")?;
+            let effective_files: Vec<PathBuf> = if *raw {
+                let carved_dir = args.project.with_extension("carved");
+                std::fs::create_dir_all(&carved_dir)
+                    .map_err(|e| format!("{}: {e}", carved_dir.display()))?;
+                let mut wrapped = Vec::with_capacity(files.len());
+                for f in files {
+                    let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+                    let (elf, note) = crate::firmware::prepare_raw_firmware_elf(
+                        &bytes,
+                        arch.as_deref(),
+                        base_addr,
+                        entry_addr,
+                    )?;
+                    let stem = f
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("firmware");
+                    let out_path = carved_dir.join(format!("{stem}.raw.elf"));
+                    std::fs::write(&out_path, &elf)
+                        .map_err(|e| format!("{}: {e}", out_path.display()))?;
+                    out.push_str(&format!("{note}\n"));
+                    wrapped.push(out_path);
+                }
+                wrapped
+            } else {
+                files.clone()
+            };
+            let files = &effective_files;
+            let no_deps = *no_deps || *raw;
             // (The folders and sysroot given are kept in the project for
             // later adds; those kept before are looked in too.)
             let searcher = libpaths::searcher(&conn, lib_paths, sysroot.as_deref())?;
@@ -1698,6 +1776,33 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
                     };
                     out.push_str(&notes::annotations_text(&notes::annotations(&conn, b)?));
                 }
+                DbAction::ExportAnnotations { binary, output } => {
+                    let b = match binary {
+                        Some(b) => Some(query::one(&conn, b)?.id),
+                        None => None,
+                    };
+                    let text = sync::export_annotations(&conn, b)?;
+                    if let Some(p) = output {
+                        std::fs::write(p, &text).map_err(|err| format!("{}: {err}", p.display()))?;
+                        out.push_str(&format!("wrote {}\n", p.display()));
+                    } else {
+                        out.push_str(&text);
+                    }
+                }
+                DbAction::ImportAnnotations { file } => {
+                    let text = std::fs::read_to_string(file)
+                        .map_err(|err| format!("{}: {err}", file.display()))?;
+                    let stats = sync::import_annotations(&conn, &text)?;
+                    out.push_str(&format!("{}\n", stats.summary()));
+                }
+                DbAction::Yara {
+                    function,
+                    max_bytes,
+                } => {
+                    let fid = funcs::resolve(&conn, function)?;
+                    let v = yara::generate_for_function(&conn, fid, *max_bytes)?;
+                    out.push_str(v["rule"].as_str().unwrap_or(""));
+                }
                 DbAction::Run {
                     binary,
                     function,
@@ -1997,6 +2102,8 @@ fn migrate(conn: &Connection, from: &str) -> Result<(), String> {
     // Version 19: resolved virtual and indirect field calls (`vcalls`:
     // new table created by the schema, filled in when binaries are added
     // or analysis runs).
+    // Version 20: explicitly recorded debugger runtime facts (`debugger_facts`:
+    // new table created by the schema).
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         params![SCHEMA_VERSION],
@@ -2041,7 +2148,7 @@ pub(crate) fn open_quick(path: &Path, create: bool) -> Result<Connection, String
         None => {
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?1), ('created_by', ?2), ('created_at', ?3), ('analysis_version', ?4)",
-                params![SCHEMA_VERSION, format!("kire {}", env!("CARGO_PKG_VERSION")), now(), analysis::ANALYSIS_VERSION],
+                params![SCHEMA_VERSION, format!("kire {}", env!("KIRE_VERSION")), now(), analysis::ANALYSIS_VERSION],
             )
             .map_err(e)?;
         }
@@ -3415,12 +3522,62 @@ fn add(
                 started.elapsed().as_secs_f64()
             ));
         }
-        // (At most four binaries at once: one big library alone can take
-        // a gigabyte while analysed, and each uses the cores the others
-        // leave.)
-        let chunk = crate::decompile::analysis::cores().clamp(1, 4);
+        // Group jobs respecting the memory budget: any full-analysis file whose
+        // estimated RAM exceeds the budget runs alone with fewer threads and
+        // says so up front; smaller files pack up to `chunk` at once until the
+        // batch estimate reaches the budget.
+        let max_cores = crate::decompile::analysis::cores();
+        let chunk = max_cores.clamp(1, 4);
+        let budget = crate::util::memory_budget_bytes();
+        let mut batches: Vec<(usize, usize, Option<usize>)> = Vec::new();
+        let mut bi = 0usize;
+        while bi < all.len() {
+            let sz0 = std::fs::metadata(&all[bi].path).map(|m| m.len()).unwrap_or(0);
+            let est0 = if light_of(&all[bi]) {
+                0
+            } else {
+                crate::util::estimate_analysis_bytes(sz0)
+            };
+            if est0 > budget {
+                let cap = (max_cores / 4).clamp(1, 4);
+                progress(&format!(
+                    "  {} ({} MB, est. {:.1} GB > {:.1} GB memory budget): analysing alone with {cap} thread{}",
+                    all[bi].path.display(),
+                    sz0 >> 20,
+                    est0 as f64 / (1024.0 * 1024.0 * 1024.0),
+                    budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                    if cap == 1 { "" } else { "s" }
+                ));
+                batches.push((bi, bi + 1, Some(cap)));
+                bi += 1;
+                continue;
+            }
+            let mut end = bi + 1;
+            let mut batch_est = est0;
+            while end < all.len() && end - bi < chunk {
+                let sz = std::fs::metadata(&all[end].path).map(|m| m.len()).unwrap_or(0);
+                let est = if light_of(&all[end]) {
+                    0
+                } else {
+                    crate::util::estimate_analysis_bytes(sz)
+                };
+                if est > budget || (batch_est + est > budget && end > bi) {
+                    break;
+                }
+                batch_est += est;
+                end += 1;
+            }
+            let cap = if batch_est > budget / 2 {
+                Some((max_cores / 2).clamp(1, 8))
+            } else {
+                None
+            };
+            batches.push((bi, end, cap));
+            bi = end;
+        }
         let mut done_in_level = 0usize;
-        for jobs in all.chunks(chunk) {
+        for (b_start, b_end, thread_cap) in batches {
+            let jobs = &all[b_start..b_end];
             // (A big file analysed in full: said when it starts, as its
             // group's lines come only when all of them are done.)
             for job in jobs {
@@ -3434,7 +3591,7 @@ fn add(
                     ));
                 }
             }
-            let results = analyse_all(jobs, &ctx);
+            let results = crate::util::with_thread_cap(thread_cap, || analyse_all(jobs, &ctx));
             for (job, items) in jobs.iter().zip(results) {
                 done_in_level += 1;
                 progress(&format!(

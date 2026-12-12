@@ -1,0 +1,3613 @@
+//! CIL-to-C# decompiler: lifts CIL bytecode + ECMA-335 exception regions into
+//! a typed C# AST, recovers structured control flow (`if`/`else`, `while`,
+//! `for`, `do`/`while`, `switch`, `try`/`catch`/`finally`), runs C# compiler
+//! lowering recovery (`lowerings`), and prints idiomatic C# with line-to-VA
+//! mapping.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+
+use crate::model::Obj;
+
+use super::cil::{self, EhClause, EhKind, MethodBody, Operand};
+use super::sig::{self, TypeSig};
+use super::{
+    Assembly, FD_ACCESS_MASK, FD_ASSEM, FD_FAM_OR_ASSEM, FD_FAMILY, FD_INIT_ONLY, FD_LITERAL,
+    FD_PRIVATE, FD_PUBLIC, FD_STATIC, MD_ABSTRACT, MD_ACCESS_MASK, MD_ASSEM, MD_FAM_OR_ASSEM,
+    MD_FAMILY, MD_FINAL, MD_PRIVATE, MD_PUBLIC, MD_STATIC, MD_VIRTUAL, MethodDef, TD_ABSTRACT,
+    TD_INTERFACE, TD_NESTED_ASSEMBLY, TD_NESTED_FAM_OR_ASSEM, TD_NESTED_FAMILY, TD_NESTED_PRIVATE,
+    TD_NESTED_PUBLIC, TD_PUBLIC, TD_SEALED, TD_VISIBILITY_MASK, Token, TypeDef,
+};
+
+pub mod lowerings;
+
+/// Binary operators in C# expressions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogAnd,
+    LogOr,
+    Coalesce,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::LogAnd => "&&",
+            BinOp::LogOr => "||",
+            BinOp::Coalesce => "??",
+        }
+    }
+
+    pub fn prec(self) -> u8 {
+        match self {
+            BinOp::Coalesce => 2,
+            BinOp::LogOr => 3,
+            BinOp::LogAnd => 4,
+            BinOp::BitOr => 5,
+            BinOp::BitXor => 6,
+            BinOp::BitAnd => 7,
+            BinOp::Eq | BinOp::Ne => 8,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 9,
+            BinOp::Shl | BinOp::Shr => 10,
+            BinOp::Add | BinOp::Sub => 11,
+            BinOp::Mul | BinOp::Div | BinOp::Rem => 12,
+        }
+    }
+
+    pub fn negate(self) -> Option<BinOp> {
+        Some(match self {
+            BinOp::Eq => BinOp::Ne,
+            BinOp::Ne => BinOp::Eq,
+            BinOp::Lt => BinOp::Ge,
+            BinOp::Le => BinOp::Gt,
+            BinOp::Gt => BinOp::Le,
+            BinOp::Ge => BinOp::Lt,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnOp {
+    Neg,
+    BitNot,
+    LogNot,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InterpPart {
+    Literal(String),
+    Expr(Expr),
+}
+
+/// A C# expression node.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Str(String),
+    Null,
+    This,
+    Arg(u16, String),
+    Local(u16, String),
+    Temp(String),
+    Ref(Box<Expr>),
+    Deref(Box<Expr>),
+    Field(Box<Expr>, String),
+    StaticField(String, String),
+    Index(Box<Expr>, Box<Expr>),
+    ArrayLen(Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Unary(UnOp, Box<Expr>),
+    Cast(String, Box<Expr>),
+    As(Box<Expr>, String),
+    Is(Box<Expr>, String),
+    Call {
+        target: Option<Box<Expr>>,
+        owner: String,
+        name: String,
+        generic_args: Vec<String>,
+        args: Vec<Expr>,
+        is_static: bool,
+    },
+    NewObj {
+        ty: String,
+        args: Vec<Expr>,
+    },
+    NewArr {
+        elem_ty: String,
+        len: Box<Expr>,
+    },
+    ArrayInit {
+        elem_ty: String,
+        elems: Vec<Expr>,
+    },
+    ObjInit {
+        ty: String,
+        args: Vec<Expr>,
+        inits: Vec<(String, Expr)>,
+    },
+    CollInit {
+        ty: String,
+        args: Vec<Expr>,
+        elems: Vec<Expr>,
+    },
+    NullCond(Box<Expr>, String),
+    NullCondCall {
+        target: Box<Expr>,
+        name: String,
+        generic_args: Vec<String>,
+        args: Vec<Expr>,
+    },
+    IsPattern(Box<Expr>, String, String),
+    Interpolated(Vec<InterpPart>),
+    FieldToken(Token),
+    TypeOf(String),
+    SizeOf(String),
+    Default(String),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    Await(Box<Expr>),
+    Delegate {
+        target: Option<Box<Expr>>,
+        method_tok: Token,
+        method_name: String,
+    },
+    Lambda {
+        params: Vec<String>,
+        body: Vec<Stmt>,
+        expr: Option<Box<Expr>>,
+    },
+    Raw(String),
+}
+
+impl Expr {
+    pub fn is_pure_atom(&self) -> bool {
+        matches!(
+            self,
+            Expr::Int(_)
+                | Expr::Float(_)
+                | Expr::Bool(_)
+                | Expr::Char(_)
+                | Expr::Str(_)
+                | Expr::Null
+                | Expr::This
+                | Expr::Arg(_, _)
+                | Expr::Local(_, _)
+                | Expr::Temp(_)
+        )
+    }
+
+    pub fn negate(self) -> Expr {
+        match self {
+            Expr::Bool(b) => Expr::Bool(!b),
+            Expr::Unary(UnOp::LogNot, inner) => *inner,
+            Expr::Binary(op, a, b) => {
+                if let Some(inv) = op.negate() {
+                    Expr::Binary(inv, a, b)
+                } else if op == BinOp::LogAnd {
+                    Expr::Binary(BinOp::LogOr, Box::new(a.negate()), Box::new(b.negate()))
+                } else if op == BinOp::LogOr {
+                    Expr::Binary(BinOp::LogAnd, Box::new(a.negate()), Box::new(b.negate()))
+                } else {
+                    Expr::Unary(UnOp::LogNot, Box::new(Expr::Binary(op, a, b)))
+                }
+            }
+            other => Expr::Unary(UnOp::LogNot, Box::new(other)),
+        }
+    }
+}
+
+/// One `catch` clause: `(type_name, var_name, optional_when_filter, handler_body)`.
+pub type CatchClause = (String, Option<String>, Option<Expr>, Vec<Stmt>);
+
+/// A C# statement node.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stmt {
+    Assign {
+        lhs: Expr,
+        rhs: Expr,
+        offset: u32,
+    },
+    Expr {
+        expr: Expr,
+        offset: u32,
+    },
+    Return {
+        val: Option<Expr>,
+        offset: u32,
+    },
+    Throw {
+        val: Option<Expr>,
+        offset: u32,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        offset: u32,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        offset: u32,
+    },
+    DoWhile {
+        body: Vec<Stmt>,
+        cond: Expr,
+        offset: u32,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        cond: Expr,
+        step: Option<Box<Stmt>>,
+        body: Vec<Stmt>,
+        offset: u32,
+    },
+    ForEach {
+        var_ty: String,
+        var_name: String,
+        iterable: Expr,
+        body: Vec<Stmt>,
+        offset: u32,
+    },
+    Using {
+        var_decl: Option<(String, String)>,
+        resource: Expr,
+        body: Vec<Stmt>,
+        offset: u32,
+    },
+    Lock {
+        obj: Expr,
+        body: Vec<Stmt>,
+        offset: u32,
+    },
+    Switch {
+        expr: Expr,
+        cases: Vec<(Vec<String>, Vec<Stmt>)>,
+        default: Vec<Stmt>,
+        offset: u32,
+    },
+    Try {
+        body: Vec<Stmt>,
+        catches: Vec<CatchClause>,
+        finally_body: Vec<Stmt>,
+        fault_body: Vec<Stmt>,
+        offset: u32,
+    },
+    YieldReturn {
+        val: Expr,
+        offset: u32,
+    },
+    YieldBreak {
+        offset: u32,
+    },
+    Break {
+        offset: u32,
+    },
+    Continue {
+        offset: u32,
+    },
+    Label(u32),
+    Goto {
+        target: u32,
+        offset: u32,
+    },
+    Comment(String),
+}
+
+/// Output of decompiling one .NET method to C#.
+#[derive(Clone, Debug)]
+pub struct DecompiledCs {
+    pub code: String,
+    /// `(1-based line number, VA)` pairs for UI/disasm sync.
+    pub line_addrs: Vec<(usize, u64)>,
+}
+
+/// Decompile a single .NET `MethodDef` to C# (standalone view, includes `Type.` prefix).
+pub fn decompile_method(obj: &Obj, asm: &Assembly, method: &MethodDef) -> DecompiledCs {
+    decompile_method_inner(obj, asm, method, true)
+}
+
+/// Decompile a single .NET `MethodDef` for inclusion inside its enclosing `class`/`struct`.
+pub fn decompile_method_in_class(obj: &Obj, asm: &Assembly, method: &MethodDef) -> DecompiledCs {
+    decompile_method_inner(obj, asm, method, false)
+}
+
+fn decompile_method_inner(
+    obj: &Obj,
+    asm: &Assembly,
+    method: &MethodDef,
+    qualify_name: bool,
+) -> DecompiledCs {
+    let owner_gen = asm.generic_param_names(method.owner_type);
+    let method_gen = asm.generic_param_names(method.token);
+
+    // Check for async or iterator state machine attribute first!
+    if let Some(sm) = lowerings::try_decompile_state_machine(obj, asm, method, qualify_name) {
+        return sm;
+    }
+
+    let sig_header =
+        format_method_signature(asm, method, &owner_gen, &method_gen, false, qualify_name);
+
+    // P/Invoke method: emit `[DllImport(...)] extern` declaration.
+    if let Some(pi) = asm.pinvoke_for(method.token) {
+        let mut code = String::new();
+        let _ = writeln!(
+            code,
+            "[DllImport(\"{}\", EntryPoint = \"{}\")]",
+            pi.module_name, pi.import_name
+        );
+        let _ = writeln!(code, "{sig_header};");
+        return DecompiledCs {
+            code,
+            line_addrs: Vec::new(),
+        };
+    }
+
+    let Some(body) = cil::parse_method_body(obj, asm, method) else {
+        let mut code = format!("{sig_header};\n");
+        if (method.flags & MD_ABSTRACT) == 0 {
+            code.push_str("// (extern or runtime-implemented method)\n");
+        }
+        return DecompiledCs {
+            code,
+            line_addrs: Vec::new(),
+        };
+    };
+
+    let (mut stmts, local_names, local_types) =
+        lift_and_structure(obj, asm, method, &body, &owner_gen, &method_gen);
+
+    // Run Stage 4 C# compiler lowering recovery passes, then static deobfuscation.
+    lowerings::apply_all(
+        obj,
+        asm,
+        method,
+        &mut stmts,
+        &local_names,
+        &local_types,
+    );
+    super::deobf::deobfuscate_stmts(obj, asm, &mut stmts);
+
+    render_method(
+        &sig_header,
+        &stmts,
+        &local_names,
+        &local_types,
+        body.code_va,
+    )
+}
+
+/// Decompile an entire `.NET` assembly into a single recompilable C# source file.
+pub fn decompile_assembly(obj: &Obj, asm: &Assembly) -> String {
+    let mut out = String::new();
+    out.push_str("using System;\n");
+    out.push_str("using System.Collections.Generic;\n");
+    out.push_str("using System.IO;\n");
+    out.push_str("using System.Runtime.InteropServices;\n");
+    out.push_str("using System.Text;\n");
+    out.push_str("using System.Threading;\n");
+    out.push_str("using System.Threading.Tasks;\n\n");
+
+    for td in &asm.type_defs {
+        if td.name == "<Module>"
+            || td.name.starts_with("<PrivateImplementationDetails>")
+            || td.name.starts_with("<>")
+            || td.name.contains(">d__")
+            || asm.nested_enclosing.contains_key(&td.token)
+        {
+            continue;
+        }
+        out.push_str(&decompile_type(obj, asm, td));
+        out.push('\n');
+    }
+    out
+}
+
+/// Decompile an entire `TypeDef` (class/struct/interface/enum) to C#.
+pub fn decompile_type(obj: &Obj, asm: &Assembly, td: &TypeDef) -> String {
+    let mut out = String::new();
+    let type_gen = asm.generic_param_names(td.token);
+    if !td.namespace.is_empty() && !asm.nested_enclosing.contains_key(&td.token) {
+        let _ = writeln!(out, "namespace {}", td.namespace);
+        let _ = writeln!(out, "{{");
+    }
+    let indent = if !td.namespace.is_empty() && !asm.nested_enclosing.contains_key(&td.token) {
+        "    "
+    } else {
+        ""
+    };
+
+    let vis = type_visibility(td.flags);
+    let extends_full = if td.extends.is_null() {
+        String::new()
+    } else {
+        asm.full_type_name(td.extends)
+    };
+    let is_enum = extends_full == "System.Enum";
+    let is_struct = extends_full == "System.ValueType";
+    let is_iface = (td.flags & TD_INTERFACE) != 0;
+    let is_record = !is_enum
+        && !is_iface
+        && asm.properties.iter().any(|p| p.owner_type == td.token && p.name == "EqualityContract");
+
+    // Emit notable parameterless custom attributes on the type.
+    for ca in &asm.custom_attrs {
+        if ca.parent != td.token {
+            continue;
+        }
+        let (attr, _, msig, _) = asm.resolve_method_token(ca.ctor);
+        if msig.as_ref().is_some_and(|s| !s.params.is_empty()) {
+            continue;
+        }
+        if let Some(short) = printable_attr_name(&attr) {
+            let _ = writeln!(out, "{indent}[{short}]");
+        }
+    }
+
+    let kind_kw = if is_iface {
+        "interface"
+    } else if is_enum {
+        "enum"
+    } else if is_record && is_struct {
+        "record struct"
+    } else if is_record {
+        "record"
+    } else if is_struct {
+        "struct"
+    } else {
+        let is_abs = (td.flags & TD_ABSTRACT) != 0;
+        let is_sealed = (td.flags & TD_SEALED) != 0;
+        if is_abs && is_sealed {
+            "static class"
+        } else if is_abs {
+            "abstract class"
+        } else if is_sealed {
+            "sealed class"
+        } else {
+            "class"
+        }
+    };
+
+    let base_name = sig::strip_generic_arity(&td.name);
+    let gen_str = if type_gen.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", type_gen.join(", "))
+    };
+
+    let mut bases = Vec::new();
+    if !is_enum
+        && !is_struct
+        && !is_iface
+        && !extends_full.is_empty()
+        && extends_full != "System.Object"
+    {
+        bases.push(asm.short_type_name(td.extends));
+    }
+    for &(cls, iface) in &asm.interfaces {
+        if cls == td.token {
+            bases.push(asm.short_type_name(iface));
+        }
+    }
+    let base_clause = if bases.is_empty() {
+        String::new()
+    } else {
+        format!(" : {}", bases.join(", "))
+    };
+
+    let _ = writeln!(out, "{indent}{vis}{kind_kw} {base_name}{gen_str}{base_clause}");
+    let _ = writeln!(out, "{indent}{{");
+
+    let fs = td.field_start.saturating_sub(1) as usize;
+    let fe = td.field_end.saturating_sub(1).min(asm.fields.len() as u32) as usize;
+    if is_enum {
+        for f in asm.fields.get(fs..fe).into_iter().flatten() {
+            if (f.flags & FD_LITERAL) != 0 {
+                let val = asm
+                    .constant_for(f.token)
+                    .map(Assembly::format_constant)
+                    .unwrap_or_else(|| "0".into());
+                let _ = writeln!(out, "{indent}    {} = {val},", f.name);
+            }
+        }
+    } else {
+        for f in asm.fields.get(fs..fe).into_iter().flatten() {
+            // Skip compiler-generated backing fields when a matching auto-property exists
+            if f.name.ends_with(">k__BackingField") {
+                continue;
+            }
+            let fvis = field_visibility(f.flags);
+            let mods = field_modifiers(f.flags);
+            let fty = f
+                .field_type
+                .as_ref()
+                .map(|t| t.format_cs(asm, &type_gen, &[]))
+                .unwrap_or_else(|| "object".into());
+            if let Some(c) = asm.constant_for(f.token) {
+                let _ = writeln!(
+                    out,
+                    "{indent}    {fvis}{mods}{fty} {} = {};",
+                    f.name,
+                    Assembly::format_constant(c)
+                );
+            } else {
+                let _ = writeln!(out, "{indent}    {fvis}{mods}{fty} {};", f.name);
+            }
+        }
+
+        // Properties
+        let mut prop_methods = HashSet::new();
+        for p in &asm.properties {
+            if p.owner_type != td.token {
+                continue;
+            }
+            if is_record && p.name == "EqualityContract" {
+                if let Some(g) = p.getter {
+                    prop_methods.insert(g);
+                }
+                continue;
+            }
+            if let Some(g) = p.getter {
+                prop_methods.insert(g);
+            }
+            if let Some(s) = p.setter {
+                prop_methods.insert(s);
+            }
+            let (has_this, pty) = sig::parse_property_sig(&p.signature)
+                .map(|(ht, t, _)| (ht, t.format_cs(asm, &type_gen, &[])))
+                .unwrap_or_else(|| (true, "object".into()));
+            let stat_kw = if has_this { "" } else { "static " };
+            let getter_m = p.getter.and_then(|t| asm.method_by_tok(t));
+            let setter_m = p.setter.and_then(|t| asm.method_by_tok(t));
+            let is_auto = getter_m.is_some_and(|m| is_trivial_backing_accessor(obj, asm, m))
+                && setter_m.is_some_and(|m| is_trivial_backing_accessor(obj, asm, m));
+            let is_override = getter_m
+                .or(setter_m)
+                .is_some_and(|m| (m.flags & MD_VIRTUAL) != 0 && (m.flags & 0x0100) == 0);
+            let virt_kw = if is_override { "override " } else { "" };
+            let pvis = getter_m
+                .or(setter_m)
+                .map(|m| method_visibility(m.flags))
+                .unwrap_or("public ");
+            if is_auto {
+                let _ = writeln!(
+                    out,
+                    "{indent}    {pvis}{stat_kw}{virt_kw}{pty} {} {{ get; set; }}",
+                    p.name
+                );
+            } else {
+                let _ = writeln!(out, "{indent}    {pvis}{stat_kw}{virt_kw}{pty} {}", p.name);
+                let _ = writeln!(out, "{indent}    {{");
+                if let Some(gm) = getter_m {
+                    let dec = decompile_method_in_class(obj, asm, gm);
+                    let _ = writeln!(out, "{indent}        get");
+                    for line in dec.code.lines().skip(1) {
+                        let _ = writeln!(out, "{indent}        {line}");
+                    }
+                }
+                if let Some(sm) = setter_m {
+                    let dec = decompile_method_in_class(obj, asm, sm);
+                    let _ = writeln!(out, "{indent}        set");
+                    for line in dec.code.lines().skip(1) {
+                        let _ = writeln!(out, "{indent}        {line}");
+                    }
+                }
+                let _ = writeln!(out, "{indent}    }}");
+            }
+        }
+
+        // Events
+        let mut event_methods = HashSet::new();
+        for ev in &asm.events {
+            if ev.owner_type != td.token {
+                continue;
+            }
+            if let Some(a) = ev.adder {
+                event_methods.insert(a);
+            }
+            if let Some(r) = ev.remover {
+                event_methods.insert(r);
+            }
+            let ety = asm.short_type_name(ev.event_type);
+            let _ = writeln!(out, "{indent}    public event {ety} {};", ev.name);
+        }
+
+        // Methods
+        let ms = td.method_start.saturating_sub(1) as usize;
+        let me = td.method_end.saturating_sub(1).min(asm.methods.len() as u32) as usize;
+        for m in asm.methods.get(ms..me).into_iter().flatten() {
+            if is_record
+                && matches!(
+                    m.name.as_str(),
+                    "get_EqualityContract"
+                        | "PrintMembers"
+                        | "<Clone>$"
+                        | "op_Equality"
+                        | "op_Inequality"
+                        | "ToString"
+                        | "GetHashCode"
+                        | "Equals"
+                )
+            {
+                continue;
+            }
+            if event_methods.contains(&m.token) || prop_methods.contains(&m.token) {
+                continue;
+            }
+            let _ = writeln!(out);
+            let dec = decompile_method_in_class(obj, asm, m);
+            for line in dec.code.lines() {
+                let _ = writeln!(out, "{indent}    {line}");
+            }
+        }
+    }
+
+    let _ = writeln!(out, "{indent}}}");
+    if !td.namespace.is_empty() && !asm.nested_enclosing.contains_key(&td.token) {
+        let _ = writeln!(out, "}}");
+    }
+    out
+}
+
+fn printable_attr_name(attr: &str) -> Option<String> {
+    let short = attr.rsplit('.').next().unwrap_or(attr);
+    // Skip noisy compiler-internal attributes.
+    if matches!(
+        short,
+        "CompilerGeneratedAttribute"
+            | "AsyncStateMachineAttribute"
+            | "IteratorStateMachineAttribute"
+            | "NullableAttribute"
+            | "NullableContextAttribute"
+            | "RefSafetyRulesAttribute"
+            | "EmbeddedAttribute"
+            | "DebuggerBrowsableAttribute"
+            | "DebuggerDisplayAttribute"
+    ) {
+        return None;
+    }
+    Some(short.strip_suffix("Attribute").unwrap_or(short).to_string())
+}
+
+fn is_trivial_backing_accessor(obj: &Obj, asm: &Assembly, m: &MethodDef) -> bool {
+    let Some(body) = cil::parse_method_body(obj, asm, m) else {
+        return false;
+    };
+    body.instrs.len() <= 5
+        && body.instrs.iter().any(|i| {
+            if let Operand::Token(t) = i.operand {
+                let (_, fname, _) = asm.resolve_field_token(t);
+                fname.ends_with(">k__BackingField")
+            } else {
+                false
+            }
+        })
+}
+
+pub(crate) fn format_method_signature(
+    asm: &Assembly,
+    method: &MethodDef,
+    owner_gen: &[String],
+    method_gen: &[String],
+    is_async: bool,
+    qualify_name: bool,
+) -> String {
+    let owner_is_iface = asm
+        .type_def(method.owner_type)
+        .is_some_and(|t| (t.flags & TD_INTERFACE) != 0);
+    let vis = if owner_is_iface {
+        ""
+    } else {
+        method_visibility(method.flags)
+    };
+    let mut mods = String::new();
+    if (method.flags & MD_STATIC) != 0 {
+        mods.push_str("static ");
+    }
+    if !owner_is_iface {
+        if (method.flags & MD_ABSTRACT) != 0 {
+            mods.push_str("abstract ");
+        } else if (method.flags & MD_VIRTUAL) != 0 {
+            // ECMA-335 VtableLayoutMask: `0x0100` (NewSlot) = new `virtual`; without NewSlot = `override`.
+            if (method.flags & 0x0100) == 0 {
+                mods.push_str("override ");
+            } else if (method.flags & MD_FINAL) == 0 {
+                mods.push_str("virtual ");
+            }
+        }
+    }
+    if asm.pinvoke_for(method.token).is_some() {
+        mods.push_str("extern ");
+    }
+    if is_async {
+        mods.push_str("async ");
+    }
+
+    let param_names = asm.method_param_names(method);
+    let param_flags = asm.method_param_flags(method);
+    let params: Vec<String> = method
+        .signature
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let seq = i as u16 + 1;
+            let pflags = param_flags.get(&seq).copied().unwrap_or(0);
+            let pname = param_names
+                .get(&seq)
+                .cloned()
+                .unwrap_or_else(|| format!("arg{i}"));
+            let ty_str = if let TypeSig::ByRef(inner) = p {
+                let dir = if (pflags & 0x0002) != 0 && (pflags & 0x0001) == 0 {
+                    "out"
+                } else if (pflags & 0x0001) != 0 && (pflags & 0x0002) == 0 {
+                    "in"
+                } else {
+                    "ref"
+                };
+                format!("{dir} {}", inner.format_cs(asm, owner_gen, method_gen))
+            } else {
+                p.format_cs(asm, owner_gen, method_gen)
+            };
+            format!("{ty_str} {pname}")
+        })
+        .collect();
+
+    let gen_str = if method_gen.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", method_gen.join(", "))
+    };
+
+    if method.name == ".ctor" || method.name == ".cctor" {
+        let owner_name = asm
+            .type_def(method.owner_type)
+            .map(|t| sig::strip_generic_arity(&t.name).to_string())
+            .unwrap_or_else(|| "Type".into());
+        if method.name == ".cctor" {
+            format!("static {owner_name}()")
+        } else {
+            format!("{vis}{owner_name}({})", params.join(", "))
+        }
+    } else {
+        let ret = method.signature.ret.format_cs(asm, owner_gen, method_gen);
+        let owner = asm
+            .type_def(method.owner_type)
+            .map(|t| sig::strip_generic_arity(&t.name).to_string())
+            .unwrap_or_default();
+        let qual = if !qualify_name || owner.is_empty() || owner == "<Module>" {
+            method.name.clone()
+        } else {
+            format!("{owner}.{}", method.name)
+        };
+        format!("{vis}{mods}{ret} {qual}{gen_str}({})", params.join(", "))
+    }
+}
+
+fn type_visibility(flags: u32) -> &'static str {
+    match flags & TD_VISIBILITY_MASK {
+        TD_PUBLIC | TD_NESTED_PUBLIC => "public ",
+        TD_NESTED_PRIVATE => "private ",
+        TD_NESTED_FAMILY => "protected ",
+        TD_NESTED_ASSEMBLY => "internal ",
+        TD_NESTED_FAM_OR_ASSEM => "protected internal ",
+        _ => "internal ",
+    }
+}
+
+fn method_visibility(flags: u16) -> &'static str {
+    match flags & MD_ACCESS_MASK {
+        MD_PUBLIC => "public ",
+        MD_PRIVATE => "private ",
+        MD_FAMILY => "protected ",
+        MD_ASSEM => "internal ",
+        MD_FAM_OR_ASSEM => "protected internal ",
+        _ => "",
+    }
+}
+
+fn field_visibility(flags: u16) -> &'static str {
+    match flags & FD_ACCESS_MASK {
+        FD_PUBLIC => "public ",
+        FD_PRIVATE => "private ",
+        FD_FAMILY => "protected ",
+        FD_ASSEM => "internal ",
+        FD_FAM_OR_ASSEM => "protected internal ",
+        _ => "",
+    }
+}
+
+fn field_modifiers(flags: u16) -> &'static str {
+    if (flags & FD_LITERAL) != 0 {
+        "const "
+    } else if (flags & FD_STATIC) != 0 && (flags & FD_INIT_ONLY) != 0 {
+        "static readonly "
+    } else if (flags & FD_STATIC) != 0 {
+        "static "
+    } else if (flags & FD_INIT_ONLY) != 0 {
+        "readonly "
+    } else {
+        ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Basic-block CFG & symbolic stack lifter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum Term {
+    Fallthrough(u32),
+    Goto(u32),
+    Branch {
+        cond: Expr,
+        true_target: u32,
+        false_target: u32,
+        offset: u32,
+    },
+    Switch {
+        expr: Expr,
+        targets: Vec<u32>,
+        default_target: u32,
+        offset: u32,
+    },
+    Leave(u32),
+    Return(Option<Expr>, u32),
+    Throw(Option<Expr>, u32),
+    EndFinally,
+    EndFilter(Option<Expr>),
+    None,
+}
+
+#[derive(Clone, Debug)]
+struct BasicBlock {
+    start: u32,
+    end: u32,
+    stmts: Vec<Stmt>,
+    term: Term,
+}
+
+impl BasicBlock {
+    fn succs(&self) -> Vec<u32> {
+        match &self.term {
+            Term::Fallthrough(t) | Term::Goto(t) | Term::Leave(t) => vec![*t],
+            Term::Branch {
+                true_target,
+                false_target,
+                ..
+            } => vec![*true_target, *false_target],
+            Term::Switch {
+                targets,
+                default_target,
+                ..
+            } => {
+                let mut v = targets.clone();
+                v.push(*default_target);
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn lift_and_structure(
+    obj: &Obj,
+    asm: &Assembly,
+    method: &MethodDef,
+    body: &MethodBody,
+    owner_gen: &[String],
+    method_gen: &[String],
+) -> (Vec<Stmt>, Vec<String>, Vec<String>) {
+    let local_types: Vec<String> = body
+        .locals
+        .iter()
+        .map(|t| t.format_cs(asm, owner_gen, method_gen))
+        .collect();
+    let pdb_locals = asm.local_names.get(&method.token.row());
+    let local_names: Vec<String> = (0..body.locals.len())
+        .map(|i| {
+            pdb_locals
+                .and_then(|m| m.get(&(i as u16)))
+                .cloned()
+                .unwrap_or_else(|| format!("v{i}"))
+        })
+        .collect();
+
+    if body.instrs.is_empty() {
+        return (Vec::new(), local_names, local_types);
+    }
+
+    // 1. Find basic block leaders.
+    let mut leaders: BTreeSet<u32> = BTreeSet::new();
+    leaders.insert(body.instrs[0].offset);
+    for eh in &body.eh_clauses {
+        leaders.insert(eh.try_offset);
+        leaders.insert(eh.try_offset + eh.try_length);
+        leaders.insert(eh.handler_offset);
+        leaders.insert(eh.handler_offset + eh.handler_length);
+        if eh.kind == EhKind::Filter {
+            leaders.insert(eh.class_token_or_filter);
+        }
+    }
+    for (idx, ins) in body.instrs.iter().enumerate() {
+        let next_off = body
+            .instrs
+            .get(idx + 1)
+            .map(|n| n.offset)
+            .unwrap_or(body.code_size);
+        match &ins.operand {
+            Operand::Branch(t) => {
+                leaders.insert(*t);
+                leaders.insert(next_off);
+            }
+            Operand::Switch(ts) => {
+                for &t in ts {
+                    leaders.insert(t);
+                }
+                leaders.insert(next_off);
+            }
+            _ => {
+                if matches!(ins.opcode, 0x2A | 0x7A | 0xDC | 0xFE11 | 0xFE1A) {
+                    leaders.insert(next_off);
+                }
+            }
+        }
+    }
+
+    let instr_offsets: HashSet<u32> = body.instrs.iter().map(|i| i.offset).collect();
+    let block_starts: Vec<u32> = leaders
+        .into_iter()
+        .filter(|o| instr_offsets.contains(o))
+        .collect();
+    let leader_set: HashSet<u32> = block_starts.iter().copied().collect();
+
+    // Map catch/filter handler start offsets -> exception variable name
+    let mut catch_entry_var: HashMap<u32, String> = HashMap::new();
+    for (i, eh) in body.eh_clauses.iter().enumerate() {
+        if matches!(eh.kind, EhKind::Catch | EhKind::Filter) {
+            let ex_name = format!("ex{i}");
+            catch_entry_var
+                .entry(eh.handler_offset)
+                .or_insert_with(|| ex_name.clone());
+            if eh.kind == EhKind::Filter {
+                catch_entry_var
+                    .entry(eh.class_token_or_filter)
+                    .or_insert(ex_name);
+            }
+        }
+    }
+
+    // 2. Lift each basic block symbolically, propagating non-empty stacks across
+    //    block edges via named `stack_<target>_<i>` temporaries.
+    let mut blocks: BTreeMap<u32, BasicBlock> = BTreeMap::new();
+    let mut entry_stacks: HashMap<u32, Vec<Expr>> = HashMap::new();
+    for (&off, ex_name) in &catch_entry_var {
+        entry_stacks.insert(off, vec![Expr::Temp(ex_name.clone())]);
+    }
+    let mut visited = HashSet::new();
+    let mut worklist = VecDeque::new();
+    worklist.push_back(block_starts[0]);
+    for &off in catch_entry_var.keys() {
+        worklist.push_back(off);
+    }
+    for eh in &body.eh_clauses {
+        if matches!(eh.kind, EhKind::Finally | EhKind::Fault) {
+            worklist.push_back(eh.handler_offset);
+        }
+    }
+
+    let param_names = asm.method_param_names(method);
+    let mut tmp_counter = 0u32;
+
+    // Index instructions by offset for quick slicing.
+    let mut idx_by_off: HashMap<u32, usize> = HashMap::new();
+    for (i, ins) in body.instrs.iter().enumerate() {
+        idx_by_off.insert(ins.offset, i);
+    }
+
+    while let Some(start) = worklist.pop_front() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let Some(&start_idx) = idx_by_off.get(&start) else {
+            continue;
+        };
+        let mut end_idx = start_idx + 1;
+        while end_idx < body.instrs.len() && !leader_set.contains(&body.instrs[end_idx].offset) {
+            end_idx += 1;
+        }
+        let end_off = body
+            .instrs
+            .get(end_idx)
+            .map(|i| i.offset)
+            .unwrap_or(body.code_size);
+
+        let mut stack = entry_stacks.get(&start).cloned().unwrap_or_default();
+        let mut stmts = Vec::new();
+        let mut term = Term::Fallthrough(end_off);
+        let mut constrained: Option<Token> = None;
+
+        for ins in &body.instrs[start_idx..end_idx] {
+            let off = ins.offset;
+            match ins.opcode {
+                0x00 => {} // nop
+                0x01 => stmts.push(Stmt::Comment("break".into())),
+                // ldarg.0 .. ldarg.3, ldarg.s, ldarg
+                0x02..=0x05 => {
+                    let idx = ins.opcode - 0x02;
+                    stack.push(arg_expr(method, &param_names, idx));
+                }
+                0x0E | 0xFE09 => {
+                    if let Operand::Var(idx) = ins.operand {
+                        stack.push(arg_expr(method, &param_names, idx));
+                    }
+                }
+                0x0F | 0xFE0A => {
+                    if let Operand::Var(idx) = ins.operand {
+                        stack.push(Expr::Ref(Box::new(arg_expr(method, &param_names, idx))));
+                    }
+                }
+                0x10 | 0xFE0B => {
+                    if let Operand::Var(idx) = ins.operand {
+                        let v = pop(&mut stack);
+                        stmts.push(Stmt::Assign {
+                            lhs: arg_expr(method, &param_names, idx),
+                            rhs: v,
+                            offset: off,
+                        });
+                    }
+                }
+                // ldloc.0 .. ldloc.3, ldloc.s, ldloc
+                0x06..=0x09 => {
+                    let idx = ins.opcode - 0x06;
+                    stack.push(local_expr(&local_names, idx));
+                }
+                0x11 | 0xFE0C => {
+                    if let Operand::Var(idx) = ins.operand {
+                        stack.push(local_expr(&local_names, idx));
+                    }
+                }
+                0x12 | 0xFE0D => {
+                    if let Operand::Var(idx) = ins.operand {
+                        stack.push(Expr::Ref(Box::new(local_expr(&local_names, idx))));
+                    }
+                }
+                // stloc.0 .. stloc.3, stloc.s, stloc
+                0x0A..=0x0D => {
+                    let idx = ins.opcode - 0x0A;
+                    let v = pop(&mut stack);
+                    let rhs = coerce_bool_if_needed(v, body.locals.get(idx as usize));
+                    stmts.push(Stmt::Assign {
+                        lhs: local_expr(&local_names, idx),
+                        rhs,
+                        offset: off,
+                    });
+                }
+                0x13 | 0xFE0E => {
+                    if let Operand::Var(idx) = ins.operand {
+                        let v = pop(&mut stack);
+                        let rhs = coerce_bool_if_needed(v, body.locals.get(idx as usize));
+                        stmts.push(Stmt::Assign {
+                            lhs: local_expr(&local_names, idx),
+                            rhs,
+                            offset: off,
+                        });
+                    }
+                }
+                0x14 => stack.push(Expr::Null),
+                0x15 => stack.push(Expr::Int(-1)),
+                0x16..=0x1E => stack.push(Expr::Int((ins.opcode - 0x16) as i64)),
+                0x1F => {
+                    if let Operand::I8(v) = ins.operand {
+                        stack.push(Expr::Int(v as i64));
+                    }
+                }
+                0x20 => {
+                    if let Operand::I32(v) = ins.operand {
+                        stack.push(Expr::Int(v as i64));
+                    }
+                }
+                0x21 => {
+                    if let Operand::I64(v) = ins.operand {
+                        stack.push(Expr::Int(v));
+                    }
+                }
+                0x22 => {
+                    if let Operand::F32(v) = ins.operand {
+                        stack.push(Expr::Float(v as f64));
+                    }
+                }
+                0x23 => {
+                    if let Operand::F64(v) = ins.operand {
+                        stack.push(Expr::Float(v));
+                    }
+                }
+                0x25 => {
+                    // dup
+                    let top = pop(&mut stack);
+                    if top.is_pure_atom() {
+                        stack.push(top.clone());
+                        stack.push(top);
+                    } else {
+                        let t = format!("dup{tmp_counter}");
+                        tmp_counter += 1;
+                        stmts.push(Stmt::Assign {
+                            lhs: Expr::Temp(t.clone()),
+                            rhs: top,
+                            offset: off,
+                        });
+                        stack.push(Expr::Temp(t.clone()));
+                        stack.push(Expr::Temp(t));
+                    }
+                }
+                0x26 => {
+                    // pop
+                    let v = pop(&mut stack);
+                    if !v.is_pure_atom() {
+                        stmts.push(Stmt::Expr {
+                            expr: v,
+                            offset: off,
+                        });
+                    }
+                }
+                // call / callvirt
+                0x28 | 0x6F => {
+                    let _c = constrained.take();
+                    if let Operand::Token(mut tok) = ins.operand {
+                        let mut proxy_newobj = false;
+                        if let Some((real_tok, is_new)) = super::deobf::resolve_proxy_call(obj, asm, tok) {
+                            tok = real_tok;
+                            proxy_newobj = is_new;
+                        }
+                        if proxy_newobj {
+                            let (owner, _, msig, _) = asm.resolve_method_token(tok);
+                            let argc = msig.as_ref().map(|s| s.params.len()).unwrap_or(0);
+                            let args = pop_n(&mut stack, argc);
+                            stack.push(Expr::NewObj { ty: owner, args });
+                        } else {
+                            lift_call(
+                                asm,
+                                owner_gen,
+                                method_gen,
+                                tok,
+                                &mut stack,
+                                &mut stmts,
+                                off,
+                            );
+                        }
+                    }
+                }
+                // newobj
+                0x73 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (owner, _, msig, gargs) = asm.resolve_method_token(tok);
+                        let argc = msig.as_ref().map(|s| s.params.len()).unwrap_or(0);
+                        let mut args = pop_n(&mut stack, argc);
+                        if let Some(ref s) = msig {
+                            for (a, pt) in args.iter_mut().zip(s.params.iter()) {
+                                *a = coerce_bool_if_needed(a.clone(), Some(pt));
+                            }
+                        }
+                        let ty = if gargs.is_empty() {
+                            owner
+                        } else {
+                            let gs: Vec<String> = gargs
+                                .iter()
+                                .map(|g| g.format_cs(asm, owner_gen, method_gen))
+                                .collect();
+                            format!("{}<{}>", sig::strip_generic_arity(&owner), gs.join(", "))
+                        };
+                        // Recognize delegate construction: `new Func<...>(target, ldftn ...)`
+                        if args.len() == 2
+                            && matches!(args[1], Expr::Delegate { .. })
+                        {
+                            if let Expr::Delegate {
+                                method_tok,
+                                method_name,
+                                ..
+                            } = args.remove(1)
+                            {
+                                let target = if matches!(args[0], Expr::Null) {
+                                    None
+                                } else {
+                                    Some(Box::new(args.remove(0)))
+                                };
+                                stack.push(Expr::Delegate {
+                                    target,
+                                    method_tok,
+                                    method_name,
+                                });
+                            }
+                        } else {
+                            stack.push(Expr::NewObj { ty, args });
+                        }
+                    }
+                }
+                // ret
+                0x2A => {
+                    let val = if method.signature.ret.is_void() {
+                        None
+                    } else {
+                        Some(coerce_bool_if_needed(
+                            pop(&mut stack),
+                            Some(&method.signature.ret),
+                        ))
+                    };
+                    term = Term::Return(val, off);
+                }
+                // unconditional branch
+                0x2B | 0x38 => {
+                    if let Operand::Branch(t) = ins.operand {
+                        term = Term::Goto(t);
+                    }
+                }
+                // conditional branches
+                0x2C | 0x39 => {
+                    if let Operand::Branch(t) = ins.operand {
+                        let v = pop(&mut stack);
+                        let cond = make_false_cond_typed(v, asm, method, body);
+                        term = Term::Branch {
+                            cond,
+                            true_target: t,
+                            false_target: end_off,
+                            offset: off,
+                        };
+                    }
+                }
+                0x2D | 0x3A => {
+                    if let Operand::Branch(t) = ins.operand {
+                        let v = pop(&mut stack);
+                        let cond = make_true_cond_typed(v, asm, method, body);
+                        term = Term::Branch {
+                            cond,
+                            true_target: t,
+                            false_target: end_off,
+                            offset: off,
+                        };
+                    }
+                }
+                0x2E..=0x37 | 0x3B..=0x44 => {
+                    if let Operand::Branch(t) = ins.operand {
+                        let b = pop(&mut stack);
+                        let a = pop(&mut stack);
+                        let op = match ins.opcode {
+                            0x2E | 0x3B => BinOp::Eq,
+                            0x2F | 0x3C | 0x34 | 0x41 => BinOp::Ge,
+                            0x30 | 0x3D | 0x35 | 0x42 => BinOp::Gt,
+                            0x31 | 0x3E | 0x36 | 0x43 => BinOp::Le,
+                            0x32 | 0x3F | 0x37 | 0x44 => BinOp::Lt,
+                            _ => BinOp::Ne,
+                        };
+                        term = Term::Branch {
+                            cond: Expr::Binary(op, Box::new(a), Box::new(b)),
+                            true_target: t,
+                            false_target: end_off,
+                            offset: off,
+                        };
+                    }
+                }
+                // switch
+                0x45 => {
+                    if let Operand::Switch(ref targets) = ins.operand {
+                        let v = pop(&mut stack);
+                        term = Term::Switch {
+                            expr: v,
+                            targets: targets.clone(),
+                            default_target: end_off,
+                            offset: off,
+                        };
+                    }
+                }
+                // indirect loads/stores
+                0x46..=0x50 | 0x71 => {
+                    let addr = pop(&mut stack);
+                    let e = match addr {
+                        Expr::Ref(inner) => *inner,
+                        Expr::Arg(idx, name)
+                            if expr_type_sig(&Expr::Arg(idx, name.clone()), method, body)
+                                .is_some_and(|t| t.is_byref()) =>
+                        {
+                            Expr::Arg(idx, name)
+                        }
+                        other => Expr::Deref(Box::new(other)),
+                    };
+                    stack.push(e);
+                }
+                0x51..=0x57 | 0x81 | 0xDF => {
+                    let val = pop(&mut stack);
+                    let addr = pop(&mut stack);
+                    let (lhs, val) = match addr {
+                        Expr::Ref(inner) => (*inner, val),
+                        Expr::Arg(idx, name)
+                            if expr_type_sig(&Expr::Arg(idx, name.clone()), method, body)
+                                .is_some_and(|t| t.is_byref()) =>
+                        {
+                            let inner_ty = match expr_type_sig(&Expr::Arg(idx, name.clone()), method, body) {
+                                Some(TypeSig::ByRef(inner)) => Some(inner.as_ref()),
+                                _ => None,
+                            };
+                            (Expr::Arg(idx, name), coerce_bool_if_needed(val, inner_ty))
+                        }
+                        other => (Expr::Deref(Box::new(other)), val),
+                    };
+                    stmts.push(Stmt::Assign {
+                        lhs,
+                        rhs: val,
+                        offset: off,
+                    });
+                }
+                // arithmetic & bitwise
+                0x58 | 0xD6 | 0xD7 => binop(&mut stack, BinOp::Add),
+                0x59 | 0xDA | 0xDB => binop(&mut stack, BinOp::Sub),
+                0x5A | 0xD8 | 0xD9 => binop(&mut stack, BinOp::Mul),
+                0x5B | 0x5C => binop(&mut stack, BinOp::Div),
+                0x5D | 0x5E => binop(&mut stack, BinOp::Rem),
+                0x5F => binop(&mut stack, BinOp::BitAnd),
+                0x60 => binop(&mut stack, BinOp::BitOr),
+                0x61 => binop(&mut stack, BinOp::BitXor),
+                0x62 => binop(&mut stack, BinOp::Shl),
+                0x63 | 0x64 => binop(&mut stack, BinOp::Shr),
+                0x65 => {
+                    let v = pop(&mut stack);
+                    stack.push(Expr::Unary(UnOp::Neg, Box::new(v)));
+                }
+                0x66 => {
+                    let v = pop(&mut stack);
+                    stack.push(Expr::Unary(UnOp::BitNot, Box::new(v)));
+                }
+                // conversions
+                0x67 | 0x82 | 0xB3 => cast_top(&mut stack, "sbyte"),
+                0x68 | 0x83 | 0xB5 => cast_top(&mut stack, "short"),
+                0x69 | 0x84 | 0xB7 => cast_top(&mut stack, "int"),
+                0x6A | 0x85 | 0xB9 => cast_top(&mut stack, "long"),
+                0x6B => cast_top(&mut stack, "float"),
+                0x6C | 0x76 => cast_top(&mut stack, "double"),
+                0x6D | 0x88 | 0xB8 => cast_top(&mut stack, "uint"),
+                0x6E | 0x89 | 0xBA => cast_top(&mut stack, "ulong"),
+                0xD1 | 0x87 | 0xB6 => cast_top(&mut stack, "ushort"),
+                0xD2 | 0x86 | 0xB4 => cast_top(&mut stack, "byte"),
+                0xD3 | 0x8A | 0xD4 => cast_top(&mut stack, "nint"),
+                0xE0 | 0x8B | 0xD5 => cast_top(&mut stack, "nuint"),
+                // ldstr
+                0x72 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let s = asm.user_string(tok.0).unwrap_or_default();
+                        stack.push(Expr::Str(s));
+                    }
+                }
+                // castclass / isinst / unbox / unbox.any
+                0x74 | 0x79 | 0xA5 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let ty = asm.short_type_name(tok);
+                        let v = pop(&mut stack);
+                        stack.push(Expr::Cast(ty, Box::new(v)));
+                    }
+                }
+                0x75 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let ty = asm.short_type_name(tok);
+                        let v = pop(&mut stack);
+                        stack.push(Expr::As(Box::new(v), ty));
+                    }
+                }
+                0x8C => {
+                    // box — transparent in C#
+                }
+                // throw / rethrow
+                0x7A => {
+                    let v = pop(&mut stack);
+                    term = Term::Throw(Some(v), off);
+                }
+                0xFE1A => {
+                    term = Term::Throw(None, off);
+                }
+                // fields
+                0x7B => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (_, fname, _) = asm.resolve_field_token(tok);
+                        let obj_e = pop(&mut stack);
+                        stack.push(Expr::Field(Box::new(obj_e), fname));
+                    }
+                }
+                0x7C => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (_, fname, _) = asm.resolve_field_token(tok);
+                        let obj_e = pop(&mut stack);
+                        stack.push(Expr::Ref(Box::new(Expr::Field(Box::new(obj_e), fname))));
+                    }
+                }
+                0x7D => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (_, fname, ft) = asm.resolve_field_token(tok);
+                        let val = coerce_bool_if_needed(pop(&mut stack), ft.as_ref());
+                        let obj_e = pop(&mut stack);
+                        stmts.push(Stmt::Assign {
+                            lhs: Expr::Field(Box::new(obj_e), fname),
+                            rhs: val,
+                            offset: off,
+                        });
+                    }
+                }
+                0x7E => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (owner, fname, _) = asm.resolve_field_token(tok);
+                        stack.push(Expr::StaticField(owner, fname));
+                    }
+                }
+                0x7F => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (owner, fname, _) = asm.resolve_field_token(tok);
+                        stack.push(Expr::Ref(Box::new(Expr::StaticField(owner, fname))));
+                    }
+                }
+                0x80 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (owner, fname, ft) = asm.resolve_field_token(tok);
+                        let val = coerce_bool_if_needed(pop(&mut stack), ft.as_ref());
+                        stmts.push(Stmt::Assign {
+                            lhs: Expr::StaticField(owner, fname),
+                            rhs: val,
+                            offset: off,
+                        });
+                    }
+                }
+                // arrays
+                0x8D => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let ty = asm.short_type_name(tok);
+                        let len = pop(&mut stack);
+                        stack.push(Expr::NewArr {
+                            elem_ty: ty,
+                            len: Box::new(len),
+                        });
+                    }
+                }
+                0x8E => {
+                    let arr = pop(&mut stack);
+                    stack.push(Expr::ArrayLen(Box::new(arr)));
+                }
+                0x8F => {
+                    let idx = pop(&mut stack);
+                    let arr = pop(&mut stack);
+                    stack.push(Expr::Ref(Box::new(Expr::Index(
+                        Box::new(arr),
+                        Box::new(idx),
+                    ))));
+                }
+                0x90..=0x9A | 0xA3 => {
+                    let idx = pop(&mut stack);
+                    let arr = pop(&mut stack);
+                    stack.push(Expr::Index(Box::new(arr), Box::new(idx)));
+                }
+                0x9B..=0xA2 | 0xA4 => {
+                    let val = pop(&mut stack);
+                    let idx = pop(&mut stack);
+                    let arr = pop(&mut stack);
+                    stmts.push(Stmt::Assign {
+                        lhs: Expr::Index(Box::new(arr), Box::new(idx)),
+                        rhs: val,
+                        offset: off,
+                    });
+                }
+                // ldtoken
+                0xD0 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        match tok.table() {
+                            super::TBL_TYPE_DEF | super::TBL_TYPE_REF | super::TBL_TYPE_SPEC => {
+                                stack.push(Expr::TypeOf(asm.short_type_name(tok)));
+                            }
+                            super::TBL_FIELD => {
+                                stack.push(Expr::FieldToken(tok));
+                            }
+                            _ => {
+                                stack.push(Expr::TypeOf(format!("0x{:08x}", tok.0)));
+                            }
+                        }
+                    }
+                }
+                // leave / endfinally / endfilter
+                0xDD | 0xDE => {
+                    stack.clear();
+                    if let Operand::Branch(t) = ins.operand {
+                        term = Term::Leave(t);
+                    }
+                }
+                0xDC => {
+                    stack.clear();
+                    term = Term::EndFinally;
+                }
+                0xFE11 => {
+                    let fexpr = stack.pop();
+                    stack.clear();
+                    term = Term::EndFilter(fexpr);
+                }
+                // comparisons
+                0xFE01 => binop(&mut stack, BinOp::Eq),
+                0xFE02 | 0xFE03 => binop(&mut stack, BinOp::Gt),
+                0xFE04 | 0xFE05 => binop(&mut stack, BinOp::Lt),
+                // ldftn / ldvirtftn
+                0xFE06 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let (_, name, _, _) = asm.resolve_method_token(tok);
+                        stack.push(Expr::Delegate {
+                            target: None,
+                            method_tok: tok,
+                            method_name: name,
+                        });
+                    }
+                }
+                0xFE07 => {
+                    let obj_e = pop(&mut stack);
+                    if let Operand::Token(tok) = ins.operand {
+                        let (_, name, _, _) = asm.resolve_method_token(tok);
+                        stack.push(Expr::Delegate {
+                            target: Some(Box::new(obj_e)),
+                            method_tok: tok,
+                            method_name: name,
+                        });
+                    }
+                }
+                0xFE0F => {
+                    // localloc -> stackalloc byte[n]
+                    let sz = pop(&mut stack);
+                    stack.push(Expr::Raw(format!("stackalloc byte[{}]", format_expr(&sz, 0))));
+                }
+                // initobj
+                0xFE15 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        let ty = asm.short_type_name(tok);
+                        let addr = pop(&mut stack);
+                        let lhs = match addr {
+                            Expr::Ref(inner) => *inner,
+                            other => Expr::Deref(Box::new(other)),
+                        };
+                        stmts.push(Stmt::Assign {
+                            lhs,
+                            rhs: Expr::Default(ty),
+                            offset: off,
+                        });
+                    }
+                }
+                0xFE16 => {
+                    if let Operand::Token(tok) = ins.operand {
+                        constrained = Some(tok);
+                    }
+                }
+                0xFE1C => {
+                    if let Operand::Token(tok) = ins.operand {
+                        stack.push(Expr::SizeOf(asm.short_type_name(tok)));
+                    }
+                }
+                // prefixes (unaligned, volatile, tail, readonly, no)
+                0xFE12 | 0xFE13 | 0xFE14 | 0xFE19 | 0xFE1E => {}
+                _ => {
+                    stmts.push(Stmt::Comment(format!("IL_{off:04x}: {}", ins.mnemonic)));
+                }
+            }
+        }
+
+        // If the block exits with values still on the stack (e.g. ternary/short-circuit),
+        // spill them to `stack_<succ>_<i>` temporaries so successors see them.
+        let succs = match &term {
+            Term::Fallthrough(t) if !leader_set.contains(t) => Vec::new(),
+            _ => {
+                let bb_tmp = BasicBlock {
+                    start,
+                    end: end_off,
+                    stmts: Vec::new(),
+                    term: term.clone(),
+                };
+                bb_tmp.succs()
+            }
+        };
+        if !stack.is_empty() && !succs.is_empty() {
+            // Spill to a shared temp per stack depth for the target(s).
+            // Use the first target's name when single target, or a shared spill when branching.
+            let target_key = succs[0];
+            let mut next_stack = Vec::with_capacity(stack.len());
+            for (i, val) in stack.into_iter().enumerate() {
+                let name = format!("s_{target_key:x}_{i}");
+                stmts.push(Stmt::Assign {
+                    lhs: Expr::Temp(name.clone()),
+                    rhs: val,
+                    offset: end_off,
+                });
+                next_stack.push(Expr::Temp(name));
+            }
+            for &s in &succs {
+                entry_stacks.entry(s).or_insert_with(|| next_stack.clone());
+            }
+        }
+
+        for &s in &succs {
+            if leader_set.contains(&s) && !visited.contains(&s) {
+                worklist.push_back(s);
+            }
+        }
+
+        blocks.insert(
+            start,
+            BasicBlock {
+                start,
+                end: end_off,
+                stmts,
+                term,
+            },
+        );
+    }
+
+    // 3. Structure control flow & exception handling regions.
+    let mut structurer = Structurer {
+        blocks: &blocks,
+        eh_clauses: &body.eh_clauses,
+        asm,
+        catch_entry_var: &catch_entry_var,
+        emitted: HashSet::new(),
+    };
+    let mut stmts = structurer.structure_range(block_starts[0], body.code_size, None, None);
+
+    // 4. Clean up single-use stack temporaries (`if (c) s = a; else s = b;` -> `a ? b : c`, `&&`, `||`).
+    simplify_stmts(&mut stmts);
+
+    (stmts, local_names, local_types)
+}
+
+fn pop(stack: &mut Vec<Expr>) -> Expr {
+    stack.pop().unwrap_or_else(|| Expr::Raw("/*stack*/".into()))
+}
+
+fn pop_n(stack: &mut Vec<Expr>, n: usize) -> Vec<Expr> {
+    let mut args = Vec::with_capacity(n);
+    for _ in 0..n {
+        args.push(pop(stack));
+    }
+    args.reverse();
+    args
+}
+
+fn binop(stack: &mut Vec<Expr>, op: BinOp) {
+    let b = pop(stack);
+    let a = pop(stack);
+    stack.push(Expr::Binary(op, Box::new(a), Box::new(b)));
+}
+
+fn cast_top(stack: &mut Vec<Expr>, ty: &str) {
+    let v = pop(stack);
+    stack.push(Expr::Cast(ty.into(), Box::new(v)));
+}
+
+fn arg_expr(method: &MethodDef, names: &HashMap<u16, String>, idx: u16) -> Expr {
+    if method.signature.has_this {
+        if idx == 0 {
+            return Expr::This;
+        }
+        let name = names
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| format!("arg{}", idx - 1));
+        Expr::Arg(idx, name)
+    } else {
+        let name = names
+            .get(&(idx + 1))
+            .cloned()
+            .unwrap_or_else(|| format!("arg{idx}"));
+        Expr::Arg(idx, name)
+    }
+}
+
+fn local_expr(names: &[String], idx: u16) -> Expr {
+    let name = names
+        .get(idx as usize)
+        .cloned()
+        .unwrap_or_else(|| format!("v{idx}"));
+    Expr::Local(idx, name)
+}
+
+fn coerce_bool_if_needed(e: Expr, ty: Option<&TypeSig>) -> Expr {
+    if matches!(ty, Some(TypeSig::Boolean)) {
+        match e {
+            Expr::Int(0) => Expr::Bool(false),
+            Expr::Int(1) => Expr::Bool(true),
+            other => other,
+        }
+    } else {
+        e
+    }
+}
+
+fn expr_type_sig<'a>(e: &Expr, method: &'a MethodDef, body: &'a MethodBody) -> Option<&'a TypeSig> {
+    match e {
+        Expr::Local(idx, _) => body.locals.get(*idx as usize),
+        Expr::Arg(idx, _) => {
+            let p_idx = if method.signature.has_this {
+                idx.checked_sub(1)? as usize
+            } else {
+                *idx as usize
+            };
+            method.signature.params.get(p_idx)
+        }
+        _ => None,
+    }
+}
+
+fn is_ref_type_sig(t: &TypeSig) -> bool {
+    matches!(
+        t,
+        TypeSig::String
+            | TypeSig::Object
+            | TypeSig::Class(_)
+            | TypeSig::SzArray(_)
+            | TypeSig::Array(_, _)
+            | TypeSig::GenericInst {
+                is_value_type: false,
+                ..
+            }
+    )
+}
+
+fn is_int_type_sig(t: &TypeSig) -> bool {
+    matches!(
+        t,
+        TypeSig::I1
+            | TypeSig::U1
+            | TypeSig::I2
+            | TypeSig::U2
+            | TypeSig::I4
+            | TypeSig::U4
+            | TypeSig::I8
+            | TypeSig::U8
+            | TypeSig::Char
+            | TypeSig::IntPtr
+            | TypeSig::UIntPtr
+    )
+}
+
+fn make_true_cond_typed(v: Expr, asm: &Assembly, method: &MethodDef, body: &MethodBody) -> Expr {
+    if matches!(v, Expr::ArrayLen(_)) {
+        return Expr::Binary(BinOp::Ne, Box::new(v), Box::new(Expr::Int(0)));
+    }
+    if let Expr::StaticField(ref owner, ref fname) = v
+        && let Some(f) = asm.fields.iter().find(|f| {
+            f.name == *fname
+                && (asm.short_type_name(f.owner_type) == *owner
+                    || asm.full_type_name(f.owner_type) == *owner)
+        })
+        && let Some(ref ts) = f.field_type
+    {
+        if is_ref_type_sig(ts) {
+            return Expr::Binary(BinOp::Ne, Box::new(v), Box::new(Expr::Null));
+        }
+        if is_int_type_sig(ts) {
+            return Expr::Binary(BinOp::Ne, Box::new(v), Box::new(Expr::Int(0)));
+        }
+    }
+    if let Some(ts) = expr_type_sig(&v, method, body) {
+        if is_ref_type_sig(ts) {
+            return Expr::Binary(BinOp::Ne, Box::new(v), Box::new(Expr::Null));
+        }
+        if is_int_type_sig(ts) {
+            return Expr::Binary(BinOp::Ne, Box::new(v), Box::new(Expr::Int(0)));
+        }
+    }
+    make_true_cond(v)
+}
+
+fn make_false_cond_typed(v: Expr, asm: &Assembly, method: &MethodDef, body: &MethodBody) -> Expr {
+    if matches!(v, Expr::ArrayLen(_)) {
+        return Expr::Binary(BinOp::Eq, Box::new(v), Box::new(Expr::Int(0)));
+    }
+    if let Expr::StaticField(ref owner, ref fname) = v
+        && let Some(f) = asm.fields.iter().find(|f| {
+            f.name == *fname
+                && (asm.short_type_name(f.owner_type) == *owner
+                    || asm.full_type_name(f.owner_type) == *owner)
+        })
+        && let Some(ref ts) = f.field_type
+    {
+        if is_ref_type_sig(ts) {
+            return Expr::Binary(BinOp::Eq, Box::new(v), Box::new(Expr::Null));
+        }
+        if is_int_type_sig(ts) {
+            return Expr::Binary(BinOp::Eq, Box::new(v), Box::new(Expr::Int(0)));
+        }
+    }
+    if let Some(ts) = expr_type_sig(&v, method, body) {
+        if is_ref_type_sig(ts) {
+            return Expr::Binary(BinOp::Eq, Box::new(v), Box::new(Expr::Null));
+        }
+        if is_int_type_sig(ts) {
+            return Expr::Binary(BinOp::Eq, Box::new(v), Box::new(Expr::Int(0)));
+        }
+    }
+    make_false_cond(v)
+}
+
+fn make_true_cond(v: Expr) -> Expr {
+    match v {
+        Expr::Binary(
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::LogAnd
+            | BinOp::LogOr,
+            _,
+            _,
+        )
+        | Expr::Unary(UnOp::LogNot, _)
+        | Expr::Bool(_)
+        | Expr::Is(_, _) => v,
+        Expr::As(inner, ty) => Expr::Is(inner, ty),
+        Expr::Binary(
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr,
+            _,
+            _,
+        ) => Expr::Binary(BinOp::Ne, Box::new(v), Box::new(Expr::Int(0))),
+        other => other,
+    }
+}
+
+fn make_false_cond(v: Expr) -> Expr {
+    match v {
+        Expr::Binary(op, a, b) => {
+            if let Some(inv) = op.negate() {
+                Expr::Binary(inv, a, b)
+            } else {
+                Expr::Binary(
+                    BinOp::Eq,
+                    Box::new(Expr::Binary(op, a, b)),
+                    Box::new(Expr::Int(0)),
+                )
+            }
+        }
+        Expr::Unary(UnOp::LogNot, inner) => *inner,
+        Expr::As(inner, ty) => Expr::Unary(UnOp::LogNot, Box::new(Expr::Is(inner, ty))),
+        other => Expr::Unary(UnOp::LogNot, Box::new(other)),
+    }
+}
+
+fn lift_call(
+    asm: &Assembly,
+    owner_gen: &[String],
+    method_gen: &[String],
+    tok: Token,
+    stack: &mut Vec<Expr>,
+    stmts: &mut Vec<Stmt>,
+    off: u32,
+) {
+    let (owner, name, msig, gargs) = asm.resolve_method_token(tok);
+    let has_this = msig.as_ref().is_some_and(|s| s.has_this);
+    let argc = msig.as_ref().map(|s| s.params.len()).unwrap_or(0);
+    let mut args = pop_n(stack, argc);
+    if let Some(ref s) = msig {
+        for (a, pt) in args.iter_mut().zip(s.params.iter()) {
+            *a = coerce_bool_if_needed(a.clone(), Some(pt));
+        }
+    }
+    let target = if has_this {
+        let t = pop(stack);
+        // Unwrap `ref x` on value-type method receiver (`ldloca v; call Foo.Bar()`)
+        let t = match t {
+            Expr::Ref(inner) => *inner,
+            other => other,
+        };
+        Some(Box::new(t))
+    } else {
+        None
+    };
+
+    // Recognise `Type.GetTypeFromHandle(typeof(T))` -> `typeof(T)`.
+    if !has_this
+        && owner == "Type"
+        && name == "GetTypeFromHandle"
+        && args.len() == 1
+        && matches!(args[0], Expr::TypeOf(_))
+    {
+        stack.push(args.remove(0));
+        return;
+    }
+
+    // Recognise binary operator overloads (`op_Equality`, `op_Inequality`, etc.).
+    if !has_this && args.len() == 2 {
+        let bin = match name.as_str() {
+            "op_Equality" => Some(BinOp::Eq),
+            "op_Inequality" => Some(BinOp::Ne),
+            "op_Addition" => Some(BinOp::Add),
+            "op_Subtraction" => Some(BinOp::Sub),
+            "op_Multiply" => Some(BinOp::Mul),
+            "op_Division" => Some(BinOp::Div),
+            "op_LessThan" => Some(BinOp::Lt),
+            "op_LessThanOrEqual" => Some(BinOp::Le),
+            "op_GreaterThan" => Some(BinOp::Gt),
+            "op_GreaterThanOrEqual" => Some(BinOp::Ge),
+            _ => None,
+        };
+        if let Some(op) = bin {
+            let b = args.pop().unwrap();
+            let a = args.pop().unwrap();
+            stack.push(Expr::Binary(op, Box::new(a), Box::new(b)));
+            return;
+        }
+    }
+
+    // Recognise property getters (`get_Foo()`) & setters (`set_Foo(val)`), and indexers (`get_Item` / `set_Item`).
+    if has_this
+        && let Some(ref recv) = target
+    {
+        if name == "get_Item" && args.len() == 1 {
+            stack.push(Expr::Index(recv.clone(), Box::new(args.remove(0))));
+            return;
+        }
+        if name == "set_Item" && args.len() == 2 {
+            let val = args.pop().unwrap();
+            let idx = args.pop().unwrap();
+            stmts.push(Stmt::Assign {
+                lhs: Expr::Index(recv.clone(), Box::new(idx)),
+                rhs: val,
+                offset: off,
+            });
+            return;
+        }
+        if let Some(prop) = name.strip_prefix("get_")
+            && args.is_empty()
+        {
+            stack.push(Expr::Field(recv.clone(), prop.to_string()));
+            return;
+        }
+        if let Some(prop) = name.strip_prefix("set_")
+            && args.len() == 1
+        {
+            stmts.push(Stmt::Assign {
+                lhs: Expr::Field(recv.clone(), prop.to_string()),
+                rhs: args.remove(0),
+                offset: off,
+            });
+            return;
+        }
+    } else if !has_this {
+        if let Some(prop) = name.strip_prefix("get_")
+            && args.is_empty()
+        {
+            stack.push(Expr::StaticField(owner, prop.to_string()));
+            return;
+        }
+        if let Some(prop) = name.strip_prefix("set_")
+            && args.len() == 1
+        {
+            stmts.push(Stmt::Assign {
+                lhs: Expr::StaticField(owner, prop.to_string()),
+                rhs: args.remove(0),
+                offset: off,
+            });
+            return;
+        }
+    }
+
+    // Skip trivial `object..ctor()` calls in constructors.
+    if name == ".ctor" && owner == "object" && args.is_empty() {
+        return;
+    }
+
+    let generic_args: Vec<String> = gargs
+        .iter()
+        .map(|g| g.format_cs(asm, owner_gen, method_gen))
+        .collect();
+    let is_void = msig.as_ref().is_some_and(|s| s.ret.is_void());
+    let call_expr = Expr::Call {
+        target,
+        owner,
+        name,
+        generic_args,
+        args,
+        is_static: !has_this,
+    };
+    if is_void {
+        stmts.push(Stmt::Expr {
+            expr: call_expr,
+            offset: off,
+        });
+    } else {
+        stack.push(call_expr);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structured Control Flow + EH Regions
+// ---------------------------------------------------------------------------
+
+struct Structurer<'a> {
+    blocks: &'a BTreeMap<u32, BasicBlock>,
+    eh_clauses: &'a [EhClause],
+    asm: &'a Assembly,
+    catch_entry_var: &'a HashMap<u32, String>,
+    emitted: HashSet<u32>,
+}
+
+impl<'a> Structurer<'a> {
+    fn structure_range(
+        &mut self,
+        start: u32,
+        stop: u32,
+        loop_break: Option<u32>,
+        loop_continue: Option<u32>,
+    ) -> Vec<Stmt> {
+        let mut out = Vec::new();
+        let mut cur = start;
+        let mut guard = 0usize;
+
+        while cur < stop && guard < 4096 {
+            guard += 1;
+            if let Some(brk) = loop_break
+                && cur == brk
+            {
+                break;
+            }
+
+            // Check if one or more EH clauses start at `cur` and fit within `..=stop`.
+            let matching_ehs: Vec<&EhClause> = self
+                .eh_clauses
+                .iter()
+                .filter(|eh| {
+                    eh.try_offset == cur
+                        && eh.try_offset + eh.try_length <= stop
+                        && eh.handler_offset + eh.handler_length <= stop
+                })
+                .collect();
+            if !matching_ehs.is_empty() {
+                // Pick the outermost try block starting at `cur` (largest try_length).
+                let max_try_len = matching_ehs.iter().map(|e| e.try_length).max().unwrap_or(0);
+                let try_end = cur + max_try_len;
+                let group: Vec<&EhClause> = matching_ehs
+                    .into_iter()
+                    .filter(|e| e.try_length == max_try_len)
+                    .collect();
+                let region_end = group
+                    .iter()
+                    .map(|e| e.handler_offset + e.handler_length)
+                    .max()
+                    .unwrap_or(try_end);
+
+                // Avoid infinite recursion if this exact try was already emitted.
+                if !self.emitted.contains(&cur) {
+                    let try_body = self.structure_range(cur, try_end, loop_break, loop_continue);
+                    let mut catches = Vec::new();
+                    let mut finally_body = Vec::new();
+                    let mut fault_body = Vec::new();
+                    for eh in &group {
+                        let h_start = eh.handler_offset;
+                        let h_end = eh.handler_offset + eh.handler_length;
+                        let h_stmts =
+                            self.structure_range(h_start, h_end, loop_break, loop_continue);
+                        match eh.kind {
+                            EhKind::Catch => {
+                                let ty = self.asm.short_type_name(Token(eh.class_token_or_filter));
+                                let var = self.catch_entry_var.get(&h_start).cloned();
+                                catches.push((ty, var, None, h_stmts));
+                            }
+                            EhKind::Filter => {
+                                let var = self.catch_entry_var.get(&h_start).cloned();
+                                let (ty, when_expr) = self.extract_filter_clause(
+                                    eh.class_token_or_filter,
+                                    h_start,
+                                );
+                                catches.push((ty, var, when_expr, h_stmts));
+                            }
+                            EhKind::Finally => finally_body = h_stmts,
+                            EhKind::Fault => fault_body = h_stmts,
+                        }
+                    }
+                    out.push(Stmt::Try {
+                        body: try_body,
+                        catches,
+                        finally_body,
+                        fault_body,
+                        offset: cur,
+                    });
+                    cur = region_end;
+                    continue;
+                }
+            }
+
+            if !self.emitted.insert(cur) {
+                out.push(Stmt::Goto {
+                    target: cur,
+                    offset: cur,
+                });
+                break;
+            }
+
+            let Some(bb) = self.blocks.get(&cur) else {
+                break;
+            };
+
+            // Detect Roslyn/csc bottom-tested `while` loop:
+            //   cur: block ending in `Goto(cond_off)` where `cond_off` is later in [cur, stop)
+            //   and `cond_off` has `Branch { cond, true_target: body_start, false_target: exit }`
+            //   with `body_start == bb.end` and `cond_off > body_start`.
+            if let Term::Goto(cond_off) = bb.term
+                && cond_off > bb.end
+                && cond_off < stop
+                && let Some(cond_bb) = self.blocks.get(&cond_off)
+                && let Term::Branch {
+                    ref cond,
+                    true_target,
+                    false_target,
+                    offset: c_off,
+                } = cond_bb.term
+                && true_target == bb.end
+                && false_target >= cond_bb.end
+                && false_target <= stop
+            {
+                // Emit any loop-init statements from `bb` before the `while`!
+                out.extend(bb.stmts.clone());
+                // Mark cond_bb emitted and structure body `[bb.end, cond_off)`.
+                self.emitted.insert(cond_off);
+                let mut body_stmts =
+                    self.structure_range(bb.end, cond_off, Some(false_target), Some(cond_off));
+                // If `cond_bb` had setup statements before the branch, append them to body or inline.
+                let mut loop_cond = cond.clone();
+                if cond_bb.stmts.len() == 1
+                    && let Stmt::Assign {
+                        lhs: Expr::Local(lidx, _),
+                        rhs,
+                        ..
+                    } = &cond_bb.stmts[0]
+                    && matches!(&loop_cond, Expr::Local(cidx, _) if cidx == lidx)
+                {
+                    loop_cond = rhs.clone();
+                } else if !cond_bb.stmts.is_empty() {
+                    body_stmts.extend(cond_bb.stmts.clone());
+                }
+                out.push(Stmt::While {
+                    cond: loop_cond,
+                    body: body_stmts,
+                    offset: c_off,
+                });
+                cur = false_target;
+                continue;
+            }
+
+            // Detect top-tested `while` loop: a later block in `[bb.end, stop)` jumps back to `cur`.
+            if let Term::Branch {
+                ref cond,
+                true_target,
+                false_target,
+                offset: b_off,
+            } = bb.term
+                && self.has_back_edge_to(cur, bb.end, stop)
+            {
+                let (loop_cond, body_start, exit) = if true_target == bb.end && false_target > cur {
+                    (cond.clone(), true_target, false_target.min(stop))
+                } else if false_target == bb.end && true_target > cur {
+                    (cond.clone().negate(), false_target, true_target.min(stop))
+                } else {
+                    (cond.clone(), bb.end, stop)
+                };
+                out.extend(bb.stmts.clone());
+                let body_stmts =
+                    self.structure_range(body_start, exit, Some(exit), Some(cur));
+                out.push(Stmt::While {
+                    cond: loop_cond,
+                    body: body_stmts,
+                    offset: b_off,
+                });
+                cur = exit;
+                continue;
+            }
+
+            out.extend(bb.stmts.clone());
+
+            match &bb.term {
+                Term::Fallthrough(next) => {
+                    if Some(*next) == loop_continue {
+                        break;
+                    }
+                    cur = *next;
+                }
+                Term::Goto(t) => {
+                    if Some(*t) == loop_break {
+                        out.push(Stmt::Break { offset: bb.end });
+                        break;
+                    } else if Some(*t) == loop_continue {
+                        out.push(Stmt::Continue { offset: bb.end });
+                        break;
+                    } else if *t == stop {
+                        break;
+                    } else if *t > bb.start && *t < stop && !self.emitted.contains(t) {
+                        cur = *t;
+                    } else {
+                        out.push(Stmt::Goto {
+                            target: *t,
+                            offset: bb.end,
+                        });
+                        break;
+                    }
+                }
+                Term::Leave(t) => {
+                    if *t >= stop || Some(*t) == loop_break {
+                        break;
+                    }
+                    cur = *t;
+                }
+                Term::Return(val, off) => {
+                    out.push(Stmt::Return {
+                        val: val.clone(),
+                        offset: *off,
+                    });
+                    break;
+                }
+                Term::Throw(val, off) => {
+                    out.push(Stmt::Throw {
+                        val: val.clone(),
+                        offset: *off,
+                    });
+                    break;
+                }
+                Term::EndFinally | Term::EndFilter(_) | Term::None => {
+                    break;
+                }
+                Term::Branch {
+                    cond,
+                    true_target,
+                    false_target,
+                    offset,
+                } => {
+                    // Check for `do { ... } while (cond);` back-edge to earlier block? Handled via goto if not structured above.
+                    let merge = self.find_merge(*true_target, *false_target, stop);
+                    if *true_target == merge {
+                        // `if (!cond) { false_branch }`
+                        let then_body = self.structure_range(
+                            *false_target,
+                            merge,
+                            loop_break,
+                            loop_continue,
+                        );
+                        out.push(Stmt::If {
+                            cond: cond.clone().negate(),
+                            then_body,
+                            else_body: Vec::new(),
+                            offset: *offset,
+                        });
+                    } else if *false_target == merge {
+                        let then_body = self.structure_range(
+                            *true_target,
+                            merge,
+                            loop_break,
+                            loop_continue,
+                        );
+                        out.push(Stmt::If {
+                            cond: cond.clone(),
+                            then_body,
+                            else_body: Vec::new(),
+                            offset: *offset,
+                        });
+                    } else {
+                        let then_body = self.structure_range(
+                            *true_target,
+                            merge,
+                            loop_break,
+                            loop_continue,
+                        );
+                        let else_body = self.structure_range(
+                            *false_target,
+                            merge,
+                            loop_break,
+                            loop_continue,
+                        );
+                        out.push(Stmt::If {
+                            cond: cond.clone(),
+                            then_body,
+                            else_body,
+                            offset: *offset,
+                        });
+                    }
+                    cur = merge;
+                }
+                Term::Switch {
+                    expr,
+                    targets,
+                    default_target,
+                    offset,
+                } => {
+                    // Find common exit (merge) after switch arms.
+                    let all_targets: BTreeSet<u32> = targets
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(*default_target))
+                        .filter(|&t| t <= stop)
+                        .collect();
+                    let exit = self.find_switch_exit(&all_targets, stop);
+                    // Group case values by target offset.
+                    let mut by_target: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+                    for (i, &t) in targets.iter().enumerate() {
+                        if t != *default_target {
+                            by_target.entry(t).or_default().push(i.to_string());
+                        }
+                    }
+                    let sorted_starts: Vec<u32> = by_target
+                        .keys()
+                        .copied()
+                        .chain((*default_target < exit).then_some(*default_target))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let next_bound = |t: u32| -> u32 {
+                        sorted_starts
+                            .iter()
+                            .copied()
+                            .find(|&x| x > t)
+                            .unwrap_or(exit)
+                            .min(exit)
+                    };
+                    let mut cases = Vec::new();
+                    for (&t, labels) in &by_target {
+                        let bound = next_bound(t);
+                        let body = self.structure_range(t, bound, Some(exit), loop_continue);
+                        cases.push((labels.clone(), body));
+                    }
+                    let default = if *default_target < exit {
+                        let bound = next_bound(*default_target);
+                        self.structure_range(*default_target, bound, Some(exit), loop_continue)
+                    } else {
+                        Vec::new()
+                    };
+                    out.push(Stmt::Switch {
+                        expr: expr.clone(),
+                        cases,
+                        default,
+                        offset: *offset,
+                    });
+                    cur = exit;
+                }
+            }
+        }
+        out
+    }
+
+    fn extract_filter_clause(&self, filter_start: u32, handler_start: u32) -> (String, Option<Expr>) {
+        let mut catch_ty = "Exception".to_string();
+        let mut cond_expr: Option<Expr> = None;
+        for (&_off, bb) in self.blocks.range(filter_start..handler_start) {
+            for st in &bb.stmts {
+                if let Stmt::Assign {
+                    rhs: Expr::As(_, ty),
+                    ..
+                } = st
+                {
+                    catch_ty = ty.clone();
+                }
+            }
+            if let Term::Branch { cond, .. } = &bb.term {
+                // Skip the `ex is TargetType` check; keep the actual user `when (...)` condition.
+                if !matches!(cond, Expr::Is(_, _) | Expr::Unary(UnOp::LogNot, _))
+                    && cond_expr.is_none()
+                {
+                    cond_expr = Some(cond.clone());
+                } else if let Expr::Is(_, ty) = cond {
+                    catch_ty = ty.clone();
+                }
+            }
+            if let Term::EndFilter(Some(e)) = &bb.term
+                && !matches!(e, Expr::Int(0) | Expr::Int(1) | Expr::Bool(_))
+            {
+                cond_expr = Some(e.clone());
+            }
+        }
+        (catch_ty, cond_expr)
+    }
+
+    fn has_back_edge_to(&self, header: u32, from: u32, stop: u32) -> bool {
+        for (&off, bb) in self.blocks.range(from..stop) {
+            let _ = off;
+            if bb.succs().contains(&header) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_merge(&self, a: u32, b: u32, stop: u32) -> u32 {
+        if a == b {
+            return a.min(stop);
+        }
+        let reach_a = self.reachable_in(a, stop);
+        let reach_b = self.reachable_in(b, stop);
+        for &x in &reach_a {
+            if reach_b.contains(&x) && x <= stop {
+                return x;
+            }
+        }
+        stop
+    }
+
+    fn find_switch_exit(&self, targets: &BTreeSet<u32>, stop: u32) -> u32 {
+        let mut exit_candidates: HashMap<u32, usize> = HashMap::new();
+        for &t in targets {
+            if let Some(bb) = self.blocks.get(&t) {
+                for s in bb.succs() {
+                    if s <= stop && !targets.contains(&s) {
+                        *exit_candidates.entry(s).or_default() += 1;
+                    }
+                }
+            }
+        }
+        exit_candidates
+            .into_iter()
+            .max_by_key(|&(off, cnt)| (cnt, std::cmp::Reverse(off)))
+            .map(|(off, _)| off)
+            .unwrap_or(stop)
+    }
+
+    fn reachable_in(&self, start: u32, stop: u32) -> BTreeSet<u32> {
+        let mut seen = BTreeSet::new();
+        let mut q = VecDeque::new();
+        if start <= stop {
+            q.push_back(start);
+        }
+        while let Some(x) = q.pop_front() {
+            if x > stop || !seen.insert(x) {
+                continue;
+            }
+            if let Some(bb) = self.blocks.get(&x) {
+                for s in bb.succs() {
+                    if s > x && s <= stop && !seen.contains(&s) {
+                        q.push_back(s);
+                    }
+                }
+            }
+        }
+        seen
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement simplification (ternary, short-circuit, for-loops, dead returns)
+// ---------------------------------------------------------------------------
+
+fn simplify_stmts(stmts: &mut Vec<Stmt>) {
+    // Recurse into children first.
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                simplify_stmts(then_body);
+                simplify_stmts(else_body);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::Using { body, .. }
+            | Stmt::Lock { body, .. } => simplify_stmts(body),
+            Stmt::Switch { cases, default, .. } => {
+                for (_, b) in cases {
+                    simplify_stmts(b);
+                }
+                simplify_stmts(default);
+            }
+            Stmt::Try {
+                body,
+                catches,
+                finally_body,
+                fault_body,
+                ..
+            } => {
+                simplify_stmts(body);
+                for (_, _, _, b) in catches {
+                    simplify_stmts(b);
+                }
+                simplify_stmts(finally_body);
+                simplify_stmts(fault_body);
+            }
+            _ => {}
+        }
+    }
+
+    // Fold `if (c) tmp = a; else tmp = b;` -> `tmp = c ? a : b;` (or `c && b` / `c || b`)
+    for s in stmts.iter_mut() {
+        if let Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            offset,
+        } = s
+            && then_body.len() == 1
+            && else_body.len() == 1
+            && let (
+                Stmt::Assign {
+                    lhs: l1, rhs: r1, ..
+                },
+                Stmt::Assign {
+                    lhs: l2, rhs: r2, ..
+                },
+            ) = (&then_body[0], &else_body[0])
+            && l1 == l2
+        {
+            let is_bool_like = |e: &Expr| {
+                matches!(
+                    e,
+                    Expr::Bool(_)
+                        | Expr::Binary(
+                            BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge
+                                | BinOp::LogAnd
+                                | BinOp::LogOr,
+                            _,
+                            _
+                        )
+                        | Expr::Unary(UnOp::LogNot, _)
+                        | Expr::Is(_, _)
+                )
+            };
+            let rhs = match (r1, r2) {
+                (Expr::Bool(false), b) | (Expr::Int(0), b) if is_bool_like(b) => {
+                    Expr::Binary(BinOp::LogAnd, Box::new(cond.clone().negate()), Box::new(b.clone()))
+                }
+                (a, Expr::Bool(false)) | (a, Expr::Int(0)) if is_bool_like(a) => {
+                    Expr::Binary(BinOp::LogAnd, Box::new(cond.clone()), Box::new(a.clone()))
+                }
+                (Expr::Bool(true), b) | (Expr::Int(1), b) if is_bool_like(b) => {
+                    Expr::Binary(BinOp::LogOr, Box::new(cond.clone()), Box::new(b.clone()))
+                }
+                (a, Expr::Bool(true)) | (a, Expr::Int(1)) if is_bool_like(a) => {
+                    Expr::Binary(BinOp::LogOr, Box::new(cond.clone().negate()), Box::new(a.clone()))
+                }
+                _ => Expr::Ternary(
+                    Box::new(cond.clone()),
+                    Box::new(r1.clone()),
+                    Box::new(r2.clone()),
+                ),
+            };
+            *s = Stmt::Assign {
+                lhs: l1.clone(),
+                rhs,
+                offset: *offset,
+            };
+        }
+    }
+
+    // Promote `i = init; while (cond) { ...; i = i + 1; }` -> `for (i = init; cond; i++) { ... }`
+    let mut i = 0;
+    while i + 1 < stmts.len() {
+        let is_for = matches!(
+            (&stmts[i], &stmts[i + 1]),
+            (
+                Stmt::Assign {
+                    lhs: Expr::Local(l1, _),
+                    ..
+                },
+                Stmt::While { body, .. }
+            ) if matches!(
+                body.last(),
+                Some(Stmt::Assign {
+                    lhs: Expr::Local(l2, _),
+                    ..
+                }) if l1 == l2
+            )
+        );
+        if is_for {
+            let init = stmts.remove(i);
+            if let Stmt::While {
+                cond,
+                mut body,
+                offset,
+            } = stmts.remove(i)
+            {
+                let step = body.pop().map(Box::new);
+                stmts.insert(
+                    i,
+                    Stmt::For {
+                        init: Some(Box::new(init)),
+                        cond,
+                        step,
+                        body,
+                        offset,
+                    },
+                );
+            }
+        }
+        i += 1;
+    }
+
+    // Inline single-use `s_...` stack temporaries into the immediately following statement.
+    let mut j = 0;
+    while j + 1 < stmts.len() {
+        if let Stmt::Assign {
+            lhs: Expr::Temp(tname),
+            rhs,
+            ..
+        } = &stmts[j]
+            && (tname.starts_with("s_") || tname.starts_with("dup"))
+        {
+            let tname = tname.clone();
+            let rhs = rhs.clone();
+            if count_temp_uses_stmt(&stmts[j + 1], &tname) == 1
+                && stmts[j + 2..]
+                    .iter()
+                    .all(|s| count_temp_uses_stmt(s, &tname) == 0)
+            {
+                replace_temp_stmt(&mut stmts[j + 1], &tname, &rhs);
+                stmts.remove(j);
+                continue;
+            }
+        }
+        j += 1;
+    }
+}
+
+fn count_temp_uses_expr(e: &Expr, name: &str) -> usize {
+    match e {
+        Expr::Temp(n) if n == name => 1,
+        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. } | Expr::Await(x) => count_temp_uses_expr(x, name),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            count_temp_uses_expr(a, name) + count_temp_uses_expr(b, name)
+        }
+        Expr::Ternary(c, a, b) => {
+            count_temp_uses_expr(c, name)
+                + count_temp_uses_expr(a, name)
+                + count_temp_uses_expr(b, name)
+        }
+        Expr::Call { target, args, .. } => {
+            target.as_ref().map_or(0, |t| count_temp_uses_expr(t, name))
+                + args.iter().map(|a| count_temp_uses_expr(a, name)).sum::<usize>()
+        }
+        Expr::NewObj { args, .. } => args.iter().map(|a| count_temp_uses_expr(a, name)).sum(),
+        _ => 0,
+    }
+}
+
+fn count_temp_uses_stmt(s: &Stmt, name: &str) -> usize {
+    match s {
+        Stmt::Assign { lhs, rhs, .. } => {
+            count_temp_uses_expr(lhs, name) + count_temp_uses_expr(rhs, name)
+        }
+        Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+            count_temp_uses_expr(expr, name)
+        }
+        Stmt::Return { val, .. } | Stmt::Throw { val, .. } => {
+            val.as_ref().map_or(0, |v| count_temp_uses_expr(v, name))
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            count_temp_uses_expr(cond, name)
+                + then_body.iter().map(|x| count_temp_uses_stmt(x, name)).sum::<usize>()
+                + else_body.iter().map(|x| count_temp_uses_stmt(x, name)).sum::<usize>()
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+            count_temp_uses_expr(cond, name)
+                + body.iter().map(|x| count_temp_uses_stmt(x, name)).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+fn replace_temp_expr(e: &mut Expr, name: &str, val: &Expr) {
+    if let Expr::Temp(n) = e
+        && n == name
+    {
+        *e = val.clone();
+        return;
+    }
+    match e {
+        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. } | Expr::Await(x) => replace_temp_expr(x, name, val),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            replace_temp_expr(a, name, val);
+            replace_temp_expr(b, name, val);
+        }
+        Expr::Ternary(c, a, b) => {
+            replace_temp_expr(c, name, val);
+            replace_temp_expr(a, name, val);
+            replace_temp_expr(b, name, val);
+        }
+        Expr::Call { target, args, .. } => {
+            if let Some(t) = target {
+                replace_temp_expr(t, name, val);
+            }
+            for a in args {
+                replace_temp_expr(a, name, val);
+            }
+        }
+        Expr::NewObj { args, .. } => {
+            for a in args {
+                replace_temp_expr(a, name, val);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn replace_temp_stmt(s: &mut Stmt, name: &str, val: &Expr) {
+    match s {
+        Stmt::Assign { lhs, rhs, .. } => {
+            replace_temp_expr(lhs, name, val);
+            replace_temp_expr(rhs, name, val);
+        }
+        Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+            replace_temp_expr(expr, name, val);
+        }
+        Stmt::Return { val: v, .. } | Stmt::Throw { val: v, .. } => {
+            if let Some(e) = v {
+                replace_temp_expr(e, name, val);
+            }
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            replace_temp_expr(cond, name, val);
+            for x in then_body {
+                replace_temp_stmt(x, name, val);
+            }
+            for x in else_body {
+                replace_temp_stmt(x, name, val);
+            }
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+            replace_temp_expr(cond, name, val);
+            for x in body {
+                replace_temp_stmt(x, name, val);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C# Pretty Printer
+// ---------------------------------------------------------------------------
+
+pub(crate) fn render_method(
+    sig_header: &str,
+    stmts: &[Stmt],
+    local_names: &[String],
+    local_types: &[String],
+    code_va: u64,
+) -> DecompiledCs {
+    let mut p = Printer {
+        out: String::new(),
+        line: 1,
+        line_addrs: Vec::new(),
+        code_va,
+        declared_locals: HashSet::new(),
+        local_types: local_names
+            .iter()
+            .zip(local_types.iter())
+            .map(|(n, t)| (n.clone(), t.clone()))
+            .collect(),
+    };
+    // Lift leading `this..ctor(args)` in a constructor into `: base(args)` / `: this(args)`!
+    let mut header = sig_header.to_string();
+    let mut start_idx = 0usize;
+    if let Some(Stmt::Expr {
+        expr:
+            Expr::Call {
+                target: Some(t),
+                owner,
+                name,
+                args,
+                ..
+            },
+        ..
+    }) = stmts.first()
+        && matches!(t.as_ref(), Expr::This)
+        && name == ".ctor"
+    {
+        let a_str: Vec<String> = args.iter().map(|a| format_expr(a, 0)).collect();
+        let kw = if header.contains(&format!(" {owner}(")) {
+            "this"
+        } else {
+            "base"
+        };
+        header = format!("{header} : {kw}({})", a_str.join(", "));
+        start_idx = 1;
+    }
+
+    p.writeln(&header, None);
+    p.writeln("{", None);
+
+    // Strip redundant trailing `return;` in void methods.
+    let end_idx = if matches!(stmts.last(), Some(Stmt::Return { val: None, .. })) {
+        stmts.len() - 1
+    } else {
+        stmts.len()
+    };
+    let slice = &stmts[start_idx..end_idx.max(start_idx)];
+    // Hoist declarations for locals that are first assigned inside a nested block
+    // (like `try`, `using`, `if`) and read later in an outer scope.
+    let hoisted = find_hoisted_locals(slice);
+    for name in &hoisted {
+        if let Some(ty) = p.local_types.get(name).cloned() {
+            p.declared_locals.insert(name.clone());
+            p.writeln(&format!("    {ty} {name} = default({ty});"), None);
+        }
+    }
+    p.print_stmts(slice, 1);
+    p.writeln("}", None);
+    DecompiledCs {
+        code: p.out,
+        line_addrs: p.line_addrs,
+    }
+}
+
+fn find_hoisted_locals(stmts: &[Stmt]) -> Vec<String> {
+    let mut top_assigned = HashSet::new();
+    let mut nested_assigned = Vec::new();
+    let mut nested_set = HashSet::new();
+    let mut read_after = HashSet::new();
+    for s in stmts {
+        match s {
+            Stmt::Assign {
+                lhs: Expr::Local(_, name),
+                rhs,
+                ..
+            } => {
+                collect_local_reads_expr(rhs, &mut read_after);
+                top_assigned.insert(name.clone());
+            }
+            Stmt::Try { .. }
+            | Stmt::Using { .. }
+            | Stmt::If { .. }
+            | Stmt::Lock { .. }
+            | Stmt::Switch { .. } => {
+                collect_local_writes_stmt(s, &mut nested_assigned, &mut nested_set);
+                collect_local_reads_stmt(s, &mut read_after);
+            }
+            _ => {
+                collect_local_reads_stmt(s, &mut read_after);
+            }
+        }
+    }
+    nested_assigned
+        .into_iter()
+        .filter(|n| !top_assigned.contains(n) && read_after.contains(n))
+        .collect()
+}
+
+fn collect_local_writes_stmt(s: &Stmt, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    match s {
+        Stmt::Assign {
+            lhs: Expr::Local(_, n),
+            ..
+        } => {
+            if seen.insert(n.clone()) {
+                out.push(n.clone());
+            }
+        }
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for x in then_body {
+                collect_local_writes_stmt(x, out, seen);
+            }
+            for x in else_body {
+                collect_local_writes_stmt(x, out, seen);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::Using { body, .. }
+        | Stmt::Lock { body, .. } => {
+            for x in body {
+                collect_local_writes_stmt(x, out, seen);
+            }
+        }
+        Stmt::Switch { cases, default, .. } => {
+            for (_, b) in cases {
+                for x in b {
+                    collect_local_writes_stmt(x, out, seen);
+                }
+            }
+            for x in default {
+                collect_local_writes_stmt(x, out, seen);
+            }
+        }
+        Stmt::Try {
+            body,
+            catches,
+            finally_body,
+            fault_body,
+            ..
+        } => {
+            for x in body {
+                collect_local_writes_stmt(x, out, seen);
+            }
+            for (_, _, _, b) in catches {
+                for x in b {
+                    collect_local_writes_stmt(x, out, seen);
+                }
+            }
+            for x in finally_body {
+                collect_local_writes_stmt(x, out, seen);
+            }
+            for x in fault_body {
+                collect_local_writes_stmt(x, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_reads_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Assign { rhs, .. } => collect_local_reads_expr(rhs, out),
+        Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+            collect_local_reads_expr(expr, out)
+        }
+        Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
+            collect_local_reads_expr(e, out)
+        }
+        Stmt::If { cond, .. } | Stmt::While { cond, .. } | Stmt::DoWhile { cond, .. } => {
+            collect_local_reads_expr(cond, out)
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_reads_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Local(_, n) => {
+            out.insert(n.clone());
+        }
+        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. } | Expr::Await(x) => collect_local_reads_expr(x, out),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            collect_local_reads_expr(a, out);
+            collect_local_reads_expr(b, out);
+        }
+        Expr::Ternary(c, a, b) => {
+            collect_local_reads_expr(c, out);
+            collect_local_reads_expr(a, out);
+            collect_local_reads_expr(b, out);
+        }
+        Expr::Call { target, args, .. } => {
+            if let Some(t) = target {
+                collect_local_reads_expr(t, out);
+            }
+            for a in args {
+                collect_local_reads_expr(a, out);
+            }
+        }
+        Expr::NewObj { args, .. } => {
+            for a in args {
+                collect_local_reads_expr(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Printer {
+    out: String,
+    line: usize,
+    line_addrs: Vec<(usize, u64)>,
+    code_va: u64,
+    declared_locals: HashSet<String>,
+    local_types: HashMap<String, String>,
+}
+
+impl Printer {
+    fn writeln(&mut self, text: &str, il_off: Option<u32>) {
+        if let Some(off) = il_off {
+            self.line_addrs.push((self.line, self.code_va + off as u64));
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
+        self.line += 1;
+    }
+
+    fn indent(depth: usize) -> String {
+        "    ".repeat(depth)
+    }
+
+    fn print_stmts(&mut self, stmts: &[Stmt], depth: usize) {
+        let ind = Self::indent(depth);
+        for s in stmts {
+            match s {
+                Stmt::Assign { lhs, rhs, offset } => {
+                    let text = self.format_assign(lhs, rhs);
+                    self.writeln(&format!("{ind}{text};"), Some(*offset));
+                }
+                Stmt::Expr { expr, offset } => {
+                    self.writeln(&format!("{ind}{};", format_expr(expr, 0)), Some(*offset));
+                }
+                Stmt::Return { val: None, offset } => {
+                    self.writeln(&format!("{ind}return;"), Some(*offset));
+                }
+                Stmt::Return {
+                    val: Some(v),
+                    offset,
+                } => {
+                    self.writeln(&format!("{ind}return {};", format_expr(v, 0)), Some(*offset));
+                }
+                Stmt::Throw { val: None, offset } => {
+                    self.writeln(&format!("{ind}throw;"), Some(*offset));
+                }
+                Stmt::Throw {
+                    val: Some(v),
+                    offset,
+                } => {
+                    self.writeln(&format!("{ind}throw {};", format_expr(v, 0)), Some(*offset));
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    offset,
+                } => {
+                    self.writeln(
+                        &format!("{ind}if ({})", format_expr(cond, 0)),
+                        Some(*offset),
+                    );
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(then_body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                    if !else_body.is_empty() {
+                        if else_body.len() == 1 && matches!(else_body[0], Stmt::If { .. }) {
+                            self.print_else_if(&else_body[0], depth);
+                        } else {
+                            self.writeln(&format!("{ind}else"), None);
+                            self.writeln(&format!("{ind}{{"), None);
+                            self.print_stmts(else_body, depth + 1);
+                            self.writeln(&format!("{ind}}}"), None);
+                        }
+                    }
+                }
+                Stmt::While { cond, body, offset } => {
+                    self.writeln(
+                        &format!("{ind}while ({})", format_expr(cond, 0)),
+                        Some(*offset),
+                    );
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                }
+                Stmt::DoWhile { body, cond, offset } => {
+                    self.writeln(&format!("{ind}do"), Some(*offset));
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(body, depth + 1);
+                    self.writeln(
+                        &format!("{ind}}} while ({});", format_expr(cond, 0)),
+                        Some(*offset),
+                    );
+                }
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    offset,
+                } => {
+                    let init_s = match init.as_deref() {
+                        Some(Stmt::Assign { lhs, rhs, .. }) => self.format_assign(lhs, rhs),
+                        _ => String::new(),
+                    };
+                    let step_s = match step.as_deref() {
+                        Some(Stmt::Assign { lhs, rhs, .. }) => self.format_assign(lhs, rhs),
+                        Some(Stmt::Expr { expr, .. }) => format_expr(expr, 0),
+                        _ => String::new(),
+                    };
+                    self.writeln(
+                        &format!("{ind}for ({init_s}; {}; {step_s})", format_expr(cond, 0)),
+                        Some(*offset),
+                    );
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                }
+                Stmt::ForEach {
+                    var_ty,
+                    var_name,
+                    iterable,
+                    body,
+                    offset,
+                } => {
+                    self.declared_locals.insert(var_name.clone());
+                    self.writeln(
+                        &format!(
+                            "{ind}foreach ({var_ty} {var_name} in {})",
+                            format_expr(iterable, 0)
+                        ),
+                        Some(*offset),
+                    );
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                }
+                Stmt::Using {
+                    var_decl,
+                    resource,
+                    body,
+                    offset,
+                } => {
+                    let head = match var_decl {
+                        Some((ty, name)) => {
+                            self.declared_locals.insert(name.clone());
+                            format!("{ty} {name} = {}", format_expr(resource, 0))
+                        }
+                        None => format_expr(resource, 0),
+                    };
+                    self.writeln(&format!("{ind}using ({head})"), Some(*offset));
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                }
+                Stmt::Lock { obj, body, offset } => {
+                    self.writeln(
+                        &format!("{ind}lock ({})", format_expr(obj, 0)),
+                        Some(*offset),
+                    );
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                }
+                Stmt::Switch {
+                    expr,
+                    cases,
+                    default,
+                    offset,
+                } => {
+                    self.writeln(
+                        &format!("{ind}switch ({})", format_expr(expr, 0)),
+                        Some(*offset),
+                    );
+                    self.writeln(&format!("{ind}{{"), None);
+                    let cind = Self::indent(depth + 1);
+                    for (labels, body) in cases {
+                        for l in labels {
+                            self.writeln(&format!("{cind}case {l}:"), None);
+                        }
+                        self.print_stmts(body, depth + 2);
+                        if !ends_with_terminator(body) {
+                            self.writeln(&format!("{}break;", Self::indent(depth + 2)), None);
+                        }
+                    }
+                    if !default.is_empty() {
+                        self.writeln(&format!("{cind}default:"), None);
+                        self.print_stmts(default, depth + 2);
+                        if !ends_with_terminator(default) {
+                            self.writeln(&format!("{}break;", Self::indent(depth + 2)), None);
+                        }
+                    }
+                    self.writeln(&format!("{ind}}}"), None);
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    offset,
+                } => {
+                    self.writeln(&format!("{ind}try"), Some(*offset));
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                    for (ty, var, filter, cbody) in catches {
+                        let base = match var {
+                            Some(v) => format!("catch ({ty} {v})"),
+                            None => format!("catch ({ty})"),
+                        };
+                        let head = match filter {
+                            Some(cond) => format!("{base} when ({})", format_expr(cond, 0)),
+                            None => base,
+                        };
+                        self.writeln(&format!("{ind}{head}"), None);
+                        self.writeln(&format!("{ind}{{"), None);
+                        self.print_stmts(cbody, depth + 1);
+                        self.writeln(&format!("{ind}}}"), None);
+                    }
+                    if !finally_body.is_empty() {
+                        self.writeln(&format!("{ind}finally"), None);
+                        self.writeln(&format!("{ind}{{"), None);
+                        self.print_stmts(finally_body, depth + 1);
+                        self.writeln(&format!("{ind}}}"), None);
+                    }
+                    if !fault_body.is_empty() {
+                        self.writeln(&format!("{ind}fault"), None);
+                        self.writeln(&format!("{ind}{{"), None);
+                        self.print_stmts(fault_body, depth + 1);
+                        self.writeln(&format!("{ind}}}"), None);
+                    }
+                }
+                Stmt::YieldReturn { val, offset } => {
+                    self.writeln(
+                        &format!("{ind}yield return {};", format_expr(val, 0)),
+                        Some(*offset),
+                    );
+                }
+                Stmt::YieldBreak { offset } => {
+                    self.writeln(&format!("{ind}yield break;"), Some(*offset));
+                }
+                Stmt::Break { offset } => {
+                    self.writeln(&format!("{ind}break;"), Some(*offset));
+                }
+                Stmt::Continue { offset } => {
+                    self.writeln(&format!("{ind}continue;"), Some(*offset));
+                }
+                Stmt::Label(off) => {
+                    self.writeln(&format!("IL_{off:04x}:"), Some(*off));
+                }
+                Stmt::Goto { target, offset } => {
+                    self.writeln(&format!("{ind}goto IL_{target:04x};"), Some(*offset));
+                }
+                Stmt::Comment(c) => {
+                    self.writeln(&format!("{ind}// {c}"), None);
+                }
+            }
+        }
+    }
+
+    fn print_else_if(&mut self, s: &Stmt, depth: usize) {
+        let ind = Self::indent(depth);
+        if let Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            offset,
+        } = s
+        {
+            self.writeln(
+                &format!("{ind}else if ({})", format_expr(cond, 0)),
+                Some(*offset),
+            );
+            self.writeln(&format!("{ind}{{"), None);
+            self.print_stmts(then_body, depth + 1);
+            self.writeln(&format!("{ind}}}"), None);
+            if !else_body.is_empty() {
+                if else_body.len() == 1 && matches!(else_body[0], Stmt::If { .. }) {
+                    self.print_else_if(&else_body[0], depth);
+                } else {
+                    self.writeln(&format!("{ind}else"), None);
+                    self.writeln(&format!("{ind}{{"), None);
+                    self.print_stmts(else_body, depth + 1);
+                    self.writeln(&format!("{ind}}}"), None);
+                }
+            }
+        }
+    }
+
+    fn format_assign(&mut self, lhs: &Expr, rhs: &Expr) -> String {
+        // Compound assignment (`x = x + 1` -> `x++`, `x = x + y` -> `x += y`)
+        if let Expr::Binary(op, a, b) = rhs
+            && a.as_ref() == lhs
+        {
+            match (op, b.as_ref()) {
+                (BinOp::Add, Expr::Int(1)) => return format!("{}++", format_expr(lhs, 0)),
+                (BinOp::Sub, Expr::Int(1)) => return format!("{}--", format_expr(lhs, 0)),
+                (BinOp::Add, _) => {
+                    return format!("{} += {}", format_expr(lhs, 0), format_expr(b, 0));
+                }
+                (BinOp::Sub, _) => {
+                    return format!("{} -= {}", format_expr(lhs, 0), format_expr(b, 0));
+                }
+                _ => {}
+            }
+        }
+        // First assignment to a local variable -> emit its type declaration.
+        if let Expr::Local(_, name) = lhs
+            && self.declared_locals.insert(name.clone())
+        {
+            let ty = self
+                .local_types
+                .get(name)
+                .map(|s| s.as_str())
+                .unwrap_or("var");
+            return format!("{ty} {name} = {}", format_expr(rhs, 0));
+        }
+        if let Expr::Temp(name) = lhs
+            && self.declared_locals.insert(name.clone())
+        {
+            return format!("var {name} = {}", format_expr(rhs, 0));
+        }
+        format!("{} = {}", format_expr(lhs, 0), format_expr(rhs, 0))
+    }
+}
+
+fn ends_with_terminator(stmts: &[Stmt]) -> bool {
+    matches!(
+        stmts.last(),
+        Some(
+            Stmt::Return { .. }
+                | Stmt::Throw { .. }
+                | Stmt::Break { .. }
+                | Stmt::Continue { .. }
+                | Stmt::Goto { .. }
+                | Stmt::YieldBreak { .. }
+        )
+    )
+}
+
+pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
+    match e {
+        Expr::Int(v) => format!("{v}"),
+        Expr::Float(v) => format!("{v}"),
+        Expr::Bool(b) => if *b { "true" } else { "false" }.into(),
+        Expr::Char(c) => format!("'{}'", c.escape_default()),
+        Expr::Str(s) => format!("{s:?}"),
+        Expr::Null => "null".into(),
+        Expr::This => "this".into(),
+        Expr::Arg(_, n) | Expr::Local(_, n) | Expr::Temp(n) => n.clone(),
+        Expr::Ref(inner) => format!("ref {}", format_expr(inner, 0)),
+        Expr::Deref(inner) => format!("*{}", format_expr(inner, 14)),
+        Expr::Field(obj, f) => {
+            if matches!(obj.as_ref(), Expr::This) {
+                format!("this.{f}")
+            } else {
+                format!("{}.{f}", format_expr(obj, 15))
+            }
+        }
+        Expr::StaticField(owner, f) => format!("{owner}.{f}"),
+        Expr::Index(arr, idx) => format!("{}[{}]", format_expr(arr, 15), format_expr(idx, 0)),
+        Expr::ArrayLen(arr) => format!("{}.Length", format_expr(arr, 15)),
+        Expr::Binary(op, a, b) => {
+            let p = op.prec();
+            let s = format!(
+                "{} {} {}",
+                format_expr(a, p),
+                op.symbol(),
+                format_expr(b, p + 1)
+            );
+            if p < parent_prec {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+        Expr::Unary(op, inner) => {
+            let sym = match op {
+                UnOp::Neg => "-",
+                UnOp::BitNot => "~",
+                UnOp::LogNot => "!",
+            };
+            let s = format!("{sym}{}", format_expr(inner, 13));
+            if 13 < parent_prec {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+        Expr::Cast(ty, inner) => {
+            let s = format!("({ty}){}", format_expr(inner, 13));
+            if 13 < parent_prec {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+        Expr::As(inner, ty) => {
+            let s = format!("{} as {ty}", format_expr(inner, 9));
+            if 9 < parent_prec {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+        Expr::Is(inner, ty) => {
+            let s = format!("{} is {ty}", format_expr(inner, 9));
+            if 9 < parent_prec {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+        Expr::Call {
+            target,
+            owner,
+            name,
+            generic_args,
+            args,
+            is_static,
+        } => {
+            let g = if generic_args.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", generic_args.join(", "))
+            };
+            let arg_str: Vec<String> = args.iter().map(|a| format_expr(a, 0)).collect();
+            let recv = if *is_static {
+                if owner.is_empty() {
+                    String::new()
+                } else {
+                    format!("{owner}.")
+                }
+            } else if let Some(t) = target {
+                format!("{}.", format_expr(t, 15))
+            } else {
+                String::new()
+            };
+            format!("{recv}{name}{g}({})", arg_str.join(", "))
+        }
+        Expr::NewObj { ty, args } => {
+            let arg_str: Vec<String> = args.iter().map(|a| format_expr(a, 0)).collect();
+            format!("new {ty}({})", arg_str.join(", "))
+        }
+        Expr::NewArr { elem_ty, len } => format!("new {elem_ty}[{}]", format_expr(len, 0)),
+        Expr::ArrayInit { elem_ty, elems } => {
+            let es: Vec<String> = elems.iter().map(|x| format_expr(x, 0)).collect();
+            format!("new {elem_ty}[] {{ {} }}", es.join(", "))
+        }
+        Expr::ObjInit { ty, args, inits } => {
+            let arg_str = if args.is_empty() {
+                String::new()
+            } else {
+                let a: Vec<String> = args.iter().map(|x| format_expr(x, 0)).collect();
+                format!("({})", a.join(", "))
+            };
+            let props: Vec<String> = inits
+                .iter()
+                .map(|(k, v)| format!("{k} = {}", format_expr(v, 0)))
+                .collect();
+            format!("new {ty}{arg_str} {{ {} }}", props.join(", "))
+        }
+        Expr::CollInit { ty, args, elems } => {
+            let arg_str = if args.is_empty() {
+                String::new()
+            } else {
+                let a: Vec<String> = args.iter().map(|x| format_expr(x, 0)).collect();
+                format!("({})", a.join(", "))
+            };
+            let es: Vec<String> = elems.iter().map(|x| format_expr(x, 0)).collect();
+            format!("new {ty}{arg_str} {{ {} }}", es.join(", "))
+        }
+        Expr::NullCond(obj, prop) => format!("{}?.{prop}", format_expr(obj, 15)),
+        Expr::NullCondCall {
+            target,
+            name,
+            generic_args,
+            args,
+        } => {
+            let g = if generic_args.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", generic_args.join(", "))
+            };
+            let a: Vec<String> = args.iter().map(|x| format_expr(x, 0)).collect();
+            format!("{}?.{name}{g}({})", format_expr(target, 15), a.join(", "))
+        }
+        Expr::IsPattern(expr, ty, var) => {
+            let s = format!("{} is {ty} {var}", format_expr(expr, 9));
+            if 9 < parent_prec { format!("({s})") } else { s }
+        }
+        Expr::Interpolated(parts) => {
+            let mut s = String::from("$\"");
+            for part in parts {
+                match part {
+                    InterpPart::Literal(lit) => {
+                        for ch in lit.chars() {
+                            match ch {
+                                '"' => s.push_str("\\\""),
+                                '\\' => s.push_str("\\\\"),
+                                '\n' => s.push_str("\\n"),
+                                '\r' => s.push_str("\\r"),
+                                '\t' => s.push_str("\\t"),
+                                '{' => s.push_str("{{"),
+                                '}' => s.push_str("}}"),
+                                c => s.push(c),
+                            }
+                        }
+                    }
+                    InterpPart::Expr(ex) => {
+                        let _ = write!(s, "{{{}}}", format_expr(ex, 0));
+                    }
+                }
+            }
+            s.push('"');
+            s
+        }
+        Expr::FieldToken(tok) => format!("fieldof(0x{:08x})", tok.0),
+        Expr::TypeOf(ty) => format!("typeof({ty})"),
+        Expr::SizeOf(ty) => format!("sizeof({ty})"),
+        Expr::Default(ty) => format!("default({ty})"),
+        Expr::Ternary(c, a, b) => {
+            let s = format!(
+                "{} ? {} : {}",
+                format_expr(c, 2),
+                format_expr(a, 2),
+                format_expr(b, 2)
+            );
+            if 1 < parent_prec {
+                format!("({s})")
+            } else {
+                s
+            }
+        }
+        Expr::Await(inner) => format!("await {}", format_expr(inner, 13)),
+        Expr::Delegate {
+            target,
+            method_name,
+            ..
+        } => match target {
+            Some(t) => format!("{}.{method_name}", format_expr(t, 15)),
+            None => method_name.clone(),
+        },
+        Expr::Lambda { params, expr, body } => {
+            let p = if params.len() == 1 {
+                params[0].clone()
+            } else {
+                format!("({})", params.join(", "))
+            };
+            if let Some(e) = expr {
+                format!("{p} => {}", format_expr(e, 0))
+            } else {
+                let mut b_str = String::new();
+                for st in body {
+                    if let Stmt::Return { val: Some(v), .. } = st {
+                        let _ = write!(b_str, " return {};", format_expr(v, 0));
+                    } else if let Stmt::Expr { expr, .. } = st {
+                        let _ = write!(b_str, " {};", format_expr(expr, 0));
+                    }
+                }
+                format!("{p} => {{{b_str} }}")
+            }
+        }
+        Expr::Raw(s) => s.clone(),
+    }
+}

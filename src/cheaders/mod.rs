@@ -524,7 +524,7 @@ pub fn parse(cfg: &Config) -> Result<Parsed, String> {
         "problem_count": out.problems.len() + errors.len(),
         "text_bytes": out.text.len(),
         "seconds": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
-        "parser": format!("kire {}", env!("CARGO_PKG_VERSION")),
+        "parser": format!("kire {}", env!("KIRE_VERSION")),
     });
     Ok(Parsed {
         text: out.text,

@@ -300,7 +300,7 @@ pub fn export_units(
     let _ = writeln!(
         out,
         "{}",
-        serde_json::json!({"kind": "meta", "tool": "kire", "version": env!("CARGO_PKG_VERSION"),
+        serde_json::json!({"kind": "meta", "tool": "kire", "version": env!("KIRE_VERSION"),
             "input": path, "imagebase": base})
     );
     let (mut n, mut ok) = (0, 0);

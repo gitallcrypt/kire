@@ -16,16 +16,20 @@ cargo build --release
 # the binary is target/release/kire (kire.exe on Windows)
 ```
 
-`kire --version` says which build it is: `kire 0.1.214
-(72c565f, 2026-11-11 08:20)`. The third number is the analysis version,
+`kire --version` says which build it is: `kire 2026.12.12 (72c565f,
+2026-12-12 22:10), analysis 220`. The version is the date of the release
+(`.2` after it for a second release that day; `tools/publish` sets it),
+then the commit built and its time, with `changed` when the source
+differed from it. The analysis version is a number of its own,
 raised when what the project keeps of the whole-program analysis (each
 function's summary and facts) changes in meaning (a project analysed by
 a build with another one is analysed again when opened: by a command
 before it runs; by the MCP server and the viewer in the background, so
 they answer at once, `project_info` saying how far it has got and the
 decompiled code saying it is from the older analysis until then; a
-refresh cut short goes on from the binaries not done yet); then the commit built and its time, with `changed` when the
-source differed from it. The MCP server gives the same to its client
+refresh cut short goes on from the binaries not done yet). A release
+that changes only the viewer, the docs or other code leaves it, so
+nothing is analysed or decompiled again. The MCP server gives the same to its client
 and in `project_info` (`kire`, beside the project's own
 `meta.analysis_version`).
 

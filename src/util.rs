@@ -334,3 +334,135 @@ mod path_tests {
         assert_eq!(p("/home/x/include"), "/home/x/include");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Memory budget for very large binaries
+// ---------------------------------------------------------------------------
+
+static THREAD_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Active thread cap set while analysing an oversized binary (`0` = uncapped).
+pub fn active_thread_cap() -> Option<usize> {
+    let v = THREAD_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    (v > 0).then_some(v)
+}
+
+/// Run `f` with an optional upper bound on internal worker threads.
+pub fn with_thread_cap<T>(cap: Option<usize>, f: impl FnOnce() -> T) -> T {
+    let prev = THREAD_CAP.swap(cap.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_CAP.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _g = Restore(prev);
+    f()
+}
+
+/// Physical RAM installed on this machine, in bytes.
+pub fn physical_memory_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+        (ok != 0 && st.ull_total_phys > 0).then_some(st.ull_total_phys)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Parse a human-readable byte size (`8G`, `4096M`, `512K`, or raw bytes).
+pub fn parse_byte_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let last = s.as_bytes().last().copied()?;
+    let (num, mult) = match last.to_ascii_uppercase() {
+        b'G' => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
+        b'M' => (&s[..s.len() - 1], 1024u64 * 1024),
+        b'K' => (&s[..s.len() - 1], 1024u64),
+        _ => (s, 1u64),
+    };
+    num.trim().parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// Memory budget for parallel binary analysis: `KIRE_MEMORY_BUDGET` if set,
+/// otherwise half of physical memory (clamped to 1 GiB..64 GiB, 4 GiB fallback).
+pub fn memory_budget_bytes() -> u64 {
+    if let Ok(v) = crate::switches::var("KIRE_MEMORY_BUDGET")
+        && let Some(b) = parse_byte_size(&v)
+        && b > 0
+    {
+        return b;
+    }
+    let gib = 1024u64 * 1024 * 1024;
+    match physical_memory_bytes() {
+        Some(phys) => (phys / 2).clamp(gib, 64 * gib),
+        None => 4 * gib,
+    }
+}
+
+/// Conservative estimate of peak RAM needed to analyse a binary of `file_size`
+/// bytes in full (~150x file size, measured on `Spotify.exe` & `libcef.dll`).
+pub fn estimate_analysis_bytes(file_size: u64) -> u64 {
+    file_size.saturating_mul(150)
+}
+
+#[cfg(test)]
+mod memory_budget_tests {
+    use super::{estimate_analysis_bytes, memory_budget_bytes, parse_byte_size, with_thread_cap};
+
+    #[test]
+    fn byte_size_and_budget_helpers() {
+        assert_eq!(parse_byte_size("8G"), Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("512m"), Some(512 * 1024 * 1024));
+        assert_eq!(parse_byte_size("1024"), Some(1024));
+        assert!(memory_budget_bytes() >= 1024 * 1024 * 1024);
+        assert_eq!(estimate_analysis_bytes(4 * 1024 * 1024), 600 * 1024 * 1024);
+        assert_eq!(super::active_thread_cap(), None);
+        with_thread_cap(Some(2), || {
+            assert_eq!(super::active_thread_cap(), Some(2));
+        });
+        assert_eq!(super::active_thread_cap(), None);
+    }
+}

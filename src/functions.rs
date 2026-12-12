@@ -238,6 +238,14 @@ pub fn find_with(
         return Functions::default();
     };
     let mut f = Finder::new(obj);
+    // IL-only .NET assemblies have CIL bytecode in `.text`, not native machine
+    // code: build their function list and call graph directly from ECMA-335
+    // MethodDef metadata and CIL call instructions.
+    if let Some(asm) = obj.dotnet()
+        && asm.is_il_only()
+    {
+        return dotnet_functions(obj, asm);
+    }
     f.hints = hints.clone();
     f.symbols(file);
     if let Some(d) = debug {
@@ -315,7 +323,120 @@ pub fn find_with(
         }
         out.data = data;
     }
+    // Mixed-mode (.NET C++/CLI) assemblies: merge CIL managed call edges
+    // alongside native x86/x64 calls.
+    if let Some(asm) = obj.dotnet()
+        && !asm.is_il_only()
+    {
+        let idx_by_va: std::collections::HashMap<u64, usize> = out
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.address, i))
+            .collect();
+        for m in &asm.methods {
+            if m.rva == 0 {
+                continue;
+            }
+            let va = asm.image_base + m.rva as u64;
+            let Some(&caller) = idx_by_va.get(&va) else {
+                continue;
+            };
+            for c in crate::dotnet::cil::method_calls(obj, asm, m) {
+                let callee = c.target.and_then(|t| idx_by_va.get(&t).copied());
+                let import = c.import_name.map(|name| Import {
+                    library: c.import_lib,
+                    name,
+                });
+                out.calls.push(Call {
+                    caller,
+                    site: c.site,
+                    callee,
+                    target: c.target,
+                    import,
+                    tail: false,
+                });
+            }
+        }
+    }
     out
+}
+
+/// Build Kire's `Functions` list and call graph for an IL-only `.NET` assembly
+/// directly from ECMA-335 `MethodDef` metadata and CIL call instructions.
+fn dotnet_functions(obj: &Obj, asm: &crate::dotnet::Assembly) -> Functions {
+    let mut list: Vec<Function> = Vec::new();
+    let mut idx_by_va: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for m in &asm.methods {
+        if m.rva == 0 {
+            continue;
+        }
+        let va = asm.image_base + m.rva as u64;
+        if idx_by_va.contains_key(&va) {
+            continue;
+        }
+        let sec = obj
+            .sections
+            .iter()
+            .find(|s| s.contents && va >= s.vma && va < s.vma + s.size);
+        let size = crate::dotnet::cil::parse_method_body(obj, asm, m)
+            .map(|b| (b.code_va - b.header_va) + b.code_size as u64)
+            .unwrap_or(1);
+        let mut sources = FROM_META;
+        if m.token == asm.entry_point_token {
+            sources |= FROM_ENTRY;
+        }
+        let idx = list.len();
+        idx_by_va.insert(va, idx);
+        list.push(Function {
+            section: sec.and_then(|s| s.index),
+            section_name: sec.map(|s| s.name.clone()).unwrap_or_else(|| ".text".into()),
+            address: va,
+            size,
+            size_known: true,
+            size_measured: false,
+            name: Some(asm.method_qualified_name(m)),
+            name_rank: 3,
+            sources,
+            exported: false,
+            import: None,
+            sig: None,
+            thumb: false,
+        });
+    }
+
+    let mut calls: Vec<Call> = Vec::new();
+    for m in &asm.methods {
+        if m.rva == 0 {
+            continue;
+        }
+        let va = asm.image_base + m.rva as u64;
+        let Some(&caller) = idx_by_va.get(&va) else {
+            continue;
+        };
+        for c in crate::dotnet::cil::method_calls(obj, asm, m) {
+            let callee = c.target.and_then(|t| idx_by_va.get(&t).copied());
+            let import = c.import_name.map(|name| Import {
+                library: c.import_lib,
+                name,
+            });
+            calls.push(Call {
+                caller,
+                site: c.site,
+                callee,
+                target: c.target,
+                import,
+                tail: false,
+            });
+        }
+    }
+
+    Functions {
+        list,
+        calls,
+        refs: Vec::new(),
+        data: Vec::new(),
+    }
 }
 
 /// The C runtime's start-up functions in a stripped ELF program, by where

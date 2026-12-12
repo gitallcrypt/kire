@@ -82,13 +82,15 @@ pub struct Info {
 }
 
 /// The dynamic section's values by tag (MIPS: the GOT's layout).
+/// Falls back to `PT_DYNAMIC` program headers when section headers are stripped
+/// (e.g. `sstrip`ped OpenWrt router firmware).
 fn dynamic_tags(obj: &Obj) -> Vec<(u32, u32)> {
     let Some(object::File::Elf32(f)) = &obj.file else {
         return Vec::new();
     };
     let e = f.endian();
     let mut out = Vec::new();
-    use object::read::elf::{Dyn, SectionHeader};
+    use object::read::elf::{Dyn, ProgramHeader, SectionHeader};
     for s in f.elf_section_table().iter() {
         if s.sh_type(e) != object::elf::SHT_DYNAMIC {
             continue;
@@ -99,10 +101,36 @@ fn dynamic_tags(obj: &Obj) -> Vec<(u32, u32)> {
             }
         }
     }
+    if out.is_empty() {
+        for ph in f.elf_program_headers() {
+            if ph.p_type(e) != object::elf::PT_DYNAMIC {
+                continue;
+            }
+            if let Ok(Some(dyns)) = ph.dynamic(e, f.data()) {
+                for d in dyns {
+                    let tag = d.d_tag(e).0 as u32;
+                    if tag == 0 {
+                        break;
+                    }
+                    out.push((tag, d.d_val(e)));
+                }
+            }
+        }
+    }
     out
 }
 
 pub fn info(obj: &Obj) -> Option<Info> {
+    if obj.arch == crate::model::Arch::Mips && obj.file.is_none() {
+        return Some(Info {
+            level: 3, // MIPS32r2
+            big: obj.format_name.contains("big"),
+            gp: None,
+            local_got: (0, 0),
+            global_got: (0, 0),
+            got_defined: HashMap::default(),
+        });
+    }
     let Some(object::File::Elf32(f)) = &obj.file else {
         return None;
     };
@@ -162,24 +190,81 @@ fn got_entries(obj: &Obj, i: &Info) -> Vec<(u64, String, bool, Option<u64>)> {
     let Some(file) = obj.file.as_ref() else {
         return Vec::new();
     };
-    let Some(dynsyms) = file.dynamic_symbol_table() else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
+    if let Some(dynsyms) = file.dynamic_symbol_table() {
+        let mut a = i.global_got.0;
+        let mut k = gotsym;
+        while a < i.global_got.1 {
+            if let Ok(s) = dynsyms.symbol_by_index(object::SymbolIndex(k))
+                && let Ok(n) = s.name()
+                && !n.is_empty()
+            {
+                let defined = !s.is_undefined() && s.address() != 0;
+                out.push((
+                    a,
+                    n.to_string(),
+                    s.kind() == object::SymbolKind::Data,
+                    defined.then_some(s.address()),
+                ));
+            }
+            a += 4;
+            k += 1;
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // Fallback for section-header-stripped ELFs (`sstrip`, common on OpenWrt):
+    // read Elf32_Sym entries directly from PT_DYNAMIC's DT_SYMTAB + DT_STRTAB.
+    let tag = |t: u32| tags.iter().find(|(k, _)| *k == t).map(|(_, v)| *v as u64);
+    let (Some(symtab), Some(strtab)) = (tag(6), tag(5)) else {
+        return out;
+    };
+    let syment = tag(11).unwrap_or(16).max(16);
+    let read_vma = |vma: u64, len: usize| -> Option<&[u8]> {
+        let sec = obj
+            .sections
+            .iter()
+            .find(|s| s.alloc && vma >= s.vma && vma + len as u64 <= s.vma + s.data.len() as u64)?;
+        let off = (vma - sec.vma) as usize;
+        Some(&sec.data[off..off + len])
+    };
+    let read_cstr = |vma: u64| -> Option<String> {
+        let sec = obj
+            .sections
+            .iter()
+            .find(|s| s.alloc && vma >= s.vma && vma < s.vma + s.data.len() as u64)?;
+        let off = (vma - sec.vma) as usize;
+        let rest = &sec.data[off..];
+        let end = rest.iter().take(512).position(|&b| b == 0)?;
+        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    };
+    let u32_at = |b: &[u8]| -> u32 {
+        let arr: [u8; 4] = b[..4].try_into().unwrap_or_default();
+        if i.big { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
+    };
+    let u16_at = |b: &[u8]| -> u16 {
+        let arr: [u8; 2] = b[..2].try_into().unwrap_or_default();
+        if i.big { u16::from_be_bytes(arr) } else { u16::from_le_bytes(arr) }
+    };
+
     let mut a = i.global_got.0;
-    let mut k = gotsym;
+    let mut k = gotsym as u64;
     while a < i.global_got.1 {
-        if let Ok(s) = dynsyms.symbol_by_index(object::SymbolIndex(k))
-            && let Ok(n) = s.name()
-            && !n.is_empty()
-        {
-            let defined = !s.is_undefined() && s.address() != 0;
-            out.push((
-                a,
-                n.to_string(),
-                s.kind() == object::SymbolKind::Data,
-                defined.then_some(s.address()),
-            ));
+        if let Some(sym) = read_vma(symtab + k * syment, 16) {
+            let st_name = u32_at(&sym[0..4]) as u64;
+            let st_value = u32_at(&sym[4..8]) as u64;
+            let st_info = sym[12];
+            let st_shndx = u16_at(&sym[14..16]);
+            if st_name != 0
+                && let Some(n) = read_cstr(strtab + st_name)
+                && !n.is_empty()
+            {
+                let defined = st_shndx != 0 && st_value != 0;
+                let is_data = (st_info & 0x0f) == 1; // STT_OBJECT
+                out.push((a, n, is_data, defined.then_some(st_value)));
+            }
         }
         a += 4;
         k += 1;
@@ -197,6 +282,65 @@ pub fn got_globals(obj: &Obj) -> Vec<(u64, String, bool)> {
         .into_iter()
         .map(|(a, n, data, _)| (a, n, data))
         .collect()
+}
+
+/// Defined dynamic symbols from `PT_DYNAMIC` (`DT_SYMTAB` + `DT_STRTAB` +
+/// `DT_MIPS_SYMTABNO`), used as a fallback for section-header-stripped
+/// (`sstrip`) MIPS shared libraries when `file.exports()` is empty.
+pub fn defined_exports(obj: &Obj) -> Vec<(String, u64)> {
+    let Some(i) = info(obj) else {
+        return Vec::new();
+    };
+    let tags = dynamic_tags(obj);
+    let tag = |t: u32| tags.iter().find(|(k, _)| *k == t).map(|(_, v)| *v as u64);
+    let (Some(symtab), Some(strtab), Some(symtabno)) = (tag(6), tag(5), tag(0x7000_0011)) else {
+        return Vec::new();
+    };
+    let syment = tag(11).unwrap_or(16).max(16);
+    let read_vma = |vma: u64, len: usize| -> Option<&[u8]> {
+        let sec = obj
+            .sections
+            .iter()
+            .find(|s| s.alloc && vma >= s.vma && vma + len as u64 <= s.vma + s.data.len() as u64)?;
+        let off = (vma - sec.vma) as usize;
+        Some(&sec.data[off..off + len])
+    };
+    let read_cstr = |vma: u64| -> Option<String> {
+        let sec = obj
+            .sections
+            .iter()
+            .find(|s| s.alloc && vma >= s.vma && vma < s.vma + s.data.len() as u64)?;
+        let off = (vma - sec.vma) as usize;
+        let rest = &sec.data[off..];
+        let end = rest.iter().take(512).position(|&b| b == 0)?;
+        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    };
+    let u32_at = |b: &[u8]| -> u32 {
+        let arr: [u8; 4] = b[..4].try_into().unwrap_or_default();
+        if i.big { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
+    };
+    let u16_at = |b: &[u8]| -> u16 {
+        let arr: [u8; 2] = b[..2].try_into().unwrap_or_default();
+        if i.big { u16::from_be_bytes(arr) } else { u16::from_le_bytes(arr) }
+    };
+    let mut out = Vec::new();
+    for k in 1..symtabno.min(65536) {
+        let Some(sym) = read_vma(symtab + k * syment, 16) else {
+            break;
+        };
+        let st_name = u32_at(&sym[0..4]) as u64;
+        let st_value = u32_at(&sym[4..8]) as u64;
+        let st_shndx = u16_at(&sym[14..16]);
+        if st_name != 0
+            && st_shndx != 0
+            && st_value != 0
+            && let Some(n) = read_cstr(strtab + st_name)
+            && !n.is_empty()
+        {
+            out.push((n, st_value));
+        }
+    }
+    out
 }
 
 /// Where control goes after an instruction (besides on to the next).
@@ -224,6 +368,10 @@ pub struct Lifter<'a> {
     /// Registers holding a constant set in this block (`lui` and the
     /// `addiu` after it: an address, made one).
     known: [Option<Expr>; 32],
+    /// The singles $f0..$f31 whose double ($f0/$f1 as d0, ...) was set
+    /// after them in this block: read as its low or high word (`div.d
+    /// $f0, ...; mfc1 a3, $f0`; see `fbits`).
+    stale: u32,
 }
 
 fn num(e: &Expr) -> i64 {
@@ -242,6 +390,7 @@ impl<'a> Lifter<'a> {
             ctl: None,
             slot_of: [None; 32],
             known: std::array::from_fn(|_| None),
+            stale: 0,
         }
     }
 
@@ -250,6 +399,30 @@ impl<'a> Lifter<'a> {
     pub fn forget(&mut self) {
         self.known = std::array::from_fn(|_| None);
         self.slot_of = [None; 32];
+        self.stale = 0;
+    }
+
+    /// A single read where its double was set after it in this block:
+    /// the double's low word (the even register) or high word (the odd
+    /// one), its bits. Lua's MIPS `os_clock` passes `clock() / 1e6` as
+    /// `div.d $f0, $f0, $f2; mfc1 a3, $f0; mfhc1 a2, $f0`: the low word
+    /// was the single $f0, still holding `clock()`'s result moved in
+    /// before `cvt.d.w`. Change 775, `KIRE_MIPS_DOUBLE_HALVES_OFF`.
+    fn single_of(&self, x: Expr) -> Expr {
+        let Expr::Loc(Loc::Reg(r)) = x else { return x };
+        if !(F0..F0 + 32).contains(&r)
+            || self.stale & (1 << (r - F0)) == 0
+            || crate::switches::on("KIRE_MIPS_DOUBLE_HALVES_OFF")
+        {
+            return x;
+        }
+        let n = r - F0;
+        let d = Expr::Loc(Loc::Reg(D0 + n / 2));
+        if n.is_multiple_of(2) {
+            Expr::trunc(d, 4)
+        } else {
+            Expr::trunc(Expr::bin(BinOp::Shr, d, Expr::c(32, 8), 8), 4)
+        }
     }
 
     /// The statements of the instruction at `pc` and where it goes (None:
@@ -358,6 +531,7 @@ impl Sem for Lifter<'_> {
         Expr::Loc(Loc::Reg(F0 + (n as u8 & 31)))
     }
     fn set_fpr(&mut self, n: u32, e: Expr) {
+        self.stale &= !(1 << (n & 31));
         self.assign(Loc::Reg(F0 + (n as u8 & 31)), e);
     }
     fn get_hi(&mut self) -> Expr {
@@ -603,7 +777,7 @@ impl Sem for Lifter<'_> {
         self.assign(Loc::Reg(FCC0 + (num(&n) as u8 & 7)), Expr::zext(c, 1, 4));
     }
     fn fbits(&mut self, x: Expr) -> Expr {
-        x
+        self.single_of(x)
     }
     fn fromint(&mut self, x: Expr) -> Expr {
         x
@@ -617,12 +791,21 @@ impl Sem for Lifter<'_> {
         let lo = Expr::zext(Expr::Loc(Self::freg(16, r)), 4, 8);
         let hi = Expr::bin(BinOp::Shl, Expr::zext(x, 4, 8), Expr::c(32, 8), 8);
         self.assign(Self::freg(17, r), Expr::bin(BinOp::Or, hi, lo, 8));
+        self.stale |= 1 << ((r as u32 & 30) + 1);
     }
     fn getf(&mut self, fmt: Expr, r: Expr) -> Expr {
-        Expr::Loc(Self::freg(num(&fmt), num(&r)))
+        let f = num(&fmt);
+        let x = Expr::Loc(Self::freg(f, num(&r)));
+        if matches!(f, 16 | 20) { self.single_of(x) } else { x }
     }
     fn setf(&mut self, fmt: Expr, r: Expr, x: Expr) {
-        let l = Self::freg(num(&fmt), num(&r));
+        let (f, r) = (num(&fmt), num(&r));
+        let l = Self::freg(f, r);
+        if matches!(f, 17 | 21) {
+            self.stale |= 3 << (r as u32 & 30);
+        } else {
+            self.stale &= !(1 << (r as u32 & 31));
+        }
         self.assign(l, x);
     }
     fn fadd(&mut self, fmt: Expr, a: Expr, b: Expr) -> Expr {

@@ -256,7 +256,7 @@ impl Client {
         c.rpc(
             "initialize",
             json!({ "protocolVersion": "2025-06-18", "capabilities": {},
-                    "clientInfo": { "name": "kire", "version": env!("CARGO_PKG_VERSION") } }),
+                    "clientInfo": { "name": "kire", "version": env!("KIRE_VERSION") } }),
         )?;
         c.notify("notifications/initialized")?;
         Ok(c)

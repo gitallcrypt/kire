@@ -554,6 +554,23 @@ CREATE TABLE IF NOT EXISTS code_cache (
     PRIMARY KEY (function_id, kind)
 );
 
+-- Runtime facts explicitly recorded from a live debugger session (GDB RSP or
+-- WinDbg). Never mixed silently with static analysis: every row keeps its
+-- `source` (`gdb`, `windbg`, `manual`) and `kind` (`breakpoint_regs`,
+-- `indirect_call`, `memory_value`, `crash_stack`, `module`).
+CREATE TABLE IF NOT EXISTS debugger_facts (
+    id             INTEGER PRIMARY KEY,
+    binary_sha256  TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    address        INTEGER,
+    target_address INTEGER,
+    value          TEXT NOT NULL DEFAULT '',
+    source         TEXT NOT NULL,
+    note           TEXT NOT NULL DEFAULT '',
+    recorded_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_debugger_facts_bin ON debugger_facts(binary_sha256, kind, address);
+
 -- The project's generation: one more with every change to what the
 -- decompiler is told or knows that may touch any function's code (the
 -- headers), so kept code is known to be out of date. Changes that touch

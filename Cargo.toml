@@ -1,6 +1,6 @@
 [package]
 name = "kire"
-version = "0.1.220"
+version = "2026.12.12"
 edition = "2024"
 rust-version = "1.95"
 description = "Kire, a kit for intelligent reverse engineering: objdump, a decompiler, a project database"

@@ -875,6 +875,28 @@ fn decrypt_warbird_blocks(obj: &Obj, m: &mut Machine) -> Result<u64, String> {
 /// having written files (`max_steps`: optional instruction cap; `None` uses
 /// `KIRE_UNPACK_STEPS` when set, otherwise `MAX_STEPS`).
 pub fn unpack(obj: &Obj, max_steps: Option<u64>) -> Result<Outcome, String> {
+    // .NET Single-File apphost bundle: extract embedded assemblies directly without emulation.
+    if let Some(bundle) = crate::dotnet::bundle::parse_bundle(obj.data) {
+        let mut files = Vec::new();
+        for entry in &bundle.entries {
+            if let Some(bytes) = crate::dotnet::bundle::extract_entry(obj.data, entry) {
+                files.push((entry.relative_path.clone(), bytes));
+            }
+        }
+        if !files.is_empty() {
+            let n = files.len();
+            return Ok(Outcome::Files(Extracted {
+                entry: obj.file.as_ref().map_or(0, |f| f.entry()),
+                steps: 0,
+                files,
+                launched: Vec::new(),
+                ended: format!(
+                    ".NET Single-File bundle v{}.{} ({n} files extracted)",
+                    bundle.major_version, bundle.minor_version
+                ),
+            }));
+        }
+    }
     let step_limit = max_steps
         .or_else(|| {
             crate::switches::var("KIRE_UNPACK_STEPS")

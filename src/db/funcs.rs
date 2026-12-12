@@ -774,6 +774,17 @@ pub fn disassemble_with(
     intel: bool,
     data: &[(u64, u64)],
 ) -> Result<Listing, String> {
+    // .NET managed method: emit `ildasm`-style CIL listing instead of x86 bytes.
+    if let Some(asm) = obj.dotnet()
+        && let Some(method) = asm.method_at_va(address)
+    {
+        return Ok(Listing {
+            text: crate::dotnet::cil::format_il_listing(obj, asm, method),
+            truncated: false,
+            map: Vec::new(),
+            sources: Vec::new(),
+        });
+    }
     let syms = &prep.syms;
     let truncated = size > MAX_BYTES;
     let only = [section.to_string()];

@@ -1,9 +1,25 @@
 //! kire: a Rust implementation of GNU objdump.
 
-/// The version (the third number the analysis version: a project made by
-/// another needs analysing again) and the commit built.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("KIRE_BUILD"), ")");
+/// The analysis version (`db::analysis::ANALYSIS_VERSION`, what it means
+/// is there): a macro, so that `VERSION` can name it.
+macro_rules! analysis_version {
+    () => {
+        "220"
+    };
+}
 
+/// The version (the date of the release, `2026.12.12`, `.2` for a second
+/// one that day), the commit built, and the analysis version (a project
+/// analysed under another is analysed again).
+pub const VERSION: &str = concat!(
+    env!("KIRE_VERSION"),
+    " (",
+    env!("KIRE_BUILD"),
+    "), analysis ",
+    analysis_version!()
+);
+
+mod asm;
 mod build;
 mod cheaders;
 mod codesign;
@@ -14,10 +30,13 @@ mod debuginfo;
 mod dumps;
 mod decompile;
 mod disasm;
+mod dotnet;
 mod eh;
+mod firmware;
 mod functions;
 mod headers;
 mod hmap;
+mod isa_asm;
 mod langmeta;
 mod lines;
 mod link;
@@ -310,9 +329,13 @@ struct Cli {
     #[arg(short = 'b', long = "target", value_name = "BFDNAME")]
     target: Option<String>,
 
-    /// Specify the target architecture as MACHINE (for -b binary): i386, i386:x86-64, aarch64
+    /// Specify the target architecture as MACHINE (for -b binary): i386, i386:x86-64, aarch64, arm, armeb, mips, mipsbe
     #[arg(short = 'm', long = "architecture", value_name = "MACHINE")]
     architecture: Option<String>,
+
+    /// Heuristically find candidate load base addresses for a raw firmware blob (use -m for endianness/bitness)
+    #[arg(long = "find-base")]
+    find_base: bool,
 
     /// Add OFFSET to all displayed section addresses (raw binary input)
     #[arg(long = "adjust-vma", value_name = "OFFSET", value_parser = util::parse_number)]
@@ -382,6 +405,7 @@ struct Opts {
     wide: bool,
     binary_arch: Option<String>,
     raw_binary: bool,
+    find_base: bool,
     adjust_vma: u64,
 }
 
@@ -463,12 +487,14 @@ impl Opts {
             wide: cli.wide,
             binary_arch: cli.architecture.clone(),
             raw_binary: cli.target.as_deref() == Some("binary"),
+            find_base: cli.find_base,
             adjust_vma: cli.adjust_vma.unwrap_or(0),
         }
     }
 
     fn any_action(&self) -> bool {
-        self.run.is_some()
+        self.find_base
+            || self.run.is_some()
             || self.archive_headers
             || self.file_headers
             || self.private_headers
@@ -697,18 +723,24 @@ fn dump_object(
         );
     }
     if let Some(pattern) = &opts.decompile {
-        decompile::dump(
-            obj,
-            pattern,
-            &opts.sections,
-            opts.start,
-            opts.stop,
-            opts.demangle,
-            debug.as_ref().and_then(|d| d.1.as_ref()),
-            opts.declarations.as_deref(),
-            opts.compilable,
-            out,
-        );
+        if opts.compilable
+            && let Some(asm) = obj.dotnet()
+        {
+            out.push_str(&dotnet::decompile::decompile_assembly(obj, asm));
+        } else {
+            decompile::dump(
+                obj,
+                pattern,
+                &opts.sections,
+                opts.start,
+                opts.stop,
+                opts.demangle,
+                debug.as_ref().and_then(|d| d.1.as_ref()),
+                opts.declarations.as_deref(),
+                opts.compilable,
+                out,
+            );
+        }
     }
     if opts.exceptions {
         eh::cli(obj, opts.demangle, debug_info, out);
@@ -827,6 +859,39 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
     // DWARF reader borrow from it without self-referential structures.
     let data: &'static [u8] = Box::leak(data.into_boxed_slice());
     let mut out = String::new();
+
+    // --find-base: heuristic link base-address finder for raw firmware blobs.
+    if opts.find_base {
+        let arch_str = opts.binary_arch.as_deref().unwrap_or("arm");
+        let spec = firmware::parse_raw_arch(arch_str)?;
+        let bits64 = matches!(spec.arch, Arch::X86_64 | Arch::Aarch64);
+        if let Some(uimg) = firmware::UImageHeader::parse(data) {
+            out.push_str(&format!("{}\n", uimg.describe()));
+        }
+        if let Some(cm) = firmware::detect_cortex_m_vectors(data) {
+            out.push_str(&format!(
+                "ARM Cortex-M vector table: SP={:#x}, Reset_Handler={:#x} (likely base {:#x})\n",
+                cm.initial_sp,
+                cm.reset_handler,
+                cm.reset_handler & !0xffff
+            ));
+        }
+        let cands = firmware::find_base_address(data, spec.big_endian, bits64);
+        if cands.is_empty() {
+            out.push_str("no candidate base addresses found from string pointer hits\n");
+        } else {
+            out.push_str(&format!(
+                "Top candidate base addresses ({}, {}-bit, {}):\n",
+                spec.name,
+                if bits64 { 64 } else { 32 },
+                if spec.big_endian { "big-endian" } else { "little-endian" }
+            ));
+            for (addr, hits) in cands {
+                out.push_str(&format!("  {addr:#010x}  ({hits} string pointer hits)\n"));
+            }
+        }
+        return emit(&mut out).map_err(|e| e.to_string());
+    }
 
     // --run: functions of the file run in the emulator, nothing else.
     if let Some(spec) = &opts.run {

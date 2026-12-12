@@ -1526,6 +1526,31 @@ async function renderFunction(page, fid, params, seq) {
   }
   page.append(...notes);
   page.append(functionComment(d, fid));
+  // YARA rule generator toggle
+  {
+    const yaraBox = h("div", { style: "margin: 8px 0;" });
+    const yaraBtn = h("button", { type: "button", class: "button" }, "YARA rule");
+    const yaraOut = h("div");
+    yaraBtn.onclick = async () => {
+      if (yaraOut.childNodes.length) {
+        yaraOut.hidden = !yaraOut.hidden;
+        yaraBtn.textContent = yaraOut.hidden ? "Show YARA rule" : "Hide YARA rule";
+        return;
+      }
+      yaraBtn.disabled = true;
+      try {
+        const res = await api(`function/${fid}/yara`);
+        yaraOut.replaceChildren(h("pre", { class: "code", style: "overflow:auto;padding:10px;border:1px solid var(--rule);border-radius:8px;background:var(--surface);margin-top:6px;" }, res.rule));
+        yaraBtn.textContent = "Hide YARA rule";
+      } catch (err) {
+        yaraOut.replaceChildren(h("p", { class: "note" }, err.message));
+      } finally {
+        yaraBtn.disabled = false;
+      }
+    };
+    yaraBox.append(yaraBtn, yaraOut);
+    page.append(yaraBox);
+  }
   // The disassembly first, then calls and callers, then exception
   // handling (filled in when the tables have been read).
   const disasmBox = h("section", { class: "disasm-box" });
@@ -1561,7 +1586,7 @@ async function renderFunction(page, fid, params, seq) {
   const asGraph = h("button", { type: "button" }, "Graph");
   let view = pick1("view", ["listing", "graph"]) || viewPref();
   const blocksBox = h("input", { type: "checkbox", checked: params.has("blocks") ? params.get("blocks") !== "0" : blocksPref() });
-  let besideWanted = pick1("beside", ["source", "decompiled", "compare", "recompiled", "off"]);
+  let besideWanted = pick1("beside", ["source", "decompiled", "decompiled-only", "compare", "recompiled", "off"]);
   // The address bar always says what is shown.
   const remember = (push) => setParams({
     view: [view, null], syntax: [syntax, null], beside: [view === "graph" ? null : beside.value, null],
@@ -1575,6 +1600,7 @@ async function renderFunction(page, fid, params, seq) {
   // nothing; or the source and the decompiled code compared.
   const beside = h("select", { "aria-label": "Show beside the disassembly" },
     h("option", { value: "source" }, "Original source"), h("option", { value: "decompiled" }, "Decompiled"),
+    h("option", { value: "decompiled-only" }, "Decompiled only"),
     h("option", { value: "compare" }, "Source vs decompiled"),
     h("option", { value: "recompiled", title: "The decompiled code compiled as the binary was, its machine code next to the binary's" }, "Recompiled vs binary"),
     h("option", { value: "off" }, "Nothing"));
@@ -1685,9 +1711,9 @@ async function renderFunction(page, fid, params, seq) {
       if (seq !== renderSeq || last !== r) return;
     }
     if (decompiled instanceof Error) {
-      out.replaceChildren(h("div", { class: "split" }, dis,
-        h("div", { class: "srcbox kind-decompiled" }, h("div", { class: "src-head" }, kindBadge("decompiled")),
-          h("p", { class: "note pad" }, decompiled.message))));
+      const box = h("div", { class: "srcbox kind-decompiled" }, h("div", { class: "src-head" }, kindBadge("decompiled")),
+        h("p", { class: "note pad" }, decompiled.message));
+      out.replaceChildren(mode === "decompiled-only" ? box : h("div", { class: "split" }, dis, box));
       return;
     }
     if (mode === "compare") {
@@ -1715,6 +1741,7 @@ async function renderFunction(page, fid, params, seq) {
     for (const v of decompiled.vars || []) for (const n of v.names) vars.set(n, v);
     const pane = sideBySide(rd, dis, { kind: "decompiled", links: decompiled.links || {}, vars,
       data: { map: decompiled.data || {}, binary: decompiled.binary_id } });
+    if (mode === "decompiled-only") pane.classList.add("decompiled-only");
     pane.addEventListener("click", (ev) => {
       if (ev.shiftKey) return;
       const el = ev.target.closest(".c-var");
@@ -2875,6 +2902,32 @@ async function renderType(page, id, given = null) {
   }
   if (t.system) page.append(h("p", { class: "note" }, "A type of the standard library or the compiler's run time."));
 
+  if ((t.sources || "").includes("dotnet")) {
+    const csBox = h("div", { style: "margin: 12px 0;" });
+    const csBtn = h("button", { type: "button", class: "button" }, "Decompile class (C#)");
+    const csOut = h("div");
+    csBtn.onclick = async () => {
+      csBtn.disabled = true;
+      csBtn.textContent = "Decompiling…";
+      try {
+        const res = await api(`type/${t.id}/decompile`);
+        csOut.replaceChildren(h("pre", { class: "code", style: "overflow:auto;padding:12px;border:1px solid var(--rule);border-radius:8px;background:var(--surface);max-height:70vh;" }, res.text));
+        csBtn.textContent = "Hide decompiled class";
+        csBtn.disabled = false;
+        csBtn.onclick = () => {
+          csOut.hidden = !csOut.hidden;
+          csBtn.textContent = csOut.hidden ? "Show decompiled class" : "Hide decompiled class";
+        };
+      } catch (err) {
+        csOut.replaceChildren(h("p", { class: "note" }, err.message));
+        csBtn.textContent = "Decompile class (C#)";
+        csBtn.disabled = false;
+      }
+    };
+    csBox.append(csBtn, csOut);
+    page.append(csBox);
+  }
+
   const layout = layoutTable(t, d.members);
   if (layout) page.append(h("h2", {}, t.kind === "union" ? "Members" : "Layout"), layout);
 
@@ -3030,6 +3083,7 @@ function besidePref(hasSource) {
   if (saved === "off") return "off";
   if (!window.matchMedia("(min-width: 1000px)").matches && !saved) return "off";
   if (saved === "decompiled") return "decompiled";
+  if (saved === "decompiled-only") return "decompiled-only";
   if (saved === "recompiled") return "recompiled";
   if (saved === "compare") return hasSource ? "compare" : "decompiled";
   return hasSource ? "source" : "decompiled";
@@ -5184,7 +5238,56 @@ async function renderDebug(page) {
   const logOut = h("pre", { class: "dbg-log" });
   const consoleCard = h("section", { class: "dbg-card wide" }, h("h2", {}, "Debugger Console & Events"), cmdForm, logOut);
 
-  page.append(h("div", { class: "dbg-grid" }, regsCard, bpCard, stackCard, memCard, thrCard, consoleCard));
+  // Persisted Debugger Facts card (explicitly recorded on command)
+  const factsBody = h("div", {}, h("p", { class: "note" }, "No recorded debugger facts yet."));
+  const loadFacts = async () => {
+    try {
+      const res = await api("debug/facts");
+      const rows = res.facts || [];
+      if (!rows.length) {
+        factsBody.replaceChildren(h("p", { class: "note" }, "No recorded debugger facts yet. Click a Record button while stopped to save runtime facts."));
+        return;
+      }
+      factsBody.replaceChildren(table(["ID", "Source", "Kind", "Address", "Target", "Value", ""], rows.map((r) => {
+        const delBtn = h("button", { type: "button", class: "button", title: "Delete fact" }, "×");
+        delBtn.onclick = async () => {
+          await send("DELETE", `debug/facts/${r.id}`, {});
+          loadFacts();
+        };
+        const valShort = String(r.value || "").length > 100 ? String(r.value).slice(0, 100) + "…" : String(r.value || "");
+        return h("tr", {},
+          h("td", { class: "num" }, String(r.id)),
+          h("td", {}, r.source || ""),
+          h("td", { class: "code" }, r.kind || ""),
+          h("td", { class: "addr" }, r.address || "—"),
+          h("td", { class: "addr" }, r.target_address || "—"),
+          h("td", { class: "code", title: r.value || "" }, valShort),
+          h("td", {}, delBtn));
+      })));
+    } catch (err) {
+      factsBody.replaceChildren(h("p", { class: "note" }, err.message));
+    }
+  };
+  const recBtn = (label, kind) => {
+    const b = h("button", { type: "button", class: "button" }, label);
+    b.onclick = async () => {
+      try {
+        const res = await send("POST", "debug/facts/record", { kind });
+        notice(`Recorded ${res.recorded} ${kind} fact(s).`);
+        loadFacts();
+      } catch (err) { notice(`Record failed: ${err.message}`); }
+    };
+    return b;
+  };
+  const factsBar = h("div", { class: "dbg-row", style: "margin-bottom:8px;gap:6px;" },
+    recBtn("Record Registers", "regs"),
+    recBtn("Record Modules", "modules"),
+    recBtn("Record Stack", "crash_stack"),
+    recBtn("Record All", "all"));
+  const factsCard = h("section", { class: "dbg-card wide" }, h("h2", {}, "Recorded Debugger Facts"), factsBar, factsBody);
+  loadFacts();
+
+  page.append(h("div", { class: "dbg-grid" }, regsCard, bpCard, stackCard, memCard, thrCard, consoleCard, factsCard));
 
   const runAction = async (fn, localErr = null) => {
     errBox.textContent = "";
@@ -5662,8 +5765,13 @@ async function renderEmulate(page, params = new URLSearchParams()) {
   const asmCard = h("section", { class: "dbg-card wide", style: "margin-bottom:12px" },
     h("div", { class: "dbg-code-head" },
       h("h2", {}, "Assembly / Machine Code"),
-      h("span", { class: "note" }, "Loaded at 0x401000. Assembly uses local clang/gcc/nasm; Hex bytes work built-in on all architectures.")),
+      h("span", { class: "note" }, "Loaded at 0x401000. Assembled natively by Kire (no external tools required); Hex bytes also work on all architectures.")),
     codeIn);
+
+  const btnAssemble = h("button", { type: "button", title: "Assemble / disassemble without running" }, "Assemble");
+  const defuseChk = h("input", { type: "checkbox", checked: p("view") === "defuse" || localStorage.getItem("kire.emu.defuse") === "1" });
+  const defuseLbl = h("label", { class: "emu-defuse-toggle", title: "Show Raw Hex, String Literal, Array Literal, and offset disassembly like defuse.ca" },
+    defuseChk, " defuse.ca view");
 
   const syncMode = () => {
     const isAsm = targetSel.value === "asm";
@@ -5674,6 +5782,8 @@ async function renderEmulate(page, params = new URLSearchParams()) {
     inputLbl.hidden = !isAsm;
     syntaxLbl.hidden = !isAsm || inputSel.value === "hex";
     asmCard.hidden = !isAsm;
+    btnAssemble.hidden = !isAsm;
+    defuseLbl.hidden = !isAsm;
   };
   targetSel.addEventListener("change", syncMode);
   inputSel.addEventListener("change", () => {
@@ -5720,16 +5830,16 @@ async function renderEmulate(page, params = new URLSearchParams()) {
   const btnStep10 = h("button", { type: "button", title: "Step 10 instructions forward" }, "Step 10");
   const btnToBp = h("button", { type: "button", title: "Run to next breakpoint" }, "To Breakpoint");
   const execBar = h("div", { class: "dbg-toolbar" },
-    stateBadge, btnRun, btnStart, btnBack, btnStep, btnStep10, btnToBp, pcSpan, reasonSpan);
+    stateBadge, btnAssemble, btnRun, btnStart, btnBack, btnStep, btnStep10, btnToBp, pcSpan, reasonSpan);
   page.append(execBar);
 
   // Full-width Disassembly & Decompiled / Code card
   const codeTitle = h("span", { class: "code" }, "Disassembly");
   const codeMeta = h("span", { class: "note" });
   const codeBody = h("div", { class: "dbg-code-wrap" },
-    h("p", { class: "note" }, "Click Run or Start stepping to emulate and inspect instructions."));
+    h("p", { class: "note" }, "Click Assemble, Run, or Start stepping to inspect instructions."));
   const codeCard = h("section", { class: "dbg-card wide" },
-    h("div", { class: "dbg-code-head" }, h("h2", {}, codeTitle), codeMeta),
+    h("div", { class: "dbg-code-head" }, h("h2", {}, codeTitle), h("div", { class: "emu-code-tools" }, defuseLbl, codeMeta)),
     codeBody);
   page.append(codeCard);
 
@@ -5818,13 +5928,81 @@ async function renderEmulate(page, params = new URLSearchParams()) {
   };
   renderBpList();
 
+  let lastAsmView = null;
+  function copyTextBtn(label, text) {
+    const btn = h("button", { type: "button", class: "emu-copy-btn" }, label);
+    btn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = label; }, 1200);
+      } catch (_) {}
+    };
+    return btn;
+  }
+
   function renderAsmListing(disasm, pcHex, assembledHex) {
-    codeTitle.textContent = "Disassembly (0x401000)";
-    codeMeta.textContent = assembledHex ? `${assembledHex.length / 2} bytes: ${assembledHex.match(/../g).join(" ")}` : "";
+    lastAsmView = { disasm, pcHex, assembledHex };
+    const useDefuse = defuseChk.checked;
+    const hexPairs = assembledHex ? (assembledHex.match(/../g) || []) : [];
+    codeTitle.textContent = useDefuse ? "Assembly Output (defuse.ca style)" : "Disassembly (0x401000)";
+    codeMeta.textContent = !useDefuse && hexPairs.length
+      ? `${hexPairs.length} bytes: ${hexPairs.join(" ")}`
+      : (hexPairs.length ? `${hexPairs.length} bytes` : "");
+
     if (!disasm || !disasm.length) {
       codeBody.replaceChildren(h("p", { class: "note" }, "No instructions disassembled."));
       return;
     }
+
+    if (useDefuse) {
+      const wrap = h("div", { class: "emu-defuse" });
+      if (hexPairs.length) {
+        const rawHex = hexPairs.join("").toUpperCase();
+        const strLit = `"${hexPairs.map((b) => `\\x${b.toLowerCase()}`).join("")}"`;
+        const arrLit = `{ ${hexPairs.map((b) => `0x${b.toLowerCase()}`).join(", ")} }`;
+        const addBox = (titleTxt, valueTxt) => {
+          wrap.append(h("div", { class: "emu-defuse-row" },
+            h("div", { class: "emu-defuse-head" }, h("strong", {}, titleTxt), copyTextBtn("Copy", valueTxt)),
+            h("pre", { class: "emu-defuse-val" }, valueTxt)));
+        };
+        addBox(`Raw Hex (${hexPairs.length} bytes)`, rawHex);
+        addBox("String Literal", strLit);
+        addBox("Array Literal", arrLit);
+      }
+
+      const disLines = [];
+      const list = h("div", { class: "emu-asm-list emu-defuse-disasm" });
+      for (const ins of disasm) {
+        const a = String(ins.address || "").replace(/^0x/i, "").toLowerCase();
+        const off = ins.offset != null && ins.offset !== ""
+          ? String(ins.offset).toLowerCase()
+          : (a ? Math.max(0, parseInt(a, 16) - 0x401000).toString(16) : "0");
+        const bytesTxt = (ins.bytes || "").toLowerCase();
+        const insTxt = ins.text || "";
+        disLines.push(`${off.padStart(4, " ")}:  ${bytesTxt.padEnd(23, " ")} ${insTxt}`);
+        const dot = h("button", { type: "button", class: "dbg-bp-btn", title: `Toggle breakpoint at 0x${a}` }, "●");
+        dot.onclick = () => {
+          if (breakpoints.has(a)) breakpoints.delete(a); else breakpoints.add(a);
+          renderBpList();
+          paintCodeBpHighlights();
+        };
+        const row = h("div", { class: "ln" + (breakpoints.has(a) ? " dbg-bp" : "") + (pcHex === a ? " dbg-pc" : ""), "data-addr": a },
+          dot,
+          h("span", { class: "addr" }, `${off}:`),
+          h("span", { class: "bytes" }, bytesTxt),
+          h("span", {}, insTxt));
+        list.append(row);
+      }
+      wrap.append(h("div", { class: "emu-defuse-row" },
+        h("div", { class: "emu-defuse-head" }, h("strong", {}, "Disassembly"), copyTextBtn("Copy", disLines.join("\n"))),
+        list));
+      codeBody.replaceChildren(wrap);
+      const active = list.querySelector(".ln.dbg-pc");
+      if (active) active.scrollIntoView({ block: "nearest" });
+      return;
+    }
+
     const list = h("div", { class: "emu-asm-list" });
     for (const ins of disasm) {
       const a = String(ins.address || "").replace(/^0x/i, "").toLowerCase();
@@ -5845,6 +6023,13 @@ async function renderEmulate(page, params = new URLSearchParams()) {
     const active = list.querySelector(".ln.dbg-pc");
     if (active) active.scrollIntoView({ block: "nearest" });
   }
+
+  defuseChk.addEventListener("change", () => {
+    try { localStorage.setItem("kire.emu.defuse", defuseChk.checked ? "1" : "0"); } catch (_) {}
+    if (lastAsmView && targetSel.value === "asm") {
+      renderAsmListing(lastAsmView.disasm, lastAsmView.pcHex, lastAsmView.assembledHex);
+    }
+  });
 
   async function renderBinaryCode(bid, st) {
     const pcHex = st ? String(st.pc || "").replace(/^0x/i, "").toLowerCase() : null;
@@ -6175,6 +6360,28 @@ async function renderEmulate(page, params = new URLSearchParams()) {
     }
   }
 
+  async function assembleOnly() {
+    errBox.textContent = "";
+    let cfg;
+    try { cfg = buildConfig(); } catch (err) { errBox.textContent = err.message; return; }
+    if (!cfg.isAsm) return;
+    stateBadge.textContent = "assembling…";
+    stateBadge.className = "dbg-badge running";
+    try {
+      const r = await send("POST", "emulate/assemble", cfg.spec);
+      stateBadge.textContent = `assembled (${r.byte_count} B)`;
+      stateBadge.className = "dbg-badge stopped";
+      pcSpan.textContent = `base: 0x${r.base || "401000"}`;
+      reasonSpan.textContent = `${r.arch} — ${(r.disasm || []).length} instruction(s)`;
+      renderAsmListing(r.disasm || [], null, r.assembled_hex);
+    } catch (err) {
+      stateBadge.textContent = "error";
+      stateBadge.className = "dbg-badge exited";
+      errBox.textContent = err.message;
+    }
+  }
+
+  btnAssemble.onclick = () => assembleOnly();
   btnRun.onclick = () => startSession(false);
   btnStart.onclick = () => startSession(true);
   btnBack.onclick = () => backSession();

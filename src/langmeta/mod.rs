@@ -104,6 +104,23 @@ pub fn functions(obj: &Obj) -> Vec<MetaFunc> {
         file: None,
         line: None,
     }));
+    if let Some(asm) = obj.dotnet() {
+        for m in &asm.methods {
+            if m.rva == 0 {
+                continue;
+            }
+            let size = crate::dotnet::cil::parse_method_body(obj, asm, m)
+                .map(|b| (b.code_va - b.header_va) + b.code_size as u64)
+                .unwrap_or(0);
+            out.push(MetaFunc {
+                address: asm.image_base + m.rva as u64,
+                size,
+                name: asm.method_qualified_name(m),
+                file: None,
+                line: None,
+            });
+        }
+    }
     out
 }
 
@@ -171,14 +188,78 @@ pub fn detect(obj: &Obj) -> LangInfo {
     for c in cs {
         info.facts.push(("compiler".into(), c));
     }
-    if is_dotnet(obj) {
+    if let Some(asm) = obj.dotnet() {
+        info.languages.push(".NET".into());
+        if let Some(a) = &asm.assembly {
+            let (maj, min, bld, rev) = a.version;
+            info.facts
+                .push(("assembly".into(), format!("{} {maj}.{min}.{bld}.{rev}", a.name)));
+        }
+        if !asm.runtime_version.is_empty() {
+            info.facts
+                .push(("CLR runtime".into(), asm.runtime_version.clone()));
+        }
+        info.facts.push((
+            "code".into(),
+            if asm.is_il_only() {
+                "managed (CIL)".into()
+            } else {
+                "mixed-mode (CIL + native)".into()
+            },
+        ));
+        info.facts
+            .push(("types".into(), asm.type_defs.len().to_string()));
+        info.facts
+            .push(("methods".into(), asm.methods.len().to_string()));
+        if !asm.pinvokes.is_empty() {
+            info.facts
+                .push(("P/Invoke".into(), asm.pinvokes.len().to_string()));
+        }
+        let obfs = crate::dotnet::deobf::detect_obfuscators(asm);
+        if !obfs.is_empty() {
+            info.facts.push(("obfuscation".into(), obfs.join(", ")));
+        }
+        for ar in &asm.assembly_refs {
+            let (maj, min, bld, rev) = ar.version;
+            info.deps
+                .push((ar.name.clone(), format!("{maj}.{min}.{bld}.{rev}")));
+        }
+    } else if is_dotnet(obj) {
         info.languages.push(".NET".into());
         info.facts.push((
             "code".into(),
             "managed (CIL); its methods are not machine code".into(),
         ));
+    } else if let Some(b) = crate::dotnet::bundle::parse_bundle(obj.data) {
+        info.languages.push(".NET".into());
+        info.facts.push((
+            "packaging".into(),
+            format!(
+                "single-file apphost bundle v{}.{} ({} embedded files)",
+                b.major_version,
+                b.minor_version,
+                b.entries.len()
+            ),
+        ));
+    } else if is_dotnet_singlefile_bundle(obj.data) {
+        info.languages.push(".NET".into());
+        info.facts.push((
+            "packaging".into(),
+            "single-file apphost bundle (embedded .NET assemblies)".into(),
+        ));
     }
     info
+}
+
+/// Detect a `.NET` Single-File apphost bundle by its 32-byte bundle signature
+/// (`Microsoft.NET.HostModel.Bundle`).
+fn is_dotnet_singlefile_bundle(data: &[u8]) -> bool {
+    const SIG: [u8; 32] = [
+        0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0,
+        0x32, 0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3,
+        0x6a, 0xae,
+    ];
+    data.len() > 64 && data.windows(SIG.len()).any(|w| w == SIG)
 }
 
 /// A PE file with a CLR header.

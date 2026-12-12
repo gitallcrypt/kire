@@ -83,12 +83,16 @@ pub fn code_decoder(arch: Arch, big: bool, thumb: bool) -> Option<Box<dyn InsnDe
 /// The decoder for `obj`'s code: as `make_decoder`, MIPS by its byte
 /// order and ISA level.
 fn decoder_for(obj: &Obj, intel: bool) -> Option<Box<dyn InsnDecoder>> {
-    if obj.arch == Arch::Mips
-        && let Some(object::File::Elf32(f)) = &obj.file
-    {
-        let level = mips::level(object::read::elf::FileHeader::e_flags(f.elf_header(), f.endian()).0)?;
-        let big = !object::Object::is_little_endian(f);
-        return Some(Box::new(mips::MipsDecoder::new(big, level)));
+    if obj.arch == Arch::Mips {
+        if let Some(object::File::Elf32(f)) = &obj.file {
+            let level = mips::level(object::read::elf::FileHeader::e_flags(f.elf_header(), f.endian()).0)?;
+            let big = !object::Object::is_little_endian(f);
+            return Some(Box::new(mips::MipsDecoder::new(big, level)));
+        }
+        if obj.file.is_none() {
+            let big = obj.format_name.contains("big");
+            return Some(Box::new(mips::MipsDecoder::new(big, 3)));
+        }
     }
     make_decoder(obj.arch, intel)
 }
@@ -185,6 +189,36 @@ pub fn disassemble(
     mut lines: Option<(&LineInfo, &mut LineState)>,
     out: &mut String,
 ) {
+    // IL-only .NET assembly: disassemble managed CIL methods (`ildasm`-style).
+    if let Some(asm) = obj.dotnet()
+        && asm.is_il_only()
+    {
+        for m in &asm.methods {
+            if m.rva == 0 {
+                continue;
+            }
+            let va = asm.image_base + m.rva as u64;
+            if let Some(start) = opts.start
+                && va < start
+            {
+                continue;
+            }
+            if let Some(stop) = opts.stop
+                && va >= stop
+            {
+                continue;
+            }
+            if let Some(ref sym) = opts.symbol {
+                let q = asm.method_qualified_name(m);
+                if !q.contains(sym.as_str()) && m.name != *sym {
+                    continue;
+                }
+            }
+            out.push_str(&crate::dotnet::cil::format_il_listing(obj, asm, m));
+            out.push('\n');
+        }
+        return;
+    }
     let Some(mut dec) = decoder_for(obj, opts.intel) else {
         let name = obj
             .machine

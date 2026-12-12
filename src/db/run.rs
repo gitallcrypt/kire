@@ -283,6 +283,64 @@ type Target = (Option<i64>, u64, String);
 /// made, each call's result, what the buffers hold after, the binary's
 /// memory written, the functions called, what was printed. Shared by a
 /// project's `run` and `--run` of a file (`runcode`).
+/// Apply embedded/router emulator options from `spec`:
+/// - `embedded`: bool (enables MIPS `kseg0`/`kseg1` aliasing)
+/// - `kseg_alias`: bool (explicit override for MIPS `kseg0`/`kseg1` aliasing)
+/// - `ram`: `[{ "address": "0x...", "size": N }]` (extra writable SRAM/RAM regions)
+/// - `mmio`: `[{ "address": "0x...", "size": N, "kind": "uart"|"const"|"scratch", ... }]`
+fn apply_embedded_spec(m: &mut Machine, spec: &Value) -> Result<(), String> {
+    use crate::decompile::emulate::{MmioKind, MmioRange};
+
+    let parse_u64 = |v: &Value| -> Option<u64> {
+        if let Some(n) = v.as_u64() {
+            return Some(n);
+        }
+        let s = v.as_str()?.trim();
+        if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u64::from_str_radix(h, 16).ok()
+        } else {
+            s.parse::<u64>().ok()
+        }
+    };
+
+    if spec["embedded"].as_bool() == Some(true) {
+        m.mips_kseg_alias = true;
+    }
+    if let Some(b) = spec["kseg_alias"].as_bool() {
+        m.mips_kseg_alias = b;
+    }
+    if let Some(vb) = parse_u64(&spec["vector_base"]) {
+        m.arm_vector_base = Some(vb);
+    }
+    if let Some(rams) = spec["ram"].as_array() {
+        for r in rams {
+            let addr = parse_u64(&r["address"]).ok_or("ram entry missing valid `address`")?;
+            let size = parse_u64(&r["size"]).unwrap_or(0x10000);
+            m.map_ram(addr, size);
+        }
+    }
+    if let Some(mmios) = spec["mmio"].as_array() {
+        for entry in mmios {
+            let start = parse_u64(&entry["address"]).ok_or("mmio entry missing valid `address`")?;
+            let size = parse_u64(&entry["size"]).unwrap_or(0x100);
+            let kind = match entry["kind"].as_str().unwrap_or("scratch") {
+                "uart" => MmioKind::Uart {
+                    tx_offset: parse_u64(&entry["tx_offset"]).unwrap_or(0),
+                    status_offset: parse_u64(&entry["status_offset"]),
+                    status_ready: parse_u64(&entry["status_ready"]).unwrap_or(0x60),
+                },
+                "const" | "timer" => MmioKind::Const {
+                    value: parse_u64(&entry["value"]).unwrap_or(0),
+                    step: parse_u64(&entry["step"]).unwrap_or(0),
+                },
+                _ => MmioKind::Scratch,
+            };
+            m.mmio.push(MmioRange { start, size, kind });
+        }
+    }
+    Ok(())
+}
+
 pub fn execute(
     m: &mut Machine,
     ctx: &crate::decompile::Ctx,
@@ -290,6 +348,7 @@ pub fn execute(
     targets: &[(Option<i64>, u64, String)],
     spec: &Value,
 ) -> Result<Value, String> {
+    apply_embedded_spec(m, spec)?;
     // Memory dumps first (`"dumps": [{"core": PATH}, {"minidump": PATH},
     // {"file": PATH, "address": "0x..."}]`): their memory as the run's,
     // and the registers of the last that has a thread's, for `"start":
@@ -958,6 +1017,7 @@ pub fn run_asm(spec: &Value) -> Result<Value, String> {
         bits64,
         disasm_bits64: std::sync::atomic::AtomicBool::new(bits64),
         pdata: std::sync::OnceLock::new(),
+        dotnet: std::sync::OnceLock::new(),
         arm_code: std::sync::Mutex::new(None),
         machine: Some((arch_name.to_string(), bits64)),
         format_name: format_name.into(),
@@ -1020,7 +1080,12 @@ pub fn run_asm(spec: &Value) -> Result<Value, String> {
                 Some((r, t)) => (r.trim(), t.trim()),
                 None => ("", rest.trim()),
             };
-            Some(json!({ "address": addr.to_ascii_lowercase(), "bytes": raw, "text": text }))
+            let off = u64::from_str_radix(addr, 16)
+                .ok()
+                .and_then(|a| a.checked_sub(BASE))
+                .map(|o| format!("{o:x}"))
+                .unwrap_or_default();
+            Some(json!({ "address": addr.to_ascii_lowercase(), "offset": off, "bytes": raw, "text": text }))
         })
         .collect();
     v["arch"] = json!(arch_str);
@@ -1069,9 +1134,139 @@ fn parse_hex_code(s: &str) -> Result<Vec<u8>, String> {
     hex(&cleaned).ok_or_else(|| "invalid hexadecimal bytes".into())
 }
 
-/// Assemble an assembly snippet into raw `.text` bytes using an installed
-/// assembler (`clang`, `gcc`, or `nasm`).
+/// Assemble (or parse hex bytes) without executing, returning the machine code
+/// bytes and disassembly listing for the Emulate / defuse.ca view.
+pub fn assemble_asm(spec: &Value) -> Result<Value, String> {
+    use crate::model::{Arch, Obj, Section};
+
+    let arch_str = spec["arch"].as_str().unwrap_or("x86_64");
+    let (arch, bits64, arch_name, format_name) = match arch_str.to_ascii_lowercase().as_str() {
+        "x86_64" | "x64" | "amd64" => (Arch::X86_64, true, "i386:x86-64", "elf64-x86-64"),
+        "x86" | "i386" | "i686" => (Arch::X86, false, "i386", "elf32-i386"),
+        "aarch64" | "arm64" => (Arch::Aarch64, true, "aarch64", "elf64-littleaarch64"),
+        "arm" | "arm32" => (Arch::Arm, false, "arm", "elf32-littlearm"),
+        "mips" | "mipsel" => (Arch::Mips, false, "mips", "elf32-littlemips"),
+        other => return Err(format!("unsupported architecture: {other}")),
+    };
+    let mode = spec["mode"].as_str().unwrap_or("auto");
+    let syntax = spec["syntax"].as_str().unwrap_or("intel");
+    let code = spec["code"].as_str().ok_or("missing `code`")?;
+    let bytes = match mode {
+        "hex" => parse_hex_code(code)?,
+        "asm" => assemble_snippet(arch, syntax, code)?,
+        _ => parse_hex_code(code).or_else(|_| assemble_snippet(arch, syntax, code))?,
+    };
+    if bytes.is_empty() {
+        return Err("assembled code is empty".into());
+    }
+
+    const BASE: u64 = 0x40_1000;
+    let section = Section {
+        index: None,
+        name: ".text".into(),
+        size: bytes.len() as u64,
+        header_size: bytes.len() as u64,
+        vma: BASE,
+        lma: BASE,
+        file_off: 0,
+        align_pow: 4,
+        flags: ["CONTENTS", "ALLOC", "LOAD", "READONLY", "CODE"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        contents: true,
+        alloc: true,
+        code: true,
+        data: std::borrow::Cow::Borrowed(&bytes),
+    };
+    let obj = Obj {
+        path: "<asm>".into(),
+        data: &bytes,
+        own: None,
+        thunks16: Vec::new(),
+        file: None,
+        sections: vec![section],
+        bits64,
+        disasm_bits64: std::sync::atomic::AtomicBool::new(bits64),
+        pdata: std::sync::OnceLock::new(),
+        dotnet: std::sync::OnceLock::new(),
+        arm_code: std::sync::Mutex::new(None),
+        machine: Some((arch_name.to_string(), bits64)),
+        format_name: format_name.into(),
+        arch_name: arch_name.into(),
+        arch,
+        relocatable: false,
+    };
+
+    let mut assembled_hex = String::with_capacity(bytes.len() * 2);
+    for b in &bytes {
+        use std::fmt::Write;
+        let _ = write!(assembled_hex, "{b:02x}");
+    }
+    let mut disasm_text = String::new();
+    let opts = crate::disasm::DisasmOpts {
+        all: false,
+        intel: syntax != "att",
+        show_raw: true,
+        zeros: true,
+        start: Some(BASE),
+        stop: Some(BASE + bytes.len() as u64),
+        relocs: false,
+        dyn_relocs: false,
+        only: &[],
+        symbol: None,
+        demangle: false,
+        wide: false,
+    };
+    crate::disasm::disassemble(
+        &obj,
+        &crate::symbols::SymMap::new(Vec::new(), Default::default(), false),
+        &opts,
+        None,
+        &mut disasm_text,
+    );
+    let disasm: Vec<Value> = disasm_text
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            let (addr, rest) = trimmed.split_once(':')?;
+            if addr.is_empty() || !addr.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            let rest = rest.trim_start_matches('\t');
+            let (raw, text) = match rest.split_once('\t') {
+                Some((r, t)) => (r.trim(), t.trim()),
+                None => ("", rest.trim()),
+            };
+            let off = u64::from_str_radix(addr, 16)
+                .ok()
+                .and_then(|a| a.checked_sub(BASE))
+                .map(|o| format!("{o:x}"))
+                .unwrap_or_default();
+            Some(json!({ "address": addr.to_ascii_lowercase(), "offset": off, "bytes": raw, "text": text }))
+        })
+        .collect();
+
+    Ok(json!({
+        "arch": arch_str,
+        "base": format!("{BASE:x}"),
+        "assembled_hex": assembled_hex,
+        "byte_count": bytes.len(),
+        "disasm": disasm,
+    }))
+}
+
+/// Assemble an assembly snippet into raw `.text` bytes using Kire's built-in
+/// assembler first, falling back to an installed external assembler (`clang`,
+/// `gcc`, or `nasm`) only for instructions/directives the built-in assembler
+/// does not handle.
 fn assemble_snippet(arch: crate::model::Arch, syntax: &str, code: &str) -> Result<Vec<u8>, String> {
+    const BASE: u64 = 0x40_1000;
+    let builtin_err = match crate::asm::assemble(arch, syntax, code, BASE) {
+        Ok(bytes) => return Ok(bytes),
+        Err(e) => e,
+    };
+
     use crate::model::Arch;
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -1201,9 +1396,7 @@ fn assemble_snippet(arch: crate::model::Arch, syntax: &str, code: &str) -> Resul
         let _ = std::fs::remove_file(&src_file);
     }
 
-    Err(last_err.unwrap_or_else(|| {
-        "no local assembler (`clang`, `gcc`, or `nasm`) found on PATH. Install `clang` (supports all architectures) or switch Mode to \"Hex bytes\" to emulate machine code directly.".into()
-    }))
+    Err(last_err.unwrap_or_else(|| format!("Kire assembler: {builtin_err}")))
 }
 
 /// Stateful in-memory emulator session so stepping, breakpoints, register
@@ -1851,6 +2044,7 @@ pub mod session {
                     bits64,
                     disasm_bits64: std::sync::atomic::AtomicBool::new(bits64),
                     pdata: std::sync::OnceLock::new(),
+                    dotnet: std::sync::OnceLock::new(),
                     arm_code: std::sync::Mutex::new(None),
                     machine: Some((arch_name.to_string(), bits64)),
                     format_name: format_name.into(),
@@ -1898,7 +2092,12 @@ pub mod session {
                             Some((r, t)) => (r.trim(), t.trim()),
                             None => ("", rest.trim()),
                         };
-                        Some(json!({ "address": addr.to_ascii_lowercase(), "bytes": raw, "text": text }))
+                        let off = u64::from_str_radix(addr, 16)
+                            .ok()
+                            .and_then(|a| a.checked_sub(BASE))
+                            .map(|o| format!("{o:x}"))
+                            .unwrap_or_default();
+                        Some(json!({ "address": addr.to_ascii_lowercase(), "offset": off, "bytes": raw, "text": text }))
                     })
                     .collect();
                 let extra = json!({
@@ -2221,6 +2420,35 @@ mod tests {
     }
 
     #[test]
+    fn run_asm_builtin_kire_assembler_and_defuse_output() {
+        // Assemble-only endpoint: verifies offsets & hex bytes for defuse.ca view
+        let a = assemble_asm(&json!({
+            "arch": "x86_64",
+            "mode": "asm",
+            "syntax": "intel",
+            "code": "mov rax, rdi\nimul rax, rax\nadd rax, rsi\nret"
+        }))
+        .unwrap();
+        assert_eq!(a["assembled_hex"], json!("4889f8480fafc04801f0c3"));
+        assert_eq!(a["byte_count"], json!(11));
+        assert_eq!(a["disasm"][0]["offset"], json!("0"));
+        assert_eq!(a["disasm"][1]["offset"], json!("3"));
+        assert_eq!(a["disasm"][3]["offset"], json!("a"));
+
+        // Assemble and emulate a loop with a label using Kire's built-in assembler
+        let r = run_asm(&json!({
+            "arch": "x86_64",
+            "abi": "sysv",
+            "mode": "asm",
+            "syntax": "intel",
+            "code": "xor eax, eax\nmov rcx, rdi\nloop:\nadd rax, rcx\ndec rcx\njnz loop\nret",
+            "args": [10]
+        }))
+        .unwrap();
+        assert_eq!(r["results"][0]["returned"]["int32"], json!(55));
+    }
+
+    #[test]
     fn stateful_session_step_reg_back_and_continue() {
         let conn = Connection::open_in_memory().unwrap();
         // Start paused at step 0 on: mov rax, rdi; add rax, rsi; ret
@@ -2268,5 +2496,84 @@ mod tests {
         assert!(mem["hex"].as_str().is_some_and(|h| h.len() == 32));
 
         session::stop();
+    }
+
+    #[test]
+    fn embedded_mips_kseg_aliasing_and_uart_mmio() {
+        // MIPS snippet:
+        // 1. Write 0x1234 to kseg0 RAM at 0x8000_2000, read it back via kseg1 0xA000_2000
+        // 2. Poll UART LSR at 0x1802_0014 (returns 0x60), write 'O', 'K' to UART TX at 0x1802_0000
+        // 3. Return the value read back from kseg1 in $v0
+        let code = "
+            lui $t0, 0x8000
+            ori $t0, $t0, 0x2000
+            li  $t1, 0x1234
+            sw  $t1, 0($t0)
+            lui $t2, 0xa000
+            ori $t2, $t2, 0x2000
+            lw  $v0, 0($t2)
+            lui $t3, 0x1802
+            lw  $t4, 20($t3)
+            li  $t5, 79
+            sb  $t5, 0($t3)
+            li  $t5, 75
+            sb  $t5, 0($t3)
+            jr  $ra
+            nop
+        ";
+        let r = run_asm(&json!({
+            "arch": "mips",
+            "mode": "asm",
+            "code": code,
+            "embedded": true,
+            "ram": [{ "address": "0x80002000", "size": 4096 }],
+            "mmio": [{
+                "address": "0x18020000",
+                "size": 256,
+                "kind": "uart",
+                "tx_offset": 0,
+                "status_offset": 20,
+                "status_ready": "0x60"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(r["results"][0]["returned"]["int32"], json!(0x1234));
+        assert_eq!(r["output"], json!("OK"));
+    }
+
+    #[test]
+    fn embedded_arm_exception_vector_svc_dispatch() {
+        // Bare-metal ARM32 image mapped at 0x0 with an exception vector table:
+        //   0x00: b 0x20 (Reset -> main)
+        //   0x04: nop
+        //   0x08: b 0x30 (SVC vector -> svc_handler)
+        //   ...
+        //   0x20 (main):
+        //     push {lr}          (0xe52de004)
+        //     svc  #0            (0xef000000) -> jumps to 0x08 -> 0x30
+        //     pop  {pc}          (0xe49df004)
+        //   0x30 (svc_handler):
+        //     mov  r0, #0x42     (0xe3a00042)
+        //     bx   lr            (0xe12fff1e)
+        let mut img = vec![0u8; 0x40];
+        let mut put = |off: usize, w: u32| img[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        put(0x00, 0xea00_0006); // b 0x20
+        put(0x04, 0xe1a0_0000); // nop
+        put(0x08, 0xea00_0008); // b 0x30
+        put(0x20, 0xe52d_e004); // str lr, [sp, #-4]!
+        put(0x24, 0xef00_0000); // svc #0
+        put(0x28, 0xe49d_f004); // ldr pc, [sp], #4
+        put(0x30, 0xe3a0_0042); // mov r0, #0x42
+        put(0x34, 0xe12f_ff1e); // bx lr
+
+        let spec = crate::firmware::parse_raw_arch("arm").unwrap();
+        let elf = crate::firmware::wrap_raw_as_elf(&img, spec, 0x0, 0x20, &[("main", 0x20)]);
+        let obj = crate::model::Obj::parse("bare_arm.elf", &elf).unwrap();
+        let ctx = crate::decompile::context_with(&obj, Box::new(|_| None), Default::default());
+        let mut m = crate::decompile::emulate::Machine::with_libraries(&obj, &ctx, Vec::new()).unwrap();
+        assert_eq!(m.arm_vector_base, Some(0x0));
+        let res = m.call(0x20, &[]);
+        assert_eq!(res.stop, None, "unexpected stop: {:?}", res.stop);
+        assert_eq!(res.ret_int as u32, 0x42);
     }
 }

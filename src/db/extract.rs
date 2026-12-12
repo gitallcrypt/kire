@@ -269,7 +269,9 @@ pub fn extract(
             }
         }
         drop(lines_step);
-        if let Some(declarations) = analysis {
+        if let Some(declarations) = analysis
+            && !obj.dotnet().is_some_and(|a| a.is_il_only())
+        {
             let _s = crate::progress::step(format!("{name}: whole-program analysis"));
             f.protos = crate::decompile::debug_protos(obj, info.as_ref());
             // With the types debug information describes (unless --no-types).
@@ -426,6 +428,39 @@ pub fn extract(
                 section: s.region,
                 text: s.text,
                 xrefs: xrefs.join(", "),
+            });
+        }
+    }
+    if let Some(asm) = obj.dotnet() {
+        // P/Invoke declarations become imports and "pinvoke" dependencies so
+        // Kire links managed calls directly to native DLLs in the project.
+        let mut seen_mods: HashSet<String> = f.deps.iter().map(|d| d.library.to_ascii_lowercase()).collect();
+        for pi in &asm.pinvokes {
+            if !pi.module_name.is_empty() && seen_mods.insert(pi.module_name.to_ascii_lowercase()) {
+                f.deps.push(DepRow {
+                    library: pi.module_name.clone(),
+                    kind: "pinvoke",
+                });
+            }
+            f.imports.push(ImportRow {
+                library: (!pi.module_name.is_empty()).then(|| pi.module_name.clone()),
+                name: pi.import_name.clone(),
+                ordinal: None,
+                version: None,
+                weak: false,
+                delay: false,
+            });
+        }
+        // `#US` user string literals from managed metadata.
+        for (tok, text) in asm.all_user_strings() {
+            f.strings.push(StringRow {
+                address: Some(tok as u64),
+                file_offset: None,
+                encoding: "utf16",
+                origin: "dotnet-us".into(),
+                section: "#US".into(),
+                text,
+                xrefs: String::new(),
             });
         }
     }

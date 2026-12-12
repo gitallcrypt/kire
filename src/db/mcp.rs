@@ -386,7 +386,7 @@ fn tools(read_only: bool) -> Vec<Value> {
     let context = json!({ "type": "integer", "description": "With grep: lines around each match (default 2)" });
     let offset = json!({ "type": "integer", "description": "Rows to skip (for the next page)" });
     let mut t = vec![
-        json!({ "name": "project_info", "description": "Counts of what the project holds (binaries, functions, imports, strings, types), whether it can be changed and the Kire build answering (`kire`: version, whose third number is the analysis version, then commit and its time; `meta.analysis_version` is the project's), and the analysis runs (`analysis`: binaries analysed, the time of their last full runs together, how many are from an older Kire, the last run).",
+        json!({ "name": "project_info", "description": "Counts of what the project holds (binaries, functions, imports, strings, types), whether it can be changed and the Kire build answering (`kire`: version (the release's date), then commit and its time, then the analysis version; `meta.analysis_version` is the project's), and the analysis runs (`analysis`: binaries analysed, the time of their last full runs together, how many are from an older Kire, the last run).",
                 "inputSchema": schema(json!({}), &[]) }),
         json!({ "name": "list_binaries", "description": "The binaries in the project: id, name, path, kind, format, architecture, and how many of their libraries are missing.",
                 "inputSchema": schema(json!({}), &[]) }),
@@ -497,7 +497,7 @@ fn tools(read_only: bool) -> Vec<Value> {
         t.extend([
             json!({ "name": "decompile_all", "description": "Start bulk pre-decompiling all remaining functions of a binary (or all binaries if `binary_id` is omitted) in a background thread. Returns immediately with the background job id; check progress with `decompile_status`.",
                 "inputSchema": schema(json!({ "binary_id": id("Binary id (omit to decompile all binaries)") }), &[]) }),
-            json!({ "name": "debug_connect", "description": "Connect to a live debugger session shared with the web viewer's Debug tab. Supports `backend: \"gdb\"` (default: GDB RSP over TCP — gdbserver, qemu -s, lldb-server, OpenOCD) and `backend: \"windbg\"` (Microsoft WinDbg / `cdb.exe`: launch a program with `program` & `args`, attach to `pid`, connect to `remote` like `tcp:Port=5005,Server=127.0.0.1`, or open a crash `dump`).",
+            json!({ "name": "debug_connect", "description": "Connect to a live debugger session shared with the web viewer's Debug tab. Supports `backend: \"gdb\"` (default: GDB RSP over TCP — gdbserver, qemu -s, lldb-server, OpenOCD) and `backend: \"windbg\"` (Microsoft WinDbg / `cdb.exe`: launch a program with `program` & `args`, attach to `pid`, connect to `remote` like `tcp:Port=5005,Server=127.0.0.1`, or open a crash `dump`). Launching runs the program for real, on the machine where cdb.exe or gdbserver runs: WinDbg with no `pid`, `remote` or `dump` launches `program`, or the project's binary when none is given; gdbserver --multi runs `program`. Do it only where running the program is safe (a virtual machine).",
                 "inputSchema": schema(json!({
                     "backend": { "type": "string", "enum": ["gdb", "windbg"], "description": "Debugger backend (default gdb)" },
                     "host": text("GDB target host (default 127.0.0.1)"),
@@ -513,7 +513,7 @@ fn tools(read_only: bool) -> Vec<Value> {
                 }), &[]) }),
             json!({ "name": "debug_disconnect", "description": "Detach cleanly from the active live debugger session.",
                 "inputSchema": schema(json!({}), &[]) }),
-            json!({ "name": "debug_control", "description": "Control execution of the live debugged target: `continue`, `interrupt` (pause a running target), `step_into`, `step_over`, `step_out`, `run_to` (`address`), or `restart` (re-run the target via vRun/R00 with optional `program` and `args`; requires gdbserver --multi or a stub supporting restart). Waits up to `timeout_ms` for the target to stop and returns the updated state; if still running, use debug_status with since_seq and wait_ms to catch breakpoint hits.",
+            json!({ "name": "debug_control", "description": "Control execution of the live debugged target: `continue`, `interrupt` (pause a running target), `step_into`, `step_over`, `step_out`, `run_to` (`address`), or `restart` (re-run the target via vRun/R00 with optional `program` and `args`, for real; requires gdbserver --multi or a stub supporting restart). Waits up to `timeout_ms` for the target to stop and returns the updated state; if still running, use debug_status with since_seq and wait_ms to catch breakpoint hits.",
                 "inputSchema": schema(json!({
                     "action": { "type": "string", "enum": ["continue", "interrupt", "step_into", "step_over", "step_out", "run_to", "restart"], "description": "Execution control action" },
                     "address": text("Target address (hex) for run_to"),
@@ -550,6 +550,28 @@ fn tools(read_only: bool) -> Vec<Value> {
                 "inputSchema": schema(json!({
                     "command": text("WinDbg command or GDB monitor command text")
                 }), &["command"]) }),
+            json!({ "name": "debug_facts", "description": "List, explicitly record, or delete persisted runtime debugger facts (`breakpoint_regs`, `indirect_call`, `memory_value`, `crash_stack`, `module`) in the project database. Never recorded silently.",
+                "inputSchema": schema(json!({
+                    "action": { "type": "string", "enum": ["list", "record", "delete"], "description": "Action to perform (default: list)" },
+                    "kind": text("Fact kind for record/list: regs, modules, indirect_call, memory_value, crash_stack, all"),
+                    "binary_id": id("Optional binary ID"),
+                    "address": text("Optional hex static address"),
+                    "target": text("Optional hex target address (e.g. resolved indirect call target)"),
+                    "value": text("Optional explicit value text/JSON"),
+                    "note": text("Optional note describing the recorded fact"),
+                    "id": id("Fact ID to delete (for action=delete)")
+                }), &[]) }),
+            json!({ "name": "sync_annotations", "description": "Export or import git-mergeable annotations (names, comments, prototypes, variables, bookmarks, struct names, debugger facts) as `kire-annotations-v1` JSONL for sharing across projects.",
+                "inputSchema": schema(json!({
+                    "action": { "type": "string", "enum": ["export", "import"], "description": "export or import" },
+                    "binary_id": id("Optional binary ID (for export)"),
+                    "text": text("JSONL text to import (for action=import)")
+                }), &["action"]) }),
+            json!({ "name": "yara_rule", "description": "Generate a masked YARA rule from a function's machine code (wildcards relocatable displacements, branch targets, and address immediates).",
+                "inputSchema": schema(json!({
+                    "function_id": id("Function ID"),
+                    "max_bytes": { "type": "integer", "description": "Maximum bytes to include (16..1024, default 256)" }
+                }), &["function_id"]) }),
             json!({ "name": "new_project", "description": "Make a new, empty project (database) in the projects folder and work on it from now on (the whole server switches to it, as with open_project); then add_binaries. add_binaries' new_project does both in one call.",
                 "inputSchema": schema(json!({ "name": text("The new project's file name (`.db` is added when it has no extension); no folders") }), &["name"]) }),
             json!({ "name": "carry_names", "description": "Match two binaries' functions (as diff_binaries does) and give the second binary's unnamed functions the names, and function comments, of the ones they matched in the first (a stripped build named after one with symbols, a new version after the old one you annotated).",
@@ -2182,6 +2204,79 @@ fn call(
         "debug_thread" => {
             let v = change(Method::Post, "debug/thread", args.clone())?;
             Ok(debug_status_text(&v))
+        }
+        "sync_annotations" => {
+            let action = args["action"].as_str().unwrap_or("export");
+            if action == "import" {
+                let v = change(Method::Post, "annotations/import", args.clone())?;
+                Ok(v["summary"].as_str().unwrap_or("imported").to_string())
+            } else {
+                let mut params = Vec::new();
+                if let Some(b) = args["binary_id"].as_i64() {
+                    params.push(("binary".into(), b.to_string()));
+                }
+                let v = get("annotations/export", params)?;
+                Ok(v["text"].as_str().unwrap_or("").to_string())
+            }
+        }
+        "yara_rule" => {
+            let fid = args["function_id"].as_i64().ok_or("missing function_id")?;
+            let max_bytes = args["max_bytes"].as_i64().unwrap_or(256);
+            let v = get(
+                &format!("function/{fid}/yara"),
+                vec![("max_bytes".into(), max_bytes.to_string())],
+            )?;
+            Ok(v["rule"].as_str().unwrap_or("").to_string())
+        }
+        "debug_facts" => {
+            let action = args["action"].as_str().unwrap_or("list");
+            match action {
+                "record" => {
+                    let v = change(Method::Post, "debug/facts/record", args.clone())?;
+                    Ok(format!(
+                        "Recorded {} debugger fact(s) from {} (ids: {})",
+                        v["recorded"],
+                        v["source"].as_str().unwrap_or("manual"),
+                        v["ids"]
+                    ))
+                }
+                "delete" => {
+                    let fid = args["id"].as_i64().ok_or("missing fact id")?;
+                    let v = change(Method::Delete, &format!("debug/facts/{fid}"), json!({}))?;
+                    Ok(format!("Deleted fact {fid}: {}", v["deleted"]))
+                }
+                _ => {
+                    let mut params = Vec::new();
+                    if let Some(b) = args["binary_id"].as_i64() {
+                        params.push(("binary".into(), b.to_string()));
+                    }
+                    if let Some(k) = args["kind"].as_str() {
+                        params.push(("kind".into(), k.to_string()));
+                    }
+                    if let Some(a) = args["address"].as_str() {
+                        params.push(("address".into(), a.to_string()));
+                    }
+                    let v = get("debug/facts", params)?;
+                    let arr = v["facts"].as_array().cloned().unwrap_or_default();
+                    if arr.is_empty() {
+                        return Ok("No recorded debugger facts.".into());
+                    }
+                    let mut out = format!("Recorded debugger facts ({}):\n", arr.len());
+                    for f in arr {
+                        out.push_str(&format!(
+                            "  #{} [{} / {}] {} -> {}  {}  ({})\n",
+                            f["id"],
+                            f["source"].as_str().unwrap_or("?"),
+                            f["kind"].as_str().unwrap_or("?"),
+                            f["address"].as_str().unwrap_or("-"),
+                            f["target_address"].as_str().unwrap_or("-"),
+                            f["value"].as_str().unwrap_or("").chars().take(120).collect::<String>(),
+                            f["note"].as_str().unwrap_or(""),
+                        ));
+                    }
+                    Ok(out)
+                }
+            }
         }
         "debug_command" => {
             let v = change(Method::Post, "debug/command", args.clone())?;

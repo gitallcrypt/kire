@@ -1,6 +1,6 @@
 # What works and what doesn't yet
 
-An honest map for a first-time user (as of 0.1.220, 2 December 2026; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
+An honest map for a first-time user (as of 2026.12.12; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
 
 ## Latest measures
 
@@ -27,7 +27,7 @@ Programs Kire had never seen, run once to see what breaks (not part of the corpu
 | OS/2 LX (32-bit OS/2 programs and DLLs) | Read by rebuilding them as a PE image in memory: objects, fixups, imports by ordinal named for the system DLLs. 16-bit objects are kept as data. Self-extractors run in the emulator with OS/2's functions as stand-ins. |
 | DOS MZ (16-bit real mode) | Read as a file without code: the header, the load module and the overlay, strings, and `unpack` of an archive after it. Its code isn't disassembled or decompiled. |
 | NE (16-bit Windows, OS/2 1.x), LE (VxDs, DOS extenders) | Not read: recognized and named in the error. |
-| .NET assemblies | Recognized, with the metadata's strings. The managed code (IL) isn't decompiled. |
+| .NET assemblies | Full static ECMA-335 metadata, `ildasm`-style CIL disassembly, structured C# decompilation with compiler-lowering recovery (`using`, `lock`, `foreach`, string `switch`, `??`/`?.`, interpolation, `async`/`await`, iterators, lambdas, records, Portable PDB locals), static deobfuscation, Single-File bundle unpacking, and compilable whole-assembly C# export (`--decompile --compilable`). |
 
 ## Architectures
 
@@ -35,12 +35,12 @@ Programs Kire had never seen, run once to see what breaks (not part of the corpu
 |---|---|---|---|
 | x86-64 | yes | yes, the best tested | yes |
 | x86 (32-bit) | yes | yes (cdecl, stdcall, thiscall, fastcall, GCC's regparm, MSVC and GCC; 64-bit numbers in edx:eax and their helpers as operators) | yes |
-| AArch64 | yes | yes | `run`: Linux, Windows on ARM, macOS; `unpack`: Linux (UPX) |
-| 32-bit ARM (ARM and Thumb) | yes (no NEON) | first version (the whole-program analysis; 64-bit numbers in pairs; the division helpers as `/` and `%`) | `run`: Linux (its system calls too); `unpack`: no |
-| MIPS (32-bit, MIPS I to MIPS32r2) | yes (no ASEs), from a description (`isa/mips.isa`) | first version (o32; the whole-program analysis; 64-bit numbers in pairs) | `run`: Linux, o32, both byte orders (system calls; the C library's stand-ins, its libraries not loaded); `unpack`: no |
+| AArch64 | yes | yes | `run`: Linux, Windows on ARM, macOS; `unpack`: Linux (UPX); built-in assembler (`isa/arm64.isa`) |
+| 32-bit ARM (ARM and Thumb) | yes (no NEON) | first version (the whole-program analysis; 64-bit numbers in pairs; the division helpers as `/` and `%`) | `run`: Linux (its system calls too); `unpack`: no; built-in assembler (common A32) |
+| MIPS (32-bit, MIPS I to MIPS32r2) | yes (no ASEs), from a description (`isa/mips.isa`) | first version (o32; the whole-program analysis; 64-bit numbers in pairs) | `run`: Linux, o32, both byte orders (system calls; the C library's stand-ins, its libraries not loaded); `unpack`: no; built-in assembler (`isa/mips.isa`) |
 | 16-bit x86, PowerPC, others | no | no | no |
 
-Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db coverage`) is kept per binary and shown on the code: how much of each function ran, and the instructions and decompiled lines that did. The emulator runs x86's SSE instructions (SSE2 to SSE4.1; AVX's 256-bit ones not yet), 32-bit ARM's Linux system calls, and MIPS programs (o32, both byte orders). The viewer's Run tab steps through a function in the emulator (registers, flags, stack, memory at each instruction), also on memory dumps (core files, minidumps, raw memory) or from a dump's thread. The emulator also runs code that isn't in a project (`kire --run=SPEC FILE`): an executable, an object file a compiler made (laid out as a program first; x86-64, 32-bit x86, AArch64, 32-bit ARM) or raw machine code.
+Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db coverage`) is kept per binary and shown on the code: how much of each function ran, and the instructions and decompiled lines that did. The emulator runs x86's SSE instructions (SSE2 to SSE4.1; AVX's 256-bit ones not yet), 32-bit ARM's Linux system calls, and MIPS programs (o32, both byte orders). The viewer's Emulate view steps through a function (or arbitrary assembly / hex bytes, assembled natively by Kire's built-in assembler with no external tools, with an optional **defuse.ca** output view showing Raw Hex, String Literal, Array Literal, and offset disassembly) using an in-memory session (registers, flags, stack, memory, breakpoints, step back), also on memory dumps (core files, minidumps, raw memory) or from a dump's thread. The emulator also runs code that isn't in a project (`kire --run=SPEC FILE`): an executable, an object file a compiler made (laid out as a program first; x86-64, 32-bit x86, AArch64, 32-bit ARM) or raw machine code.
 
 ## The decompiler
 
@@ -78,8 +78,10 @@ Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db cover
 
 ## Projects, the viewer and MCP
 
-- **Projects:** large programs with their libraries are routine. A test project holds Access 97, Office 97's DLLs and Windows' system DLLs: 42 binaries, 96,000 functions.
-- **Viewer:** browsing, naming, comments and bookmarks; a type's page says where the type is used (members, globals, functions, the fields read and written through its pointers), and can be linked by its binary and name (`#/b/BID/t/NAME`); a global of a struct type is shown on the Data tab with the type laid over its bytes, field by field.
+- **Projects:** large programs with their libraries are routine (with `KIRE_MEMORY_BUDGET` batch scheduling and thread capping for very large binaries). A test project holds Access 97, Office 97's DLLs and Windows' system DLLs: 42 binaries, 96,000 functions.
+- **Sharing & signatures:** BinSync-style deterministic JSONL annotations export/import (`db PROJECT export-annotations` / `import-annotations`, HTTP API, MCP `sync_annotations`) keyed by binary SHA-256; YARA rule generation (`db PROJECT yara FUNCTION`, HTTP API, MCP `yara_rule`, Function view button) masking relocatable displacements and immediates.
+- **Live debugger:** GDB RSP and WinDbg (`cdb.exe`) live debugging in the Debug view and MCP, with explicit-only persistence of runtime facts (`regs`, `modules`, `indirect_call`, `memory_value`, `crash_stack`) into the project DB (`debugger_facts`, MCP `debug_facts`).
+- **Viewer:** browsing, naming, comments and bookmarks, **Decompiled only** mode, whole-class C# view on `.NET` types, live Debug view, and Debug-style Emulate view; a type's page says where the type is used (members, globals, functions, the fields read and written through its pointers), and can be linked by its binary and name (`#/b/BID/t/NAME`); a global of a struct type is shown on the Data tab with the type laid over its bytes, field by field.
 - **Names guessed for stripped binaries** (by `add` since change 520; `guess-names`, `guess_names`): from a function's own message naming it (right for 13 of 13 functions on SDL3), tables of names and functions in the data (Lua's `luaL_Reg`: 145 of gcc's stripped Lua, all as Lua registers them) and wrappers of one import (named as wrappers: `guess_CloseHandleWrapper`). Few functions get one in programs without such tables: 41 of SDL3's 6,872 without a name. Each starts `guess_` and says in its comment what it came from.
 - **MCP server:** about 60 tools, with each call on a thread of its own. Long calls (`search_code` over a big program) report their progress, and `decompile_status` gives the answer if the client stopped waiting.
 - **Debug information:** PDB (also from symbol servers), DWARF (also from debuginfod) and dSYM bundles.

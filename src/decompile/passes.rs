@@ -1131,13 +1131,32 @@ fn untouched_from_entry(f: &Func, reg: Loc) -> Vec<bool> {
 /// save callee-saved registers via `mov rax, rsp; mov [rax+8], rbx; ...` and
 /// restore them via `[rsp+...]`; resolving `[rax+k]` to `StackAddr(k)` lets
 /// `saved_registers` strip those prologue saves cleanly.
-fn propagate_entry_stack_aliases(f: &mut Func) {
+///
+/// (Only the saves of registers it keeps for its caller: a parameter spilled
+/// to its home slot the same way, `mov rax, rsp; mov [rax+8], rcx`, made a
+/// variable there while the reads further on, `mov r15, [rbp+0x60]` through
+/// the frame pointer, stayed loads of the memory, so the spill was dropped
+/// as never read and the C read the slot unset: MSVC x64 SDL3's
+/// `VULKAN_CreateTexture` passing `renderer` so, differing side by side,
+/// and with it 5 CRT functions no longer compiling (MSVC c778). So where
+/// the frame pointer is set from such an address, `lea rbp, [rax-0x58]`;
+/// without one the reads are through rsp and see the variable. Change 781,
+/// `KIRE_ENTRY_ALIAS_SAVES_ONLY_OFF`: every statement of the entry block.)
+pub(super) fn propagate_entry_stack_aliases(f: &mut Func) {
+    let saves_only = !crate::switches::on("KIRE_ENTRY_ALIAS_SAVES_ONLY_OFF") && frame_from_entry_alias(f);
+    let kept: Vec<u8> = f
+        .preserved
+        .iter()
+        .copied()
+        .chain((super::x86::XMM0 + 6)..=(super::x86::XMM0 + 15))
+        .collect();
     let Some(entry) = f.blocks.first_mut() else {
         return;
     };
     let mut alias: HashMap<u8, i64> = HashMap::default();
     for s in &mut entry.stmts {
-        if !alias.is_empty() {
+        let save = matches!(&s.kind, StmtKind::Store(_, Expr::Loc(Loc::Reg(r)), _) if kept.contains(r));
+        if !alias.is_empty() && (save || !saves_only) {
             s.map_exprs(&mut |e| {
                 e.map(&mut |x| match x {
                     Expr::Loc(Loc::Reg(r)) => match alias.get(&r) {
@@ -1177,6 +1196,35 @@ fn propagate_entry_stack_aliases(f: &mut Func) {
             }
         }
     }
+}
+
+/// Is the frame pointer set in the entry block from a register holding a
+/// stack address (`mov rax, rsp; ...; lea rbp, [rax-0x58]`)? See
+/// `propagate_entry_stack_aliases`.
+fn frame_from_entry_alias(f: &Func) -> bool {
+    let (Some(entry), Some(fp)) = (f.blocks.first(), f.fp) else {
+        return false;
+    };
+    let mut alias: HashSet<u8> = HashSet::default();
+    for s in &entry.stmts {
+        match &s.kind {
+            StmtKind::Assign(Loc::Reg(r), Expr::StackAddr(_)) => {
+                alias.insert(*r);
+            }
+            StmtKind::Assign(Loc::Reg(r), e) if *r == fp && alias.iter().any(|a| e.count_loc(Loc::Reg(*a)) > 0) => {
+                return true;
+            }
+            StmtKind::Call { .. } => alias.clear(),
+            _ => {
+                for d in s.defs() {
+                    if let Loc::Reg(r) = d {
+                        alias.remove(&r);
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Registers saved on entry and restored before returning (push rbx ...
@@ -1402,6 +1450,10 @@ pub struct Summary {
     /// v0..), where they are counted apart from the integer ones (not
     /// Win64): `double` arguments a caller passes.
     pub fargs: usize,
+    /// Win64: the argument positions (0 to 3) it takes in a vector
+    /// register, xmm0 to xmm3 by position, counted in `args`: `lua_pushnumber(L,
+    /// n)` reads rcx and xmm1. (Change 779.)
+    pub wfloats: Vec<u8>,
     /// It returns memory it allocates (`xmalloc(n)`, `CRYPTO_zalloc(n,
     /// file, line)`): the parameter giving its size in bytes, and the one
     /// it is multiplied by (`calloc`'s count), if any.
@@ -2254,6 +2306,47 @@ pub fn variadic_fixed(f: &Func, entry: &HashSet<Loc>) -> Option<usize> {
     {
         return Some(k0 + ((a - lo) / step) as usize);
     }
+    // (Win64: taken is an address used other than to store to or load
+    // from it, as the saves themselves do. MSVC saves all four argument
+    // registers to their home slots in many functions that take no
+    // variable arguments; the saves counted as taking the first slot's
+    // address, so every such function was variadic with nothing named:
+    // the CRT's `_CallSETranslator` and `_fwrite_internal` read as taking
+    // none once change 781's entry aliases showed their `mov rax, rsp; mov
+    // [rax+8], rcx` saves. More than one slot taken is parameters passed on
+    // by reference (`_fwrite_internal` giving `&buffer`, `&size`, `&count`,
+    // `&stream` to a lambda); a `va_list` points at the first one not named
+    // only. Change 782, `KIRE_WIN64_VA_TAKEN_OFF`.)
+    let taken = if f.conv == Conv::Win64 && !crate::switches::on("KIRE_WIN64_VA_TAKEN_OFF") {
+        let mut used: BTreeSet<i64> = BTreeSet::new();
+        for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+            let mut look = |e: &Expr| {
+                let e = e.clone().map(&mut |x| match x {
+                    Expr::Load(a, ..) if matches!(*a, Expr::StackAddr(_)) => Expr::Const(0, 8),
+                    x => x,
+                });
+                e.walk(&mut |x| {
+                    if let Expr::StackAddr(a) = x {
+                        used.insert(*a);
+                    }
+                });
+            };
+            match &s.kind {
+                StmtKind::Store(Expr::StackAddr(_), v, _) => look(v),
+                _ => {
+                    for e in s.exprs() {
+                        look(e);
+                    }
+                }
+            }
+        }
+        if used.range(lo..=hi).filter(|a| (**a - lo) % step == 0).count() > 1 {
+            return None;
+        }
+        used
+    } else {
+        taken
+    };
     // A pointer to the first one not named.
     if let Some(a) = taken.range(lo..=hi).find(|a| (**a - lo) % step == 0) {
         return Some(k0 + ((a - lo) / step) as usize);
@@ -2365,7 +2458,33 @@ fn low_writes_whole(f: &Func) -> Func {
             }
         }
     }
+    movehl_writes_whole(&mut g);
     g
+}
+
+/// A vector register's low half written from another's high half, its own
+/// high half kept (`movhlps xmm3, xmm11`), as a write of all of it: no read
+/// of what it held for an argument, which is its low half. mingw bzip2's
+/// `BZ2_decompress(s)` read as taking a `double` in xmm3, and called with
+/// four arguments once change 779 counted Win64's; gcc OpenSSL's
+/// `ossl_gf_sqr` six doubles too many on System V. For the liveness that
+/// finds parameters only. Change 786, `KIRE_MOVEHL_READ_KEPT`.
+fn movehl_writes_whole(g: &mut Func) {
+    if crate::switches::on("KIRE_MOVEHL_READ_KEPT") {
+        return;
+    }
+    for b in &mut g.blocks {
+        for st in &mut b.stmts {
+            if let StmtKind::Assign(Loc::Reg(r), Expr::Call(c, args)) = &st.kind
+                && matches!(&**c, Callee::Named(n) if n == "_mm_movehl_ps")
+                && let [Expr::Loc(Loc::Reg(d)), x] = args.as_slice()
+                && d == r
+                && x.count_loc(Loc::Reg(*r)) == 0
+            {
+                st.kind = StmtKind::Assign(Loc::Reg(*r), x.clone());
+            }
+        }
+    }
 }
 
 pub fn summary(f: &Func, callee: &dyn Fn(u64) -> Option<Summary>) -> Summary {
@@ -2404,8 +2523,27 @@ pub fn summary(f: &Func, callee: &dyn Fn(u64) -> Option<Summary>) -> Summary {
             }
         }
     }
+    // (Win64: a vector register read at entry is the argument in its
+    // position, xmm0 to xmm3 as rcx to r9: mingw Lua's `lua_pushnumber(L,
+    // n)`, `movsd [rax-0x10], xmm1`, taking `L` alone at its calls, "1 of
+    // 2"; MSVC SDL3's `SDL_sRGBfromLinear(v)` none. Change 779,
+    // `KIRE_WIN64_FLOAT_ARGS_OFF`.)
+    let mut wfloats: Vec<u8> = Vec::new();
+    if let Some(entry) = live_in.first()
+        && f.conv == Conv::Win64
+        && !crate::switches::on("KIRE_WIN64_FLOAT_ARGS_OFF")
+    {
+        let (int_regs, float_regs) = super::arg_reg_lists(f.conv);
+        for (k, r) in float_regs.iter().enumerate().take(4) {
+            if entry.contains(&Loc::Reg(*r)) && !entry.contains(&Loc::Reg(int_regs[k])) {
+                wfloats.push(k as u8);
+                args = args.max(k + 1);
+            }
+        }
+    }
     if let Some(m) = f.max_args {
         args = args.min(m);
+        wfloats.retain(|k| (*k as usize) < m);
     }
     let floats4: Vec<u8> = {
         let (_, float_regs) = super::arg_reg_lists(f.conv);
@@ -2607,6 +2745,7 @@ pub fn summary(f: &Func, callee: &dyn Fn(u64) -> Option<Summary>) -> Summary {
         stack_args: Some(stack_args),
         regs: x86_reg_params(f),
         fargs,
+        wfloats,
         alloc: None,
         ret_bits: None,
         returned: Vec::new(),
@@ -2976,6 +3115,76 @@ fn pair_call_args(
         }
         if k.pad && done.contains(&2) && args.len() > 1 && reg(&args[1], 1) {
             args.remove(1);
+        }
+    }
+}
+
+/// 32-bit ARM: a conditional move before a branch on the same condition
+/// (gcc's `moveq r3, r4; beq out`, the result set on the way out) is the
+/// move, where the register is dead on the other way: lifted as a choice,
+/// `r3 = eq ? r4 : r3`, it read r3 as it came, SQLite's `sqlite3DbStrDup(db,
+/// z)` taking four parameters (ARM mode, "4 of 2", 28 calls at c769).
+/// Change 777, `KIRE_ARM32_CHOICE_BRANCHED_OFF`.
+pub fn choices_branched_on(f: &mut Func) {
+    if f.conv != Conv::Aapcs32 || crate::switches::on("KIRE_ARM32_CHOICE_BRANCHED_OFF") {
+        return;
+    }
+    let at: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut todo: Vec<usize> = Vec::new();
+    // (What a return gives back read there: this early, before the
+    // returns are known, a path returning r0 as it was left it dead, and
+    // SQLite's Thumb `setupLookaside`, `it gt; movgt r0, #5; bgt out`, then
+    // returned 5 where it returns `sqlite3LookasideUsed`'s 0.)
+    let mut probe = f.clone();
+    for b in &mut probe.blocks {
+        let at = b.stmts.iter().position(|s| matches!(s.kind, StmtKind::Return(_)));
+        if let Some(k) = at {
+            let read = Expr::bin(BinOp::Or, Expr::reg(0), Expr::reg(1), 4);
+            b.stmts.insert(k, Stmt { kind: StmtKind::Assign(Loc::Temp(u32::MAX), read), addrs: Vec::new() });
+        }
+    }
+    let (live_in, _) = liveness(&probe);
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let Some(c) = (match b.stmts.first().map(|s| &s.kind) {
+            Some(StmtKind::Assign(_, Expr::Select(c, _, _))) => Some(c),
+            _ => None,
+        }) else {
+            continue;
+        };
+        // (The choices, then the jump on to the branch.)
+        let body = match b.stmts.last().map(|s| &s.kind) {
+            Some(StmtKind::Jump(_)) => &b.stmts[..b.stmts.len() - 1],
+            _ => &b.stmts[..],
+        };
+        let choices = !body.is_empty()
+            && body.iter().all(|s| {
+                matches!(&s.kind, StmtKind::Assign(Loc::Reg(r), Expr::Select(c2, _, keep))
+                    if *r < 13 && c2 == c && **keep == Expr::Loc(Loc::Reg(*r)))
+            });
+        let [nb] = b.succs.as_slice() else { continue };
+        let Some(StmtKind::Branch(c3, _, other)) = f.blocks[*nb].stmts.first().map(|s| &s.kind) else {
+            continue;
+        };
+        if !choices || f.blocks[*nb].stmts.len() != 1 || c3 != &**c {
+            continue;
+        }
+        let Some(&oi) = at.get(other) else { continue };
+        let dead = body.iter().all(|s| match &s.kind {
+            StmtKind::Assign(l, _) => !live_in[oi].contains(l),
+            _ => false,
+        });
+        if dead {
+            todo.push(bi);
+        }
+    }
+    for bi in todo {
+        for s in &mut f.blocks[bi].stmts {
+            if let StmtKind::Assign(_, Expr::Select(_, x, _)) = &mut s.kind {
+                let x = std::mem::replace(&mut **x, Expr::c(0, 4));
+                if let StmtKind::Assign(l, _) = s.kind {
+                    s.kind = StmtKind::Assign(l, x);
+                }
+            }
         }
     }
 }
@@ -3573,6 +3782,46 @@ pub fn call_args(
             _ => None,
         })
         .collect();
+    // The stack slots written in the blocks that lead only to each block,
+    // one after another, since the last call there, the last written
+    // first: a stack argument stored before a conditional instruction
+    // splits the block (32-bit ARM's `str ip, [sp]; ...; movge r0, r5; bl
+    // sqlite3VdbeAddOp3`, Thumb SQLite's `codeDistinct` passing four of
+    // five). Change 783, `KIRE_STACK_ARGS_CHAIN_OFF`.
+    let chain_stack: Vec<Vec<Loc>> = if crate::switches::on("KIRE_STACK_ARGS_CHAIN_OFF") {
+        vec![Vec::new(); f.blocks.len()]
+    } else {
+        (0..f.blocks.len())
+            .map(|bi| {
+                let mut out: Vec<Loc> = Vec::new();
+                let mut cur = bi;
+                for _ in 0..8 {
+                    let [p] = f.blocks[cur].preds.as_slice() else { break };
+                    let p = *p;
+                    if f.blocks[p].succs.as_slice() != [cur] || p == bi {
+                        break;
+                    }
+                    let mut called = false;
+                    for s in f.blocks[p].stmts.iter().rev() {
+                        if matches!(s.kind, StmtKind::Call { .. }) {
+                            called = true;
+                            break;
+                        }
+                        for d in s.defs() {
+                            if matches!(d, Loc::Stack(..)) && !out.contains(&d) {
+                                out.push(d);
+                            }
+                        }
+                    }
+                    if called {
+                        break;
+                    }
+                    cur = p;
+                }
+                out
+            })
+            .collect()
+    };
     for (bi, b) in f.blocks.iter_mut().enumerate() {
         for i in 0..b.stmts.len() {
             // A function in the binary: what it really takes and changes.
@@ -3615,6 +3864,25 @@ pub fn call_args(
             // Stack slots from here up stored before the calls in between
             // are still there for this call: those calls took less.
             let mut pending: Option<i64> = Some(i64::MIN);
+            // (Slots stored to as memory since the last call, a slot the
+            // stack pass left in memory, written at two widths or read after
+            // the call: clang's `push rax` making room, then `mov dword
+            // [rsp], edx` the seventh argument and `pop rcx` after, OpenSSL's
+            // `EVP_PKEY_CTX_add1_tls1_prf_seed` passing six of seven. Change
+            // 784, `KIRE_STACK_ARGS_MEMORY_OFF`.)
+            let mut stored: Vec<Loc> = Vec::new();
+            if !crate::switches::on("KIRE_STACK_ARGS_MEMORY_OFF") {
+                for s in b.stmts[..i].iter().rev() {
+                    if matches!(s.kind, StmtKind::Call { .. }) {
+                        break;
+                    }
+                    if let StmtKind::Store(Expr::StackAddr(o), _, w) = &s.kind
+                        && !stored.iter().any(|l| matches!(l, Loc::Stack(x, _) if x == o))
+                    {
+                        stored.push(Loc::Stack(*o, *w));
+                    }
+                }
+            }
             for (j, s) in b.stmts[..i].iter().enumerate().rev() {
                 if let StmtKind::Call { clobbers, ret, .. } = &s.kind {
                     call_before = true;
@@ -3890,6 +4158,20 @@ pub fn call_args(
                     new_args.extend(float_regs.iter().take(k.fargs).map(|r| Expr::Loc(Loc::Reg(*r))));
                 }
             }
+            // Win64: an argument the callee takes in its vector register
+            // (`lua_pushnumber(L, n)`: rcx and xmm1). Change 779.
+            if pr.is_none()
+                && conv == Conv::Win64
+                && let Some(k) = &known
+                && !k.wfloats.is_empty()
+            {
+                let (_, float_regs) = super::arg_reg_lists(conv);
+                for &p in &k.wfloats {
+                    if let Some(a) = new_args.get_mut(p as usize) {
+                        *a = Expr::Loc(Loc::Reg(float_regs[p as usize]));
+                    }
+                }
+            }
             // Stack arguments: slots at sp + home area, written before the
             // call; none for a callee known to take fewer than its
             // registers hold.
@@ -4000,6 +4282,49 @@ pub fn call_args(
                         .iter()
                         .find(|l| matches!(l, Loc::Stack(x, _) if *x == o))
                         .copied()
+                        // (Written in the blocks leading only here, for a
+                        // function of the binary reading stack arguments,
+                        // no call in this block before it; or stored to as
+                        // memory in this block. Not for a jump on: the slots
+                        // at its sp are the caller's own stack arguments, a
+                        // stripped ARM-mode SQLite's `sub_84764` passing
+                        // sixteen.)
+                        .or_else(|| {
+                            (!tail && known
+                                .as_ref()
+                                .is_some_and(|kn| !kn.variadic && kn.stack_args.is_some_and(|n| n > 0)))
+                                .then(|| {
+                                    stored
+                                        .iter()
+                                        .find(|l| matches!(l, Loc::Stack(x, _) if *x == o))
+                                        .copied()
+                                        .or_else(|| {
+                                            (!call_before)
+                                                .then(|| {
+                                                    chain_stack[bi]
+                                                        .iter()
+                                                        .find(|l| matches!(l, Loc::Stack(x, _) if *x == o))
+                                                        .copied()
+                                                        // (Else the slot as it is at the call,
+                                                        // set on the ways there: 32-bit ARM's
+                                                        // `strlt ip, [sp]; strge ip, [sp]; bl`,
+                                                        // as for a prototype's, below. Within
+                                                        // the words the callee reads: not past a
+                                                        // 64-bit one counted as one argument,
+                                                        // MIPS's `dekkerMul2(p, y, yy)`.)
+                                                        .or_else(|| {
+                                                            (!crate::switches::on("KIRE_STACK_ARGS_CHAIN_OFF")
+                                                                && known.as_ref().and_then(|kn| kn.stack_args).is_some_and(
+                                                                    |n| o < first + n as i64 * step,
+                                                                ))
+                                                            .then_some(Loc::Stack(o, step as u8))
+                                                        })
+                                                })
+                                                .flatten()
+                                        })
+                                })
+                                .flatten()
+                        })
                         // An argument the callee is known to take, set up
                         // before a branch.
                         .or_else(|| nargs.or(proto_stack).map(|_| Loc::Stack(o, step as u8)))
@@ -5278,7 +5603,16 @@ pub fn params(f: &mut Func) {
     if f.conv == Conv::Cdecl32 {
         f.arg_regs = x86_reg_params(f);
     }
-    let (live_in, _) = liveness(f);
+    let movehl = f.blocks.iter().flat_map(|b| &b.stmts).any(
+        |s| matches!(&s.kind, StmtKind::Assign(_, Expr::Call(c, _)) if matches!(&**c, Callee::Named(n) if n == "_mm_movehl_ps")),
+    );
+    let (live_in, _) = if movehl {
+        let mut g = f.clone();
+        movehl_writes_whole(&mut g);
+        liveness(&g)
+    } else {
+        liveness(f)
+    };
     let Some(entry) = live_in.first() else { return };
     let mut regs = 0;
     for (k, r) in f.arg_regs.iter().enumerate() {
@@ -7105,16 +7439,18 @@ pub fn tail_callees(f: &Func) -> Vec<u64> {
 /// r2 as they came). (Not what the blocks before a call at a block's
 /// start set: on 32-bit ARM that is the stack protector's r2 and r3 too.)
 pub fn args_set_at_calls(f: &Func, more: bool) -> Vec<(u64, u8)> {
-    args_set(f, more, false)
+    args_set(f, more, false, &|_| None)
 }
 
 /// ... and only those whose last value before the call nothing else
 /// reads first: not a register used on the way and left (`mov rdx,
 /// [rdi+0x470]; mov rdi, [rdx+0x120]; call pqueue_find`), for saying a
 /// function with its own code takes more than it reads (see
-/// `analysis::passed_on`).
-pub fn args_set_fresh(f: &Func) -> Vec<(u64, u8)> {
-    args_set(f, true, true)
+/// `analysis::passed_on`). `takes`: how many argument registers a
+/// function called reads, where known (a call after it reading one set
+/// before it: change 780).
+pub fn args_set_fresh(f: &Func, takes: &dyn Fn(u64) -> Option<usize>) -> Vec<(u64, u8)> {
+    args_set(f, true, true, takes)
 }
 
 /// On 32-bit ARM and MIPS, the functions called directly with a
@@ -7181,7 +7517,7 @@ pub fn sign_extended_pairs(f: &Func) -> Vec<u64> {
     out
 }
 
-fn args_set(f: &Func, more: bool, fresh: bool) -> Vec<(u64, u8)> {
+fn args_set(f: &Func, more: bool, fresh: bool, takes: &dyn Fn(u64) -> Option<usize>) -> Vec<(u64, u8)> {
     let tails = more && !crate::switches::on("KIRE_ARGS_SET_TAIL_OFF");
     let mut out = Vec::new();
     for b in &f.blocks {
@@ -7201,6 +7537,13 @@ fn args_set(f: &Func, more: bool, fresh: bool) -> Vec<(u64, u8)> {
             let mut set: HashSet<Loc> = HashSet::default();
             let mut seen: HashSet<Loc> = HashSet::default();
             let mut read: HashSet<Loc> = HashSet::default();
+            // (Not a read: the flags an instruction sets from the register
+            // it writes, Thumb's `movs r3, #0` being `r3 = 0; flags =
+            // logic(r3)`: SQLite's 32-bit ARM `btreeGetPage(pBt, pgno,
+            // ppPage, flags)`, called with `movs r3, #0` at most of its
+            // calls, so set fresh at too few for the votes, "3 of 4" at
+            // c769. Change 774, `KIRE_FRESH_FLAGS_READ_OFF`: a read.)
+            let flags_read = crate::switches::on("KIRE_FRESH_FLAGS_READ_OFF");
             for s in b.stmts[..i].iter().rev() {
                 if matches!(s.kind, StmtKind::Call { .. }) {
                     break;
@@ -7211,9 +7554,54 @@ fn args_set(f: &Func, more: bool, fresh: bool) -> Vec<(u64, u8)> {
                             set.insert(d);
                         }
                     }
-                    read.extend(s.uses());
+                    if flags_read || !matches!(s.kind, StmtKind::Assign(Loc::Flags, _)) {
+                        read.extend(s.uses());
+                    }
                 } else {
                     set.extend(s.defs());
+                }
+            }
+            // (Fresh: not a register the block reads after the call before
+            // setting it again, the compiler knowing the callee leaves it:
+            // MSVC x64 SDL3's `RemapButton(ctx, button)`, `mov r9d, eax;
+            // shr r9d, 3; and r9b, 1; call RemapButton` with r9 for the
+            // call after it, "4 of 2" at 36 calls since change 774. Change
+            // 780, `KIRE_FRESH_READ_AFTER_OFF`.)
+            if fresh && !crate::switches::on("KIRE_FRESH_READ_AFTER_OFF") {
+                // (Its result is the call's after it; the registers it may
+                // change otherwise, all a call's may until its summary
+                // says, are what the compiler knows it leaves.)
+                let mut left: HashSet<Loc> = set.clone();
+                if let StmtKind::Call { ret, ret2, .. } = &st.kind {
+                    for r in ret.iter().chain(ret2.iter()) {
+                        left.remove(r);
+                    }
+                }
+                left.remove(&Loc::Flags);
+                for s in &b.stmts[i + 1..] {
+                    if left.is_empty() {
+                        break;
+                    }
+                    let mut uses = s.uses();
+                    // (A call's arguments aren't found yet: those of a
+                    // function called whose count is known.)
+                    if let StmtKind::Call {
+                        callee: Callee::Addr(t2),
+                        arg_regs: regs2,
+                        ..
+                    } = &s.kind
+                        && let Some(n2) = takes(*t2)
+                    {
+                        uses.extend(regs2.iter().take(n2).copied());
+                    }
+                    for u in uses {
+                        if left.remove(&u) {
+                            set.remove(&u);
+                        }
+                    }
+                    for d in s.defs() {
+                        left.remove(&d);
+                    }
                 }
             }
             // (Up to the last one set: the first is often passed on as

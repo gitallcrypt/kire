@@ -688,6 +688,17 @@ impl Printer<'_> {
             {
                 return format!("{name} {}= {rest}", op.symbol());
             }
+            // (A floating-point operation with a constant: the whole
+            // expression, which writes the constant as a number; alone it
+            // was its bits, `d0 *= 0x3f91df46a2529d39` for `d0 *=
+            // 0.017453292519943295`, MIPS Lua's `math_rad` once 775 made
+            // `d0` a variable. `KIRE_FLOAT_COMPOUND_KEPT`: as before.)
+            if matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv)
+                && matches!(**b, Expr::Const(..))
+                && !crate::switches::on("KIRE_FLOAT_COMPOUND_KEPT")
+            {
+                return format!("{name} = {}", self.expr(e, 2));
+            }
             return format!("{name} {}= {}", op.symbol(), self.expr(b, 2));
         }
         // A value made wider to the variable's own type, from one whose

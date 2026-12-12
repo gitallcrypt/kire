@@ -28,12 +28,14 @@ use crate::model::Obj;
 pub const FROM_DWARF: u8 = 1;
 pub const FROM_PDB: u8 = 2;
 pub const FROM_RTTI: u8 = 4;
+pub const FROM_DOTNET: u8 = 8;
 
 pub fn source_names(bits: u8) -> String {
     [
         (FROM_DWARF, "dwarf"),
         (FROM_PDB, "pdb"),
         (FROM_RTTI, "rtti"),
+        (FROM_DOTNET, "dotnet"),
     ]
     .iter()
     .filter(|(b, _)| bits & b != 0)
@@ -380,6 +382,9 @@ pub fn find(obj: &Obj, debug: Option<&crate::debuginfo::DebugInfo>) -> Types {
         }
     }
     all.extend(rtti::types(obj));
+    if let Some(asm) = obj.dotnet() {
+        all.extend(dotnet_types(asm));
+    }
     let mut list = merge(all);
     typedef_sizes(&mut list);
     vtables_from_symbols(obj, &mut list);
@@ -811,4 +816,135 @@ pub fn debug_types(types: &Types) -> Vec<crate::decompile::ctypes::DebugType> {
                 .collect(),
         })
         .collect()
+}
+
+/// Convert ECMA-335 `.NET` `TypeDef` rows into Kire `TypeDef` records so
+/// classes, structs, interfaces, enums, fields, and methods appear in the
+/// Types view, API, and MCP.
+fn dotnet_types(asm: &crate::dotnet::Assembly) -> Vec<TypeDef> {
+    use crate::dotnet::{
+        FD_ACCESS_MASK, FD_FAMILY, FD_LITERAL, FD_PRIVATE, FD_STATIC, MD_ABSTRACT, MD_ACCESS_MASK,
+        MD_FAMILY, MD_PRIVATE, MD_STATIC, MD_VIRTUAL, TD_INTERFACE,
+    };
+    let mut out = Vec::new();
+    for td in &asm.type_defs {
+        if td.name == "<Module>" {
+            continue;
+        }
+        let full = asm.full_type_name(td.token);
+        let extends_full = if td.extends.is_null() {
+            String::new()
+        } else {
+            asm.full_type_name(td.extends)
+        };
+        let is_enum = extends_full == "System.Enum";
+        let is_struct = extends_full == "System.ValueType";
+        let is_iface = (td.flags & TD_INTERFACE) != 0;
+        let kind = if is_enum {
+            Kind::Enum
+        } else if is_struct {
+            Kind::Struct
+        } else {
+            Kind::Class
+        };
+        let mut def = TypeDef::new(kind, full, FROM_DOTNET);
+        let type_gen = asm.generic_param_names(td.token);
+
+        if !is_enum
+            && !is_struct
+            && !is_iface
+            && !extends_full.is_empty()
+            && extends_full != "System.Object"
+        {
+            def.members.push(Member::new(
+                MemberKind::Base,
+                asm.short_type_name(td.extends),
+                extends_full,
+            ));
+        }
+        for &(cls, iface) in &asm.interfaces {
+            if cls == td.token {
+                def.members.push(Member::new(
+                    MemberKind::Base,
+                    asm.short_type_name(iface),
+                    asm.full_type_name(iface),
+                ));
+            }
+        }
+
+        let fs = td.field_start.saturating_sub(1) as usize;
+        let fe = td.field_end.saturating_sub(1).min(asm.fields.len() as u32) as usize;
+        for f in asm.fields.get(fs..fe).into_iter().flatten() {
+            let fty = f
+                .field_type
+                .as_ref()
+                .map(|t| t.format_cs(asm, &type_gen, &[]))
+                .unwrap_or_else(|| "object".into());
+            if is_enum && (f.flags & FD_LITERAL) != 0 {
+                let mut m = Member::new(MemberKind::Enumerator, f.name.clone(), fty);
+                if let Some(c) = asm.constant_for(f.token) {
+                    m.value = match c.elem_type {
+                        0x04 => c.value.first().map(|&b| b as i8 as i64),
+                        0x05 => c.value.first().map(|&b| b as i64),
+                        0x06 => c.value.get(..2).map(|b| i16::from_le_bytes([b[0], b[1]]) as i64),
+                        0x07 => c.value.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]) as i64),
+                        0x08 => c.value.get(..4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64),
+                        0x09 => c.value.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64),
+                        0x0A => c.value.get(..8).map(|b| i64::from_le_bytes(b.try_into().unwrap())),
+                        _ => None,
+                    };
+                }
+                def.members.push(m);
+            } else {
+                let mk = if (f.flags & FD_STATIC) != 0 {
+                    MemberKind::Static
+                } else {
+                    MemberKind::Field
+                };
+                let mut m = Member::new(mk, f.name.clone(), fty);
+                if (f.flags & FD_STATIC) != 0 {
+                    m.flags.push("static");
+                }
+                match f.flags & FD_ACCESS_MASK {
+                    FD_PRIVATE => m.flags.push("private"),
+                    FD_FAMILY => m.flags.push("protected"),
+                    _ => {}
+                }
+                def.members.push(m);
+            }
+        }
+
+        let ms = td.method_start.saturating_sub(1) as usize;
+        let me = td.method_end.saturating_sub(1).min(asm.methods.len() as u32) as usize;
+        for mdef in asm.methods.get(ms..me).into_iter().flatten() {
+            let mgen = asm.generic_param_names(mdef.token);
+            let ret = mdef.signature.ret.format_cs(asm, &type_gen, &mgen);
+            let ps: Vec<String> = mdef
+                .signature
+                .params
+                .iter()
+                .map(|p| p.format_cs(asm, &type_gen, &mgen))
+                .collect();
+            let sig_s = format!("{ret}({})", ps.join(", "));
+            let mut m = Member::new(MemberKind::Method, mdef.name.clone(), sig_s);
+            if (mdef.flags & MD_STATIC) != 0 {
+                m.flags.push("static");
+            }
+            if (mdef.flags & MD_VIRTUAL) != 0 {
+                m.flags.push("virtual");
+            }
+            if (mdef.flags & MD_ABSTRACT) != 0 {
+                m.flags.push("pure");
+            }
+            match mdef.flags & MD_ACCESS_MASK {
+                MD_PRIVATE => m.flags.push("private"),
+                MD_FAMILY => m.flags.push("protected"),
+                _ => {}
+            }
+            def.members.push(m);
+        }
+
+        out.push(def);
+    }
+    out
 }

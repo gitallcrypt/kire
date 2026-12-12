@@ -14,7 +14,7 @@ You need:
 ```sh
 cd objdump_rust                          # the source folder
 cargo build --release
-target/release/kire --version     # kire 0.1.220 (a425c1f, 2026-11-15 00:50)
+target/release/kire --version     # kire 2026.12.12 (a425c1f, 2026-12-12 22:10), analysis 220
 ```
 
 The binary is `target/release/kire` (`kire.exe` on Windows). It is one self-contained file; copy it anywhere on your PATH. `cargo test --release` runs the test suite (a few minutes).
@@ -143,7 +143,7 @@ kire db work.db add /path/to/program.exe -L /path/to/its/libs
 - **The binaries' bytes, compressed** (unless `--no-embed`). A project opens on another computer without the files, and **sharing a project file shares the binaries in it**. Keep that in mind for anything you aren't free to pass on. `db P extract BINARY OUT` writes one back byte for byte.
 - **Everything you give it:** names, comments, bookmarks, prototypes, declarations, variable names and types. `db P annotations` lists it all.
 - **Next to the project file:** `carve` and `unpack` write the files they produce into `PROJECT.carved/` and add the programs among them to the project.
-- **Nothing is run for real.** `unpack`, `run` and the decoders carry out a program's instructions in Kire's own emulator, on its own memory; the system's functions are stand-ins (a file written is kept in memory, then saved under `PROJECT.carved/`; a program "started" is only noted). The analysed program never runs, on your computer or any other: no command of Kire's starts it.
+- **Nothing is run for real.** `unpack`, `run` and the decoders carry out a program's instructions in Kire's own emulator, on its own memory; the system's functions are stand-ins (a file written is kept in memory, then saved under `PROJECT.carved/`; a program "started" is only noted). The analysed program never runs, on your computer or any other: no command of Kire's starts it, except the live debugger when it is asked to, in the viewer's Debug tab or by an AI assistant over MCP (its WinDbg backend launches the program under `cdb.exe`, by default the project's binary; a `gdbserver` runs what it is given; an assistant can't with `--read-only`). Use the debugger only where running the program is safe, such as a virtual machine.
 
 ## 8. Reporting what you find
 

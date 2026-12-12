@@ -23,6 +23,8 @@ mips-linux-gnu-strip -o $out/calls-pie-stripped $out/calls-pie
 # prototypes): both byte orders.
 mipsel-linux-gnu-gcc -O2 -g -o $out/pairs-le ../decompile/pairs.c
 mips-linux-gnu-gcc -O2 -g -o $out/pairs-be ../decompile/pairs.c
+# A double computed in the FPU and passed in a2:a3 (mfc1/mfhc1).
+mips-linux-gnu-gcc -O2 -o $out/dhalves-be dhalves.c
 # Unaligned loads and stores (a packed struct, memcpy): lwl/lwr, swl/swr.
 mipsel-linux-gnu-gcc -O2 -o $out/unaligned-le unaligned.c
 mips-linux-gnu-gcc -O2 -o $out/unaligned-be unaligned.c

@@ -176,6 +176,10 @@ fn inflate(data: &[u8], how: &str, limit: usize) -> Result<(Vec<u8>, u64, &'stat
         "auto" | "" => {
             if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
                 "gzip"
+            } else if data.starts_with(b"\xfd7zXZ\x00") {
+                "xz"
+            } else if data.len() >= 13 && data[0] == 0x5d && data[1] == 0x00 && data[2] == 0x00 {
+                "lzma"
             } else if data.len() >= 2
                 && data[0] & 0x0f == 8
                 && ((data[0] as u16) << 8 | data[1] as u16).is_multiple_of(31)
@@ -187,9 +191,25 @@ fn inflate(data: &[u8], how: &str, limit: usize) -> Result<(Vec<u8>, u64, &'stat
         }
         "zlib" => "zlib",
         "gzip" => "gzip",
+        "xz" => "xz",
+        "lzma" => "lzma",
         "deflate" | "raw" => "deflate",
-        o => return Err(format!("{o}: inflate takes auto, zlib, gzip or deflate")),
+        o => return Err(format!("{o}: inflate takes auto, zlib, gzip, xz, lzma or deflate")),
     };
+    if how == "xz" {
+        let out = crate::firmware::lzma::decompress_xz(data, limit)?;
+        if out.is_empty() {
+            return Err("nothing inflated (xz)".into());
+        }
+        return Ok((out, 0, "xz"));
+    }
+    if how == "lzma" {
+        let out = crate::firmware::lzma::decompress_lzma_alone(data, limit)?;
+        if out.is_empty() {
+            return Err("nothing inflated (lzma)".into());
+        }
+        return Ok((out, 0, "lzma"));
+    }
     let mut out = Vec::new();
     let (r, used) = match how {
         "zlib" => {
@@ -238,6 +258,24 @@ fn kind_of(data: &[u8]) -> String {
         "RAR archive".into()
     } else if m(b"\x1f\x8b") {
         "gzip stream".into()
+    } else if let Some(uimg) = crate::firmware::UImageHeader::parse(data) {
+        uimg.describe()
+    } else if let Some(trx) = crate::firmware::TrxHeader::parse(data) {
+        trx.describe()
+    } else if let Ok(sq) = crate::firmware::squashfs::SquashSuper::parse(data) {
+        format!("SquashFS v4 ({}, {} inodes)", sq.compression_name(), sq.inodes)
+    } else if let Some(u) = crate::firmware::ubi::inspect(data) {
+        format!(
+            "UBI image ({} PEBs, PEB={} KiB, volumes: {})",
+            u.peb_count,
+            u.peb_size / 1024,
+            u.volume_names.join(", ")
+        )
+    } else if let Some(cm) = crate::firmware::detect_cortex_m_vectors(data) {
+        format!(
+            "ARM Cortex-M firmware (SP={:#x}, Reset={:#x})",
+            cm.initial_sp, cm.reset_handler
+        )
     } else if m(b"MZ") {
         "DOS/PE header (not read)".into()
     } else if data
@@ -310,6 +348,41 @@ fn scan(data: &[u8], base: u64, max: usize) -> Vec<Value> {
             found = Some(("RAR 5 archive".into(), 8));
         } else if rest.starts_with(b"Rar!\x1a\x07\x00") {
             found = Some((rar_list(rest), 7));
+        } else if let Some(uimg) = crate::firmware::UImageHeader::parse(rest) {
+            found = Some((uimg.describe(), 64));
+        } else if let Some(trx) = crate::firmware::TrxHeader::parse(rest) {
+            found = Some((trx.describe(), 28));
+        } else if let Ok(sq) = crate::firmware::squashfs::SquashSuper::parse(rest) {
+            found = Some((
+                format!(
+                    "SquashFS v4 ({}, {} inodes, {} bytes)",
+                    sq.compression_name(),
+                    sq.inodes,
+                    sq.bytes_used
+                ),
+                (sq.bytes_used as usize).max(96),
+            ));
+        } else if let Some(u) = crate::firmware::ubi::inspect(rest) {
+            found = Some((
+                format!(
+                    "UBI image ({} PEBs, PEB={} KiB, volumes: {})",
+                    u.peb_count,
+                    u.peb_size / 1024,
+                    u.volume_names.join(", ")
+                ),
+                (u.peb_count * u.peb_size).max(64),
+            ));
+        } else if rest.len() >= 13 && rest[0] == 0x5d && rest[1] == 0x00 && rest[2] == 0x00 {
+            if let Ok(out) =
+                crate::firmware::lzma::decompress_lzma_alone(&rest[..rest.len().min(1 << 22)], 1 << 20)
+                && out.len() >= 64
+            {
+                let full = if out.len() >= 1 << 20 { "+" } else { "" };
+                found = Some((
+                    format!("LZMA stream: {}{full} bytes inflated, {}", out.len(), kind_of(&out)),
+                    13,
+                ));
+            }
         } else if rest.starts_with(b"\x1f\x8b\x08")
             || (rest[0] == 0x78 && matches!(rest[1], 0x01 | 0x5e | 0x9c | 0xda))
         {
@@ -633,6 +706,11 @@ pub(crate) fn unpack(
     }
     let own = super::funcs::load_binary(&path, &sha).map(|b| b.data)?;
     let got = super::funcs::with_binary(&path, &sha, |obj, _, _| {
+        // Router firmware containers (U-Boot uImage, Broadcom TRX, SquashFS v4).
+        if let Some(res) = crate::firmware::extract_firmware(&own) {
+            let fw = res?;
+            return Ok(Got::Archive(fw.files, fw.summary));
+        }
         // A RAR archive after the program (a self-extractor's): its files
         // unpacked here, each checked by its CRC32, the stub not run.
         if !crate::switches::on("KIRE_RAR_OFF") {
@@ -797,12 +875,15 @@ pub(crate) fn unpack(
             let out = if programs.is_empty() {
                 String::new()
             } else {
+                // Skip eager pre-decompile when unpacking a large firmware rootfs (>10 binaries)
+                // so unpack finishes quickly and functions decompile on demand / via decompile_all.
+                let skip_code = programs.len() > 10;
                 super::add_paths(
                     conn,
                     &programs,
                     true,
                     false,
-                    false,
+                    skip_code,
                     super::Embed::Added,
                     true,
                 )?

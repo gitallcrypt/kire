@@ -9,10 +9,20 @@ program, its libraries and your work on them in a project that you can
 browse in a web browser or hand to an AI assistant over MCP.
 
 It reads Windows (PE), Linux and BSD (ELF) and macOS (Mach-O) programs,
-OS/2 LX executables, object files and archives, and decompiles x86-64,
-32-bit x86, AArch64, 32-bit ARM and MIPS code. Programs are never run on
-your computer: an emulator runs code where running is needed (unpacking,
-checking decompiled code side by side).
+OS/2 LX executables, `.NET` assemblies (decompiled to C#), object files
+and archives, and decompiles x86-64, 32-bit x86, AArch64, 32-bit ARM and
+MIPS code.
+
+**Kire doesn't run the programs it analyses.** Where running is needed
+(unpacking, arbitrary assembly snippets via the built-in multi-architecture
+assembler, checking decompiled code side by side), Kire's own emulator
+carries out the instructions on its own memory, with stand-ins for the
+system's functions. The one exception is the live debugger, and only
+when it is asked to start a program, in the viewer's Debug tab or by an
+AI assistant over MCP (not with `--read-only`): its WinDbg backend
+launches the program for real under `cdb.exe` (by default the project's
+binary), and a `gdbserver` runs whatever it is given. Use the debugger
+only where running the program is safe, such as a virtual machine.
 
 Kire began as a Rust implementation of GNU `objdump` (it was named
 rsobjdump until change 354; the `RSO_*` switches are still read), and
@@ -42,9 +52,14 @@ there ([The objdump side](docs/guide/objdump.md)).
   its types and globals, for searching, indexing, or building again.
 - **Packed programs:** UPX, VMProtect's demo and ASProtect unpacked by
   running their stubs in the emulator; self-extractors' files taken out.
-- **Projects:** a program with the libraries it loads, analysed once and
-  kept; names, comments, types and bookmarks; a web viewer; an HTTP API;
-  an MCP server with about 60 tools for AI assistants.
+- **Projects, debugger & tooling:** a program with the libraries it loads,
+  analysed once and kept (with `KIRE_MEMORY_BUDGET` scheduling for very
+  large binaries); names, comments, types, bookmarks, and BinSync-style
+  JSONL annotations export/import (`export-annotations` / `import-annotations`);
+  YARA rule generation (`db yara`); live GDB RSP & WinDbg (`cdb.exe`)
+  debugging with explicit fact persistence; a web viewer with Debug and
+  Emulate/defuse.ca views; an HTTP API; an MCP server with 60+ tools for
+  AI assistants.
 
 Compared with IDA 9.3 and Ghidra 12.2 on five programs kept apart from
 tuning (19,803 functions), Kire's C compiled for 81.6% of the functions

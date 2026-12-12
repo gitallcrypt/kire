@@ -314,6 +314,44 @@ impl Printer<'_> {
                 return format!("{name}({})", text.join(", "));
             }
         }
+        // C that compiles, Win64: a whole vector passed where a function of
+        // the binary takes a float in its vector register (`wfloats`): its
+        // low lane (mingw Lua's `lua_pushnumber(a1, __lo_f64(xmm1))` after
+        // `sqrtsd`, change 779). Not where a prototype says, below: its
+        // `float` is the low 4 bytes (MSVC SDL3's
+        // `SDL_PrivateJoystickSensorRate(..., __lo_f64(...))` with the PDB
+        // passed the double, agree -> differ at MSVC c782; change 785).
+        if self.ctx.compilable.get()
+            && self.f.conv == crate::decompile::Conv::Win64
+            && (crate::switches::on("KIRE_WIN64_LANE_PROTO_KEPT") || self.ctx.callee_proto(c).is_none())
+            && let Callee::Addr(t) = c
+            && let Some(s) = self.ctx.known_ref().get(t).filter(|s| !s.wfloats.is_empty()).cloned()
+        {
+            let lanes: Vec<Option<String>> = args
+                .iter()
+                .enumerate()
+                .map(|(k, a)| {
+                    if !s.wfloats.contains(&(k as u8)) {
+                        return None;
+                    }
+                    let w = match s.param_types.get(k) {
+                        Some(Some(t)) if t.kind == crate::decompile::proto::TKind::Float && t.size == 4 => 4,
+                        _ => 8,
+                    };
+                    self.low_lane(a, w)
+                })
+                .collect();
+            if lanes.iter().any(|l| l.is_some())
+                && let Some(name) = self.call_text(c, &[]).strip_suffix("()").map(str::to_string)
+            {
+                let text: Vec<String> = args
+                    .iter()
+                    .zip(lanes)
+                    .map(|(a, l)| l.unwrap_or_else(|| self.expr(a, 16)))
+                    .collect();
+                return format!("{name}({})", text.join(", "));
+            }
+        }
         // An atomic update (`lock xadd`): its address as wide as the value,
         // the member there when its type is that wide, else a cast (a
         // reference count where struct recovery joined a wider member).

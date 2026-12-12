@@ -673,3 +673,51 @@ fn enum_tags_declared_in_c_that_compiles() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&off.stdout).contains("enum color { color_0 };"));
 }
+
+/// MIPS: a double computed in the FPU and passed in a2:a3, `div.d $f0,
+/// ...; mfc1 a3, $f0; mfhc1 a2, $f0`: both words are the double's bits,
+/// not the low word the single $f0 holding the integer moved in before
+/// `cvt.d.w` (change 775; Lua's `os_clock`).
+#[test]
+fn a_double_moved_out_of_the_fpu_is_its_bits() {
+    let run = |env: &[(&str, &str)]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+            .args(["--decompile=scale", "mips/dhalves-be"])
+            .envs(env.iter().copied())
+            .current_dir(fixtures())
+            .output()
+            .expect("failed to run kire");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let out = run(&[]);
+    assert!(out.contains("(int32_t)(__f64_bits(d0) >> 32), (int32_t)__f64_bits(d0));"), "{out}");
+    let off = run(&[("KIRE_MIPS_DOUBLE_HALVES_OFF", "1")]);
+    assert!(!off.contains("(int32_t)__f64_bits(d0));"), "{off}");
+}
+
+/// A stack argument stored away from its call: by two conditional
+/// instructions before it on 32-bit ARM (`strlt ip, [sp]; strge ip, [sp];
+/// bl take5`, change 783), and in the slot clang's `push rax` made, read
+/// back after the call (`mov dword [rsp], edx; call take7; pop rcx`,
+/// change 784).
+#[test]
+fn stack_arguments_stored_away_from_the_call() {
+    let run = |what: &str, file: &str, env: &[(&str, &str)]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+            .args([what, file])
+            .envs(env.iter().copied())
+            .current_dir(fixtures())
+            .output()
+            .expect("failed to run kire");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let arm = run("--decompile=loop5", "arm/stackargs-arm", &[]);
+    assert!(arm.contains("r2, r3, var_38);"), "{arm}");
+    let off = run("--decompile=loop5", "arm/stackargs-arm", &[("KIRE_STACK_ARGS_CHAIN_OFF", "1")]);
+    assert!(off.contains("r2, r3);"), "{off}");
+    let x64 = run("--decompile=0x1210", "decompile/stackargs-stripped", &[]);
+    assert!(x64.contains("\"seed\", 2048, 0x1002, a2, *(int32_t*)&var_8);"), "{x64}");
+    // (Without 784, 783's slot as it is at the call: all 8 bytes of it.)
+    let off = run("--decompile=0x1210", "decompile/stackargs-stripped", &[("KIRE_STACK_ARGS_MEMORY_OFF", "1")]);
+    assert!(off.contains("\"seed\", 2048, 0x1002, a2, var_8);"), "{off}");
+}

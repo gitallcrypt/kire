@@ -1,0 +1,1396 @@
+# AArch64 (A64) instruction encodings for Kire's built-in IsaAssembler.
+# Generated from ARM's official ISA_A64_xml specification by tools/gen_arm64_isa.py.
+# Base integer, general aliases, scalar FP, FP/SIMD load-store, and core system
+# instructions (SVE/SME excluded).
+
+pc_bias 0
+hash_imm
+
+names xreg x{0..28} fp/x29 lr/x30 xzr
+names xsp  x{0..28} fp/x29 lr/x30 sp
+names wreg w{0..30} wzr
+names wsp  w{0..30} wsp
+names breg b{0..31}
+names hreg h{0..31}
+names sreg s{0..31}
+names dreg d{0..31}
+names qreg q{0..31}
+names cond eq ne cs/hs cc/lo mi pl vs vc hi ls ge lt gt le al nv
+names shift lsl lsr asr ror
+names shift3 lsl lsr asr -
+names extend uxtb uxth uxtw uxtx sxtb sxth sxtw sxtx
+names barrier - oshld oshst osh - nshld nshst nsh - ishld ishst ish - ld st sy
+
+# Registers
+field xd   names:xreg
+field xn   names:xreg
+field xm   names:xreg
+field xa   names:xreg
+field xt   names:xreg
+field xt2  names:xreg
+field xdsp names:xsp
+field xnsp names:xsp
+field wd   names:wreg
+field wn   names:wreg
+field wm   names:wreg
+field wa   names:wreg
+field wt   names:wreg
+field wt2  names:wreg
+field wdsp names:wsp
+field wnsp names:wsp
+field bd   names:breg
+field bn   names:breg
+field bt   names:breg
+field hd   names:hreg
+field hn   names:hreg
+field hm   names:hreg
+field ha   names:hreg
+field ht   names:hreg
+field sd   names:sreg
+field sn   names:sreg
+field sm   names:sreg
+field sa   names:sreg
+field st   names:sreg
+field st2  names:sreg
+field dd   names:dreg
+field dn   names:dreg
+field dm   names:dreg
+field da   names:dreg
+field dt   names:dreg
+field dt2  names:dreg
+field qt   names:qreg
+field qt2  names:qreg
+
+# Conditions, shifts, extends, barriers, sysregs
+field cond  names:cond
+field icond inv_cond:cond
+field sh2   names:shift
+field sh3   names:shift3
+field ext3  names:extend
+field barr  names:barrier
+field sreg  sysreg
+
+# Immediates & branches
+field uimm    dec
+field simm    sdec
+field imm4    dec
+field imm5    dec
+field imm6    dec
+field imm7    sdec
+field imm9    sdec
+field imm12   dec
+field imm16   dec
+field immr    dec
+field imms    dec
+field pimm1   udec_scale:1
+field pimm2   udec_scale:2
+field pimm4   udec_scale:4
+field pimm8   udec_scale:8
+field pimm16  udec_scale:16
+field simm4   sdec_scale:4
+field simm8   sdec_scale:8
+field simm16  sdec_scale:16
+field off14   branch
+field off19   branch
+field off26   branch
+field adr21   branch_byte
+field adrp21  branch_page
+field log32   logimm32
+field log64   logimm64
+field lsl16   lsl16
+field lsl12   lsl12
+field nzcv    dec
+field bbit    dec
+
+# ---- Hand-curated priority aliases (checked first for clean encoding) ----
+mov   xdsp,xnsp      | 1 0 0 100010 0 000000000000 xnsp:5 xdsp:5
+mov   wdsp,wnsp      | 0 0 0 100010 0 000000000000 wnsp:5 wdsp:5
+mov   xd,xm          | 1 01 01010 00 0 xm:5 000000 11111 xd:5
+mov   wd,wm          | 0 01 01010 00 0 wm:5 000000 11111 wd:5
+mov   xd,imm16       | 1 10 100101 00 imm16:16 xd:5
+mov   wd,imm16       | 0 10 100101 00 imm16:16 wd:5
+mov   xd,log64       | 1 01 100100 log64:13 11111 xd:5
+mov   wd,log32       | 0 01 100100 0 log32[11:0] 11111 wd:5
+ret                  | 1101011 0010 11111 000000 11110 00000
+ret   xn             | 1101011 0010 11111 000000 xn:5 00000
+nop                  | 11010101000000110010000000011111
+yield                | 11010101000000110010000000111111
+wfe                  | 11010101000000110010000001011111
+wfi                  | 11010101000000110010000001111111
+sev                  | 11010101000000110010000010011111
+sevl                 | 11010101000000110010000010111111
+isb                  | 11010101000000110011111111011111
+dmb   barr           | 11010101000000110011 barr:4 10111111
+dsb   barr           | 11010101000000110011 barr:4 10011111
+mrs   xt,sreg        | 1101010100 1 1 sreg:15 xt:5
+msr   sreg,xt        | 1101010100 0 1 sreg:15 xt:5
+adr   xd,adr21       | 0 adr21[1:0] 10000 adr21[20:2] xd:5
+adrp  xd,adrp21      | 1 adrp21[1:0] 10000 adrp21[20:2] xd:5
+cbz   xt,off19       | 1 011010 0 off19:19 xt:5
+cbz   wt,off19       | 0 011010 0 off19:19 wt:5
+cbnz  xt,off19       | 1 011010 1 off19:19 xt:5
+cbnz  wt,off19       | 0 011010 1 off19:19 wt:5
+tbz   xt,bbit,off14  | bbit[5] 011011 0 bbit[4:0] off14:14 xt:5
+tbz   wt,bbit,off14  | 0 011011 0 bbit[4:0] off14:14 wt:5
+tbnz  xt,bbit,off14  | bbit[5] 011011 1 bbit[4:0] off14:14 xt:5
+tbnz  wt,bbit,off14  | 0 011011 1 bbit[4:0] off14:14 wt:5
+cset  xd,icond       | 1 0 0 11010100 11111 icond:4 0 1 11111 xd:5
+cset  wd,icond       | 0 0 0 11010100 11111 icond:4 0 1 11111 wd:5
+csetm xd,icond       | 1 1 0 11010100 11111 icond:4 0 0 11111 xd:5
+csetm wd,icond       | 0 1 0 11010100 11111 icond:4 0 0 11111 wd:5
+lsr   xd,xn,immr     | 1 10 100110 1 immr:6 111111 xn:5 xd:5
+lsr   wd,wn,immr     | 0 10 100110 0 immr:6 011111 wn:5 wd:5
+asr   xd,xn,immr     | 1 00 100110 1 immr:6 111111 xn:5 xd:5
+asr   wd,wn,immr     | 0 00 100110 0 immr:6 011111 wn:5 wd:5
+ror   xd,xn,imms     | 1 00 100111 1 0 xn:5 imms:6 xn:5 xd:5
+ror   wd,wn,imms     | 0 00 100111 0 0 wn:5 imms:6 wn:5 wd:5
+sxtb  xd,wn          | 1 00 100110 1 000000 000111 wn:5 xd:5
+sxtb  wd,wn          | 0 00 100110 0 000000 000111 wn:5 wd:5
+sxth  xd,wn          | 1 00 100110 1 000000 001111 wn:5 xd:5
+sxth  wd,wn          | 0 00 100110 0 000000 001111 wn:5 wd:5
+sxtw  xd,wn          | 1 00 100110 1 000000 011111 wn:5 xd:5
+uxtb  wd,wn          | 0 10 100110 0 000000 000111 wn:5 wd:5
+uxth  wd,wn          | 0 10 100110 0 000000 001111 wn:5 wd:5
+
+# ---- Generated from ARM ISA_A64_xml ----
+abs wd,wn                    | 0 1 0 11010110 00000 001000 wn:5 wd:5
+abs xd,xn                    | 1 1 0 11010110 00000 001000 xn:5 xd:5
+adc wd,wn,wm                 | 0 0 0 11010000 wm:5 000000 wn:5 wd:5
+adc xd,xn,xm                 | 1 0 0 11010000 xm:5 000000 xn:5 xd:5
+adcs wd,wn,wm                | 0 0 1 11010000 wm:5 000000 wn:5 wd:5
+adcs xd,xn,xm                | 1 0 1 11010000 xm:5 000000 xn:5 xd:5
+add wdsp,wnsp,imm12          | 0 0 0 100010 0 imm12:12 wnsp:5 wdsp:5
+add wdsp,wnsp,imm12,lsl12    | 0 0 0 100010 lsl12:1 imm12:12 wnsp:5 wdsp:5
+add xdsp,xnsp,imm12          | 1 0 0 100010 0 imm12:12 xnsp:5 xdsp:5
+add xdsp,xnsp,imm12,lsl12    | 1 0 0 100010 lsl12:1 imm12:12 xnsp:5 xdsp:5
+add wd,wn,wm                 | 0 0 0 01011 00 0 wm:5 000000 wn:5 wd:5
+add wd,wn,wm,sh3" "imm6      | 0 0 0 01011 sh3:2 0 wm:5 imm6:6 wn:5 wd:5
+add xd,xn,xm                 | 1 0 0 01011 00 0 xm:5 000000 xn:5 xd:5
+add xd,xn,xm,sh3" "imm6      | 1 0 0 01011 sh3:2 0 xm:5 imm6:6 xn:5 xd:5
+addpt xdsp,xnsp,xm           | 1 0 0 1 101 0000 xm:5 001 000 xnsp:5 xdsp:5
+addpt xdsp,xnsp,xm,LSL" "imm4 | 1 0 0 1 101 0000 xm:5 001 imm4:3 xnsp:5 xdsp:5
+adds wd,wnsp,imm12           | 0 0 1 100010 0 imm12:12 wnsp:5 wd:5
+adds wd,wnsp,imm12,lsl12     | 0 0 1 100010 lsl12:1 imm12:12 wnsp:5 wd:5
+adds xd,xnsp,imm12           | 1 0 1 100010 0 imm12:12 xnsp:5 xd:5
+adds xd,xnsp,imm12,lsl12     | 1 0 1 100010 lsl12:1 imm12:12 xnsp:5 xd:5
+adds wd,wn,wm                | 0 0 1 01011 00 0 wm:5 000000 wn:5 wd:5
+adds wd,wn,wm,sh3" "imm6     | 0 0 1 01011 sh3:2 0 wm:5 imm6:6 wn:5 wd:5
+adds xd,xn,xm                | 1 0 1 01011 00 0 xm:5 000000 xn:5 xd:5
+adds xd,xn,xm,sh3" "imm6     | 1 0 1 01011 sh3:2 0 xm:5 imm6:6 xn:5 xd:5
+and wdsp,wn,log32            | 0 00 100100 log32[12] log32[11:6] log32[5:0] wn:5 wdsp:5
+and xdsp,xn,log64            | 1 00 100100 log64[12] log64[11:6] log64[5:0] xn:5 xdsp:5
+and wd,wn,wm                 | 0 00 01010 00 0 wm:5 000000 wn:5 wd:5
+and wd,wn,wm,sh2" "imm6      | 0 00 01010 sh2:2 0 wm:5 imm6:6 wn:5 wd:5
+and xd,xn,xm                 | 1 00 01010 00 0 xm:5 000000 xn:5 xd:5
+and xd,xn,xm,sh2" "imm6      | 1 00 01010 sh2:2 0 xm:5 imm6:6 xn:5 xd:5
+ands wd,wn,log32             | 0 11 100100 log32[12] log32[11:6] log32[5:0] wn:5 wd:5
+ands xd,xn,log64             | 1 11 100100 log64[12] log64[11:6] log64[5:0] xn:5 xd:5
+ands wd,wn,wm                | 0 11 01010 00 0 wm:5 000000 wn:5 wd:5
+ands wd,wn,wm,sh2" "imm6     | 0 11 01010 sh2:2 0 wm:5 imm6:6 wn:5 wd:5
+ands xd,xn,xm                | 1 11 01010 00 0 xm:5 000000 xn:5 xd:5
+ands xd,xn,xm,sh2" "imm6     | 1 11 01010 sh2:2 0 xm:5 imm6:6 xn:5 xd:5
+asr wd,wn,wm                 | 0 0 0 11010110 wm:5 0010 10 wn:5 wd:5
+asr xd,xn,xm                 | 1 0 0 11010110 xm:5 0010 10 xn:5 xd:5
+asrv wd,wn,wm                | 0 0 0 11010110 wm:5 0010 10 wn:5 wd:5
+asrv xd,xn,xm                | 1 0 0 11010110 xm:5 0010 10 xn:5 xd:5
+autda xd,xnsp                | 1 1 0 11010110 00001 00 0 110 xnsp:5 xd:5
+autdza xd                    | 1 1 0 11010110 00001 00 1 110 11111 xd:5
+autdb xd,xnsp                | 1 1 0 11010110 00001 00 0 111 xnsp:5 xd:5
+autdzb xd                    | 1 1 0 11010110 00001 00 1 111 11111 xd:5
+autia xd,xnsp                | 1 1 0 11010110 00001 00 0 100 xnsp:5 xd:5
+autiza xd                    | 1 1 0 11010110 00001 00 1 100 11111 xd:5
+autia1716                    | 11010101000000110010 0001 100 11111
+autiasp                      | 11010101000000110010 0011 101 11111
+autiaz                       | 11010101000000110010 0011 100 11111
+autia171615                  | 1 1 0 1 101 0110 00001 101110 11111 11110
+autiasppcr xn                | 1 1 0 1 101 0110 00001 100100 xn:5 11110
+autib xd,xnsp                | 1 1 0 11010110 00001 00 0 101 xnsp:5 xd:5
+autizb xd                    | 1 1 0 11010110 00001 00 1 101 11111 xd:5
+autib1716                    | 11010101000000110010 0001 110 11111
+autibsp                      | 11010101000000110010 0011 111 11111
+autibz                       | 11010101000000110010 0011 110 11111
+autib171615                  | 1 1 0 1 101 0110 00001 101111 11111 11110
+autibsppcr xn                | 1 1 0 1 101 0110 00001 100101 xn:5 11110
+b.{cond} off19               | 010 101 00 off19:19 0 cond:4
+b off26                      | 0 00 101 off26:26
+bc.{cond} off19              | 010 101 00 off19:19 1 cond:4
+bfcvt hd,sn                  | 0 0 0 1 111 0 01 1 000110 10000 sn:5 hd:5
+bfm wd,wn,immr,imms          | 0 01 100110 0 immr:6 imms:6 wn:5 wd:5
+bfm xd,xn,immr,imms          | 1 01 100110 1 immr:6 imms:6 xn:5 xd:5
+bic wd,wn,wm                 | 0 00 01010 00 1 wm:5 000000 wn:5 wd:5
+bic wd,wn,wm,sh2" "imm6      | 0 00 01010 sh2:2 1 wm:5 imm6:6 wn:5 wd:5
+bic xd,xn,xm                 | 1 00 01010 00 1 xm:5 000000 xn:5 xd:5
+bic xd,xn,xm,sh2" "imm6      | 1 00 01010 sh2:2 1 xm:5 imm6:6 xn:5 xd:5
+bics wd,wn,wm                | 0 11 01010 00 1 wm:5 000000 wn:5 wd:5
+bics wd,wn,wm,sh2" "imm6     | 0 11 01010 sh2:2 1 wm:5 imm6:6 wn:5 wd:5
+bics xd,xn,xm                | 1 11 01010 00 1 xm:5 000000 xn:5 xd:5
+bics xd,xn,xm,sh2" "imm6     | 1 11 01010 sh2:2 1 xm:5 imm6:6 xn:5 xd:5
+bl off26                     | 1 00 101 off26:26
+blr xn                       | 110 101 1 0 0 01 11111 0000 0 0 xn:5 00000
+blraaz xn                    | 1101011 0 0 01 11111 0000 1 0 xn:5 11111
+blrabz xn                    | 1101011 0 0 01 11111 0000 1 1 xn:5 11111
+br xn                        | 110 101 1 0 0 00 11111 0000 0 0 xn:5 00000
+braaz xn                     | 1101011 0 0 00 11111 0000 1 0 xn:5 11111
+brabz xn                     | 1101011 0 0 00 11111 0000 1 1 xn:5 11111
+brk imm16                    | 110 101 00 001 imm16:16 000 00
+bti                          | 110 101 01000000110010 0100 000 11111
+cas wm,wt,[xnsp]             | 10 0010001 0 1 wm:5 0 11111 xnsp:5 wt:5
+cas wm,wt,[xnsp,0]           | 10 0010001 0 1 wm:5 0 11111 xnsp:5 wt:5
+casa wm,wt,[xnsp]            | 10 0010001 1 1 wm:5 0 11111 xnsp:5 wt:5
+casa wm,wt,[xnsp,0]          | 10 0010001 1 1 wm:5 0 11111 xnsp:5 wt:5
+casal wm,wt,[xnsp]           | 10 0010001 1 1 wm:5 1 11111 xnsp:5 wt:5
+casal wm,wt,[xnsp,0]         | 10 0010001 1 1 wm:5 1 11111 xnsp:5 wt:5
+casl wm,wt,[xnsp]            | 10 0010001 0 1 wm:5 1 11111 xnsp:5 wt:5
+casl wm,wt,[xnsp,0]          | 10 0010001 0 1 wm:5 1 11111 xnsp:5 wt:5
+cas xm,xt,[xnsp]             | 11 0010001 0 1 xm:5 0 11111 xnsp:5 xt:5
+cas xm,xt,[xnsp,0]           | 11 0010001 0 1 xm:5 0 11111 xnsp:5 xt:5
+casa xm,xt,[xnsp]            | 11 0010001 1 1 xm:5 0 11111 xnsp:5 xt:5
+casa xm,xt,[xnsp,0]          | 11 0010001 1 1 xm:5 0 11111 xnsp:5 xt:5
+casal xm,xt,[xnsp]           | 11 0010001 1 1 xm:5 1 11111 xnsp:5 xt:5
+casal xm,xt,[xnsp,0]         | 11 0010001 1 1 xm:5 1 11111 xnsp:5 xt:5
+casl xm,xt,[xnsp]            | 11 0010001 0 1 xm:5 1 11111 xnsp:5 xt:5
+casl xm,xt,[xnsp,0]          | 11 0010001 0 1 xm:5 1 11111 xnsp:5 xt:5
+casb wm,wt,[xnsp]            | 00 0010001 0 1 wm:5 0 11111 xnsp:5 wt:5
+casb wm,wt,[xnsp,0]          | 00 0010001 0 1 wm:5 0 11111 xnsp:5 wt:5
+casab wm,wt,[xnsp]           | 00 0010001 1 1 wm:5 0 11111 xnsp:5 wt:5
+casab wm,wt,[xnsp,0]         | 00 0010001 1 1 wm:5 0 11111 xnsp:5 wt:5
+casalb wm,wt,[xnsp]          | 00 0010001 1 1 wm:5 1 11111 xnsp:5 wt:5
+casalb wm,wt,[xnsp,0]        | 00 0010001 1 1 wm:5 1 11111 xnsp:5 wt:5
+caslb wm,wt,[xnsp]           | 00 0010001 0 1 wm:5 1 11111 xnsp:5 wt:5
+caslb wm,wt,[xnsp,0]         | 00 0010001 0 1 wm:5 1 11111 xnsp:5 wt:5
+cash wm,wt,[xnsp]            | 01 0010001 0 1 wm:5 0 11111 xnsp:5 wt:5
+cash wm,wt,[xnsp,0]          | 01 0010001 0 1 wm:5 0 11111 xnsp:5 wt:5
+casah wm,wt,[xnsp]           | 01 0010001 1 1 wm:5 0 11111 xnsp:5 wt:5
+casah wm,wt,[xnsp,0]         | 01 0010001 1 1 wm:5 0 11111 xnsp:5 wt:5
+casalh wm,wt,[xnsp]          | 01 0010001 1 1 wm:5 1 11111 xnsp:5 wt:5
+casalh wm,wt,[xnsp,0]        | 01 0010001 1 1 wm:5 1 11111 xnsp:5 wt:5
+caslh wm,wt,[xnsp]           | 01 0010001 0 1 wm:5 1 11111 xnsp:5 wt:5
+caslh wm,wt,[xnsp,0]         | 01 0010001 0 1 wm:5 1 11111 xnsp:5 wt:5
+cast xm,xt,[xnsp]            | 1 1 0010011 0 0 xm:5 0 11111 xnsp:5 xt:5
+cast xm,xt,[xnsp,0]          | 1 1 0010011 0 0 xm:5 0 11111 xnsp:5 xt:5
+casat xm,xt,[xnsp]           | 1 1 0010011 1 0 xm:5 0 11111 xnsp:5 xt:5
+casat xm,xt,[xnsp,0]         | 1 1 0010011 1 0 xm:5 0 11111 xnsp:5 xt:5
+casalt xm,xt,[xnsp]          | 1 1 0010011 1 0 xm:5 1 11111 xnsp:5 xt:5
+casalt xm,xt,[xnsp,0]        | 1 1 0010011 1 0 xm:5 1 11111 xnsp:5 xt:5
+caslt xm,xt,[xnsp]           | 1 1 0010011 0 0 xm:5 1 11111 xnsp:5 xt:5
+caslt xm,xt,[xnsp,0]         | 1 1 0010011 0 0 xm:5 1 11111 xnsp:5 xt:5
+cbnz wt,off19                | 0 011010 1 off19:19 wt:5
+cbnz xt,off19                | 1 011010 1 off19:19 xt:5
+cbz wt,off19                 | 0 011010 0 off19:19 wt:5
+cbz xt,off19                 | 1 011010 0 off19:19 xt:5
+ccmn wn,imm5,nzcv,cond       | 0 0 1 11010010 imm5:5 cond:4 1 0 wn:5 0 nzcv:4
+ccmn xn,imm5,nzcv,cond       | 1 0 1 11010010 imm5:5 cond:4 1 0 xn:5 0 nzcv:4
+ccmn wn,wm,nzcv,cond         | 0 0 1 11010010 wm:5 cond:4 0 0 wn:5 0 nzcv:4
+ccmn xn,xm,nzcv,cond         | 1 0 1 11010010 xm:5 cond:4 0 0 xn:5 0 nzcv:4
+ccmp wn,imm5,nzcv,cond       | 0 1 1 11010010 imm5:5 cond:4 1 0 wn:5 0 nzcv:4
+ccmp xn,imm5,nzcv,cond       | 1 1 1 11010010 imm5:5 cond:4 1 0 xn:5 0 nzcv:4
+ccmp wn,wm,nzcv,cond         | 0 1 1 11010010 wm:5 cond:4 0 0 wn:5 0 nzcv:4
+ccmp xn,xm,nzcv,cond         | 1 1 1 11010010 xm:5 cond:4 0 0 xn:5 0 nzcv:4
+chkfeat X16                  | 110 101 01000000110010 0101 000 11111
+clrbhb                       | 110 101 01000000110010 0010 110 11111
+cls wd,wn                    | 0 1 0 11010110 00000 00010 1 wn:5 wd:5
+cls xd,xn                    | 1 1 0 11010110 00000 00010 1 xn:5 xd:5
+clz wd,wn                    | 0 1 0 11010110 00000 00010 0 wn:5 wd:5
+clz xd,xn                    | 1 1 0 11010110 00000 00010 0 xn:5 xd:5
+cmn wnsp,imm12               | 0 0 1 100010 0 imm12:12 wnsp:5 11111
+cmn wnsp,imm12,lsl12         | 0 0 1 100010 lsl12:1 imm12:12 wnsp:5 11111
+cmn xnsp,imm12               | 1 0 1 100010 0 imm12:12 xnsp:5 11111
+cmn xnsp,imm12,lsl12         | 1 0 1 100010 lsl12:1 imm12:12 xnsp:5 11111
+cmn wn,wm                    | 0 0 1 01011 00 0 wm:5 000000 wn:5 11111
+cmn wn,wm,sh3" "imm6         | 0 0 1 01011 sh3:2 0 wm:5 imm6:6 wn:5 11111
+cmn xn,xm                    | 1 0 1 01011 00 0 xm:5 000000 xn:5 11111
+cmn xn,xm,sh3" "imm6         | 1 0 1 01011 sh3:2 0 xm:5 imm6:6 xn:5 11111
+cmp wnsp,imm12               | 0 1 1 100010 0 imm12:12 wnsp:5 11111
+cmp wnsp,imm12,lsl12         | 0 1 1 100010 lsl12:1 imm12:12 wnsp:5 11111
+cmp xnsp,imm12               | 1 1 1 100010 0 imm12:12 xnsp:5 11111
+cmp xnsp,imm12,lsl12         | 1 1 1 100010 lsl12:1 imm12:12 xnsp:5 11111
+cmp wn,wm                    | 0 1 1 01011 00 0 wm:5 000000 wn:5 11111
+cmp wn,wm,sh3" "imm6         | 0 1 1 01011 sh3:2 0 wm:5 imm6:6 wn:5 11111
+cmp xn,xm                    | 1 1 1 01011 00 0 xm:5 000000 xn:5 11111
+cmp xn,xm,sh3" "imm6         | 1 1 1 01011 sh3:2 0 xm:5 imm6:6 xn:5 11111
+cnt wd,wn                    | 0 1 0 11010110 00000 000111 wn:5 wd:5
+cnt xd,xn                    | 1 1 0 11010110 00000 000111 xn:5 xd:5
+crc32b wd,wn,wm              | 0 0 0 11010110 wm:5 010 0 00 wn:5 wd:5
+crc32h wd,wn,wm              | 0 0 0 11010110 wm:5 010 0 01 wn:5 wd:5
+crc32w wd,wn,wm              | 0 0 0 11010110 wm:5 010 0 10 wn:5 wd:5
+crc32x wd,wn,xm              | 1 0 0 11010110 xm:5 010 0 11 wn:5 wd:5
+crc32cb wd,wn,wm             | 0 0 0 11010110 wm:5 010 1 00 wn:5 wd:5
+crc32ch wd,wn,wm             | 0 0 0 11010110 wm:5 010 1 01 wn:5 wd:5
+crc32cw wd,wn,wm             | 0 0 0 11010110 wm:5 010 1 10 wn:5 wd:5
+crc32cx wd,wn,xm             | 1 0 0 11010110 xm:5 010 1 11 wn:5 wd:5
+csdb                         | 110 101 01000000110010 0010 100 11111
+csel wd,wn,wm,cond           | 0 0 0 11010100 wm:5 cond:4 0 0 wn:5 wd:5
+csel xd,xn,xm,cond           | 1 0 0 11010100 xm:5 cond:4 0 0 xn:5 xd:5
+csinc wd,wn,wm,cond          | 0 0 0 11010100 wm:5 cond:4 0 1 wn:5 wd:5
+csinc xd,xn,xm,cond          | 1 0 0 11010100 xm:5 cond:4 0 1 xn:5 xd:5
+csinv wd,wn,wm,cond          | 0 1 0 11010100 wm:5 cond:4 0 0 wn:5 wd:5
+csinv xd,xn,xm,cond          | 1 1 0 11010100 xm:5 cond:4 0 0 xn:5 xd:5
+csneg wd,wn,wm,cond          | 0 1 0 11010100 wm:5 cond:4 0 1 wn:5 wd:5
+csneg xd,xn,xm,cond          | 1 1 0 11010100 xm:5 cond:4 0 1 xn:5 xd:5
+ctz wd,wn                    | 0 1 0 11010110 00000 000110 wn:5 wd:5
+ctz xd,xn                    | 1 1 0 11010110 00000 000110 xn:5 xd:5
+dcps1 imm16                  | 110 101 00 101 imm16:16 000 01
+dcps2 imm16                  | 110 101 00 101 imm16:16 000 10
+dcps3 imm16                  | 110 101 00 101 imm16:16 000 11
+dgh                          | 110 101 01000000110010 0000 110 11111
+drps                         | 110 101 1 0101 11111 000000 11111 00000
+eon wd,wn,wm                 | 0 10 01010 00 1 wm:5 000000 wn:5 wd:5
+eon wd,wn,wm,sh2" "imm6      | 0 10 01010 sh2:2 1 wm:5 imm6:6 wn:5 wd:5
+eon xd,xn,xm                 | 1 10 01010 00 1 xm:5 000000 xn:5 xd:5
+eon xd,xn,xm,sh2" "imm6      | 1 10 01010 sh2:2 1 xm:5 imm6:6 xn:5 xd:5
+eor wdsp,wn,log32            | 0 10 100100 log32[12] log32[11:6] log32[5:0] wn:5 wdsp:5
+eor xdsp,xn,log64            | 1 10 100100 log64[12] log64[11:6] log64[5:0] xn:5 xdsp:5
+eor wd,wn,wm                 | 0 10 01010 00 0 wm:5 000000 wn:5 wd:5
+eor wd,wn,wm,sh2" "imm6      | 0 10 01010 sh2:2 0 wm:5 imm6:6 wn:5 wd:5
+eor xd,xn,xm                 | 1 10 01010 00 0 xm:5 000000 xn:5 xd:5
+eor xd,xn,xm,sh2" "imm6      | 1 10 01010 sh2:2 0 xm:5 imm6:6 xn:5 xd:5
+eret                         | 110 101 1 0100 11111 0000 0 0 11111 00000
+eretaa                       | 1101011 0100 11111 0000 1 0 11111 11111
+eretab                       | 1101011 0100 11111 0000 1 1 11111 11111
+esb                          | 110 101 01000000110010 0010 000 11111
+fabs hd,hn                   | 0 0 0 11110 11 10000 01 10000 hn:5 hd:5
+fabs sd,sn                   | 0 0 0 11110 00 10000 01 10000 sn:5 sd:5
+fabs dd,dn                   | 0 0 0 11110 01 10000 01 10000 dn:5 dd:5
+fadd hd,hn,hm                | 0 0 0 11110 11 1 hm:5 001 0 10 hn:5 hd:5
+fadd sd,sn,sm                | 0 0 0 11110 00 1 sm:5 001 0 10 sn:5 sd:5
+fadd dd,dn,dm                | 0 0 0 11110 01 1 dm:5 001 0 10 dn:5 dd:5
+fccmp hn,hm,nzcv,cond        | 0 0 0 11110 11 1 hm:5 cond:4 01 hn:5 0 nzcv:4
+fccmp sn,sm,nzcv,cond        | 0 0 0 11110 00 1 sm:5 cond:4 01 sn:5 0 nzcv:4
+fccmp dn,dm,nzcv,cond        | 0 0 0 11110 01 1 dm:5 cond:4 01 dn:5 0 nzcv:4
+fccmpe hn,hm,nzcv,cond       | 0 0 0 11110 11 1 hm:5 cond:4 01 hn:5 1 nzcv:4
+fccmpe sn,sm,nzcv,cond       | 0 0 0 11110 00 1 sm:5 cond:4 01 sn:5 1 nzcv:4
+fccmpe dn,dm,nzcv,cond       | 0 0 0 11110 01 1 dm:5 cond:4 01 dn:5 1 nzcv:4
+fcmp hn,hm                   | 0 0 0 11110 11 1 hm:5 00 1000 hn:5 00 000
+fcmp sn,sm                   | 0 0 0 11110 00 1 sm:5 00 1000 sn:5 00 000
+fcmp dn,dm                   | 0 0 0 11110 01 1 dm:5 00 1000 dn:5 00 000
+fcmpe hn,hm                  | 0 0 0 11110 11 1 hm:5 00 1000 hn:5 10 000
+fcmpe sn,sm                  | 0 0 0 11110 00 1 sm:5 00 1000 sn:5 10 000
+fcmpe dn,dm                  | 0 0 0 11110 01 1 dm:5 00 1000 dn:5 10 000
+fcsel hd,hn,hm,cond          | 0 0 0 11110 11 1 hm:5 cond:4 11 hn:5 hd:5
+fcsel sd,sn,sm,cond          | 0 0 0 11110 00 1 sm:5 cond:4 11 sn:5 sd:5
+fcsel dd,dn,dm,cond          | 0 0 0 11110 01 1 dm:5 cond:4 11 dn:5 dd:5
+fcvt sd,hn                   | 0 0 0 11110 11 10001 00 10000 hn:5 sd:5
+fcvt dd,hn                   | 0 0 0 11110 11 10001 01 10000 hn:5 dd:5
+fcvt hd,sn                   | 0 0 0 11110 00 10001 11 10000 sn:5 hd:5
+fcvt dd,sn                   | 0 0 0 11110 00 10001 01 10000 sn:5 dd:5
+fcvt hd,dn                   | 0 0 0 11110 01 10001 11 10000 dn:5 hd:5
+fcvt sd,dn                   | 0 0 0 11110 01 10001 00 10000 dn:5 sd:5
+fcvtas wd,hn                 | 0 0 0 11110 11 1 00 100 000000 hn:5 wd:5
+fcvtas xd,hn                 | 1 0 0 11110 11 1 00 100 000000 hn:5 xd:5
+fcvtas wd,sn                 | 0 0 0 11110 00 1 00 100 000000 sn:5 wd:5
+fcvtas xd,sn                 | 1 0 0 11110 00 1 00 100 000000 sn:5 xd:5
+fcvtas wd,dn                 | 0 0 0 11110 01 1 00 100 000000 dn:5 wd:5
+fcvtas xd,dn                 | 1 0 0 11110 01 1 00 100 000000 dn:5 xd:5
+fcvtas sd,hn                 | 0 0 0 11110 11 1 11 010 000000 hn:5 sd:5
+fcvtas dd,hn                 | 1 0 0 11110 11 1 11 010 000000 hn:5 dd:5
+fcvtas dd,sn                 | 1 0 0 11110 00 1 11 010 000000 sn:5 dd:5
+fcvtas sd,dn                 | 0 0 0 11110 01 1 11 010 000000 dn:5 sd:5
+fcvtau wd,hn                 | 0 0 0 11110 11 1 00 101 000000 hn:5 wd:5
+fcvtau xd,hn                 | 1 0 0 11110 11 1 00 101 000000 hn:5 xd:5
+fcvtau wd,sn                 | 0 0 0 11110 00 1 00 101 000000 sn:5 wd:5
+fcvtau xd,sn                 | 1 0 0 11110 00 1 00 101 000000 sn:5 xd:5
+fcvtau wd,dn                 | 0 0 0 11110 01 1 00 101 000000 dn:5 wd:5
+fcvtau xd,dn                 | 1 0 0 11110 01 1 00 101 000000 dn:5 xd:5
+fcvtau sd,hn                 | 0 0 0 11110 11 1 11 011 000000 hn:5 sd:5
+fcvtau dd,hn                 | 1 0 0 11110 11 1 11 011 000000 hn:5 dd:5
+fcvtau dd,sn                 | 1 0 0 11110 00 1 11 011 000000 sn:5 dd:5
+fcvtau sd,dn                 | 0 0 0 11110 01 1 11 011 000000 dn:5 sd:5
+fcvtms wd,hn                 | 0 0 0 11110 11 1 10 000 000000 hn:5 wd:5
+fcvtms xd,hn                 | 1 0 0 11110 11 1 10 000 000000 hn:5 xd:5
+fcvtms wd,sn                 | 0 0 0 11110 00 1 10 000 000000 sn:5 wd:5
+fcvtms xd,sn                 | 1 0 0 11110 00 1 10 000 000000 sn:5 xd:5
+fcvtms wd,dn                 | 0 0 0 11110 01 1 10 000 000000 dn:5 wd:5
+fcvtms xd,dn                 | 1 0 0 11110 01 1 10 000 000000 dn:5 xd:5
+fcvtms sd,hn                 | 0 0 0 11110 11 1 10 100 000000 hn:5 sd:5
+fcvtms dd,hn                 | 1 0 0 11110 11 1 10 100 000000 hn:5 dd:5
+fcvtms dd,sn                 | 1 0 0 11110 00 1 10 100 000000 sn:5 dd:5
+fcvtms sd,dn                 | 0 0 0 11110 01 1 10 100 000000 dn:5 sd:5
+fcvtmu wd,hn                 | 0 0 0 11110 11 1 10 001 000000 hn:5 wd:5
+fcvtmu xd,hn                 | 1 0 0 11110 11 1 10 001 000000 hn:5 xd:5
+fcvtmu wd,sn                 | 0 0 0 11110 00 1 10 001 000000 sn:5 wd:5
+fcvtmu xd,sn                 | 1 0 0 11110 00 1 10 001 000000 sn:5 xd:5
+fcvtmu wd,dn                 | 0 0 0 11110 01 1 10 001 000000 dn:5 wd:5
+fcvtmu xd,dn                 | 1 0 0 11110 01 1 10 001 000000 dn:5 xd:5
+fcvtmu sd,hn                 | 0 0 0 11110 11 1 10 101 000000 hn:5 sd:5
+fcvtmu dd,hn                 | 1 0 0 11110 11 1 10 101 000000 hn:5 dd:5
+fcvtmu dd,sn                 | 1 0 0 11110 00 1 10 101 000000 sn:5 dd:5
+fcvtmu sd,dn                 | 0 0 0 11110 01 1 10 101 000000 dn:5 sd:5
+fcvtns wd,hn                 | 0 0 0 11110 11 1 00 000 000000 hn:5 wd:5
+fcvtns xd,hn                 | 1 0 0 11110 11 1 00 000 000000 hn:5 xd:5
+fcvtns wd,sn                 | 0 0 0 11110 00 1 00 000 000000 sn:5 wd:5
+fcvtns xd,sn                 | 1 0 0 11110 00 1 00 000 000000 sn:5 xd:5
+fcvtns wd,dn                 | 0 0 0 11110 01 1 00 000 000000 dn:5 wd:5
+fcvtns xd,dn                 | 1 0 0 11110 01 1 00 000 000000 dn:5 xd:5
+fcvtns sd,hn                 | 0 0 0 11110 11 1 01 010 000000 hn:5 sd:5
+fcvtns dd,hn                 | 1 0 0 11110 11 1 01 010 000000 hn:5 dd:5
+fcvtns dd,sn                 | 1 0 0 11110 00 1 01 010 000000 sn:5 dd:5
+fcvtns sd,dn                 | 0 0 0 11110 01 1 01 010 000000 dn:5 sd:5
+fcvtnu wd,hn                 | 0 0 0 11110 11 1 00 001 000000 hn:5 wd:5
+fcvtnu xd,hn                 | 1 0 0 11110 11 1 00 001 000000 hn:5 xd:5
+fcvtnu wd,sn                 | 0 0 0 11110 00 1 00 001 000000 sn:5 wd:5
+fcvtnu xd,sn                 | 1 0 0 11110 00 1 00 001 000000 sn:5 xd:5
+fcvtnu wd,dn                 | 0 0 0 11110 01 1 00 001 000000 dn:5 wd:5
+fcvtnu xd,dn                 | 1 0 0 11110 01 1 00 001 000000 dn:5 xd:5
+fcvtnu sd,hn                 | 0 0 0 11110 11 1 01 011 000000 hn:5 sd:5
+fcvtnu dd,hn                 | 1 0 0 11110 11 1 01 011 000000 hn:5 dd:5
+fcvtnu dd,sn                 | 1 0 0 11110 00 1 01 011 000000 sn:5 dd:5
+fcvtnu sd,dn                 | 0 0 0 11110 01 1 01 011 000000 dn:5 sd:5
+fcvtps wd,hn                 | 0 0 0 11110 11 1 01 000 000000 hn:5 wd:5
+fcvtps xd,hn                 | 1 0 0 11110 11 1 01 000 000000 hn:5 xd:5
+fcvtps wd,sn                 | 0 0 0 11110 00 1 01 000 000000 sn:5 wd:5
+fcvtps xd,sn                 | 1 0 0 11110 00 1 01 000 000000 sn:5 xd:5
+fcvtps wd,dn                 | 0 0 0 11110 01 1 01 000 000000 dn:5 wd:5
+fcvtps xd,dn                 | 1 0 0 11110 01 1 01 000 000000 dn:5 xd:5
+fcvtps sd,hn                 | 0 0 0 11110 11 1 10 010 000000 hn:5 sd:5
+fcvtps dd,hn                 | 1 0 0 11110 11 1 10 010 000000 hn:5 dd:5
+fcvtps dd,sn                 | 1 0 0 11110 00 1 10 010 000000 sn:5 dd:5
+fcvtps sd,dn                 | 0 0 0 11110 01 1 10 010 000000 dn:5 sd:5
+fcvtpu wd,hn                 | 0 0 0 11110 11 1 01 001 000000 hn:5 wd:5
+fcvtpu xd,hn                 | 1 0 0 11110 11 1 01 001 000000 hn:5 xd:5
+fcvtpu wd,sn                 | 0 0 0 11110 00 1 01 001 000000 sn:5 wd:5
+fcvtpu xd,sn                 | 1 0 0 11110 00 1 01 001 000000 sn:5 xd:5
+fcvtpu wd,dn                 | 0 0 0 11110 01 1 01 001 000000 dn:5 wd:5
+fcvtpu xd,dn                 | 1 0 0 11110 01 1 01 001 000000 dn:5 xd:5
+fcvtpu sd,hn                 | 0 0 0 11110 11 1 10 011 000000 hn:5 sd:5
+fcvtpu dd,hn                 | 1 0 0 11110 11 1 10 011 000000 hn:5 dd:5
+fcvtpu dd,sn                 | 1 0 0 11110 00 1 10 011 000000 sn:5 dd:5
+fcvtpu sd,dn                 | 0 0 0 11110 01 1 10 011 000000 dn:5 sd:5
+fcvtzs wd,hn                 | 0 0 0 11110 11 1 11 000 000000 hn:5 wd:5
+fcvtzs xd,hn                 | 1 0 0 11110 11 1 11 000 000000 hn:5 xd:5
+fcvtzs wd,sn                 | 0 0 0 11110 00 1 11 000 000000 sn:5 wd:5
+fcvtzs xd,sn                 | 1 0 0 11110 00 1 11 000 000000 sn:5 xd:5
+fcvtzs wd,dn                 | 0 0 0 11110 01 1 11 000 000000 dn:5 wd:5
+fcvtzs xd,dn                 | 1 0 0 11110 01 1 11 000 000000 dn:5 xd:5
+fcvtzs sd,hn                 | 0 0 0 11110 11 1 10 110 000000 hn:5 sd:5
+fcvtzs dd,hn                 | 1 0 0 11110 11 1 10 110 000000 hn:5 dd:5
+fcvtzs dd,sn                 | 1 0 0 11110 00 1 10 110 000000 sn:5 dd:5
+fcvtzs sd,dn                 | 0 0 0 11110 01 1 10 110 000000 dn:5 sd:5
+fcvtzu wd,hn                 | 0 0 0 11110 11 1 11 001 000000 hn:5 wd:5
+fcvtzu xd,hn                 | 1 0 0 11110 11 1 11 001 000000 hn:5 xd:5
+fcvtzu wd,sn                 | 0 0 0 11110 00 1 11 001 000000 sn:5 wd:5
+fcvtzu xd,sn                 | 1 0 0 11110 00 1 11 001 000000 sn:5 xd:5
+fcvtzu wd,dn                 | 0 0 0 11110 01 1 11 001 000000 dn:5 wd:5
+fcvtzu xd,dn                 | 1 0 0 11110 01 1 11 001 000000 dn:5 xd:5
+fcvtzu sd,hn                 | 0 0 0 11110 11 1 10 111 000000 hn:5 sd:5
+fcvtzu dd,hn                 | 1 0 0 11110 11 1 10 111 000000 hn:5 dd:5
+fcvtzu dd,sn                 | 1 0 0 11110 00 1 10 111 000000 sn:5 dd:5
+fcvtzu sd,dn                 | 0 0 0 11110 01 1 10 111 000000 dn:5 sd:5
+fdiv hd,hn,hm                | 0 0 0 11110 11 1 hm:5 0001 10 hn:5 hd:5
+fdiv sd,sn,sm                | 0 0 0 11110 00 1 sm:5 0001 10 sn:5 sd:5
+fdiv dd,dn,dm                | 0 0 0 11110 01 1 dm:5 0001 10 dn:5 dd:5
+fjcvtzs wd,dn                | 0 0 0 1 111 0 01 1 11 110 000000 dn:5 wd:5
+fmadd hd,hn,hm,ha            | 0 0 0 11111 11 0 hm:5 0 ha:5 hn:5 hd:5
+fmadd sd,sn,sm,sa            | 0 0 0 11111 00 0 sm:5 0 sa:5 sn:5 sd:5
+fmadd dd,dn,dm,da            | 0 0 0 11111 01 0 dm:5 0 da:5 dn:5 dd:5
+fmax hd,hn,hm                | 0 0 0 11110 11 1 hm:5 01 00 10 hn:5 hd:5
+fmax sd,sn,sm                | 0 0 0 11110 00 1 sm:5 01 00 10 sn:5 sd:5
+fmax dd,dn,dm                | 0 0 0 11110 01 1 dm:5 01 00 10 dn:5 dd:5
+fmaxnm hd,hn,hm              | 0 0 0 11110 11 1 hm:5 01 10 10 hn:5 hd:5
+fmaxnm sd,sn,sm              | 0 0 0 11110 00 1 sm:5 01 10 10 sn:5 sd:5
+fmaxnm dd,dn,dm              | 0 0 0 11110 01 1 dm:5 01 10 10 dn:5 dd:5
+fmin hd,hn,hm                | 0 0 0 11110 11 1 hm:5 01 01 10 hn:5 hd:5
+fmin sd,sn,sm                | 0 0 0 11110 00 1 sm:5 01 01 10 sn:5 sd:5
+fmin dd,dn,dm                | 0 0 0 11110 01 1 dm:5 01 01 10 dn:5 dd:5
+fminnm hd,hn,hm              | 0 0 0 11110 11 1 hm:5 01 11 10 hn:5 hd:5
+fminnm sd,sn,sm              | 0 0 0 11110 00 1 sm:5 01 11 10 sn:5 sd:5
+fminnm dd,dn,dm              | 0 0 0 11110 01 1 dm:5 01 11 10 dn:5 dd:5
+fmov hd,hn                   | 0 0 0 11110 11 10000 00 10000 hn:5 hd:5
+fmov sd,sn                   | 0 0 0 11110 00 10000 00 10000 sn:5 sd:5
+fmov dd,dn                   | 0 0 0 11110 01 10000 00 10000 dn:5 dd:5
+fmov wd,hn                   | 0 0 0 11110 11 1 00 110 000000 hn:5 wd:5
+fmov xd,hn                   | 1 0 0 11110 11 1 00 110 000000 hn:5 xd:5
+fmov hd,wn                   | 0 0 0 11110 11 1 00 111 000000 wn:5 hd:5
+fmov sd,wn                   | 0 0 0 11110 00 1 00 111 000000 wn:5 sd:5
+fmov wd,sn                   | 0 0 0 11110 00 1 00 110 000000 sn:5 wd:5
+fmov hd,xn                   | 1 0 0 11110 11 1 00 111 000000 xn:5 hd:5
+fmov dd,xn                   | 1 0 0 11110 01 1 00 111 000000 xn:5 dd:5
+fmov xd,dn                   | 1 0 0 11110 01 1 00 110 000000 dn:5 xd:5
+fmsub hd,hn,hm,ha            | 0 0 0 11111 11 0 hm:5 1 ha:5 hn:5 hd:5
+fmsub sd,sn,sm,sa            | 0 0 0 11111 00 0 sm:5 1 sa:5 sn:5 sd:5
+fmsub dd,dn,dm,da            | 0 0 0 11111 01 0 dm:5 1 da:5 dn:5 dd:5
+fmul hd,hn,hm                | 0 0 0 11110 11 1 hm:5 0 00010 hn:5 hd:5
+fmul sd,sn,sm                | 0 0 0 11110 00 1 sm:5 0 00010 sn:5 sd:5
+fmul dd,dn,dm                | 0 0 0 11110 01 1 dm:5 0 00010 dn:5 dd:5
+fneg hd,hn                   | 0 0 0 11110 11 10000 10 10000 hn:5 hd:5
+fneg sd,sn                   | 0 0 0 11110 00 10000 10 10000 sn:5 sd:5
+fneg dd,dn                   | 0 0 0 11110 01 10000 10 10000 dn:5 dd:5
+fnmadd hd,hn,hm,ha           | 0 0 0 11111 11 1 hm:5 0 ha:5 hn:5 hd:5
+fnmadd sd,sn,sm,sa           | 0 0 0 11111 00 1 sm:5 0 sa:5 sn:5 sd:5
+fnmadd dd,dn,dm,da           | 0 0 0 11111 01 1 dm:5 0 da:5 dn:5 dd:5
+fnmsub hd,hn,hm,ha           | 0 0 0 11111 11 1 hm:5 1 ha:5 hn:5 hd:5
+fnmsub sd,sn,sm,sa           | 0 0 0 11111 00 1 sm:5 1 sa:5 sn:5 sd:5
+fnmsub dd,dn,dm,da           | 0 0 0 11111 01 1 dm:5 1 da:5 dn:5 dd:5
+fnmul hd,hn,hm               | 0 0 0 11110 11 1 hm:5 1 00010 hn:5 hd:5
+fnmul sd,sn,sm               | 0 0 0 11110 00 1 sm:5 1 00010 sn:5 sd:5
+fnmul dd,dn,dm               | 0 0 0 11110 01 1 dm:5 1 00010 dn:5 dd:5
+frint32x sd,sn               | 0 0 0 11110 00 10100 01 10000 sn:5 sd:5
+frint32x dd,dn               | 0 0 0 11110 01 10100 01 10000 dn:5 dd:5
+frint32z sd,sn               | 0 0 0 11110 00 10100 00 10000 sn:5 sd:5
+frint32z dd,dn               | 0 0 0 11110 01 10100 00 10000 dn:5 dd:5
+frint64x sd,sn               | 0 0 0 11110 00 10100 11 10000 sn:5 sd:5
+frint64x dd,dn               | 0 0 0 11110 01 10100 11 10000 dn:5 dd:5
+frint64z sd,sn               | 0 0 0 11110 00 10100 10 10000 sn:5 sd:5
+frint64z dd,dn               | 0 0 0 11110 01 10100 10 10000 dn:5 dd:5
+frinta hd,hn                 | 0 0 0 11110 11 1001 100 10000 hn:5 hd:5
+frinta sd,sn                 | 0 0 0 11110 00 1001 100 10000 sn:5 sd:5
+frinta dd,dn                 | 0 0 0 11110 01 1001 100 10000 dn:5 dd:5
+frinti hd,hn                 | 0 0 0 11110 11 1001 111 10000 hn:5 hd:5
+frinti sd,sn                 | 0 0 0 11110 00 1001 111 10000 sn:5 sd:5
+frinti dd,dn                 | 0 0 0 11110 01 1001 111 10000 dn:5 dd:5
+frintm hd,hn                 | 0 0 0 11110 11 1001 010 10000 hn:5 hd:5
+frintm sd,sn                 | 0 0 0 11110 00 1001 010 10000 sn:5 sd:5
+frintm dd,dn                 | 0 0 0 11110 01 1001 010 10000 dn:5 dd:5
+frintn hd,hn                 | 0 0 0 11110 11 1001 000 10000 hn:5 hd:5
+frintn sd,sn                 | 0 0 0 11110 00 1001 000 10000 sn:5 sd:5
+frintn dd,dn                 | 0 0 0 11110 01 1001 000 10000 dn:5 dd:5
+frintp hd,hn                 | 0 0 0 11110 11 1001 001 10000 hn:5 hd:5
+frintp sd,sn                 | 0 0 0 11110 00 1001 001 10000 sn:5 sd:5
+frintp dd,dn                 | 0 0 0 11110 01 1001 001 10000 dn:5 dd:5
+frintx hd,hn                 | 0 0 0 11110 11 1001 110 10000 hn:5 hd:5
+frintx sd,sn                 | 0 0 0 11110 00 1001 110 10000 sn:5 sd:5
+frintx dd,dn                 | 0 0 0 11110 01 1001 110 10000 dn:5 dd:5
+frintz hd,hn                 | 0 0 0 11110 11 1001 011 10000 hn:5 hd:5
+frintz sd,sn                 | 0 0 0 11110 00 1001 011 10000 sn:5 sd:5
+frintz dd,dn                 | 0 0 0 11110 01 1001 011 10000 dn:5 dd:5
+fsqrt hd,hn                  | 0 0 0 11110 11 10000 11 10000 hn:5 hd:5
+fsqrt sd,sn                  | 0 0 0 11110 00 10000 11 10000 sn:5 sd:5
+fsqrt dd,dn                  | 0 0 0 11110 01 10000 11 10000 dn:5 dd:5
+fsub hd,hn,hm                | 0 0 0 11110 11 1 hm:5 001 1 10 hn:5 hd:5
+fsub sd,sn,sm                | 0 0 0 11110 00 1 sm:5 001 1 10 sn:5 sd:5
+fsub dd,dn,dm                | 0 0 0 11110 01 1 dm:5 001 1 10 dn:5 dd:5
+gcsb DSYNC                   | 110 101 01000000110010 0010 011 11111
+gcsstr xt,[xnsp]             | 1101 1 0 0 1000111110 000 11 xnsp:5 xt:5
+gcssttr xt,[xnsp]            | 1101 1 0 0 1000111110 001 11 xnsp:5 xt:5
+gmi xd,xnsp,xm               | 1 0 0 1 101 0110 xm:5 000101 xnsp:5 xd:5
+hlt imm16                    | 110 101 00 010 imm16:16 000 00
+hvc imm16                    | 110 101 00 000 imm16:16 000 10
+irg xdsp,xnsp,xm             | 1 0 0 1 101 0110 xm:5 000100 xnsp:5 xdsp:5
+ld64b xt,[xnsp]              | 11 11 1 0 0 0 0 0 1 11111 1 101 00 xnsp:5 xt:5
+ld64b xt,[xnsp,0]            | 11 11 1 0 0 0 0 0 1 11111 1 101 00 xnsp:5 xt:5
+ldadd wm,wt,[xnsp]           | 10 111 0 00 0 0 1 wm:5 0 000 00 xnsp:5 wt:5
+ldadda wm,wt,[xnsp]          | 10 111 0 00 1 0 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddal wm,wt,[xnsp]         | 10 111 0 00 1 1 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddl wm,wt,[xnsp]          | 10 111 0 00 0 1 1 wm:5 0 000 00 xnsp:5 wt:5
+ldadd xm,xt,[xnsp]           | 11 111 0 00 0 0 1 xm:5 0 000 00 xnsp:5 xt:5
+ldadda xm,xt,[xnsp]          | 11 111 0 00 1 0 1 xm:5 0 000 00 xnsp:5 xt:5
+ldaddal xm,xt,[xnsp]         | 11 111 0 00 1 1 1 xm:5 0 000 00 xnsp:5 xt:5
+ldaddl xm,xt,[xnsp]          | 11 111 0 00 0 1 1 xm:5 0 000 00 xnsp:5 xt:5
+ldaddb wm,wt,[xnsp]          | 00 111 0 00 0 0 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddab wm,wt,[xnsp]         | 00 111 0 00 1 0 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddalb wm,wt,[xnsp]        | 00 111 0 00 1 1 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddlb wm,wt,[xnsp]         | 00 111 0 00 0 1 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddh wm,wt,[xnsp]          | 01 111 0 00 0 0 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddah wm,wt,[xnsp]         | 01 111 0 00 1 0 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddalh wm,wt,[xnsp]        | 01 111 0 00 1 1 1 wm:5 0 000 00 xnsp:5 wt:5
+ldaddlh wm,wt,[xnsp]         | 01 111 0 00 0 1 1 wm:5 0 000 00 xnsp:5 wt:5
+ldap xt,xt2,[xnsp]           | 11 01 1 0 0 10 1 0 xt2:5 0101 10 xnsp:5 xt:5
+ldap xt,xt2,[xnsp,0]         | 11 01 1 0 0 10 1 0 xt2:5 0101 10 xnsp:5 xt:5
+ldapp xt,xt2,[xnsp]          | 11 01 1 0 0 10 1 0 xt2:5 0111 10 xnsp:5 xt:5
+ldapp xt,xt2,[xnsp,0]        | 11 01 1 0 0 10 1 0 xt2:5 0111 10 xnsp:5 xt:5
+ldapr wt,[xnsp],4            | 10 0110011 1 000000000010 xnsp:5 wt:5
+ldapr xt,[xnsp],8            | 11 0110011 1 000000000010 xnsp:5 xt:5
+ldapur bt,[xnsp,imm9]        | 00 011101 01 0 imm9:9 10 xnsp:5 bt:5
+ldapur ht,[xnsp,imm9]        | 01 011101 01 0 imm9:9 10 xnsp:5 ht:5
+ldapur st,[xnsp,imm9]        | 10 011101 01 0 imm9:9 10 xnsp:5 st:5
+ldapur dt,[xnsp,imm9]        | 11 011101 01 0 imm9:9 10 xnsp:5 dt:5
+ldapur qt,[xnsp,imm9]        | 00 011101 11 0 imm9:9 10 xnsp:5 qt:5
+ldapur wt,[xnsp,imm9]        | 10 011001 01 0 imm9:9 00 xnsp:5 wt:5
+ldapur xt,[xnsp,imm9]        | 11 011001 01 0 imm9:9 00 xnsp:5 xt:5
+ldapurb wt,[xnsp,imm9]       | 00 01 1 0 0 1 01 0 imm9:9 00 xnsp:5 wt:5
+ldapurh wt,[xnsp,imm9]       | 01 01 1 0 0 1 01 0 imm9:9 00 xnsp:5 wt:5
+ldapursb wt,[xnsp,imm9]      | 00 011001 11 0 imm9:9 00 xnsp:5 wt:5
+ldapursb xt,[xnsp,imm9]      | 00 011001 10 0 imm9:9 00 xnsp:5 xt:5
+ldapursh wt,[xnsp,imm9]      | 01 011001 11 0 imm9:9 00 xnsp:5 wt:5
+ldapursh xt,[xnsp,imm9]      | 01 011001 10 0 imm9:9 00 xnsp:5 xt:5
+ldapursw xt,[xnsp,imm9]      | 10 01 1 0 0 1 10 0 imm9:9 00 xnsp:5 xt:5
+ldclr wm,wt,[xnsp]           | 10 111 0 00 0 0 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclra wm,wt,[xnsp]          | 10 111 0 00 1 0 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclral wm,wt,[xnsp]         | 10 111 0 00 1 1 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclrl wm,wt,[xnsp]          | 10 111 0 00 0 1 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclr xm,xt,[xnsp]           | 11 111 0 00 0 0 1 xm:5 0 001 00 xnsp:5 xt:5
+ldclra xm,xt,[xnsp]          | 11 111 0 00 1 0 1 xm:5 0 001 00 xnsp:5 xt:5
+ldclral xm,xt,[xnsp]         | 11 111 0 00 1 1 1 xm:5 0 001 00 xnsp:5 xt:5
+ldclrl xm,xt,[xnsp]          | 11 111 0 00 0 1 1 xm:5 0 001 00 xnsp:5 xt:5
+ldclrb wm,wt,[xnsp]          | 00 111 0 00 0 0 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclrab wm,wt,[xnsp]         | 00 111 0 00 1 0 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclralb wm,wt,[xnsp]        | 00 111 0 00 1 1 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclrlb wm,wt,[xnsp]         | 00 111 0 00 0 1 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclrh wm,wt,[xnsp]          | 01 111 0 00 0 0 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclrah wm,wt,[xnsp]         | 01 111 0 00 1 0 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclralh wm,wt,[xnsp]        | 01 111 0 00 1 1 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclrlh wm,wt,[xnsp]         | 01 111 0 00 0 1 1 wm:5 0 001 00 xnsp:5 wt:5
+ldclrp xt,xt2,[xnsp]         | 0 0 011001 0 0 1 xt2:5 0 001 00 xnsp:5 xt:5
+ldclrpa xt,xt2,[xnsp]        | 0 0 011001 1 0 1 xt2:5 0 001 00 xnsp:5 xt:5
+ldclrpal xt,xt2,[xnsp]       | 0 0 011001 1 1 1 xt2:5 0 001 00 xnsp:5 xt:5
+ldclrpl xt,xt2,[xnsp]        | 0 0 011001 0 1 1 xt2:5 0 001 00 xnsp:5 xt:5
+ldeor wm,wt,[xnsp]           | 10 111 0 00 0 0 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeora wm,wt,[xnsp]          | 10 111 0 00 1 0 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeoral wm,wt,[xnsp]         | 10 111 0 00 1 1 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeorl wm,wt,[xnsp]          | 10 111 0 00 0 1 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeor xm,xt,[xnsp]           | 11 111 0 00 0 0 1 xm:5 0 010 00 xnsp:5 xt:5
+ldeora xm,xt,[xnsp]          | 11 111 0 00 1 0 1 xm:5 0 010 00 xnsp:5 xt:5
+ldeoral xm,xt,[xnsp]         | 11 111 0 00 1 1 1 xm:5 0 010 00 xnsp:5 xt:5
+ldeorl xm,xt,[xnsp]          | 11 111 0 00 0 1 1 xm:5 0 010 00 xnsp:5 xt:5
+ldeorb wm,wt,[xnsp]          | 00 111 0 00 0 0 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeorab wm,wt,[xnsp]         | 00 111 0 00 1 0 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeoralb wm,wt,[xnsp]        | 00 111 0 00 1 1 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeorlb wm,wt,[xnsp]         | 00 111 0 00 0 1 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeorh wm,wt,[xnsp]          | 01 111 0 00 0 0 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeorah wm,wt,[xnsp]         | 01 111 0 00 1 0 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeoralh wm,wt,[xnsp]        | 01 111 0 00 1 1 1 wm:5 0 010 00 xnsp:5 wt:5
+ldeorlh wm,wt,[xnsp]         | 01 111 0 00 0 1 1 wm:5 0 010 00 xnsp:5 wt:5
+ldg xt,[xnsp,imm9]           | 1101 1 0 0 1 01 1 imm9:9 00 xnsp:5 xt:5
+ldgm xt,[xnsp]               | 1101 1 0 0 1 11 1 000000000 00 xnsp:5 xt:5
+ldiapp wt,wt2,[xnsp],8       | 10 0110010 1 0 wt2:5 0000 10 xnsp:5 wt:5
+ldiapp wt,wt2,[xnsp]         | 10 0110010 1 0 wt2:5 0001 10 xnsp:5 wt:5
+ldiapp xt,xt2,[xnsp],16      | 11 0110010 1 0 xt2:5 0000 10 xnsp:5 xt:5
+ldiapp xt,xt2,[xnsp]         | 11 0110010 1 0 xt2:5 0001 10 xnsp:5 xt:5
+ldnp st,st2,[xnsp]           | 00 101 1 000 1 0000000 st2:5 xnsp:5 st:5
+ldnp st,st2,[xnsp,simm4]     | 00 101 1 000 1 simm4:7 st2:5 xnsp:5 st:5
+ldnp dt,dt2,[xnsp]           | 01 101 1 000 1 0000000 dt2:5 xnsp:5 dt:5
+ldnp dt,dt2,[xnsp,simm8]     | 01 101 1 000 1 simm8:7 dt2:5 xnsp:5 dt:5
+ldnp qt,qt2,[xnsp]           | 10 101 1 000 1 0000000 qt2:5 xnsp:5 qt:5
+ldnp qt,qt2,[xnsp,simm16]    | 10 101 1 000 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldnp wt,wt2,[xnsp]           | 00 101 0 000 1 0000000 wt2:5 xnsp:5 wt:5
+ldnp wt,wt2,[xnsp,simm4]     | 00 101 0 000 1 simm4:7 wt2:5 xnsp:5 wt:5
+ldnp xt,xt2,[xnsp]           | 10 101 0 000 1 0000000 xt2:5 xnsp:5 xt:5
+ldnp xt,xt2,[xnsp,simm8]     | 10 101 0 000 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldp st,st2,[xnsp],simm4      | 00 101 1 001 1 simm4:7 st2:5 xnsp:5 st:5
+ldp dt,dt2,[xnsp],simm8      | 01 101 1 001 1 simm8:7 dt2:5 xnsp:5 dt:5
+ldp qt,qt2,[xnsp],simm16     | 10 101 1 001 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldp st,st2,[xnsp,simm4]!     | 00 101 1 011 1 simm4:7 st2:5 xnsp:5 st:5
+ldp dt,dt2,[xnsp,simm8]!     | 01 101 1 011 1 simm8:7 dt2:5 xnsp:5 dt:5
+ldp qt,qt2,[xnsp,simm16]!    | 10 101 1 011 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldp st,st2,[xnsp]            | 00 101 1 010 1 0000000 st2:5 xnsp:5 st:5
+ldp st,st2,[xnsp,simm4]      | 00 101 1 010 1 simm4:7 st2:5 xnsp:5 st:5
+ldp dt,dt2,[xnsp]            | 01 101 1 010 1 0000000 dt2:5 xnsp:5 dt:5
+ldp dt,dt2,[xnsp,simm8]      | 01 101 1 010 1 simm8:7 dt2:5 xnsp:5 dt:5
+ldp qt,qt2,[xnsp]            | 10 101 1 010 1 0000000 qt2:5 xnsp:5 qt:5
+ldp qt,qt2,[xnsp,simm16]     | 10 101 1 010 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldp wt,wt2,[xnsp],simm4      | 00 101 0 001 1 simm4:7 wt2:5 xnsp:5 wt:5
+ldp xt,xt2,[xnsp],simm8      | 10 101 0 001 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldp wt,wt2,[xnsp,simm4]!     | 00 101 0 011 1 simm4:7 wt2:5 xnsp:5 wt:5
+ldp xt,xt2,[xnsp,simm8]!     | 10 101 0 011 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldp wt,wt2,[xnsp]            | 00 101 0 010 1 0000000 wt2:5 xnsp:5 wt:5
+ldp wt,wt2,[xnsp,simm4]      | 00 101 0 010 1 simm4:7 wt2:5 xnsp:5 wt:5
+ldp xt,xt2,[xnsp]            | 10 101 0 010 1 0000000 xt2:5 xnsp:5 xt:5
+ldp xt,xt2,[xnsp,simm8]      | 10 101 0 010 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldpsw xt,xt2,[xnsp],simm4    | 01 10 1 0 0 01 1 simm4:7 xt2:5 xnsp:5 xt:5
+ldpsw xt,xt2,[xnsp,simm4]!   | 01 10 1 0 0 11 1 simm4:7 xt2:5 xnsp:5 xt:5
+ldpsw xt,xt2,[xnsp]          | 01 10 1 0 0 10 1 0000000 xt2:5 xnsp:5 xt:5
+ldpsw xt,xt2,[xnsp,simm4]    | 01 10 1 0 0 10 1 simm4:7 xt2:5 xnsp:5 xt:5
+ldr bt,[xnsp],imm9           | 00 111 1 00 01 0 imm9:9 01 xnsp:5 bt:5
+ldr ht,[xnsp],imm9           | 01 111 1 00 01 0 imm9:9 01 xnsp:5 ht:5
+ldr st,[xnsp],imm9           | 10 111 1 00 01 0 imm9:9 01 xnsp:5 st:5
+ldr dt,[xnsp],imm9           | 11 111 1 00 01 0 imm9:9 01 xnsp:5 dt:5
+ldr qt,[xnsp],imm9           | 00 111 1 00 11 0 imm9:9 01 xnsp:5 qt:5
+ldr bt,[xnsp,imm9]!          | 00 111 1 00 01 0 imm9:9 11 xnsp:5 bt:5
+ldr ht,[xnsp,imm9]!          | 01 111 1 00 01 0 imm9:9 11 xnsp:5 ht:5
+ldr st,[xnsp,imm9]!          | 10 111 1 00 01 0 imm9:9 11 xnsp:5 st:5
+ldr dt,[xnsp,imm9]!          | 11 111 1 00 01 0 imm9:9 11 xnsp:5 dt:5
+ldr qt,[xnsp,imm9]!          | 00 111 1 00 11 0 imm9:9 11 xnsp:5 qt:5
+ldr bt,[xnsp]                | 00 111 1 01 01 000000000000 xnsp:5 bt:5
+ldr bt,[xnsp,pimm1]          | 00 111 1 01 01 pimm1:12 xnsp:5 bt:5
+ldr ht,[xnsp]                | 01 111 1 01 01 000000000000 xnsp:5 ht:5
+ldr ht,[xnsp,pimm2]          | 01 111 1 01 01 pimm2:12 xnsp:5 ht:5
+ldr st,[xnsp]                | 10 111 1 01 01 000000000000 xnsp:5 st:5
+ldr st,[xnsp,pimm4]          | 10 111 1 01 01 pimm4:12 xnsp:5 st:5
+ldr dt,[xnsp]                | 11 111 1 01 01 000000000000 xnsp:5 dt:5
+ldr dt,[xnsp,pimm8]          | 11 111 1 01 01 pimm8:12 xnsp:5 dt:5
+ldr qt,[xnsp]                | 00 111 1 01 11 000000000000 xnsp:5 qt:5
+ldr qt,[xnsp,pimm16]         | 00 111 1 01 11 pimm16:12 xnsp:5 qt:5
+ldr wt,[xnsp],imm9           | 10 111 0 00 01 0 imm9:9 01 xnsp:5 wt:5
+ldr xt,[xnsp],imm9           | 11 111 0 00 01 0 imm9:9 01 xnsp:5 xt:5
+ldr wt,[xnsp,imm9]!          | 10 111 0 00 01 0 imm9:9 11 xnsp:5 wt:5
+ldr xt,[xnsp,imm9]!          | 11 111 0 00 01 0 imm9:9 11 xnsp:5 xt:5
+ldr wt,[xnsp]                | 10 111 0 01 01 000000000000 xnsp:5 wt:5
+ldr wt,[xnsp,pimm4]          | 10 111 0 01 01 pimm4:12 xnsp:5 wt:5
+ldr xt,[xnsp]                | 11 111 0 01 01 000000000000 xnsp:5 xt:5
+ldr xt,[xnsp,pimm8]          | 11 111 0 01 01 pimm8:12 xnsp:5 xt:5
+ldr st,off19                 | 00 011 1 00 off19:19 st:5
+ldr dt,off19                 | 01 011 1 00 off19:19 dt:5
+ldr qt,off19                 | 10 011 1 00 off19:19 qt:5
+ldr wt,off19                 | 00 011 0 00 off19:19 wt:5
+ldr xt,off19                 | 01 011 0 00 off19:19 xt:5
+ldr bt,[xnsp,xm]             | 00 111 1 00 01 1 xm:5 011 0 10 xnsp:5 bt:5
+ldraa xt,[xnsp,imm9]         | 11 111 0 00 0 0 1 imm9:9 0 1 xnsp:5 xt:5
+ldraa xt,[xnsp,imm9]!        | 11 111 0 00 0 0 1 imm9:9 1 1 xnsp:5 xt:5
+ldrab xt,[xnsp,imm9]         | 11 111 0 00 1 0 1 imm9:9 0 1 xnsp:5 xt:5
+ldrab xt,[xnsp,imm9]!        | 11 111 0 00 1 0 1 imm9:9 1 1 xnsp:5 xt:5
+ldrb wt,[xnsp],imm9          | 00 11 1 0 0 0 01 0 imm9:9 01 xnsp:5 wt:5
+ldrb wt,[xnsp,imm9]!         | 00 11 1 0 0 0 01 0 imm9:9 11 xnsp:5 wt:5
+ldrb wt,[xnsp]               | 00 11 1 0 0 1 01 000000000000 xnsp:5 wt:5
+ldrb wt,[xnsp,pimm1]         | 00 11 1 0 0 1 01 pimm1:12 xnsp:5 wt:5
+ldrb wt,[xnsp,xm]            | 00 111 0 00 01 1 xm:5 011 0 10 xnsp:5 wt:5
+ldrh wt,[xnsp],imm9          | 01 11 1 0 0 0 01 0 imm9:9 01 xnsp:5 wt:5
+ldrh wt,[xnsp,imm9]!         | 01 11 1 0 0 0 01 0 imm9:9 11 xnsp:5 wt:5
+ldrh wt,[xnsp]               | 01 11 1 0 0 1 01 000000000000 xnsp:5 wt:5
+ldrh wt,[xnsp,pimm2]         | 01 11 1 0 0 1 01 pimm2:12 xnsp:5 wt:5
+ldrsb wt,[xnsp],imm9         | 00 111 0 00 11 0 imm9:9 01 xnsp:5 wt:5
+ldrsb xt,[xnsp],imm9         | 00 111 0 00 10 0 imm9:9 01 xnsp:5 xt:5
+ldrsb wt,[xnsp,imm9]!        | 00 111 0 00 11 0 imm9:9 11 xnsp:5 wt:5
+ldrsb xt,[xnsp,imm9]!        | 00 111 0 00 10 0 imm9:9 11 xnsp:5 xt:5
+ldrsb wt,[xnsp]              | 00 111 0 01 11 000000000000 xnsp:5 wt:5
+ldrsb wt,[xnsp,pimm1]        | 00 111 0 01 11 pimm1:12 xnsp:5 wt:5
+ldrsb xt,[xnsp]              | 00 111 0 01 10 000000000000 xnsp:5 xt:5
+ldrsb xt,[xnsp,pimm1]        | 00 111 0 01 10 pimm1:12 xnsp:5 xt:5
+ldrsb wt,[xnsp,xm]           | 00 111 0 00 11 1 xm:5 011 0 10 xnsp:5 wt:5
+ldrsb xt,[xnsp,xm]           | 00 111 0 00 10 1 xm:5 011 0 10 xnsp:5 xt:5
+ldrsh wt,[xnsp],imm9         | 01 111 0 00 11 0 imm9:9 01 xnsp:5 wt:5
+ldrsh xt,[xnsp],imm9         | 01 111 0 00 10 0 imm9:9 01 xnsp:5 xt:5
+ldrsh wt,[xnsp,imm9]!        | 01 111 0 00 11 0 imm9:9 11 xnsp:5 wt:5
+ldrsh xt,[xnsp,imm9]!        | 01 111 0 00 10 0 imm9:9 11 xnsp:5 xt:5
+ldrsh wt,[xnsp]              | 01 111 0 01 11 000000000000 xnsp:5 wt:5
+ldrsh wt,[xnsp,pimm2]        | 01 111 0 01 11 pimm2:12 xnsp:5 wt:5
+ldrsh xt,[xnsp]              | 01 111 0 01 10 000000000000 xnsp:5 xt:5
+ldrsh xt,[xnsp,pimm2]        | 01 111 0 01 10 pimm2:12 xnsp:5 xt:5
+ldrsw xt,[xnsp],imm9         | 10 11 1 0 0 0 10 0 imm9:9 01 xnsp:5 xt:5
+ldrsw xt,[xnsp,imm9]!        | 10 11 1 0 0 0 10 0 imm9:9 11 xnsp:5 xt:5
+ldrsw xt,[xnsp]              | 10 11 1 0 0 1 10 000000000000 xnsp:5 xt:5
+ldrsw xt,[xnsp,pimm4]        | 10 11 1 0 0 1 10 pimm4:12 xnsp:5 xt:5
+ldrsw xt,off19               | 10 01 1 0 0 0 off19:19 xt:5
+ldset wm,wt,[xnsp]           | 10 111 0 00 0 0 1 wm:5 0 011 00 xnsp:5 wt:5
+ldseta wm,wt,[xnsp]          | 10 111 0 00 1 0 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetal wm,wt,[xnsp]         | 10 111 0 00 1 1 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetl wm,wt,[xnsp]          | 10 111 0 00 0 1 1 wm:5 0 011 00 xnsp:5 wt:5
+ldset xm,xt,[xnsp]           | 11 111 0 00 0 0 1 xm:5 0 011 00 xnsp:5 xt:5
+ldseta xm,xt,[xnsp]          | 11 111 0 00 1 0 1 xm:5 0 011 00 xnsp:5 xt:5
+ldsetal xm,xt,[xnsp]         | 11 111 0 00 1 1 1 xm:5 0 011 00 xnsp:5 xt:5
+ldsetl xm,xt,[xnsp]          | 11 111 0 00 0 1 1 xm:5 0 011 00 xnsp:5 xt:5
+ldsetb wm,wt,[xnsp]          | 00 111 0 00 0 0 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetab wm,wt,[xnsp]         | 00 111 0 00 1 0 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetalb wm,wt,[xnsp]        | 00 111 0 00 1 1 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetlb wm,wt,[xnsp]         | 00 111 0 00 0 1 1 wm:5 0 011 00 xnsp:5 wt:5
+ldseth wm,wt,[xnsp]          | 01 111 0 00 0 0 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetah wm,wt,[xnsp]         | 01 111 0 00 1 0 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetalh wm,wt,[xnsp]        | 01 111 0 00 1 1 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetlh wm,wt,[xnsp]         | 01 111 0 00 0 1 1 wm:5 0 011 00 xnsp:5 wt:5
+ldsetp xt,xt2,[xnsp]         | 0 0 011001 0 0 1 xt2:5 0 011 00 xnsp:5 xt:5
+ldsetpa xt,xt2,[xnsp]        | 0 0 011001 1 0 1 xt2:5 0 011 00 xnsp:5 xt:5
+ldsetpal xt,xt2,[xnsp]       | 0 0 011001 1 1 1 xt2:5 0 011 00 xnsp:5 xt:5
+ldsetpl xt,xt2,[xnsp]        | 0 0 011001 0 1 1 xt2:5 0 011 00 xnsp:5 xt:5
+ldsmax wm,wt,[xnsp]          | 10 111 0 00 0 0 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxa wm,wt,[xnsp]         | 10 111 0 00 1 0 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxal wm,wt,[xnsp]        | 10 111 0 00 1 1 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxl wm,wt,[xnsp]         | 10 111 0 00 0 1 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmax xm,xt,[xnsp]          | 11 111 0 00 0 0 1 xm:5 0 100 00 xnsp:5 xt:5
+ldsmaxa xm,xt,[xnsp]         | 11 111 0 00 1 0 1 xm:5 0 100 00 xnsp:5 xt:5
+ldsmaxal xm,xt,[xnsp]        | 11 111 0 00 1 1 1 xm:5 0 100 00 xnsp:5 xt:5
+ldsmaxl xm,xt,[xnsp]         | 11 111 0 00 0 1 1 xm:5 0 100 00 xnsp:5 xt:5
+ldsmaxb wm,wt,[xnsp]         | 00 111 0 00 0 0 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxab wm,wt,[xnsp]        | 00 111 0 00 1 0 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxalb wm,wt,[xnsp]       | 00 111 0 00 1 1 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxlb wm,wt,[xnsp]        | 00 111 0 00 0 1 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxh wm,wt,[xnsp]         | 01 111 0 00 0 0 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxah wm,wt,[xnsp]        | 01 111 0 00 1 0 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxalh wm,wt,[xnsp]       | 01 111 0 00 1 1 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmaxlh wm,wt,[xnsp]        | 01 111 0 00 0 1 1 wm:5 0 100 00 xnsp:5 wt:5
+ldsmin wm,wt,[xnsp]          | 10 111 0 00 0 0 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsmina wm,wt,[xnsp]         | 10 111 0 00 1 0 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminal wm,wt,[xnsp]        | 10 111 0 00 1 1 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminl wm,wt,[xnsp]         | 10 111 0 00 0 1 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsmin xm,xt,[xnsp]          | 11 111 0 00 0 0 1 xm:5 0 101 00 xnsp:5 xt:5
+ldsmina xm,xt,[xnsp]         | 11 111 0 00 1 0 1 xm:5 0 101 00 xnsp:5 xt:5
+ldsminal xm,xt,[xnsp]        | 11 111 0 00 1 1 1 xm:5 0 101 00 xnsp:5 xt:5
+ldsminl xm,xt,[xnsp]         | 11 111 0 00 0 1 1 xm:5 0 101 00 xnsp:5 xt:5
+ldsminb wm,wt,[xnsp]         | 00 111 0 00 0 0 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminab wm,wt,[xnsp]        | 00 111 0 00 1 0 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminalb wm,wt,[xnsp]       | 00 111 0 00 1 1 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminlb wm,wt,[xnsp]        | 00 111 0 00 0 1 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminh wm,wt,[xnsp]         | 01 111 0 00 0 0 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminah wm,wt,[xnsp]        | 01 111 0 00 1 0 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminalh wm,wt,[xnsp]       | 01 111 0 00 1 1 1 wm:5 0 101 00 xnsp:5 wt:5
+ldsminlh wm,wt,[xnsp]        | 01 111 0 00 0 1 1 wm:5 0 101 00 xnsp:5 wt:5
+ldtadd wm,wt,[xnsp]          | 0 0 011001 0 0 1 wm:5 0 000 01 xnsp:5 wt:5
+ldtadda wm,wt,[xnsp]         | 0 0 011001 1 0 1 wm:5 0 000 01 xnsp:5 wt:5
+ldtaddal wm,wt,[xnsp]        | 0 0 011001 1 1 1 wm:5 0 000 01 xnsp:5 wt:5
+ldtaddl wm,wt,[xnsp]         | 0 0 011001 0 1 1 wm:5 0 000 01 xnsp:5 wt:5
+ldtadd xm,xt,[xnsp]          | 0 1 011001 0 0 1 xm:5 0 000 01 xnsp:5 xt:5
+ldtadda xm,xt,[xnsp]         | 0 1 011001 1 0 1 xm:5 0 000 01 xnsp:5 xt:5
+ldtaddal xm,xt,[xnsp]        | 0 1 011001 1 1 1 xm:5 0 000 01 xnsp:5 xt:5
+ldtaddl xm,xt,[xnsp]         | 0 1 011001 0 1 1 xm:5 0 000 01 xnsp:5 xt:5
+ldtclr wm,wt,[xnsp]          | 0 0 011001 0 0 1 wm:5 0 001 01 xnsp:5 wt:5
+ldtclra wm,wt,[xnsp]         | 0 0 011001 1 0 1 wm:5 0 001 01 xnsp:5 wt:5
+ldtclral wm,wt,[xnsp]        | 0 0 011001 1 1 1 wm:5 0 001 01 xnsp:5 wt:5
+ldtclrl wm,wt,[xnsp]         | 0 0 011001 0 1 1 wm:5 0 001 01 xnsp:5 wt:5
+ldtclr xm,xt,[xnsp]          | 0 1 011001 0 0 1 xm:5 0 001 01 xnsp:5 xt:5
+ldtclra xm,xt,[xnsp]         | 0 1 011001 1 0 1 xm:5 0 001 01 xnsp:5 xt:5
+ldtclral xm,xt,[xnsp]        | 0 1 011001 1 1 1 xm:5 0 001 01 xnsp:5 xt:5
+ldtclrl xm,xt,[xnsp]         | 0 1 011001 0 1 1 xm:5 0 001 01 xnsp:5 xt:5
+ldtnp qt,qt2,[xnsp]          | 11 10 1 1 0 00 1 0000000 qt2:5 xnsp:5 qt:5
+ldtnp qt,qt2,[xnsp,simm16]   | 11 10 1 1 0 00 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldtnp xt,xt2,[xnsp]          | 11 10 1 0 0 00 1 0000000 xt2:5 xnsp:5 xt:5
+ldtnp xt,xt2,[xnsp,simm8]    | 11 10 1 0 0 00 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldtp qt,qt2,[xnsp],simm16    | 11 10 1 1 0 01 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldtp qt,qt2,[xnsp,simm16]!   | 11 10 1 1 0 11 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldtp qt,qt2,[xnsp]           | 11 10 1 1 0 10 1 0000000 qt2:5 xnsp:5 qt:5
+ldtp qt,qt2,[xnsp,simm16]    | 11 10 1 1 0 10 1 simm16:7 qt2:5 xnsp:5 qt:5
+ldtp xt,xt2,[xnsp],simm8     | 11 10 1 0 0 01 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldtp xt,xt2,[xnsp,simm8]!    | 11 10 1 0 0 11 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldtp xt,xt2,[xnsp]           | 11 10 1 0 0 10 1 0000000 xt2:5 xnsp:5 xt:5
+ldtp xt,xt2,[xnsp,simm8]     | 11 10 1 0 0 10 1 simm8:7 xt2:5 xnsp:5 xt:5
+ldtr wt,[xnsp,imm9]          | 10 111 0 00 01 0 imm9:9 10 xnsp:5 wt:5
+ldtr xt,[xnsp,imm9]          | 11 111 0 00 01 0 imm9:9 10 xnsp:5 xt:5
+ldtrb wt,[xnsp,imm9]         | 00 11 1 0 0 0 01 0 imm9:9 10 xnsp:5 wt:5
+ldtrh wt,[xnsp,imm9]         | 01 11 1 0 0 0 01 0 imm9:9 10 xnsp:5 wt:5
+ldtrsb wt,[xnsp,imm9]        | 00 111 0 00 11 0 imm9:9 10 xnsp:5 wt:5
+ldtrsb xt,[xnsp,imm9]        | 00 111 0 00 10 0 imm9:9 10 xnsp:5 xt:5
+ldtrsh wt,[xnsp,imm9]        | 01 111 0 00 11 0 imm9:9 10 xnsp:5 wt:5
+ldtrsh xt,[xnsp,imm9]        | 01 111 0 00 10 0 imm9:9 10 xnsp:5 xt:5
+ldtrsw xt,[xnsp,imm9]        | 10 11 1 0 0 0 10 0 imm9:9 10 xnsp:5 xt:5
+ldtset wm,wt,[xnsp]          | 0 0 011001 0 0 1 wm:5 0 011 01 xnsp:5 wt:5
+ldtseta wm,wt,[xnsp]         | 0 0 011001 1 0 1 wm:5 0 011 01 xnsp:5 wt:5
+ldtsetal wm,wt,[xnsp]        | 0 0 011001 1 1 1 wm:5 0 011 01 xnsp:5 wt:5
+ldtsetl wm,wt,[xnsp]         | 0 0 011001 0 1 1 wm:5 0 011 01 xnsp:5 wt:5
+ldtset xm,xt,[xnsp]          | 0 1 011001 0 0 1 xm:5 0 011 01 xnsp:5 xt:5
+ldtseta xm,xt,[xnsp]         | 0 1 011001 1 0 1 xm:5 0 011 01 xnsp:5 xt:5
+ldtsetal xm,xt,[xnsp]        | 0 1 011001 1 1 1 xm:5 0 011 01 xnsp:5 xt:5
+ldtsetl xm,xt,[xnsp]         | 0 1 011001 0 1 1 xm:5 0 011 01 xnsp:5 xt:5
+ldumax wm,wt,[xnsp]          | 10 111 0 00 0 0 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxa wm,wt,[xnsp]         | 10 111 0 00 1 0 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxal wm,wt,[xnsp]        | 10 111 0 00 1 1 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxl wm,wt,[xnsp]         | 10 111 0 00 0 1 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumax xm,xt,[xnsp]          | 11 111 0 00 0 0 1 xm:5 0 110 00 xnsp:5 xt:5
+ldumaxa xm,xt,[xnsp]         | 11 111 0 00 1 0 1 xm:5 0 110 00 xnsp:5 xt:5
+ldumaxal xm,xt,[xnsp]        | 11 111 0 00 1 1 1 xm:5 0 110 00 xnsp:5 xt:5
+ldumaxl xm,xt,[xnsp]         | 11 111 0 00 0 1 1 xm:5 0 110 00 xnsp:5 xt:5
+ldumaxb wm,wt,[xnsp]         | 00 111 0 00 0 0 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxab wm,wt,[xnsp]        | 00 111 0 00 1 0 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxalb wm,wt,[xnsp]       | 00 111 0 00 1 1 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxlb wm,wt,[xnsp]        | 00 111 0 00 0 1 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxh wm,wt,[xnsp]         | 01 111 0 00 0 0 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxah wm,wt,[xnsp]        | 01 111 0 00 1 0 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxalh wm,wt,[xnsp]       | 01 111 0 00 1 1 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumaxlh wm,wt,[xnsp]        | 01 111 0 00 0 1 1 wm:5 0 110 00 xnsp:5 wt:5
+ldumin wm,wt,[xnsp]          | 10 111 0 00 0 0 1 wm:5 0 111 00 xnsp:5 wt:5
+ldumina wm,wt,[xnsp]         | 10 111 0 00 1 0 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminal wm,wt,[xnsp]        | 10 111 0 00 1 1 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminl wm,wt,[xnsp]         | 10 111 0 00 0 1 1 wm:5 0 111 00 xnsp:5 wt:5
+ldumin xm,xt,[xnsp]          | 11 111 0 00 0 0 1 xm:5 0 111 00 xnsp:5 xt:5
+ldumina xm,xt,[xnsp]         | 11 111 0 00 1 0 1 xm:5 0 111 00 xnsp:5 xt:5
+lduminal xm,xt,[xnsp]        | 11 111 0 00 1 1 1 xm:5 0 111 00 xnsp:5 xt:5
+lduminl xm,xt,[xnsp]         | 11 111 0 00 0 1 1 xm:5 0 111 00 xnsp:5 xt:5
+lduminb wm,wt,[xnsp]         | 00 111 0 00 0 0 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminab wm,wt,[xnsp]        | 00 111 0 00 1 0 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminalb wm,wt,[xnsp]       | 00 111 0 00 1 1 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminlb wm,wt,[xnsp]        | 00 111 0 00 0 1 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminh wm,wt,[xnsp]         | 01 111 0 00 0 0 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminah wm,wt,[xnsp]        | 01 111 0 00 1 0 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminalh wm,wt,[xnsp]       | 01 111 0 00 1 1 1 wm:5 0 111 00 xnsp:5 wt:5
+lduminlh wm,wt,[xnsp]        | 01 111 0 00 0 1 1 wm:5 0 111 00 xnsp:5 wt:5
+ldur bt,[xnsp,imm9]          | 00 111 1 00 01 0 imm9:9 00 xnsp:5 bt:5
+ldur ht,[xnsp,imm9]          | 01 111 1 00 01 0 imm9:9 00 xnsp:5 ht:5
+ldur st,[xnsp,imm9]          | 10 111 1 00 01 0 imm9:9 00 xnsp:5 st:5
+ldur dt,[xnsp,imm9]          | 11 111 1 00 01 0 imm9:9 00 xnsp:5 dt:5
+ldur qt,[xnsp,imm9]          | 00 111 1 00 11 0 imm9:9 00 xnsp:5 qt:5
+ldur wt,[xnsp,imm9]          | 10 111 0 00 01 0 imm9:9 00 xnsp:5 wt:5
+ldur xt,[xnsp,imm9]          | 11 111 0 00 01 0 imm9:9 00 xnsp:5 xt:5
+ldurb wt,[xnsp,imm9]         | 00 11 1 0 0 0 01 0 imm9:9 00 xnsp:5 wt:5
+ldurh wt,[xnsp,imm9]         | 01 11 1 0 0 0 01 0 imm9:9 00 xnsp:5 wt:5
+ldursb wt,[xnsp,imm9]        | 00 111 0 00 11 0 imm9:9 00 xnsp:5 wt:5
+ldursb xt,[xnsp,imm9]        | 00 111 0 00 10 0 imm9:9 00 xnsp:5 xt:5
+ldursh wt,[xnsp,imm9]        | 01 111 0 00 11 0 imm9:9 00 xnsp:5 wt:5
+ldursh xt,[xnsp,imm9]        | 01 111 0 00 10 0 imm9:9 00 xnsp:5 xt:5
+ldursw xt,[xnsp,imm9]        | 10 11 1 0 0 0 10 0 imm9:9 00 xnsp:5 xt:5
+lsl wd,wn,wm                 | 0 0 0 11010110 wm:5 0010 00 wn:5 wd:5
+lsl xd,xn,xm                 | 1 0 0 11010110 xm:5 0010 00 xn:5 xd:5
+lslv wd,wn,wm                | 0 0 0 11010110 wm:5 0010 00 wn:5 wd:5
+lslv xd,xn,xm                | 1 0 0 11010110 xm:5 0010 00 xn:5 xd:5
+lsr wd,wn,wm                 | 0 0 0 11010110 wm:5 0010 01 wn:5 wd:5
+lsr xd,xn,xm                 | 1 0 0 11010110 xm:5 0010 01 xn:5 xd:5
+lsrv wd,wn,wm                | 0 0 0 11010110 wm:5 0010 01 wn:5 wd:5
+lsrv xd,xn,xm                | 1 0 0 11010110 xm:5 0010 01 xn:5 xd:5
+madd wd,wn,wm,wa             | 0 00 11011 000 wm:5 0 wa:5 wn:5 wd:5
+madd xd,xn,xm,xa             | 1 00 11011 000 xm:5 0 xa:5 xn:5 xd:5
+maddpt xd,xn,xm,xa           | 1 00 1 101 1 011 xm:5 0 xa:5 xn:5 xd:5
+mneg wd,wn,wm                | 0 00 11011 000 wm:5 1 11111 wn:5 wd:5
+mneg xd,xn,xm                | 1 00 11011 000 xm:5 1 11111 xn:5 xd:5
+mov wdsp,wnsp                | 0 0 0 100010 0 000000000000 wnsp:5 wdsp:5
+mov xdsp,xnsp                | 1 0 0 100010 0 000000000000 xnsp:5 xdsp:5
+mov wd,imm16                 | 0 00 100101 00 imm16:16 wd:5
+mov xd,imm16                 | 1 00 100101 00 imm16:16 xd:5
+mov wdsp,log32               | 0 01 100100 log32[12] log32[11:6] log32[5:0] 11111 wdsp:5
+mov xdsp,log64               | 1 01 100100 log64[12] log64[11:6] log64[5:0] 11111 xdsp:5
+mov wd,wm                    | 0 01 01010 00 0 wm:5 000000 11111 wd:5
+mov xd,xm                    | 1 01 01010 00 0 xm:5 000000 11111 xd:5
+movk wd,imm16                | 0 11 100101 00 imm16:16 wd:5
+movk wd,imm16,LSL" "lsl16    | 0 11 100101 lsl16:2 imm16:16 wd:5
+movk xd,imm16                | 1 11 100101 00 imm16:16 xd:5
+movk xd,imm16,LSL" "lsl16    | 1 11 100101 lsl16:2 imm16:16 xd:5
+movn wd,imm16                | 0 00 100101 00 imm16:16 wd:5
+movn wd,imm16,LSL" "lsl16    | 0 00 100101 lsl16:2 imm16:16 wd:5
+movn xd,imm16                | 1 00 100101 00 imm16:16 xd:5
+movn xd,imm16,LSL" "lsl16    | 1 00 100101 lsl16:2 imm16:16 xd:5
+movz wd,imm16                | 0 10 100101 00 imm16:16 wd:5
+movz wd,imm16,LSL" "lsl16    | 0 10 100101 lsl16:2 imm16:16 wd:5
+movz xd,imm16                | 1 10 100101 00 imm16:16 xd:5
+movz xd,imm16,LSL" "lsl16    | 1 10 100101 lsl16:2 imm16:16 xd:5
+msub wd,wn,wm,wa             | 0 00 11011 000 wm:5 1 wa:5 wn:5 wd:5
+msub xd,xn,xm,xa             | 1 00 11011 000 xm:5 1 xa:5 xn:5 xd:5
+msubpt xd,xn,xm,xa           | 1 00 1 101 1 011 xm:5 1 xa:5 xn:5 xd:5
+mul wd,wn,wm                 | 0 00 11011 000 wm:5 0 11111 wn:5 wd:5
+mul xd,xn,xm                 | 1 00 11011 000 xm:5 0 11111 xn:5 xd:5
+mvn wd,wm                    | 0 01 01010 00 1 wm:5 000000 11111 wd:5
+mvn wd,wm,sh2" "imm6         | 0 01 01010 sh2:2 1 wm:5 imm6:6 11111 wd:5
+mvn xd,xm                    | 1 01 01010 00 1 xm:5 000000 11111 xd:5
+mvn xd,xm,sh2" "imm6         | 1 01 01010 sh2:2 1 xm:5 imm6:6 11111 xd:5
+neg wd,wm                    | 0 1 0 01011 00 0 wm:5 000000 11111 wd:5
+neg wd,wm,sh3" "imm6         | 0 1 0 01011 sh3:2 0 wm:5 imm6:6 11111 wd:5
+neg xd,xm                    | 1 1 0 01011 00 0 xm:5 000000 11111 xd:5
+neg xd,xm,sh3" "imm6         | 1 1 0 01011 sh3:2 0 xm:5 imm6:6 11111 xd:5
+ngc wd,wm                    | 0 1 0 11010000 wm:5 000000 11111 wd:5
+ngc xd,xm                    | 1 1 0 11010000 xm:5 000000 11111 xd:5
+ngcs wd,wm                   | 0 1 1 11010000 wm:5 000000 11111 wd:5
+ngcs xd,xm                   | 1 1 1 11010000 xm:5 000000 11111 xd:5
+orn wd,wn,wm                 | 0 01 01010 00 1 wm:5 000000 wn:5 wd:5
+orn wd,wn,wm,sh2" "imm6      | 0 01 01010 sh2:2 1 wm:5 imm6:6 wn:5 wd:5
+orn xd,xn,xm                 | 1 01 01010 00 1 xm:5 000000 xn:5 xd:5
+orn xd,xn,xm,sh2" "imm6      | 1 01 01010 sh2:2 1 xm:5 imm6:6 xn:5 xd:5
+orr wdsp,wn,log32            | 0 01 100100 log32[12] log32[11:6] log32[5:0] wn:5 wdsp:5
+orr xdsp,xn,log64            | 1 01 100100 log64[12] log64[11:6] log64[5:0] xn:5 xdsp:5
+orr wd,wn,wm                 | 0 01 01010 00 0 wm:5 000000 wn:5 wd:5
+orr wd,wn,wm,sh2" "imm6      | 0 01 01010 sh2:2 0 wm:5 imm6:6 wn:5 wd:5
+orr xd,xn,xm                 | 1 01 01010 00 0 xm:5 000000 xn:5 xd:5
+orr xd,xn,xm,sh2" "imm6      | 1 01 01010 sh2:2 0 xm:5 imm6:6 xn:5 xd:5
+pacda xd,xnsp                | 1 1 0 11010110 00001 00 0 010 xnsp:5 xd:5
+pacdza xd                    | 1 1 0 11010110 00001 00 1 010 11111 xd:5
+pacdb xd,xnsp                | 1 1 0 11010110 00001 00 0 011 xnsp:5 xd:5
+pacdzb xd                    | 1 1 0 11010110 00001 00 1 011 11111 xd:5
+pacia xd,xnsp                | 1 1 0 11010110 00001 00 0 000 xnsp:5 xd:5
+paciza xd                    | 1 1 0 11010110 00001 00 1 000 11111 xd:5
+pacia1716                    | 11010101000000110010 0001 000 11111
+paciasp                      | 11010101000000110010 0011 001 11111
+paciaz                       | 11010101000000110010 0011 000 11111
+pacia171615                  | 1 1 0 1 101 0110 00001 100010 11111 11110
+paciasppc                    | 1 1 0 1 101 0110 00001 101000 11111 11110
+pacib xd,xnsp                | 1 1 0 11010110 00001 00 0 001 xnsp:5 xd:5
+pacizb xd                    | 1 1 0 11010110 00001 00 1 001 11111 xd:5
+pacib1716                    | 11010101000000110010 0001 010 11111
+pacibsp                      | 11010101000000110010 0011 011 11111
+pacibz                       | 11010101000000110010 0011 010 11111
+pacib171615                  | 1 1 0 1 101 0110 00001 100011 11111 11110
+pacibsppc                    | 1 1 0 1 101 0110 00001 101001 11111 11110
+pacm                         | 110 101 01000000110010 0100 111 11111
+pacnbiasppc                  | 1 1 0 1 101 0110 00001 100000 11111 11110
+pacnbibsppc                  | 1 1 0 1 101 0110 00001 100001 11111 11110
+psb CSYNC                    | 110 101 01000000110010 0010 001 11111
+rbit wd,wn                   | 0 1 0 11010110 00000 000000 wn:5 wd:5
+rbit xd,xn                   | 1 1 0 11010110 00000 000000 xn:5 xd:5
+rcwcas xm,xt,[xnsp]          | 0 0 011001 0 0 1 xm:5 000010 xnsp:5 xt:5
+rcwcasa xm,xt,[xnsp]         | 0 0 011001 1 0 1 xm:5 000010 xnsp:5 xt:5
+rcwcasal xm,xt,[xnsp]        | 0 0 011001 1 1 1 xm:5 000010 xnsp:5 xt:5
+rcwcasl xm,xt,[xnsp]         | 0 0 011001 0 1 1 xm:5 000010 xnsp:5 xt:5
+rcwclr xm,xt,[xnsp]          | 0 0 111 0 00 0 0 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwclra xm,xt,[xnsp]         | 0 0 111 0 00 1 0 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwclral xm,xt,[xnsp]        | 0 0 111 0 00 1 1 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwclrl xm,xt,[xnsp]         | 0 0 111 0 00 0 1 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwclrp xt,xt2,[xnsp]        | 0 0 011001 0 0 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwclrpa xt,xt2,[xnsp]       | 0 0 011001 1 0 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwclrpal xt,xt2,[xnsp]      | 0 0 011001 1 1 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwclrpl xt,xt2,[xnsp]       | 0 0 011001 0 1 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwscas xm,xt,[xnsp]         | 0 1 011001 0 0 1 xm:5 000010 xnsp:5 xt:5
+rcwscasa xm,xt,[xnsp]        | 0 1 011001 1 0 1 xm:5 000010 xnsp:5 xt:5
+rcwscasal xm,xt,[xnsp]       | 0 1 011001 1 1 1 xm:5 000010 xnsp:5 xt:5
+rcwscasl xm,xt,[xnsp]        | 0 1 011001 0 1 1 xm:5 000010 xnsp:5 xt:5
+rcwsclr xm,xt,[xnsp]         | 0 1 111 0 00 0 0 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwsclra xm,xt,[xnsp]        | 0 1 111 0 00 1 0 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwsclral xm,xt,[xnsp]       | 0 1 111 0 00 1 1 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwsclrl xm,xt,[xnsp]        | 0 1 111 0 00 0 1 1 xm:5 1 001 00 xnsp:5 xt:5
+rcwsclrp xt,xt2,[xnsp]       | 0 1 011001 0 0 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwsclrpa xt,xt2,[xnsp]      | 0 1 011001 1 0 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwsclrpal xt,xt2,[xnsp]     | 0 1 011001 1 1 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwsclrpl xt,xt2,[xnsp]      | 0 1 011001 0 1 1 xt2:5 1 001 00 xnsp:5 xt:5
+rcwset xm,xt,[xnsp]          | 0 0 111 0 00 0 0 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwseta xm,xt,[xnsp]         | 0 0 111 0 00 1 0 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwsetal xm,xt,[xnsp]        | 0 0 111 0 00 1 1 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwsetl xm,xt,[xnsp]         | 0 0 111 0 00 0 1 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwsetp xt,xt2,[xnsp]        | 0 0 011001 0 0 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwsetpa xt,xt2,[xnsp]       | 0 0 011001 1 0 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwsetpal xt,xt2,[xnsp]      | 0 0 011001 1 1 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwsetpl xt,xt2,[xnsp]       | 0 0 011001 0 1 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwsset xm,xt,[xnsp]         | 0 1 111 0 00 0 0 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwsseta xm,xt,[xnsp]        | 0 1 111 0 00 1 0 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwssetal xm,xt,[xnsp]       | 0 1 111 0 00 1 1 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwssetl xm,xt,[xnsp]        | 0 1 111 0 00 0 1 1 xm:5 1 011 00 xnsp:5 xt:5
+rcwssetp xt,xt2,[xnsp]       | 0 1 011001 0 0 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwssetpa xt,xt2,[xnsp]      | 0 1 011001 1 0 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwssetpal xt,xt2,[xnsp]     | 0 1 011001 1 1 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwssetpl xt,xt2,[xnsp]      | 0 1 011001 0 1 1 xt2:5 1 011 00 xnsp:5 xt:5
+rcwsswp xm,xt,[xnsp]         | 0 1 111 0 00 0 0 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwsswpa xm,xt,[xnsp]        | 0 1 111 0 00 1 0 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwsswpal xm,xt,[xnsp]       | 0 1 111 0 00 1 1 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwsswpl xm,xt,[xnsp]        | 0 1 111 0 00 0 1 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwsswpp xt,xt2,[xnsp]       | 0 1 011001 0 0 1 xt2:5 1 010 00 xnsp:5 xt:5
+rcwsswppa xt,xt2,[xnsp]      | 0 1 011001 1 0 1 xt2:5 1 010 00 xnsp:5 xt:5
+rcwsswppal xt,xt2,[xnsp]     | 0 1 011001 1 1 1 xt2:5 1 010 00 xnsp:5 xt:5
+rcwsswppl xt,xt2,[xnsp]      | 0 1 011001 0 1 1 xt2:5 1 010 00 xnsp:5 xt:5
+rcwswp xm,xt,[xnsp]          | 0 0 111 0 00 0 0 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwswpa xm,xt,[xnsp]         | 0 0 111 0 00 1 0 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwswpal xm,xt,[xnsp]        | 0 0 111 0 00 1 1 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwswpl xm,xt,[xnsp]         | 0 0 111 0 00 0 1 1 xm:5 1 010 00 xnsp:5 xt:5
+rcwswpp xt,xt2,[xnsp]        | 0 0 011001 0 0 1 xt2:5 1 010 00 xnsp:5 xt:5
+rcwswppa xt,xt2,[xnsp]       | 0 0 011001 1 0 1 xt2:5 1 010 00 xnsp:5 xt:5
+rcwswppal xt,xt2,[xnsp]      | 0 0 011001 1 1 1 xt2:5 1 010 00 xnsp:5 xt:5
+rcwswppl xt,xt2,[xnsp]       | 0 0 011001 0 1 1 xt2:5 1 010 00 xnsp:5 xt:5
+ret xn                       | 110 101 1 0 0 10 11111 0000 0 0 xn:5 00000
+retaa                        | 1101011 0 0 10 11111 0000 1 0 11111 11111
+retab                        | 1101011 0 0 10 11111 0000 1 1 11111 11111
+rev wd,wn                    | 0 1 0 11010110 00000 0000 10 wn:5 wd:5
+rev xd,xn                    | 1 1 0 11010110 00000 0000 11 xn:5 xd:5
+rev16 wd,wn                  | 0 1 0 11010110 00000 0000 01 wn:5 wd:5
+rev16 xd,xn                  | 1 1 0 11010110 00000 0000 01 xn:5 xd:5
+rev32 xd,xn                  | 1 1 0 1 101 0110 00000 0000 10 xn:5 xd:5
+rev64 xd,xn                  | 1 1 0 1 101 0110 00000 0000 11 xn:5 xd:5
+ror wd,wn,wm                 | 0 0 0 11010110 wm:5 0010 11 wn:5 wd:5
+ror xd,xn,xm                 | 1 0 0 11010110 xm:5 0010 11 xn:5 xd:5
+rorv wd,wn,wm                | 0 0 0 11010110 wm:5 0010 11 wn:5 wd:5
+rorv xd,xn,xm                | 1 0 0 11010110 xm:5 0010 11 xn:5 xd:5
+sbc wd,wn,wm                 | 0 1 0 11010000 wm:5 000000 wn:5 wd:5
+sbc xd,xn,xm                 | 1 1 0 11010000 xm:5 000000 xn:5 xd:5
+sbcs wd,wn,wm                | 0 1 1 11010000 wm:5 000000 wn:5 wd:5
+sbcs xd,xn,xm                | 1 1 1 11010000 xm:5 000000 xn:5 xd:5
+sbfm wd,wn,immr,imms         | 0 00 100110 0 immr:6 imms:6 wn:5 wd:5
+sbfm xd,xn,immr,imms         | 1 00 100110 1 immr:6 imms:6 xn:5 xd:5
+scvtf hd,wn                  | 0 0 0 11110 11 1 00 010 000000 wn:5 hd:5
+scvtf sd,wn                  | 0 0 0 11110 00 1 00 010 000000 wn:5 sd:5
+scvtf dd,wn                  | 0 0 0 11110 01 1 00 010 000000 wn:5 dd:5
+scvtf hd,xn                  | 1 0 0 11110 11 1 00 010 000000 xn:5 hd:5
+scvtf sd,xn                  | 1 0 0 11110 00 1 00 010 000000 xn:5 sd:5
+scvtf dd,xn                  | 1 0 0 11110 01 1 00 010 000000 xn:5 dd:5
+scvtf hd,sn                  | 0 0 0 11110 11 1 11 100 000000 sn:5 hd:5
+scvtf dd,sn                  | 0 0 0 11110 01 1 11 100 000000 sn:5 dd:5
+scvtf hd,dn                  | 1 0 0 11110 11 1 11 100 000000 dn:5 hd:5
+scvtf sd,dn                  | 1 0 0 11110 00 1 11 100 000000 dn:5 sd:5
+sdiv wd,wn,wm                | 0 0 0 11010110 wm:5 00001 1 wn:5 wd:5
+sdiv xd,xn,xm                | 1 0 0 11010110 xm:5 00001 1 xn:5 xd:5
+setf8 wn                     | 0 0 1 11010000 000000 0 0010 wn:5 0 1101
+setf16 wn                    | 0 0 1 11010000 000000 1 0010 wn:5 0 1101
+shuh                         | 110 101 01000000110010 0110 010 11111
+shuh PH                      | 110 101 01000000110010 0110 010 11111
+smaddl xd,wn,wm,xa           | 1 00 1 101 1 0 01 wm:5 0 xa:5 wn:5 xd:5
+smax wd,wn,wm                | 0 0 0 11010110 wm:5 011000 wn:5 wd:5
+smax xd,xn,xm                | 1 0 0 11010110 xm:5 011000 xn:5 xd:5
+smc imm16                    | 110 101 00 000 imm16:16 000 11
+smin wd,wn,wm                | 0 0 0 11010110 wm:5 011010 wn:5 wd:5
+smin xd,xn,xm                | 1 0 0 11010110 xm:5 011010 xn:5 xd:5
+smnegl xd,wn,wm              | 1 00 1 101 1 0 01 wm:5 1 11111 wn:5 xd:5
+smsubl xd,wn,wm,xa           | 1 00 1 101 1 0 01 wm:5 1 xa:5 wn:5 xd:5
+smull xd,wn,wm               | 1 00 1 101 1 0 01 wm:5 0 11111 wn:5 xd:5
+st64b xt,[xnsp]              | 11 11 1 0 0 0 0 0 1 11111 1 001 00 xnsp:5 xt:5
+st64b xt,[xnsp,0]            | 11 11 1 0 0 0 0 0 1 11111 1 001 00 xnsp:5 xt:5
+st64bv xm,xt,[xnsp]          | 11 11 1 0 0 0 0 0 1 xm:5 1 011 00 xnsp:5 xt:5
+st64bv0 xm,xt,[xnsp]         | 11 11 1 0 0 0 0 0 1 xm:5 1 010 00 xnsp:5 xt:5
+stadd wm,[xnsp]              | 10 111 0 00 0 0 1 wm:5 0 000 00 xnsp:5 11111
+staddl wm,[xnsp]             | 10 111 0 00 0 1 1 wm:5 0 000 00 xnsp:5 11111
+stadd xm,[xnsp]              | 11 111 0 00 0 0 1 xm:5 0 000 00 xnsp:5 11111
+staddl xm,[xnsp]             | 11 111 0 00 0 1 1 xm:5 0 000 00 xnsp:5 11111
+staddb wm,[xnsp]             | 00 111 0 00 0 0 1 wm:5 0 000 00 xnsp:5 11111
+staddlb wm,[xnsp]            | 00 111 0 00 0 1 1 wm:5 0 000 00 xnsp:5 11111
+staddh wm,[xnsp]             | 01 111 0 00 0 0 1 wm:5 0 000 00 xnsp:5 11111
+staddlh wm,[xnsp]            | 01 111 0 00 0 1 1 wm:5 0 000 00 xnsp:5 11111
+stclr wm,[xnsp]              | 10 111 0 00 0 0 1 wm:5 0 001 00 xnsp:5 11111
+stclrl wm,[xnsp]             | 10 111 0 00 0 1 1 wm:5 0 001 00 xnsp:5 11111
+stclr xm,[xnsp]              | 11 111 0 00 0 0 1 xm:5 0 001 00 xnsp:5 11111
+stclrl xm,[xnsp]             | 11 111 0 00 0 1 1 xm:5 0 001 00 xnsp:5 11111
+stclrb wm,[xnsp]             | 00 111 0 00 0 0 1 wm:5 0 001 00 xnsp:5 11111
+stclrlb wm,[xnsp]            | 00 111 0 00 0 1 1 wm:5 0 001 00 xnsp:5 11111
+stclrh wm,[xnsp]             | 01 111 0 00 0 0 1 wm:5 0 001 00 xnsp:5 11111
+stclrlh wm,[xnsp]            | 01 111 0 00 0 1 1 wm:5 0 001 00 xnsp:5 11111
+stcph                        | 110 101 01000000110010 0110 100 11111
+steor wm,[xnsp]              | 10 111 0 00 0 0 1 wm:5 0 010 00 xnsp:5 11111
+steorl wm,[xnsp]             | 10 111 0 00 0 1 1 wm:5 0 010 00 xnsp:5 11111
+steor xm,[xnsp]              | 11 111 0 00 0 0 1 xm:5 0 010 00 xnsp:5 11111
+steorl xm,[xnsp]             | 11 111 0 00 0 1 1 xm:5 0 010 00 xnsp:5 11111
+steorb wm,[xnsp]             | 00 111 0 00 0 0 1 wm:5 0 010 00 xnsp:5 11111
+steorlb wm,[xnsp]            | 00 111 0 00 0 1 1 wm:5 0 010 00 xnsp:5 11111
+steorh wm,[xnsp]             | 01 111 0 00 0 0 1 wm:5 0 010 00 xnsp:5 11111
+steorlh wm,[xnsp]            | 01 111 0 00 0 1 1 wm:5 0 010 00 xnsp:5 11111
+stgm xt,[xnsp]               | 1101 1 0 0 1 10 1 000000000 00 xnsp:5 xt:5
+stilp wt,wt2,[xnsp,-8]!      | 10 0110010 0 0 wt2:5 0000 10 xnsp:5 wt:5
+stilp wt,wt2,[xnsp]          | 10 0110010 0 0 wt2:5 0001 10 xnsp:5 wt:5
+stilp xt,xt2,[xnsp,-16]!     | 11 0110010 0 0 xt2:5 0000 10 xnsp:5 xt:5
+stilp xt,xt2,[xnsp]          | 11 0110010 0 0 xt2:5 0001 10 xnsp:5 xt:5
+stlp xt,xt2,[xnsp]           | 11 01 1 0 0 10 0 0 xt2:5 0101 10 xnsp:5 xt:5
+stlp xt,xt2,[xnsp,0]         | 11 01 1 0 0 10 0 0 xt2:5 0101 10 xnsp:5 xt:5
+stlr wt,[xnsp,-4]!           | 10 0110011 0 000000000010 xnsp:5 wt:5
+stlr xt,[xnsp,-8]!           | 11 0110011 0 000000000010 xnsp:5 xt:5
+stlur bt,[xnsp,imm9]         | 00 011101 00 0 imm9:9 10 xnsp:5 bt:5
+stlur ht,[xnsp,imm9]         | 01 011101 00 0 imm9:9 10 xnsp:5 ht:5
+stlur st,[xnsp,imm9]         | 10 011101 00 0 imm9:9 10 xnsp:5 st:5
+stlur dt,[xnsp,imm9]         | 11 011101 00 0 imm9:9 10 xnsp:5 dt:5
+stlur qt,[xnsp,imm9]         | 00 011101 10 0 imm9:9 10 xnsp:5 qt:5
+stlur wt,[xnsp,imm9]         | 10 011001 00 0 imm9:9 00 xnsp:5 wt:5
+stlur xt,[xnsp,imm9]         | 11 011001 00 0 imm9:9 00 xnsp:5 xt:5
+stlurb wt,[xnsp,imm9]        | 00 01 1 0 0 1 00 0 imm9:9 00 xnsp:5 wt:5
+stlurh wt,[xnsp,imm9]        | 01 01 1 0 0 1 00 0 imm9:9 00 xnsp:5 wt:5
+stlxp wm,wt,wt2,[xnsp]       | 1 0 0010000 0 1 wm:5 1 wt2:5 xnsp:5 wt:5
+stlxp wm,wt,wt2,[xnsp,0]     | 1 0 0010000 0 1 wm:5 1 wt2:5 xnsp:5 wt:5
+stlxp wm,xt,xt2,[xnsp]       | 1 1 0010000 0 1 wm:5 1 xt2:5 xnsp:5 xt:5
+stlxp wm,xt,xt2,[xnsp,0]     | 1 1 0010000 0 1 wm:5 1 xt2:5 xnsp:5 xt:5
+stnp st,st2,[xnsp]           | 00 101 1 000 0 0000000 st2:5 xnsp:5 st:5
+stnp st,st2,[xnsp,simm4]     | 00 101 1 000 0 simm4:7 st2:5 xnsp:5 st:5
+stnp dt,dt2,[xnsp]           | 01 101 1 000 0 0000000 dt2:5 xnsp:5 dt:5
+stnp dt,dt2,[xnsp,simm8]     | 01 101 1 000 0 simm8:7 dt2:5 xnsp:5 dt:5
+stnp qt,qt2,[xnsp]           | 10 101 1 000 0 0000000 qt2:5 xnsp:5 qt:5
+stnp qt,qt2,[xnsp,simm16]    | 10 101 1 000 0 simm16:7 qt2:5 xnsp:5 qt:5
+stnp wt,wt2,[xnsp]           | 00 101 0 000 0 0000000 wt2:5 xnsp:5 wt:5
+stnp wt,wt2,[xnsp,simm4]     | 00 101 0 000 0 simm4:7 wt2:5 xnsp:5 wt:5
+stnp xt,xt2,[xnsp]           | 10 101 0 000 0 0000000 xt2:5 xnsp:5 xt:5
+stnp xt,xt2,[xnsp,simm8]     | 10 101 0 000 0 simm8:7 xt2:5 xnsp:5 xt:5
+stp st,st2,[xnsp],simm4      | 00 101 1 001 0 simm4:7 st2:5 xnsp:5 st:5
+stp dt,dt2,[xnsp],simm8      | 01 101 1 001 0 simm8:7 dt2:5 xnsp:5 dt:5
+stp qt,qt2,[xnsp],simm16     | 10 101 1 001 0 simm16:7 qt2:5 xnsp:5 qt:5
+stp st,st2,[xnsp,simm4]!     | 00 101 1 011 0 simm4:7 st2:5 xnsp:5 st:5
+stp dt,dt2,[xnsp,simm8]!     | 01 101 1 011 0 simm8:7 dt2:5 xnsp:5 dt:5
+stp qt,qt2,[xnsp,simm16]!    | 10 101 1 011 0 simm16:7 qt2:5 xnsp:5 qt:5
+stp st,st2,[xnsp]            | 00 101 1 010 0 0000000 st2:5 xnsp:5 st:5
+stp st,st2,[xnsp,simm4]      | 00 101 1 010 0 simm4:7 st2:5 xnsp:5 st:5
+stp dt,dt2,[xnsp]            | 01 101 1 010 0 0000000 dt2:5 xnsp:5 dt:5
+stp dt,dt2,[xnsp,simm8]      | 01 101 1 010 0 simm8:7 dt2:5 xnsp:5 dt:5
+stp qt,qt2,[xnsp]            | 10 101 1 010 0 0000000 qt2:5 xnsp:5 qt:5
+stp qt,qt2,[xnsp,simm16]     | 10 101 1 010 0 simm16:7 qt2:5 xnsp:5 qt:5
+stp wt,wt2,[xnsp],simm4      | 00 101 0 001 0 simm4:7 wt2:5 xnsp:5 wt:5
+stp xt,xt2,[xnsp],simm8      | 10 101 0 001 0 simm8:7 xt2:5 xnsp:5 xt:5
+stp wt,wt2,[xnsp,simm4]!     | 00 101 0 011 0 simm4:7 wt2:5 xnsp:5 wt:5
+stp xt,xt2,[xnsp,simm8]!     | 10 101 0 011 0 simm8:7 xt2:5 xnsp:5 xt:5
+stp wt,wt2,[xnsp]            | 00 101 0 010 0 0000000 wt2:5 xnsp:5 wt:5
+stp wt,wt2,[xnsp,simm4]      | 00 101 0 010 0 simm4:7 wt2:5 xnsp:5 wt:5
+stp xt,xt2,[xnsp]            | 10 101 0 010 0 0000000 xt2:5 xnsp:5 xt:5
+stp xt,xt2,[xnsp,simm8]      | 10 101 0 010 0 simm8:7 xt2:5 xnsp:5 xt:5
+str bt,[xnsp],imm9           | 00 111 1 00 00 0 imm9:9 01 xnsp:5 bt:5
+str ht,[xnsp],imm9           | 01 111 1 00 00 0 imm9:9 01 xnsp:5 ht:5
+str st,[xnsp],imm9           | 10 111 1 00 00 0 imm9:9 01 xnsp:5 st:5
+str dt,[xnsp],imm9           | 11 111 1 00 00 0 imm9:9 01 xnsp:5 dt:5
+str qt,[xnsp],imm9           | 00 111 1 00 10 0 imm9:9 01 xnsp:5 qt:5
+str bt,[xnsp,imm9]!          | 00 111 1 00 00 0 imm9:9 11 xnsp:5 bt:5
+str ht,[xnsp,imm9]!          | 01 111 1 00 00 0 imm9:9 11 xnsp:5 ht:5
+str st,[xnsp,imm9]!          | 10 111 1 00 00 0 imm9:9 11 xnsp:5 st:5
+str dt,[xnsp,imm9]!          | 11 111 1 00 00 0 imm9:9 11 xnsp:5 dt:5
+str qt,[xnsp,imm9]!          | 00 111 1 00 10 0 imm9:9 11 xnsp:5 qt:5
+str bt,[xnsp]                | 00 111 1 01 00 000000000000 xnsp:5 bt:5
+str bt,[xnsp,pimm1]          | 00 111 1 01 00 pimm1:12 xnsp:5 bt:5
+str ht,[xnsp]                | 01 111 1 01 00 000000000000 xnsp:5 ht:5
+str ht,[xnsp,pimm2]          | 01 111 1 01 00 pimm2:12 xnsp:5 ht:5
+str st,[xnsp]                | 10 111 1 01 00 000000000000 xnsp:5 st:5
+str st,[xnsp,pimm4]          | 10 111 1 01 00 pimm4:12 xnsp:5 st:5
+str dt,[xnsp]                | 11 111 1 01 00 000000000000 xnsp:5 dt:5
+str dt,[xnsp,pimm8]          | 11 111 1 01 00 pimm8:12 xnsp:5 dt:5
+str qt,[xnsp]                | 00 111 1 01 10 000000000000 xnsp:5 qt:5
+str qt,[xnsp,pimm16]         | 00 111 1 01 10 pimm16:12 xnsp:5 qt:5
+str wt,[xnsp],imm9           | 10 111 0 00 00 0 imm9:9 01 xnsp:5 wt:5
+str xt,[xnsp],imm9           | 11 111 0 00 00 0 imm9:9 01 xnsp:5 xt:5
+str wt,[xnsp,imm9]!          | 10 111 0 00 00 0 imm9:9 11 xnsp:5 wt:5
+str xt,[xnsp,imm9]!          | 11 111 0 00 00 0 imm9:9 11 xnsp:5 xt:5
+str wt,[xnsp]                | 10 111 0 01 00 000000000000 xnsp:5 wt:5
+str wt,[xnsp,pimm4]          | 10 111 0 01 00 pimm4:12 xnsp:5 wt:5
+str xt,[xnsp]                | 11 111 0 01 00 000000000000 xnsp:5 xt:5
+str xt,[xnsp,pimm8]          | 11 111 0 01 00 pimm8:12 xnsp:5 xt:5
+str bt,[xnsp,xm]             | 00 111 1 00 00 1 xm:5 011 0 10 xnsp:5 bt:5
+strb wt,[xnsp],imm9          | 00 11 1 0 0 0 00 0 imm9:9 01 xnsp:5 wt:5
+strb wt,[xnsp,imm9]!         | 00 11 1 0 0 0 00 0 imm9:9 11 xnsp:5 wt:5
+strb wt,[xnsp]               | 00 11 1 0 0 1 00 000000000000 xnsp:5 wt:5
+strb wt,[xnsp,pimm1]         | 00 11 1 0 0 1 00 pimm1:12 xnsp:5 wt:5
+strb wt,[xnsp,xm]            | 00 111 0 00 00 1 xm:5 011 0 10 xnsp:5 wt:5
+strh wt,[xnsp],imm9          | 01 11 1 0 0 0 00 0 imm9:9 01 xnsp:5 wt:5
+strh wt,[xnsp,imm9]!         | 01 11 1 0 0 0 00 0 imm9:9 11 xnsp:5 wt:5
+strh wt,[xnsp]               | 01 11 1 0 0 1 00 000000000000 xnsp:5 wt:5
+strh wt,[xnsp,pimm2]         | 01 11 1 0 0 1 00 pimm2:12 xnsp:5 wt:5
+stset wm,[xnsp]              | 10 111 0 00 0 0 1 wm:5 0 011 00 xnsp:5 11111
+stsetl wm,[xnsp]             | 10 111 0 00 0 1 1 wm:5 0 011 00 xnsp:5 11111
+stset xm,[xnsp]              | 11 111 0 00 0 0 1 xm:5 0 011 00 xnsp:5 11111
+stsetl xm,[xnsp]             | 11 111 0 00 0 1 1 xm:5 0 011 00 xnsp:5 11111
+stsetb wm,[xnsp]             | 00 111 0 00 0 0 1 wm:5 0 011 00 xnsp:5 11111
+stsetlb wm,[xnsp]            | 00 111 0 00 0 1 1 wm:5 0 011 00 xnsp:5 11111
+stseth wm,[xnsp]             | 01 111 0 00 0 0 1 wm:5 0 011 00 xnsp:5 11111
+stsetlh wm,[xnsp]            | 01 111 0 00 0 1 1 wm:5 0 011 00 xnsp:5 11111
+stsmax wm,[xnsp]             | 10 111 0 00 0 0 1 wm:5 0 100 00 xnsp:5 11111
+stsmaxl wm,[xnsp]            | 10 111 0 00 0 1 1 wm:5 0 100 00 xnsp:5 11111
+stsmax xm,[xnsp]             | 11 111 0 00 0 0 1 xm:5 0 100 00 xnsp:5 11111
+stsmaxl xm,[xnsp]            | 11 111 0 00 0 1 1 xm:5 0 100 00 xnsp:5 11111
+stsmaxb wm,[xnsp]            | 00 111 0 00 0 0 1 wm:5 0 100 00 xnsp:5 11111
+stsmaxlb wm,[xnsp]           | 00 111 0 00 0 1 1 wm:5 0 100 00 xnsp:5 11111
+stsmaxh wm,[xnsp]            | 01 111 0 00 0 0 1 wm:5 0 100 00 xnsp:5 11111
+stsmaxlh wm,[xnsp]           | 01 111 0 00 0 1 1 wm:5 0 100 00 xnsp:5 11111
+stsmin wm,[xnsp]             | 10 111 0 00 0 0 1 wm:5 0 101 00 xnsp:5 11111
+stsminl wm,[xnsp]            | 10 111 0 00 0 1 1 wm:5 0 101 00 xnsp:5 11111
+stsmin xm,[xnsp]             | 11 111 0 00 0 0 1 xm:5 0 101 00 xnsp:5 11111
+stsminl xm,[xnsp]            | 11 111 0 00 0 1 1 xm:5 0 101 00 xnsp:5 11111
+stsminb wm,[xnsp]            | 00 111 0 00 0 0 1 wm:5 0 101 00 xnsp:5 11111
+stsminlb wm,[xnsp]           | 00 111 0 00 0 1 1 wm:5 0 101 00 xnsp:5 11111
+stsminh wm,[xnsp]            | 01 111 0 00 0 0 1 wm:5 0 101 00 xnsp:5 11111
+stsminlh wm,[xnsp]           | 01 111 0 00 0 1 1 wm:5 0 101 00 xnsp:5 11111
+sttadd wm,[xnsp]             | 0 0 011001 0 0 1 wm:5 0 000 01 xnsp:5 11111
+sttaddl wm,[xnsp]            | 0 0 011001 0 1 1 wm:5 0 000 01 xnsp:5 11111
+sttadd xm,[xnsp]             | 0 1 011001 0 0 1 xm:5 0 000 01 xnsp:5 11111
+sttaddl xm,[xnsp]            | 0 1 011001 0 1 1 xm:5 0 000 01 xnsp:5 11111
+sttclr wm,[xnsp]             | 0 0 011001 0 0 1 wm:5 0 001 01 xnsp:5 11111
+sttclrl wm,[xnsp]            | 0 0 011001 0 1 1 wm:5 0 001 01 xnsp:5 11111
+sttclr xm,[xnsp]             | 0 1 011001 0 0 1 xm:5 0 001 01 xnsp:5 11111
+sttclrl xm,[xnsp]            | 0 1 011001 0 1 1 xm:5 0 001 01 xnsp:5 11111
+sttnp qt,qt2,[xnsp]          | 11 10 1 1 0 00 0 0000000 qt2:5 xnsp:5 qt:5
+sttnp qt,qt2,[xnsp,simm16]   | 11 10 1 1 0 00 0 simm16:7 qt2:5 xnsp:5 qt:5
+sttnp xt,xt2,[xnsp]          | 11 10 1 0 0 00 0 0000000 xt2:5 xnsp:5 xt:5
+sttnp xt,xt2,[xnsp,simm8]    | 11 10 1 0 0 00 0 simm8:7 xt2:5 xnsp:5 xt:5
+sttp qt,qt2,[xnsp],simm16    | 11 10 1 1 0 01 0 simm16:7 qt2:5 xnsp:5 qt:5
+sttp qt,qt2,[xnsp,simm16]!   | 11 10 1 1 0 11 0 simm16:7 qt2:5 xnsp:5 qt:5
+sttp qt,qt2,[xnsp]           | 11 10 1 1 0 10 0 0000000 qt2:5 xnsp:5 qt:5
+sttp qt,qt2,[xnsp,simm16]    | 11 10 1 1 0 10 0 simm16:7 qt2:5 xnsp:5 qt:5
+sttp xt,xt2,[xnsp],simm8     | 11 10 1 0 0 01 0 simm8:7 xt2:5 xnsp:5 xt:5
+sttp xt,xt2,[xnsp,simm8]!    | 11 10 1 0 0 11 0 simm8:7 xt2:5 xnsp:5 xt:5
+sttp xt,xt2,[xnsp]           | 11 10 1 0 0 10 0 0000000 xt2:5 xnsp:5 xt:5
+sttp xt,xt2,[xnsp,simm8]     | 11 10 1 0 0 10 0 simm8:7 xt2:5 xnsp:5 xt:5
+sttr wt,[xnsp,imm9]          | 10 111 0 00 00 0 imm9:9 10 xnsp:5 wt:5
+sttr xt,[xnsp,imm9]          | 11 111 0 00 00 0 imm9:9 10 xnsp:5 xt:5
+sttrb wt,[xnsp,imm9]         | 00 11 1 0 0 0 00 0 imm9:9 10 xnsp:5 wt:5
+sttrh wt,[xnsp,imm9]         | 01 11 1 0 0 0 00 0 imm9:9 10 xnsp:5 wt:5
+sttset wm,[xnsp]             | 0 0 011001 0 0 1 wm:5 0 011 01 xnsp:5 11111
+sttsetl wm,[xnsp]            | 0 0 011001 0 1 1 wm:5 0 011 01 xnsp:5 11111
+sttset xm,[xnsp]             | 0 1 011001 0 0 1 xm:5 0 011 01 xnsp:5 11111
+sttsetl xm,[xnsp]            | 0 1 011001 0 1 1 xm:5 0 011 01 xnsp:5 11111
+stumax wm,[xnsp]             | 10 111 0 00 0 0 1 wm:5 0 110 00 xnsp:5 11111
+stumaxl wm,[xnsp]            | 10 111 0 00 0 1 1 wm:5 0 110 00 xnsp:5 11111
+stumax xm,[xnsp]             | 11 111 0 00 0 0 1 xm:5 0 110 00 xnsp:5 11111
+stumaxl xm,[xnsp]            | 11 111 0 00 0 1 1 xm:5 0 110 00 xnsp:5 11111
+stumaxb wm,[xnsp]            | 00 111 0 00 0 0 1 wm:5 0 110 00 xnsp:5 11111
+stumaxlb wm,[xnsp]           | 00 111 0 00 0 1 1 wm:5 0 110 00 xnsp:5 11111
+stumaxh wm,[xnsp]            | 01 111 0 00 0 0 1 wm:5 0 110 00 xnsp:5 11111
+stumaxlh wm,[xnsp]           | 01 111 0 00 0 1 1 wm:5 0 110 00 xnsp:5 11111
+stumin wm,[xnsp]             | 10 111 0 00 0 0 1 wm:5 0 111 00 xnsp:5 11111
+stuminl wm,[xnsp]            | 10 111 0 00 0 1 1 wm:5 0 111 00 xnsp:5 11111
+stumin xm,[xnsp]             | 11 111 0 00 0 0 1 xm:5 0 111 00 xnsp:5 11111
+stuminl xm,[xnsp]            | 11 111 0 00 0 1 1 xm:5 0 111 00 xnsp:5 11111
+stuminb wm,[xnsp]            | 00 111 0 00 0 0 1 wm:5 0 111 00 xnsp:5 11111
+stuminlb wm,[xnsp]           | 00 111 0 00 0 1 1 wm:5 0 111 00 xnsp:5 11111
+stuminh wm,[xnsp]            | 01 111 0 00 0 0 1 wm:5 0 111 00 xnsp:5 11111
+stuminlh wm,[xnsp]           | 01 111 0 00 0 1 1 wm:5 0 111 00 xnsp:5 11111
+stur bt,[xnsp,imm9]          | 00 111 1 00 00 0 imm9:9 00 xnsp:5 bt:5
+stur ht,[xnsp,imm9]          | 01 111 1 00 00 0 imm9:9 00 xnsp:5 ht:5
+stur st,[xnsp,imm9]          | 10 111 1 00 00 0 imm9:9 00 xnsp:5 st:5
+stur dt,[xnsp,imm9]          | 11 111 1 00 00 0 imm9:9 00 xnsp:5 dt:5
+stur qt,[xnsp,imm9]          | 00 111 1 00 10 0 imm9:9 00 xnsp:5 qt:5
+stur wt,[xnsp,imm9]          | 10 111 0 00 00 0 imm9:9 00 xnsp:5 wt:5
+stur xt,[xnsp,imm9]          | 11 111 0 00 00 0 imm9:9 00 xnsp:5 xt:5
+sturb wt,[xnsp,imm9]         | 00 11 1 0 0 0 00 0 imm9:9 00 xnsp:5 wt:5
+sturh wt,[xnsp,imm9]         | 01 11 1 0 0 0 00 0 imm9:9 00 xnsp:5 wt:5
+stxp wm,wt,wt2,[xnsp]        | 1 0 0010000 0 1 wm:5 0 wt2:5 xnsp:5 wt:5
+stxp wm,wt,wt2,[xnsp,0]      | 1 0 0010000 0 1 wm:5 0 wt2:5 xnsp:5 wt:5
+stxp wm,xt,xt2,[xnsp]        | 1 1 0010000 0 1 wm:5 0 xt2:5 xnsp:5 xt:5
+stxp wm,xt,xt2,[xnsp,0]      | 1 1 0010000 0 1 wm:5 0 xt2:5 xnsp:5 xt:5
+stzgm xt,[xnsp]              | 1101 1 0 0 1 00 1 000000000 00 xnsp:5 xt:5
+sub wdsp,wnsp,imm12          | 0 1 0 100010 0 imm12:12 wnsp:5 wdsp:5
+sub wdsp,wnsp,imm12,lsl12    | 0 1 0 100010 lsl12:1 imm12:12 wnsp:5 wdsp:5
+sub xdsp,xnsp,imm12          | 1 1 0 100010 0 imm12:12 xnsp:5 xdsp:5
+sub xdsp,xnsp,imm12,lsl12    | 1 1 0 100010 lsl12:1 imm12:12 xnsp:5 xdsp:5
+sub wd,wn,wm                 | 0 1 0 01011 00 0 wm:5 000000 wn:5 wd:5
+sub wd,wn,wm,sh3" "imm6      | 0 1 0 01011 sh3:2 0 wm:5 imm6:6 wn:5 wd:5
+sub xd,xn,xm                 | 1 1 0 01011 00 0 xm:5 000000 xn:5 xd:5
+sub xd,xn,xm,sh3" "imm6      | 1 1 0 01011 sh3:2 0 xm:5 imm6:6 xn:5 xd:5
+subpt xdsp,xnsp,xm           | 1 1 0 1 101 0000 xm:5 001 000 xnsp:5 xdsp:5
+subpt xdsp,xnsp,xm,LSL" "imm4 | 1 1 0 1 101 0000 xm:5 001 imm4:3 xnsp:5 xdsp:5
+subs wd,wnsp,imm12           | 0 1 1 100010 0 imm12:12 wnsp:5 wd:5
+subs wd,wnsp,imm12,lsl12     | 0 1 1 100010 lsl12:1 imm12:12 wnsp:5 wd:5
+subs xd,xnsp,imm12           | 1 1 1 100010 0 imm12:12 xnsp:5 xd:5
+subs xd,xnsp,imm12,lsl12     | 1 1 1 100010 lsl12:1 imm12:12 xnsp:5 xd:5
+subs wd,wn,wm                | 0 1 1 01011 00 0 wm:5 000000 wn:5 wd:5
+subs wd,wn,wm,sh3" "imm6     | 0 1 1 01011 sh3:2 0 wm:5 imm6:6 wn:5 wd:5
+subs xd,xn,xm                | 1 1 1 01011 00 0 xm:5 000000 xn:5 xd:5
+subs xd,xn,xm,sh3" "imm6     | 1 1 1 01011 sh3:2 0 xm:5 imm6:6 xn:5 xd:5
+svc imm16                    | 110 101 00 000 imm16:16 000 01
+swp wm,wt,[xnsp]             | 10 111 0 00 0 0 1 wm:5 1 000 00 xnsp:5 wt:5
+swpa wm,wt,[xnsp]            | 10 111 0 00 1 0 1 wm:5 1 000 00 xnsp:5 wt:5
+swpal wm,wt,[xnsp]           | 10 111 0 00 1 1 1 wm:5 1 000 00 xnsp:5 wt:5
+swpl wm,wt,[xnsp]            | 10 111 0 00 0 1 1 wm:5 1 000 00 xnsp:5 wt:5
+swp xm,xt,[xnsp]             | 11 111 0 00 0 0 1 xm:5 1 000 00 xnsp:5 xt:5
+swpa xm,xt,[xnsp]            | 11 111 0 00 1 0 1 xm:5 1 000 00 xnsp:5 xt:5
+swpal xm,xt,[xnsp]           | 11 111 0 00 1 1 1 xm:5 1 000 00 xnsp:5 xt:5
+swpl xm,xt,[xnsp]            | 11 111 0 00 0 1 1 xm:5 1 000 00 xnsp:5 xt:5
+swpb wm,wt,[xnsp]            | 00 111 0 00 0 0 1 wm:5 1 000 00 xnsp:5 wt:5
+swpab wm,wt,[xnsp]           | 00 111 0 00 1 0 1 wm:5 1 000 00 xnsp:5 wt:5
+swpalb wm,wt,[xnsp]          | 00 111 0 00 1 1 1 wm:5 1 000 00 xnsp:5 wt:5
+swplb wm,wt,[xnsp]           | 00 111 0 00 0 1 1 wm:5 1 000 00 xnsp:5 wt:5
+swph wm,wt,[xnsp]            | 01 111 0 00 0 0 1 wm:5 1 000 00 xnsp:5 wt:5
+swpah wm,wt,[xnsp]           | 01 111 0 00 1 0 1 wm:5 1 000 00 xnsp:5 wt:5
+swpalh wm,wt,[xnsp]          | 01 111 0 00 1 1 1 wm:5 1 000 00 xnsp:5 wt:5
+swplh wm,wt,[xnsp]           | 01 111 0 00 0 1 1 wm:5 1 000 00 xnsp:5 wt:5
+swpp xt,xt2,[xnsp]           | 0 0 011001 0 0 1 xt2:5 1 000 00 xnsp:5 xt:5
+swppa xt,xt2,[xnsp]          | 0 0 011001 1 0 1 xt2:5 1 000 00 xnsp:5 xt:5
+swppal xt,xt2,[xnsp]         | 0 0 011001 1 1 1 xt2:5 1 000 00 xnsp:5 xt:5
+swppl xt,xt2,[xnsp]          | 0 0 011001 0 1 1 xt2:5 1 000 00 xnsp:5 xt:5
+swpt wm,wt,[xnsp]            | 0 0 011001 0 0 1 wm:5 1 000 01 xnsp:5 wt:5
+swpta wm,wt,[xnsp]           | 0 0 011001 1 0 1 wm:5 1 000 01 xnsp:5 wt:5
+swptal wm,wt,[xnsp]          | 0 0 011001 1 1 1 wm:5 1 000 01 xnsp:5 wt:5
+swptl wm,wt,[xnsp]           | 0 0 011001 0 1 1 wm:5 1 000 01 xnsp:5 wt:5
+swpt xm,xt,[xnsp]            | 0 1 011001 0 0 1 xm:5 1 000 01 xnsp:5 xt:5
+swpta xm,xt,[xnsp]           | 0 1 011001 1 0 1 xm:5 1 000 01 xnsp:5 xt:5
+swptal xm,xt,[xnsp]          | 0 1 011001 1 1 1 xm:5 1 000 01 xnsp:5 xt:5
+swptl xm,xt,[xnsp]           | 0 1 011001 0 1 1 xm:5 1 000 01 xnsp:5 xt:5
+sxtb wd,wn                   | 0 00 100110 0 000000 000111 wn:5 wd:5
+sxtb xd,wn                   | 1 00 100110 1 000000 000111 wn:5 xd:5
+sxth wd,wn                   | 0 00 100110 0 000000 001111 wn:5 wd:5
+sxth xd,wn                   | 1 00 100110 1 000000 001111 wn:5 xd:5
+sxtw xd,wn                   | 1 00 100 110 1 000000 011111 wn:5 xd:5
+tsb CSYNC                    | 110 101 01000000110010 0010 010 11111
+tst wn,log32                 | 0 11 100100 log32[12] log32[11:6] log32[5:0] wn:5 11111
+tst xn,log64                 | 1 11 100100 log64[12] log64[11:6] log64[5:0] xn:5 11111
+tst wn,wm                    | 0 11 01010 00 0 wm:5 000000 wn:5 11111
+tst wn,wm,sh2" "imm6         | 0 11 01010 sh2:2 0 wm:5 imm6:6 wn:5 11111
+tst xn,xm                    | 1 11 01010 00 0 xm:5 000000 xn:5 11111
+tst xn,xm,sh2" "imm6         | 1 11 01010 sh2:2 0 xm:5 imm6:6 xn:5 11111
+ubfm wd,wn,immr,imms         | 0 10 100110 0 immr:6 imms:6 wn:5 wd:5
+ubfm xd,xn,immr,imms         | 1 10 100110 1 immr:6 imms:6 xn:5 xd:5
+ucvtf hd,wn                  | 0 0 0 11110 11 1 00 011 000000 wn:5 hd:5
+ucvtf sd,wn                  | 0 0 0 11110 00 1 00 011 000000 wn:5 sd:5
+ucvtf dd,wn                  | 0 0 0 11110 01 1 00 011 000000 wn:5 dd:5
+ucvtf hd,xn                  | 1 0 0 11110 11 1 00 011 000000 xn:5 hd:5
+ucvtf sd,xn                  | 1 0 0 11110 00 1 00 011 000000 xn:5 sd:5
+ucvtf dd,xn                  | 1 0 0 11110 01 1 00 011 000000 xn:5 dd:5
+ucvtf hd,sn                  | 0 0 0 11110 11 1 11 101 000000 sn:5 hd:5
+ucvtf dd,sn                  | 0 0 0 11110 01 1 11 101 000000 sn:5 dd:5
+ucvtf hd,dn                  | 1 0 0 11110 11 1 11 101 000000 dn:5 hd:5
+ucvtf sd,dn                  | 1 0 0 11110 00 1 11 101 000000 dn:5 sd:5
+udf imm16                    | 0 00 0000 000000000 imm16:16
+udiv wd,wn,wm                | 0 0 0 11010110 wm:5 00001 0 wn:5 wd:5
+udiv xd,xn,xm                | 1 0 0 11010110 xm:5 00001 0 xn:5 xd:5
+umaddl xd,wn,wm,xa           | 1 00 1 101 1 1 01 wm:5 0 xa:5 wn:5 xd:5
+umax wd,wn,wm                | 0 0 0 11010110 wm:5 011001 wn:5 wd:5
+umax xd,xn,xm                | 1 0 0 11010110 xm:5 011001 xn:5 xd:5
+umin wd,wn,wm                | 0 0 0 11010110 wm:5 011011 wn:5 wd:5
+umin xd,xn,xm                | 1 0 0 11010110 xm:5 011011 xn:5 xd:5
+umnegl xd,wn,wm              | 1 00 1 101 1 1 01 wm:5 1 11111 wn:5 xd:5
+umsubl xd,wn,wm,xa           | 1 00 1 101 1 1 01 wm:5 1 xa:5 wn:5 xd:5
+umull xd,wn,wm               | 1 00 1 101 1 1 01 wm:5 0 11111 wn:5 xd:5
+uxtb wd,wn                   | 0 10 100 110 0 000000 000111 wn:5 wd:5
+uxth wd,wn                   | 0 10 100 110 0 000000 001111 wn:5 wd:5
+wfet xt                      | 110 101 01000000110001 0000 000 xt:5
+wfit xt                      | 110 101 01000000110001 0000 001 xt:5
+xpacd xd                     | 1 1 0 11010110 00001 01000 1 11111 xd:5
+xpaci xd                     | 1 1 0 11010110 00001 01000 0 11111 xd:5
+xpaclri                      | 110 101 01000000110010 0000 111 11111
+flt.{cond} imm16             | 110 101 00 001 imm16:16 1 cond:4
+lda64b xt,[xnsp]             | 11 11 1 0 0 0 1 0 1 11111 1 101 00 xnsp:5 xt:5
+lda64b xt,[xnsp,0]           | 11 11 1 0 0 0 1 0 1 11111 1 101 00 xnsp:5 xt:5
+slbnd                        | 110 101 01000000110010 0111 000 11111
+srls                         | 110 101 01000000110010 0110 110 11111
+srls STSHSTRM                | 110 101 01000000110010 0110 110 11111
+stl64b xt,[xnsp]             | 11 11 1 0 0 0 0 1 1 11111 1 001 00 xnsp:5 xt:5
+stl64b xt,[xnsp,0]           | 11 11 1 0 0 0 0 1 1 11111 1 001 00 xnsp:5 xt:5
+stl64bv xm,xt,[xnsp]         | 11 11 1 0 0 0 0 1 1 xm:5 1 011 00 xnsp:5 xt:5
+stl64bv0 xm,xt,[xnsp]        | 11 11 1 0 0 0 0 1 1 xm:5 1 010 00 xnsp:5 xt:5
+add wdsp,wnsp,wm             | 0 0 0 01011 00 1 wm:5 000 000 wnsp:5 wdsp:5
+add wdsp,wnsp,wm,ext3" "     | 0 0 0 01011 00 1 wm:5 ext3:3 000 wnsp:5 wdsp:5
+add wdsp,wnsp,wm,ext3" "imm4 | 0 0 0 01011 00 1 wm:5 ext3:3 imm4:3 wnsp:5 wdsp:5
+adds wd,wnsp,wm              | 0 0 1 01011 00 1 wm:5 000 000 wnsp:5 wd:5
+adds wd,wnsp,wm,ext3" "      | 0 0 1 01011 00 1 wm:5 ext3:3 000 wnsp:5 wd:5
+adds wd,wnsp,wm,ext3" "imm4  | 0 0 1 01011 00 1 wm:5 ext3:3 imm4:3 wnsp:5 wd:5
+cmn wnsp,wm                  | 0 0 1 01011 00 1 wm:5 000 000 wnsp:5 11111
+cmn wnsp,wm,ext3" "          | 0 0 1 01011 00 1 wm:5 ext3:3 000 wnsp:5 11111
+cmn wnsp,wm,ext3" "imm4      | 0 0 1 01011 00 1 wm:5 ext3:3 imm4:3 wnsp:5 11111
+cmp wnsp,wm                  | 0 1 1 01011 00 1 wm:5 000 000 wnsp:5 11111
+cmp wnsp,wm,ext3" "          | 0 1 1 01011 00 1 wm:5 ext3:3 000 wnsp:5 11111
+cmp wnsp,wm,ext3" "imm4      | 0 1 1 01011 00 1 wm:5 ext3:3 imm4:3 wnsp:5 11111
+sub wdsp,wnsp,wm             | 0 1 0 01011 00 1 wm:5 000 000 wnsp:5 wdsp:5
+sub wdsp,wnsp,wm,ext3" "     | 0 1 0 01011 00 1 wm:5 ext3:3 000 wnsp:5 wdsp:5
+sub wdsp,wnsp,wm,ext3" "imm4 | 0 1 0 01011 00 1 wm:5 ext3:3 imm4:3 wnsp:5 wdsp:5
+subs wd,wnsp,wm              | 0 1 1 01011 00 1 wm:5 000 000 wnsp:5 wd:5
+subs wd,wnsp,wm,ext3" "      | 0 1 1 01011 00 1 wm:5 ext3:3 000 wnsp:5 wd:5
+subs wd,wnsp,wm,ext3" "imm4  | 0 1 1 01011 00 1 wm:5 ext3:3 imm4:3 wnsp:5 wd:5

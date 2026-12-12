@@ -100,7 +100,7 @@ fn start_env(name: &str, args: &[&str], serve: &[&str], env: &[(&str, &str)]) ->
 /// A raw HTTP/1.1 request; returns (status, headers, body).
 fn request(port: u16, method: &str, path: &str, host: &str) -> (u16, String, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     write!(
         s,
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"

@@ -246,7 +246,9 @@ pub fn current_sql(col: &str, p: &str) -> String {
     if CODE_FORMAT == 1 {
         sql.push_str(&format!(
             " OR {col} LIKE '{}:%/' || substr({p}, 7, length({p}) - 7)",
-            env!("CARGO_PKG_VERSION")
+            // (The version those stamps were made under: the last before
+            // date versions, change 802.)
+            "0.1.220"
         ));
     }
     sql.push(')');

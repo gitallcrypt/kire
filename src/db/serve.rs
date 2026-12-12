@@ -1223,6 +1223,32 @@ pub(crate) fn change(
             .select_thread(conn, body)
             .map_err(bad),
         (Method::Post, ["debug", "command"]) => super::debug::manager().command(body).map_err(bad),
+        (Method::Post, ["debug", "facts", "record"]) => {
+            let kind = body["kind"].as_str().unwrap_or("all");
+            let bid = body["binary_id"].as_i64();
+            let parse_hex = |k: &str| {
+                body[k]
+                    .as_str()
+                    .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                    .or_else(|| body[k].as_u64())
+            };
+            let addr = parse_hex("address");
+            let target = parse_hex("target_address").or_else(|| parse_hex("target"));
+            let val = body["value"].as_str();
+            let note = body["note"].as_str().unwrap_or("");
+            super::debug_facts::capture_from_session(conn, kind, bid, addr, target, val, note)
+                .map_err(bad)
+        }
+        (Method::Delete, ["debug", "facts", id]) => {
+            let deleted = super::debug_facts::delete_fact(conn, parse_id(id)?).map_err(bad)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        (Method::Post, ["annotations", "import"]) => {
+            let text = body["text"].as_str().ok_or_else(|| bad("missing text".into()))?;
+            let stats = super::sync::import_annotations(conn, text).map_err(bad)?;
+            Ok(json!({ "imported": stats.total(), "summary": stats.summary() }))
+        }
+        (Method::Post, ["emulate", "assemble"]) => super::run::assemble_asm(body).map_err(bad),
         (Method::Post, ["emulate", "asm"]) => super::run::run_asm(body).map_err(bad),
         (Method::Post, ["emulate", "session", "start"]) => {
             super::run::session::start(conn, body).map_err(bad)
@@ -1973,11 +1999,22 @@ pub(crate) fn api(
         )
         .map_err(|e| (500, e)),
         ["function", id, "exceptions"] => exceptions(conn, fn_id(conn, id)?),
+        ["function", id, "yara"] => {
+            let max_bytes = p.int("max_bytes", 256).clamp(16, 1024) as usize;
+            super::yara::generate_for_function(conn, fn_id(conn, id)?, max_bytes)
+                .map_err(|m| (400, m))
+        }
+        ["annotations", "export"] => {
+            let bid = p.get("binary").and_then(|v| v.trim().parse::<i64>().ok());
+            let text = super::sync::export_annotations(conn, bid).map_err(|m| (500, m))?;
+            Ok(json!({ "text": text }))
+        }
         ["binary", id, "types"] => types(conn, Some(parse_id(id)?), &p),
         ["types"] => types(conn, None, &p),
         ["declarations"] => declarations(conn, &p),
         ["analysis"] => analysis_status(conn),
         ["type", id] => type_detail(conn, parse_id(id)?),
+        ["type", id, "decompile"] => type_decompile(conn, parse_id(id)?),
         ["strings"] => strings(conn, None, &p),
         ["symbols"] => symbols(conn, &p),
         ["status"] => {
@@ -2018,6 +2055,16 @@ pub(crate) fn api(
             let since = p.get("since").and_then(|v| v.trim().parse::<u64>().ok());
             let wait_ms = p.int("wait_ms", 0).max(0) as u64;
             Ok(super::debug::manager().status(conn, since, wait_ms))
+        }
+        ["debug", "facts"] => {
+            let bid = p.get("binary").and_then(|v| v.trim().parse::<i64>().ok());
+            let kind = p.get("kind").map(|s| s.trim()).filter(|s| !s.is_empty());
+            let addr = p
+                .get("address")
+                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok());
+            let rows = super::debug_facts::list_facts(conn, bid, kind, addr)
+                .map_err(|m| (500, m))?;
+            Ok(json!({ "facts": rows }))
         }
         ["debug", "memory"] => {
             let addr = p.text("address");
@@ -2921,20 +2968,21 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
          WHERE t.name = ?1 AND t.id <> ?2 ORDER BY b.name COLLATE NOCASE",
         &[&name, &id],
     )?;
-    // Functions named as its methods: `zoo::Dog::speak`, found by name.
+    // Functions named as its methods: `zoo::Dog::speak` or .NET `DemoApp.Calculator::SumTo`.
     let prefix = format!("{name}::");
     let functions: Vec<Value> = rows(
         conn,
         &format!(
             "SELECT f.id, printf('%x', f.address) AS address, f.size, {label} AS label, f.demangled
-             FROM functions f WHERE f.binary_id = ?1 AND instr(f.demangled, ?2) > 0
+             FROM functions f WHERE f.binary_id = ?1 AND instr(COALESCE(f.demangled, f.name), ?2) > 0
              ORDER BY f.address"
         ),
         &[&binary_id, &prefix],
     )?
     .into_iter()
     .filter_map(|mut f| {
-        let method = function_qualified_name(f["demangled"].as_str()?).strip_prefix(&prefix)?;
+        let raw = f["demangled"].as_str().or_else(|| f["label"].as_str())?;
+        let method = function_qualified_name(raw).strip_prefix(&prefix)?;
         // `legs`vtordisp{-4,0}'`, a thunk, is for `legs`.
         let method = match method.find('`') {
             Some(i) if i > 0 => &method[..i],
@@ -2976,6 +3024,31 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
         json!({ "type": t, "members": members, "vtables": vts, "derived": derived,
                "elsewhere": elsewhere, "functions": functions, "used_by": used_by, "text": text }),
     )
+}
+
+/// Decompile a whole `.NET` type (class/struct/interface/enum/record) to C#.
+fn type_decompile(conn: &Connection, id: i64) -> ApiResult {
+    let row = one(
+        conn,
+        "SELECT t.name, b.path, b.sha256 FROM types t JOIN binaries b ON b.id = t.binary_id WHERE t.id = ?1",
+        &[&id],
+    )?;
+    let name = row["name"].as_str().unwrap_or("");
+    let path = row["path"].as_str().unwrap_or("");
+    let sha = row["sha256"].as_str().unwrap_or("");
+    let text = super::funcs::with_binary(path, sha, |obj, _, _| {
+        let asm = obj
+            .dotnet()
+            .ok_or_else(|| "not a .NET assembly".to_string())?;
+        let td = asm
+            .type_defs
+            .iter()
+            .find(|td| asm.full_type_name(td.token) == name)
+            .ok_or_else(|| format!("type {name} not found in .NET metadata"))?;
+        Ok(crate::dotnet::decompile::decompile_type(obj, asm, td))
+    })
+    .map_err(|m| (400, m))?;
+    Ok(json!({ "name": name, "text": text }))
 }
 
 /// The function's code, disassembled from the binary on disk, with the

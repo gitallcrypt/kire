@@ -27,11 +27,16 @@ pub enum Arch {
 
 impl Arch {
     pub fn from_machine_name(name: &str) -> Option<Arch> {
-        match name {
-            "i386:x86-64" | "x86-64" | "x86_64" | "amd64" => Some(Arch::X86_64),
+        match name.to_ascii_lowercase().as_str() {
+            "i386:x86-64" | "x86-64" | "x86_64" | "x64" | "amd64" => Some(Arch::X86_64),
             "i386" | "i686" | "x86" | "i8086" => Some(Arch::X86),
             "aarch64" | "arm64" => Some(Arch::Aarch64),
-            "arm" | "armv7" | "armv7-a" | "thumb" => Some(Arch::Arm),
+            "arm" | "armel" | "armeb" | "armbe" | "armv7" | "armv7-a" | "thumb" | "cortex-m" => {
+                Some(Arch::Arm)
+            }
+            "mips" | "mipsel" | "mipsbe" | "mipseb" | "mips:isa32r2" | "mips32" => {
+                Some(Arch::Mips)
+            }
             _ => None,
         }
     }
@@ -89,6 +94,8 @@ pub struct Obj<'a> {
     /// for each function had read all of it: libcef.dll's 780,000 entries
     /// for each of its 780,000 functions). Since change 444.
     pub pdata: std::sync::OnceLock<Vec<(u64, u64)>>,
+    /// .NET (ECMA-335) assembly metadata, parsed once on demand.
+    pub dotnet: std::sync::OnceLock<Option<crate::dotnet::Assembly>>,
     /// 32-bit ARM: the functions' code once they are found (start, end,
     /// Thumb), for what reads the code without them (`strings::xrefs`: the
     /// addresses it makes). Since change 700.
@@ -180,6 +187,7 @@ impl<'a> Obj<'a> {
                 .unwrap_or(file.is_64()),
             disasm_bits64: std::sync::atomic::AtomicBool::new(false),
             pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             relocatable: file.kind() == ObjectKind::Relocatable,
@@ -224,6 +232,7 @@ impl<'a> Obj<'a> {
             bits64: false,
             disasm_bits64: std::sync::atomic::AtomicBool::new(false),
             pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             format_name: "msdos".into(),
@@ -270,10 +279,17 @@ impl<'a> Obj<'a> {
             bits64: false,
             disasm_bits64: std::sync::atomic::AtomicBool::new(false),
             pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: Some((arch_name.to_string(), bits64)),
-            format_name: "binary".into(),
-            arch_name: "UNKNOWN!".to_string(),
+            format_name: if arch_name.to_ascii_lowercase().ends_with("be")
+                || arch_name.to_ascii_lowercase().ends_with("eb")
+            {
+                "binary-big".into()
+            } else {
+                "binary".into()
+            },
+            arch_name: arch_name.to_string(),
             arch,
             relocatable: false,
         }
@@ -305,6 +321,13 @@ impl<'a> Obj<'a> {
             self.file,
             Some(object::File::Elf32(_)) | Some(object::File::Elf64(_))
         )
+    }
+
+    /// Parsed .NET (ECMA-335) metadata, when the binary is a .NET assembly.
+    pub fn dotnet(&self) -> Option<&crate::dotnet::Assembly> {
+        self.dotnet
+            .get_or_init(|| crate::dotnet::parse(self))
+            .as_ref()
     }
 }
 

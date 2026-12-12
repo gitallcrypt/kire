@@ -923,3 +923,201 @@ fn a_pair_compared_past_a_join_is_a_pair() {
     assert_eq!(super::passes::pair_params(&func(Expr::c(7, 4)), false), vec![2]);
     assert_eq!(super::passes::pair_params(&func(p(1)), false), Vec::<u8>::new());
 }
+
+/// A register set by an instruction that also sets the flags from it
+/// (Thumb's `movs r3, #0`: `r3 = 0; flags = logic(r3)`) is set fresh for
+/// the call after it: the flags are no read of it (change 774).
+#[test]
+fn a_register_whose_flags_are_set_is_set_fresh() {
+    let flags = Expr::Flags(super::ir::FlagOp::LogicC, Box::new(reg(3)), Box::new(Expr::c(0, 4)), 4);
+    let mut c = call(0x2000);
+    if let StmtKind::Call { arg_regs, .. } = &mut c {
+        *arg_regs = vec![Loc::Reg(0), Loc::Reg(1), Loc::Reg(2), Loc::Reg(3)];
+    }
+    let f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            set(3, Expr::c(0, 4)),
+            StmtKind::Assign(Loc::Flags, flags),
+            set(2, Expr::c(8, 4)),
+            set(1, Expr::c(1, 4)),
+            set(0, reg(7)),
+            c,
+            StmtKind::Return(None),
+        ],
+    )]);
+    // (`KIRE_FRESH_FLAGS_READ_OFF`: 3, r3 read by the flags.)
+    assert_eq!(super::passes::args_set_fresh(&f, &|_| None), vec![(0x2000, 4)]);
+}
+
+/// Win64: a function reading rcx and xmm1 at its entry takes two
+/// arguments, the second in xmm1 (mingw Lua's `lua_pushnumber(L, n)`:
+/// change 779).
+#[test]
+fn a_win64_float_parameter_counts() {
+    use super::x86::{RCX, XMM0};
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            StmtKind::Store(Expr::Global(0x5000), reg(XMM0 + 1), 8),
+            StmtKind::Store(Expr::Global(0x5008), reg(RCX), 8),
+            StmtKind::Return(None),
+        ],
+    )]);
+    f.conv = Conv::Win64;
+    f.arg_regs = vec![RCX, super::x86::RDX, 8, 9];
+    let s = super::passes::summary(&f, &|_| None);
+    assert_eq!((s.args, s.wfloats.clone()), (2, vec![1]));
+}
+
+/// A vector register's low half written from another's high half, its own
+/// high half kept (`movhlps xmm3, xmm11`), is no read of it as an argument
+/// (mingw bzip2's `BZ2_decompress`: change 786).
+#[test]
+fn movehl_reads_no_argument() {
+    use super::x86::{RCX, XMM0};
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            StmtKind::Store(Expr::Global(0x5008), reg(RCX), 8),
+            set(
+                XMM0 + 3,
+                Expr::Call(
+                    Box::new(Callee::Named("_mm_movehl_ps".into())),
+                    vec![reg(XMM0 + 3), reg(XMM0 + 11)],
+                ),
+            ),
+            StmtKind::Store(Expr::Global(0x5000), reg(XMM0 + 3), 8),
+            StmtKind::Return(None),
+        ],
+    )]);
+    f.conv = Conv::Win64;
+    f.arg_regs = vec![RCX, super::x86::RDX, 8, 9];
+    let s = super::passes::summary(&f, &|_| None);
+    // (`KIRE_MOVEHL_READ_KEPT`: 4, xmm3 a `double`.)
+    assert_eq!((s.args, s.wfloats.clone()), (1, vec![]));
+}
+
+/// Win64, the frame pointer set from `mov rax, rsp` (`lea rbp,
+/// [rax-0x58]`): only the saves of kept registers through rax are read as
+/// stack slots, not a parameter's spill to its home slot (`mov [rax+8],
+/// rcx`), which reads through rbp further on wouldn't see (change 781).
+/// Without such a frame pointer, both.
+#[test]
+fn entry_aliases_where_the_frame_comes_from_them() {
+    use super::x86::{RBX, RCX, XMM0};
+    let func = |frame: bool| {
+        let mut stmts = vec![
+            set(RAX, Expr::StackAddr(0)),
+            StmtKind::Store(add(reg(RAX), 8), reg(RCX), 8),
+            StmtKind::Store(add(reg(RAX), 16), reg(RBX), 8),
+            StmtKind::Store(Expr::bin(BinOp::Sub, reg(RAX), Expr::c(0x48, 8), 8), reg(XMM0 + 6), 16),
+        ];
+        if frame {
+            stmts.push(set(RBP, Expr::bin(BinOp::Sub, reg(RAX), Expr::c(0x58, 8), 8)));
+        }
+        stmts.push(StmtKind::Return(None));
+        let mut f = Func::from_stmts(&[(0x1000, stmts)]);
+        f.conv = Conv::Win64;
+        super::passes::propagate_entry_stack_aliases(&mut f);
+        f.blocks[0]
+            .stmts
+            .iter()
+            .filter(|s| matches!(&s.kind, StmtKind::Store(Expr::StackAddr(_), _, _)))
+            .count()
+    };
+    // (`KIRE_ENTRY_ALIAS_SAVES_ONLY_OFF`: 3 with the frame too.)
+    assert_eq!(func(true), 2);
+    assert_eq!(func(false), 3);
+}
+
+/// Win64: argument registers saved to their home slots are no variable
+/// argument list by the saves alone (MSVC CRT's `_CallSETranslator`), nor
+/// where more than one has its address taken, parameters passed on by
+/// reference (`_fwrite_internal`); one address taken, the first not
+/// named, is a `va_list` (change 782).
+#[test]
+fn several_home_slots_taken_are_no_va_list() {
+    use super::x86::RCX;
+    let func = |taken: &[i64]| {
+        let mut stmts = Vec::new();
+        for (k, r) in [RCX, super::x86::RDX, 8, 9].into_iter().enumerate() {
+            stmts.push(StmtKind::Store(Expr::StackAddr(8 + 8 * k as i64), reg(r), 8));
+        }
+        for (i, o) in taken.iter().enumerate() {
+            stmts.push(StmtKind::Store(Expr::Global(0x5000 + 8 * i as u64), Expr::StackAddr(*o), 8));
+        }
+        stmts.push(StmtKind::Return(None));
+        let mut f = Func::from_stmts(&[(0x1000, stmts)]);
+        f.conv = Conv::Win64;
+        f.arg_regs = vec![RCX, super::x86::RDX, 8, 9];
+        super::passes::variadic_fixed(&f, &Default::default())
+    };
+    assert_eq!(func(&[16]), Some(1));
+    // (`KIRE_WIN64_VA_TAKEN_OFF`: Some(0) for both.)
+    assert_eq!(func(&[]), None);
+    assert_eq!(func(&[8, 16, 24, 32]), None);
+}
+
+/// A register set before a call and read by the call after it (a function
+/// whose count is known: 4) is not set fresh for the first call, the
+/// compiler knowing that one leaves it (MSVC x64 SDL3's `RemapButton(ctx,
+/// button)` with r9 for the call after: change 780).
+#[test]
+fn a_register_the_next_call_reads_is_not_set_fresh() {
+    let with_regs = |to: u64| {
+        let mut c = call(to);
+        if let StmtKind::Call { arg_regs, .. } = &mut c {
+            *arg_regs = vec![Loc::Reg(0), Loc::Reg(1), Loc::Reg(2), Loc::Reg(3)];
+        }
+        c
+    };
+    let f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            set(3, reg(7)),
+            set(1, Expr::c(1, 4)),
+            set(0, reg(6)),
+            with_regs(0x2000),
+            set(2, Expr::c(5, 4)),
+            set(0, reg(5)),
+            with_regs(0x3000),
+            StmtKind::Return(None),
+        ],
+    )]);
+    let takes = |t: u64| (t == 0x3000).then_some(4);
+    // (`KIRE_FRESH_READ_AFTER_OFF`: 4 for the first call.)
+    assert_eq!(super::passes::args_set_fresh(&f, &takes), vec![(0x2000, 1), (0x3000, 3)]);
+    // (Not known what the second takes: 4.)
+    assert_eq!(super::passes::args_set_fresh(&f, &|_| None)[0], (0x2000, 4));
+}
+
+/// 32-bit ARM: a conditional move before a branch on the same condition
+/// (`moveq r3, r4; beq out`) is the move where r3 is dead the other way;
+/// a choice where the other way reads r3 (change 777).
+#[test]
+fn a_conditional_move_before_its_branch_is_the_move() {
+    let eq = || Expr::Cond(super::ir::Cc::E, Box::new(Expr::Loc(Loc::Flags)));
+    let func = |other_reads_r3: bool| {
+        let other = if other_reads_r3 {
+            vec![set(0, reg(3)), StmtKind::Return(None)]
+        } else {
+            vec![set(3, Expr::c(0, 4)), set(0, reg(3)), StmtKind::Return(None)]
+        };
+        let mut f = Func::from_stmts(&[
+            (0x1000, vec![StmtKind::Assign(Loc::Flags, Expr::Flags(super::ir::FlagOp::SubR, Box::new(reg(1)), Box::new(Expr::c(0, 4)), 4)), StmtKind::Jump(0x1004)]),
+            (0x1004, vec![StmtKind::Assign(Loc::Reg(3), Expr::Select(Box::new(eq()), Box::new(reg(1)), Box::new(reg(3)))), StmtKind::Jump(0x1008)]),
+            (0x1008, vec![StmtKind::Branch(eq(), 0x1020, 0x100c)]),
+            (0x100c, other),
+            (0x1020, vec![set(0, reg(3)), StmtKind::Return(None)]),
+        ]);
+        f.conv = Conv::Aapcs32;
+        f.full = 4;
+        f.arg_regs = vec![0, 1, 2, 3];
+        super::passes::choices_branched_on(&mut f);
+        f.blocks[1].stmts[0].kind.clone()
+    };
+    // (`KIRE_ARM32_CHOICE_BRANCHED_OFF`: the choice both times.)
+    assert!(matches!(func(false), StmtKind::Assign(Loc::Reg(3), Expr::Loc(Loc::Reg(1)))));
+    assert!(matches!(func(true), StmtKind::Assign(Loc::Reg(3), Expr::Select(..))));
+}

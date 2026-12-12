@@ -743,6 +743,7 @@ fn empty_summary() -> Summary {
         stack_args: None,
         regs: Vec::new(),
         fargs: 0,
+        wfloats: Vec::new(),
         alloc: None,
         ret_bits: None,
         returned: Vec::new(),

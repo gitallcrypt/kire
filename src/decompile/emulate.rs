@@ -187,6 +187,29 @@ struct Memory {
 /// `__stack_chk_guard` (AArch64).
 const CANARY: u64 = 0x2f8a_3b1c_4d5e_6f00;
 
+/// Configurable MMIO peripheral stand-in for embedded/router emulation.
+#[derive(Clone, Debug)]
+pub enum MmioKind {
+    /// UART TX/status: writes to `tx_offset` append bytes to `Machine::output`;
+    /// reads from `status_offset` return `status_ready` (e.g. `0x60` for 16550 LSR).
+    Uart {
+        tx_offset: u64,
+        status_offset: Option<u64>,
+        status_ready: u64,
+    },
+    /// Constant/counter register: reads return `value` and advance it by `step`.
+    Const { value: u64, step: u64 },
+    /// Read/write scratch MMIO (stores written bytes and returns 0 if unwritten).
+    Scratch,
+}
+
+#[derive(Clone, Debug)]
+pub struct MmioRange {
+    pub start: u64,
+    pub size: u64,
+    pub kind: MmioKind,
+}
+
 pub struct Machine<'a> {
     obj: &'a Obj<'a>,
     ctx: &'a Ctx<'a>,
@@ -310,6 +333,18 @@ pub struct Machine<'a> {
     pub capture_pre_error: bool,
     pub restored_pre_error: bool,
     pre_error_snap: Option<VmSnapshot>,
+    /// Embedded MIPS mode: alias `kseg0` (`0x8000_0000..0xA000_0000`) and
+    /// `kseg1` (`0xA000_0000..0xC000_0000`) to the same backing physical RAM.
+    pub mips_kseg_alias: bool,
+    /// Per-DSO relocated `(lo, hi, gp)` ranges for MIPS shared-library calls.
+    mips_module_gps: Vec<(u64, u64, u64)>,
+    /// Embedded ARM32 / Cortex-M exception vector table base (e.g. `0x0`,
+    /// `0xFFFF_0000`, or Cortex-M VTOR such as `0x0800_0000`). When set,
+    /// `svc` dispatches to the vector table instead of Linux EABI syscalls.
+    pub arm_vector_base: Option<u64>,
+    /// Configured MMIO peripheral regions (UART TX/status, timers/counters, scratch).
+    pub mmio: Vec<MmioRange>,
+    mmio_scratch: HashMap<u64, u8>,
     /// Calls of the time and counter functions so far (each a little later).
     ticks: u64,
     /// `KIRE_EMU_TRACE`: say where each instruction runs.
@@ -1535,7 +1570,133 @@ impl<'a> Machine<'a> {
             capture_pre_error: false,
             restored_pre_error: false,
             pre_error_snap: None,
+            mips_kseg_alias: obj.arch == crate::model::Arch::Mips
+                && obj
+                    .sections
+                    .iter()
+                    .any(|s| s.alloc && (0x8000_0000..0xc000_0000).contains(&s.vma)),
+            mips_module_gps: Vec::new(),
+            arm_vector_base: if obj.arch == crate::model::Arch::Arm {
+                // Auto-enable ARM exception vector dispatch for bare-metal images
+                // mapped at 0x0 or high vectors 0xFFFF_0000 (not Linux ELFs at 0x10000+).
+                let has_at = |base: u64| {
+                    obj.sections
+                        .iter()
+                        .any(|s| s.alloc && s.vma <= base && base + 0x20 <= s.vma + s.data.len() as u64)
+                };
+                if has_at(0x0) {
+                    Some(0x0)
+                } else if has_at(0xffff_0000) {
+                    Some(0xffff_0000)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            mmio: Vec::new(),
+            mmio_scratch: HashMap::new(),
         })
+    }
+
+    /// Look up the relocated `$gp` for a MIPS code address across the main
+    /// executable and all loaded shared libraries.
+    pub fn mips_gp_for(&self, addr: u64) -> Option<u64> {
+        self.mips_module_gps
+            .iter()
+            .find(|(lo, hi, _)| addr >= *lo && addr < *hi)
+            .map(|(_, _, gp)| *gp)
+    }
+
+    /// Dispatch an ARM32 or Cortex-M exception through `arm_vector_base`.
+    /// For classic ARM32 vectors (`0x0` / `0xFFFF_0000`), sets `lr = ret_pc`
+    /// and branches in ARM state to `base + classic_off` (e.g. `0x08` for SVC).
+    /// For Cortex-M (Thumb state), pushes the 8-word exception frame
+    /// (`r0..r3, r12, lr, ret_pc, xpsr`), sets `lr = 0xFFFF_FFF9`, and jumps
+    /// to the handler pointer stored at `base + cm_off` (e.g. `0x2C` for SVC).
+    pub fn arm_exception(&mut self, classic_off: u64, cm_off: u64, ret_pc: u64) -> Result<u64, String> {
+        let base = self
+            .arm_vector_base
+            .ok_or_else(|| "ARM exception vector base is not configured".to_string())?;
+        if self.thumb {
+            // Check if base + cm_off holds a Thumb vector pointer (Cortex-M).
+            if let Ok(handler) = self.read_uint(base + cm_off, 4)
+                && handler != 0
+                && (handler & 1) == 1
+            {
+                let sp = (self.sp().wrapping_sub(32)) & !7;
+                self.set_reg(super::arm32::SP, V::I(sp));
+                let frame = [
+                    as_u(self.reg(0), 4),
+                    as_u(self.reg(1), 4),
+                    as_u(self.reg(2), 4),
+                    as_u(self.reg(3), 4),
+                    as_u(self.reg(12), 4),
+                    as_u(self.reg(super::arm32::LR), 4),
+                    ret_pc & !1,
+                    0x0100_0000, // xPSR (Thumb bit set)
+                ];
+                for (i, w) in frame.iter().enumerate() {
+                    self.poke(sp + (i as u64) * 4, *w, 4)?;
+                }
+                self.set_reg(super::arm32::LR, V::I(0xffff_fff9));
+                self.thumb = true;
+                return Ok(handler);
+            }
+        }
+        // Classic ARM32 vector table (branch instruction at base + classic_off).
+        self.set_reg(super::arm32::LR, V::I(ret_pc));
+        self.thumb = false;
+        Ok(base + classic_off)
+    }
+
+    /// Unwind a Cortex-M 8-word exception return frame when branching to `EXC_RETURN` (`0xFFFF_FFFx`).
+    fn arm_exc_return(&mut self) -> Result<u64, String> {
+        let sp = self.sp();
+        let r0 = self.read_uint(sp, 4)?;
+        let r1 = self.read_uint(sp + 4, 4)?;
+        let r2 = self.read_uint(sp + 8, 4)?;
+        let r3 = self.read_uint(sp + 12, 4)?;
+        let r12 = self.read_uint(sp + 16, 4)?;
+        let lr = self.read_uint(sp + 20, 4)?;
+        let ret_pc = self.read_uint(sp + 24, 4)?;
+        self.set_reg(0, V::I(r0));
+        self.set_reg(1, V::I(r1));
+        self.set_reg(2, V::I(r2));
+        self.set_reg(3, V::I(r3));
+        self.set_reg(12, V::I(r12));
+        self.set_reg(super::arm32::LR, V::I(lr));
+        self.set_reg(super::arm32::SP, V::I(sp.wrapping_add(32)));
+        self.thumb = true;
+        Ok(ret_pc | 1)
+    }
+
+    /// Map an additional writable RAM/SRAM region for embedded firmware emulation.
+    pub fn map_ram(&mut self, base: u64, size: u64) {
+        if size > 0 {
+            self.mem.regions.push((base, base.saturating_add(size), "ram"));
+        }
+    }
+
+    /// Translate an address for embedded MIPS `kseg0`/`kseg1` physical aliasing.
+    #[inline]
+    fn translate_addr(&self, a: u64) -> u64 {
+        if !self.mips_kseg_alias {
+            return a;
+        }
+        if (0xa000_0000..0xc000_0000).contains(&a)
+            && self.region(a).is_none()
+            && self.region(a - 0x2000_0000).is_some()
+        {
+            return a - 0x2000_0000;
+        }
+        if (0x8000_0000..0xa000_0000).contains(&a)
+            && self.region(a).is_none()
+            && self.region(a + 0x2000_0000).is_some()
+        {
+            return a + 0x2000_0000;
+        }
+        a
     }
 
     fn ptr(&self) -> u8 {
@@ -1630,6 +1791,43 @@ impl<'a> Machine<'a> {
     /// Bytes at an address.
     pub fn read(&mut self, a: u64, n: usize) -> Result<Vec<u8>, String> {
         too_big(n as u64)?;
+        // Check embedded MMIO peripheral stand-ins first.
+        if !self.mmio.is_empty()
+            && let Some(idx) = self
+                .mmio
+                .iter()
+                .position(|r| a >= r.start && a < r.start.saturating_add(r.size))
+        {
+            let off = a - self.mmio[idx].start;
+            let val: Option<u64> = match &mut self.mmio[idx].kind {
+                MmioKind::Uart {
+                    status_offset,
+                    status_ready,
+                    ..
+                } => Some(if *status_offset == Some(off) { *status_ready } else { 0 }),
+                MmioKind::Const { value, step } => {
+                    let cur = *value;
+                    *value = value.wrapping_add(*step);
+                    Some(cur)
+                }
+                MmioKind::Scratch => None,
+            };
+            if let Some(v) = val {
+                let mut b = v.to_le_bytes();
+                let w = n.min(8);
+                if self.big {
+                    b[..w].reverse();
+                }
+                let mut out = vec![0u8; n];
+                out[..w].copy_from_slice(&b[..w]);
+                return Ok(out);
+            }
+            let out = (0..n)
+                .map(|i| self.mmio_scratch.get(&a.wrapping_add(i as u64)).copied().unwrap_or(0))
+                .collect();
+            return Ok(out);
+        }
+        let a = self.translate_addr(a);
         let mut out = Vec::with_capacity(n);
         let mut i = 0u64;
         while i < n as u64 {
@@ -1652,6 +1850,34 @@ impl<'a> Machine<'a> {
 
     /// Bytes written to an address.
     pub fn write(&mut self, a: u64, bytes: &[u8]) -> Result<(), String> {
+        // Check embedded MMIO peripheral stand-ins first.
+        if !self.mmio.is_empty()
+            && let Some(idx) = self
+                .mmio
+                .iter()
+                .position(|r| a >= r.start && a < r.start.saturating_add(r.size))
+        {
+            let off = a - self.mmio[idx].start;
+            match &self.mmio[idx].kind {
+                MmioKind::Uart { tx_offset, .. } => {
+                    if off == *tx_offset && !bytes.is_empty() {
+                        let ch = if self.big { *bytes.last().unwrap() } else { bytes[0] };
+                        if ch != 0 {
+                            self.output.push(ch as char);
+                        }
+                    }
+                    return Ok(());
+                }
+                MmioKind::Const { .. } => return Ok(()),
+                MmioKind::Scratch => {
+                    for (i, &b) in bytes.iter().enumerate() {
+                        self.mmio_scratch.insert(a.wrapping_add(i as u64), b);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let a = self.translate_addr(a);
         // (A stand-in's write, into the register trace: `w ADDRESS BYTES`.)
         if self.in_standin
             && let Some((w, _)) = &mut self.regtrace
@@ -1844,6 +2070,7 @@ impl<'a> Machine<'a> {
             let Some(file) = o.file.as_ref() else {
                 continue;
             };
+            let mut found_exports = false;
             if let Ok(ex) = file.exports() {
                 for e in ex.flatten() {
                     let (object::NameOrOrdinal::Name(n), object::ExportTarget::Address { address }) =
@@ -1853,6 +2080,14 @@ impl<'a> Machine<'a> {
                     };
                     let n = String::from_utf8_lossy(n).to_string();
                     let a = address.wrapping_add(*d);
+                    self.exports.entry(n.clone()).or_insert(a);
+                    self.lib_names.entry(a).or_insert(n);
+                    found_exports = true;
+                }
+            }
+            if !found_exports && self.mips.is_some() {
+                for (n, addr) in super::mips::defined_exports(o) {
+                    let a = addr.wrapping_add(*d);
                     self.exports.entry(n.clone()).or_insert(a);
                     self.lib_names.entry(a).or_insert(n);
                 }
@@ -2036,22 +2271,64 @@ impl<'a> Machine<'a> {
                 }
             }
         }
-        // MIPS: the GOT's global entries, which no relocation sets (the
-        // loader fills them from the dynamic symbols in their order): the
-        // program's own functions and data where it defines them, else the
-        // import (a stand-in).
+        // MIPS: relocate local GOT entries and fill global GOT entries for the
+        // main executable and every loaded shared library (per-DSO `$gp` + GOT).
         if self.mips.is_some() {
-            for (slot, name, _) in super::mips::got_globals(self.obj) {
-                let own = self.mips.as_ref().and_then(|i| i.got_defined.get(&slot).copied());
-                let v = match own {
-                    Some(a) => a,
-                    None => {
-                        let v = self.resolve_name(0, &name, resolve);
-                        self.imports.insert(name, v);
-                        v
-                    }
+            self.mips_module_gps.clear();
+            for (k, (o, d, _)) in modules.iter().enumerate() {
+                let d = *d;
+                let Some(mi) = super::mips::info(o) else {
+                    continue;
                 };
-                self.poke(slot, mask(v, 4), 4)?;
+                if let Some(gp) = mi.gp {
+                    let lo = o
+                        .sections
+                        .iter()
+                        .filter(|s| s.alloc)
+                        .map(|s| s.vma.wrapping_add(d))
+                        .min()
+                        .unwrap_or(0);
+                    let hi = o
+                        .sections
+                        .iter()
+                        .filter(|s| s.alloc)
+                        .map(|s| s.vma.wrapping_add(s.size).wrapping_add(d))
+                        .max()
+                        .unwrap_or(0);
+                    if hi > lo {
+                        self.mips_module_gps.push((lo, hi, gp.wrapping_add(d)));
+                    }
+                }
+                // Local GOT entries (skipping GOT[0]/GOT[1] resolver/module slots):
+                // add the DSO load bias `d` when loaded away from its link address.
+                if d != 0 && mi.local_got.1 > mi.local_got.0 + 8 {
+                    let mut a = mi.local_got.0 + 8;
+                    while a < mi.local_got.1 {
+                        let place = a.wrapping_add(d);
+                        if let Ok(v) = self.read_uint(place, 4)
+                            && v != 0
+                        {
+                            self.poke(place, mask(v.wrapping_add(d), 4), 4)?;
+                        }
+                        a += 4;
+                    }
+                }
+                // Global GOT entries: own defined symbol (biased by `d`), else
+                // resolve against loaded library exports or a stand-in thunk.
+                for (slot, name, _) in super::mips::got_globals(o) {
+                    let own = mi.got_defined.get(&slot).copied();
+                    let v = match own {
+                        Some(a) => a.wrapping_add(d),
+                        None => {
+                            let v = self.resolve_name(k, &name, resolve);
+                            if k == 0 {
+                                self.imports.insert(name, v);
+                            }
+                            v
+                        }
+                    };
+                    self.poke(slot.wrapping_add(d), mask(v, 4), 4)?;
+                }
             }
         }
         // The lazy binding resolver the dynamic linker puts in the
@@ -6274,11 +6551,11 @@ impl<'a> Machine<'a> {
         }
         // (MIPS o32: a function is entered with its address in t9, which
         // position-independent code makes `$gp` from.)
-        if let Some(gp) = self.mips.as_ref().map(|i| i.gp) {
+        if self.mips.is_some() {
             self.set_reg(super::mips::T9, V::I(func));
-            // (And `$gp` as the program's code takes it, for the
-            // registers shown: the lifter reads it as that constant.)
-            if let Some(gp) = gp {
+            // (And `$gp` for the module containing `func` — main binary or
+            // loaded shared library.)
+            if let Some(gp) = self.mips_gp_for(func).or_else(|| self.mips.as_ref().and_then(|i| i.gp)) {
                 self.set_reg(super::mips::GP, V::I(gp));
             }
         }
@@ -7402,9 +7679,13 @@ impl<'a> Machine<'a> {
             }
         }
         let w = ins.word;
-        // `svc`: Linux's system call (EABI: the number in r7, `svc #0`;
-        // the old ABI's `svc #0x900000 + n` the same with its number).
+        // `svc`: in bare-metal ARM/Cortex-M mode (`arm_vector_base` set),
+        // dispatch through the exception vector table; otherwise Linux EABI
+        // syscall (number in r7, or OABI `svc #0x900000 + n`).
         if (!self.thumb && w & 0x0f00_0000 == 0x0f00_0000) || (self.thumb && ins.len == 2 && w >> 8 == 0xdf) {
+            if self.arm_vector_base.is_some() {
+                return self.arm_exception(0x08, 0x2c, next | self.thumb as u64);
+            }
             if crate::switches::on("KIRE_EMU_ARM32_SVC_OFF") {
                 return Err(format!("makes a system call (svc) at 0x{pc:x}, which 32-bit ARM code doesn't run here yet"));
             }
@@ -7483,6 +7764,9 @@ impl<'a> Machine<'a> {
         let to = self.exec(&stmts, pc, next, 0)?;
         if to == next {
             return Ok(next | self.thumb as u64);
+        }
+        if self.arm_vector_base.is_some() && through && (to & 0xffff_fff0) == 0xffff_fff0 {
+            return self.arm_exc_return();
         }
         if blx_imm {
             self.thumb = !self.thumb;
