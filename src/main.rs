@@ -4,7 +4,7 @@
 /// is there): a macro, so that `VERSION` can name it.
 macro_rules! analysis_version {
     () => {
-        "220"
+        "221"
     };
 }
 
@@ -44,6 +44,7 @@ mod lx;
 mod lx_ordinals;
 mod model;
 mod mz;
+mod ne;
 mod objlink;
 mod packing;
 mod pointers;
@@ -52,6 +53,7 @@ mod private;
 mod rar;
 mod relocs;
 mod runcode;
+mod sfx;
 mod sigs;
 mod strings;
 mod switches;

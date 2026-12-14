@@ -585,9 +585,15 @@ pub fn report(
 
 /// A source file of assembly (MASM's `.asm`, GNU's `.s` and `.S`): its
 /// functions' debug information types them `void()` whatever they take.
+/// Also the MSVC runtime's ARM64 assembly, put through the preprocessor
+/// first (`...\crt\vcruntime\...\arm64\memset.i`: `memset`,
+/// `memmove`, `memcmp` counted "3 of 0", about 140 calls of MSVC's
+/// `wrong_args`; change 807, `KIRE_ARITY_ASM_I_KEPT`).
 fn assembly_source(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    p.ends_with(".asm") || p.ends_with(".s")
+    let p = path.to_ascii_lowercase().replace('\\', "/");
+    p.ends_with(".asm")
+        || p.ends_with(".s")
+        || (p.ends_with(".i") && p.contains("/crt/") && !crate::switches::on("KIRE_ARITY_ASM_I_KEPT"))
 }
 
 #[cfg(test)]
@@ -597,6 +603,10 @@ mod assembly_tests {
         assert!(super::assembly_source(r"D:\a\_work\1\s\src\vctools\crt\vcruntime\src\string\i386\memset.asm"));
         assert!(super::assembly_source("crypto/bn/x86_64-mont.s"));
         assert!(super::assembly_source("arch/x86/entry.S"));
+        assert!(super::assembly_source(
+            r"D:\a\_work\1\s\Intermediate\crt\vcruntime\build\base\mt\libvcruntime_mt_kernel32.vcxproj\objr\arm64\memset.i"
+        ));
+        assert!(!super::assembly_source("lua/lgc.i"));
         assert!(!super::assembly_source("sqlite3.c"));
         assert!(!super::assembly_source("src/main.rs"));
     }

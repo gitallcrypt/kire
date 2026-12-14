@@ -612,18 +612,22 @@ pub fn import_callers(conn: &Connection, name: &str, binary: Option<i64>) -> Res
                 c => p.push(c),
             }
         }
-        ("c.import_name LIKE ?1 ESCAPE '\\'", vec![p])
+        (
+            "(c.import_name LIKE ?1 ESCAPE '\\' OR u.name LIKE ?1 ESCAPE '\\')",
+            vec![p],
+        )
     } else {
         (
-            "c.import_name IN (?1, ?1 || 'A', ?1 || 'W')",
+            "(c.import_name IN (?1, ?1 || 'A', ?1 || 'W') OR u.name IN (?1, ?1 || 'A', ?1 || 'W'))",
             vec![name.to_string()],
         )
     };
     let sql = format!(
-        "SELECT c.binary_id, b.name, c.import_library, c.import_name, c.caller_id, {}, f.address, c.site, c.tail
+        "SELECT c.binary_id, b.name, c.import_library, COALESCE(u.name, c.import_name) AS imp_disp, c.caller_id, {}, f.address, c.site, c.tail
          FROM calls c JOIN binaries b ON b.id = c.binary_id JOIN functions f ON f.id = c.caller_id
+         LEFT JOIN user_import_names u ON u.library = c.import_library COLLATE NOCASE AND u.import = c.import_name
          WHERE {cond} AND (?2 IS NULL OR c.binary_id = ?2)
-         ORDER BY b.name COLLATE NOCASE, c.import_name, f.address, c.site LIMIT 5000",
+         ORDER BY b.name COLLATE NOCASE, imp_disp, f.address, c.site LIMIT 5000",
         funcs::label("f")
     );
     let mut st = conn.prepare(&sql).map_err(|e| e.to_string())?;

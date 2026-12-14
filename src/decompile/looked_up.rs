@@ -32,18 +32,28 @@ pub fn globals_and_variables(
 ) -> (HashMap<u64, String>, HashMap<u64, String>) {
     let out: HashMap<u64, String> = HashMap::default();
     let pe = obj.format_name.starts_with("pe");
-    if crate::switches::on("KIRE_LOOKED_UP_OFF") || !(pe || obj.is_elf()) || (!pe && crate::switches::on("KIRE_DLSYM_OFF")) {
+    let macho = obj.format_name.starts_with("mach-o");
+    if crate::switches::on("KIRE_LOOKED_UP_OFF")
+        || !(pe || obj.is_elf() || macho)
+        || (!pe && crate::switches::on("KIRE_DLSYM_OFF"))
+    {
         return (out, HashMap::default());
     }
-    if obj.arch == Arch::Aarch64 && obj.is_elf() && !crate::switches::on("KIRE_DLSYM_AARCH64_OFF") {
+    if obj.arch == Arch::Aarch64 && !crate::switches::on("KIRE_DLSYM_AARCH64_OFF") {
         return globals_aarch64(obj, slots);
     }
     if !matches!(obj.arch, Arch::X86 | Arch::X86_64) {
         return (out, HashMap::default());
     }
     // The functions that look one up: Windows' GetProcAddress(module,
-    // name), and dlsym(handle, name) (and dlvsym) on ELF.
-    let lookers: &[&str] = if pe { &["GetProcAddress"] } else { &["dlsym", "dlvsym"] };
+    // name), and dlsym(handle, name) (and dlvsym / _dlsym) on ELF & Mach-O.
+    let lookers: &[&str] = if pe {
+        &["GetProcAddress"]
+    } else if macho {
+        &["dlsym", "_dlsym", "dlvsym", "_dlvsym"]
+    } else {
+        &["dlsym", "dlvsym"]
+    };
     let gpa: Vec<u64> = slots
         .iter()
         .filter(|(_, n)| lookers.contains(&n.split('@').next().unwrap_or(n)))
@@ -73,8 +83,17 @@ pub fn globals_and_variables(
         (!t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@' || c == '?' || c == '$'))
             .then(|| t.to_string())
     };
+    // GOT base for 32-bit ELF PIC (`jmp [ebx + off]` PLT stubs & `[ebx + off]` data).
+    let elf32_got = (obj.is_elf() && !obj.bits64).then(|| {
+        obj.sections
+            .iter()
+            .find(|s| s.name == ".got.plt")
+            .or_else(|| obj.sections.iter().find(|s| s.name == ".got"))
+            .map(|s| s.vma)
+    }).flatten();
     // A `jmp [slot]` thunk of the looker at an address (an ELF PLT entry:
-    // after `endbr64` and `bnd`, in `.plt.sec`).
+    // after `endbr64` and `bnd`, in `.plt.sec`, Mach-O `__stubs`, or 32-bit
+    // ELF PIC `jmp [ebx + off]`).
     let thunk_slot = |a: u64| -> Option<u64> {
         let mut a = a;
         if read(a, 4).is_some_and(|b| b == [0xf3, 0x0f, 0x1e, 0xfa] || b == [0xf3, 0x0f, 0x1e, 0xfb]) {
@@ -84,10 +103,20 @@ pub fn globals_and_variables(
             a += 1;
         }
         let b = read(a, 6)?;
-        (b[0] == 0xff && b[1] == 0x25).then(|| {
+        if b[0] == 0xff && b[1] == 0x25 {
             let d = u32::from_le_bytes([b[2], b[3], b[4], b[5]]) as u64;
-            if obj.bits64 { (a + 6).wrapping_add(d as i32 as i64 as u64) } else { d }
-        })
+            return Some(if obj.bits64 {
+                (a + 6).wrapping_add(d as i32 as i64 as u64)
+            } else {
+                d
+            });
+        }
+        // 32-bit ELF PIC PLT entry: `jmp dword ptr [ebx + disp32]` (`ff a3 disp32`)
+        if !obj.bits64 && b[0] == 0xff && b[1] == 0xa3 && let Some(got) = elf32_got {
+            let d = u32::from_le_bytes([b[2], b[3], b[4], b[5]]) as i32 as i64 as u64;
+            return Some(got.wrapping_add(d));
+        }
+        None
     };
     let thunk = |a: u64| thunk_slot(a).is_some_and(|g| gpa.contains(&g));
     // Wrappers of the looker (x86-64): functions whose first call is it,
@@ -100,18 +129,18 @@ pub fn globals_and_variables(
     } else {
         Default::default()
     };
-    // The functions giving a module's handle from its name (Windows), and
-    // whether they take it wide: `LoadLibraryW(L"XInput1_4.dll")`.
+    // The functions giving a module's handle from its name (Windows/ELF/Mach-O),
+    // and whether they take it wide: `LoadLibraryW(L"XInput1_4.dll")`, `dlopen("libfoo.so", ...)`.
     let module_fns: HashMap<u64, bool> = slots
         .iter()
         .filter_map(|(a, n)| {
-            let n = n.split('@').next().unwrap_or(n);
+            let n = n.split('@').next().unwrap_or(n).trim_start_matches('_');
             let wide = match n {
-                "LoadLibraryA" | "LoadLibraryExA" | "GetModuleHandleA" => false,
-                "LoadLibraryW" | "LoadLibraryExW" | "GetModuleHandleW" => true,
+                "LoadLibraryA" | "LoadLibraryExA" | "GetModuleHandleA" | "GetModuleHandleExA" | "dlopen" => false,
+                "LoadLibraryW" | "LoadLibraryExW" | "GetModuleHandleW" | "GetModuleHandleExW" => true,
                 _ => return None,
             };
-            pe.then_some((*a, wide))
+            Some((*a, wide))
         })
         .collect();
     // A library's name at an address, as one of those takes it.
@@ -139,7 +168,24 @@ pub fn globals_and_variables(
             .then_some(t)
     };
     // A global an instruction's memory operand names: displacement only,
-    // or relative to the instruction (x86-64).
+    // RIP-relative (x86-64), or PIC-base-relative (`[ebx + disp]` in 32-bit ELF).
+    let global_with = |i: &Instruction, op: u32, reg_const: &HashMap<Register, u64>| -> Option<u64> {
+        if i.op_kind(op) != OpKind::Memory {
+            return None;
+        }
+        let base = i.memory_base();
+        if i.memory_index() != Register::None {
+            return None;
+        }
+        if base == Register::None || base == Register::RIP {
+            return Some(i.memory_displacement64());
+        }
+        if !obj.bits64 && let Some(&b) = reg_const.get(&base.full_register()) {
+            let disp = i.memory_displacement32() as i32 as i64 as u64;
+            return Some(b.wrapping_add(disp) & 0xffff_ffff);
+        }
+        None
+    };
     let global = |i: &Instruction, op: u32| -> Option<u64> {
         if i.op_kind(op) != OpKind::Memory {
             return None;
@@ -325,7 +371,7 @@ pub fn globals_and_variables(
                                                 && n.op1_kind() == OpKind::Register
                                                 && holds.contains(&full(n.op1_register())) =>
                                         {
-                                            if let Some(g) = global(n, 0) {
+                                            if let Some(g) = global_with(n, 0, &reg_const) {
                                                 stored.entry(g).or_default().push(name.clone());
                                                 proc_stores.insert(n.ip());
                                                 if mixed {
@@ -352,6 +398,28 @@ pub fn globals_and_variables(
                                     }
                                 }
                             }
+                        }
+                        // 32-bit ELF PIC thunk (`call __x86.get_pc_thunk.bx` -> `mov reg, [esp]; ret`):
+                        // sets the thunk's register to `ins.next_ip()`.
+                        if !obj.bits64
+                            && ins.op0_kind() == OpKind::NearBranch32
+                            && let Some(tb) = read(ins.near_branch_target(), 4)
+                            && tb[0] == 0x8b
+                            && tb[2] == 0x24
+                            && tb[3] == 0xc3
+                            && let Some(pic_reg) = match tb[1] {
+                                0x04 => Some(Register::EAX),
+                                0x0c => Some(Register::ECX),
+                                0x14 => Some(Register::EDX),
+                                0x1c => Some(Register::EBX),
+                                0x2c => Some(Register::EBP),
+                                0x34 => Some(Register::ESI),
+                                0x3c => Some(Register::EDI),
+                                _ => None,
+                            }
+                        {
+                            reg_const.insert(full(pic_reg), ins.next_ip());
+                            continue;
                         }
                         // What the call takes off the stack (stdcall: an API
                         // function's arguments): pushed before it, for a call
@@ -415,7 +483,7 @@ pub fn globals_and_variables(
                         continue;
                     }
                     reg_slot.remove(&r);
-                    reg_const.remove(&r);
+                    let prev_const = reg_const.remove(&r);
                     let libs_from = match ins.mnemonic() {
                         Mnemonic::Mov if ins.op_count() == 2 && ins.op1_kind() == OpKind::Register => {
                             reg_libs.get(&full(ins.op1_register())).cloned()
@@ -459,8 +527,28 @@ pub fn globals_and_variables(
                         {
                             reg_const.insert(r, 0);
                         }
+                        Mnemonic::Add
+                            if !obj.bits64
+                                && ins.op_count() == 2
+                                && matches!(ins.op1_kind(), OpKind::Immediate32 | OpKind::Immediate8to32)
+                                && let Some(cur) = prev_const =>
+                        {
+                            let next = cur.wrapping_add(ins.immediate(1)) & 0xffff_ffff;
+                            reg_const.insert(r, next);
+                        }
                         Mnemonic::Lea if ins.memory_base() == Register::RIP && ins.memory_index() == Register::None => {
                             reg_const.insert(r, ins.memory_displacement64());
+                        }
+                        Mnemonic::Lea
+                            if !obj.bits64
+                                && ins.memory_index() == Register::None
+                                && let Some(b) = {
+                                    let br = full(ins.memory_base());
+                                    if br == r { prev_const } else { reg_const.get(&br).copied() }
+                                } =>
+                        {
+                            let disp = ins.memory_displacement32() as i32 as i64 as u64;
+                            reg_const.insert(r, b.wrapping_add(disp) & 0xffff_ffff);
                         }
                         _ => {}
                     }
@@ -505,9 +593,17 @@ fn globals_aarch64(
     slots: &HashMap<u64, String>,
 ) -> (HashMap<u64, String>, HashMap<u64, String>) {
     let out: HashMap<u64, String> = HashMap::default();
+    let pe = obj.format_name.starts_with("pe");
     let gpa: Vec<u64> = slots
         .iter()
-        .filter(|(_, n)| matches!(n.split('@').next().unwrap_or(n), "dlsym" | "dlvsym"))
+        .filter(|(_, n)| {
+            let bare = n.split('@').next().unwrap_or(n).trim_start_matches('_');
+            if pe {
+                bare == "GetProcAddress"
+            } else {
+                matches!(bare, "dlsym" | "dlvsym")
+            }
+        })
         .map(|(a, _)| *a)
         .collect();
     if gpa.is_empty() {
@@ -539,11 +635,14 @@ fn globals_aarch64(
             (w & 31, ((pc & !0xfff) as i64 + imm) as u64)
         })
     };
-    // The GOT slot a PLT entry jumps through.
+    // The GOT/IAT slot a PLT/stub entry jumps through:
+    // - ELF PLT:    `adrp x16, page; ldr x17, [x16, #off]` (`0xf940_0211`)
+    // - Mach-O stub / PE thunk: `adrp x16, page; ldr x16, [x16, #off]` (`0xf940_0210`)
     let plt_slot = |a: u64| -> Option<u64> {
         let (r, page) = adrp(word(a)?, a)?;
         let w2 = word(a + 4)?;
-        (r == 16 && w2 & 0xffc0_03ff == 0xf940_0211).then(|| page + (w2 >> 10 & 0xfff) as u64 * 8)
+        let ldr_ok = w2 & 0xffc0_03ff == 0xf940_0211 || w2 & 0xffc0_03ff == 0xf940_0210;
+        (r == 16 && ldr_ok).then(|| page + (w2 >> 10 & 0xfff) as u64 * 8)
     };
     let mut stored: HashMap<u64, Vec<String>> = HashMap::default();
     let mut other: crate::hmap::HashSet<u64> = Default::default();

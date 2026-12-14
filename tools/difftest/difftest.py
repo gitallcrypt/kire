@@ -1830,6 +1830,70 @@ class Machine:
         except (UcError, struct.error):
             pass
 
+    def format_out(self):
+        """32-bit x86: a function of the binary stood in for that is given
+        a buffer and a `printf` format (`snprintf(buf, size, "%d", v)`,
+        `sprintf(buf, "%d", v)`, MSVC's `_snprintf_s(buf, size, count,
+        fmt, ...)`): the text written there, the same on both sides. Before
+        change 828 nothing, and code reading the buffer after read what
+        each side's stack held (MSVC tinyxml2's
+        `XMLAttribute::SetAttribute(int)` took `strlen` of it).
+        `DIFFTEST_FORMAT_OUT_OFF`: as before."""
+        if not self.x32 or os.environ.get("DIFFTEST_FORMAT_OUT_OFF"):
+            return
+        uc = self.uc
+        try:
+            sp = uc.reg_read(X86.UC_X86_REG_ESP)
+            words = list(struct.unpack("<16I", uc.mem_read(sp + 4, 64)))
+        except UcError:
+            return
+        k = None
+        # (The format after a size, `snprintf(buf, size, fmt, ...)`, or a
+        # size and a count, `_snprintf_s(buf, size, count, fmt, ...)`:
+        # not `(L, fmt, ...)`, Lua's `luaO_pushfstring` given its state.)
+        for i in (2, 3):
+            f = self.read_cstr(words[i], 256) if words[i] >= 0x10000 else None
+            if f and b"%" in f and all(32 <= c < 127 or c in (9, 10, 13) for c in f):
+                k = i
+                break
+        if k is None or words[0] < 0x10000 or not 0 < words[1] <= 0x10000:
+            return
+        if k == 3 and not (words[2] <= words[1] or words[2] == 0xFFFF_FFFF):
+            return
+
+        def writable(a):
+            # (The stack, the arguments' buffers or the heap: not a global,
+            # a `FILE` or an object of the program's, given to `fprintf`.)
+            return (STACK_TOP - STACK_SIZE <= a < STACK_TOP or ARG_BASE <= a < ARG_BASE + ARG_BUF * ARG_BUFS
+                    or HEAP_BASE <= a < HEAP_BASE + HEAP_SIZE)
+        if not writable(words[0]):
+            return
+        # (`sscanf(text, "%lld", &v)`: its first number's argument a place
+        # to write, not a value; the text is its input, not its output.)
+        fmt = self.read_cstr(words[k], 256)
+        i = k + 1
+        for m in re.finditer(rb"%[-+ #0]*(\*|\d+)?(?:\.(\*|\d+))?(hh|h|ll|l|L|I64|I32|z|j|t)?([diouxXcspfFeEgGaAn%])", fmt):
+            if m.group(4) == b"%":
+                continue
+            if m.group(1) == b"*" or m.group(2) == b"*":
+                break
+            if m.group(4) in b"diouxXfFeEgGaAn" and len(m.group(4)) == 1:
+                if i < len(words) and writable(words[i]):
+                    return
+                break
+            i += 1
+        # (The size: the word after the buffer, when the format is past
+        # it and it is a size.)
+        size = words[1]
+        text = printf_text(fmt, words[k + 1:], self.read_cstr)
+        if text is None:
+            return
+        data = text[:size - 1] + b"\0"
+        try:
+            uc.mem_write(words[0], data)
+        except UcError:
+            pass
+
     def x87_thunk(self, at, name):
         """32-bit x86: where a call of an x87 math helper goes instead:
         code that does what it does with the FPU itself, on both sides
@@ -1887,12 +1951,24 @@ class Machine:
 
     def thunk_target(self, at, name):
         """The name of the function `at` jumps on to, when all it does is
-        jump (`jmp rel32`, x86); else `name`."""
-        h = self.heads.get(at)
-        if not self.x86 or not h or h[0] != 0xE9:
+        jump (`jmp rel32`, x86); else `name`. Through a chain of them, to
+        the last one named (MSVC's `operator delete` jumping on to `free`,
+        which jumps on to `_free_base`: decompiled code calling either;
+        tinyxml2's destructors, 32 functions "differ" at c809).
+        DIFFTEST_THUNK_ONE_HOP: only the first, as before."""
+        if not self.x86:
             return name
-        to = at + 5 + struct.unpack("<i", h[1:5])[0]
-        return self.names.get(to - self.image.base) or name
+        hops = 1 if os.environ.get("DIFFTEST_THUNK_ONE_HOP") else 4
+        out = name
+        for _ in range(hops):
+            h = self.heads.get(at)
+            if not h or h[0] != 0xE9:
+                break
+            at = (at + 5 + struct.unpack("<i", h[1:5])[0]) & (0xFFFF_FFFF if self.x32 else 0xFFFF_FFFF_FFFF_FFFF)
+            n = self.names.get(at - self.image.base)
+            if n:
+                out = n
+        return out
 
     def order(self):
         # A call's place among the calls, the ones a compiler adds or
@@ -2058,6 +2134,7 @@ class Machine:
                 args = [0 if isinstance(u, int) and u in (FILL, FILL & 0xFFFF_FFFF) else u for u in args]
             v = zlib.crc32(repr((name, self.order(), args)).encode())
             self.out_params(name)
+            self.format_out()
             if proto and proto[0].kind == "v":
                 # (A void function leaves rax as it found it: what the
                 # call found there, which a caller GCC's `-fipa-ra` knows
@@ -2146,7 +2223,18 @@ class Machine:
             return self.image.pops[at]
         if at not in self.image.stub_names:
             return 0
-        if conv == "cdecl" or CRT_DLLS.match(self.image.dll.get(name, "")):
+        if CRT_DLLS.match(self.image.dll.get(name, "")):
+            return 0
+        # (The binary calls a Windows API function as it is, stdcall,
+        # whatever the C declares: through a pointer it keeps in its data
+        # too, SQLite's `aSyscall[]` (`call [0x4dd480]`, `FlushFileBuffers`,
+        # which the C calls through an undeclared pointer). Before change
+        # 834 it took nothing off there, the binary's stack 4 bytes off
+        # after each such call. `DIFFTEST_BINARY_API_POPS_OFF`: as before.)
+        if getattr(self, "running_binary", False) and name in self.api_pops \
+                and not os.environ.get("DIFFTEST_BINARY_API_POPS_OFF"):
+            return self.api_pops[name]
+        if conv == "cdecl":
             return 0
         if name in self.decorated:
             return self.decorated[name]
@@ -2265,6 +2353,8 @@ class Machine:
     def run(self, entry, inputs, params, ret, conv=None, binary=False):
         uc = self.uc
         self.reset()
+        self.pops_unknown = False
+        self.running_binary = binary
         rsp = STACK_TOP - 0x8000
         if self.x32:
             uc.mem_write(rsp, struct.pack("<I", SENTINEL))
@@ -2368,6 +2458,20 @@ class Machine:
                 break
             name = "(code at %s)" % fmt(self.norm(self.fetched))
             self.calls.append((name, "?"))
+            # (32-bit x86, the binary's call: the caller not taking the
+            # arguments off after it (`add esp, N`), the callee does, as
+            # many as it takes, which a stand-in for code that isn't
+            # there can't know: a C++ virtual call through a garbage
+            # vtable, thiscall. What follows isn't the binary's.)
+            if binary and self.x32 and not os.environ.get("DIFFTEST_UNKNOWN_POPS_TRUSTED"):
+                try:
+                    sp = uc.reg_read(X86.UC_X86_REG_ESP)
+                    back = struct.unpack("<I", uc.mem_read(sp, 4))[0]
+                    nxt = bytes(uc.mem_read(back, 2))
+                    if not (nxt[0] in (0x83, 0x81) and nxt[1] == 0xC4):
+                        self.pops_unknown = True
+                except UcError:
+                    pass
             self.ret_to_caller(zlib.crc32(repr((name, self.order())).encode()))
             start = self.at_pc()
         if self.done:
@@ -2618,6 +2722,81 @@ def x32_slots(params, conv=None):
         out.append(("m", off, p.size if p.kind == "f" else n))
         off += n
     return out
+
+
+def printf_text(fmt, words, read_cstr):
+    """`printf`'s text for a format and its arguments as 32-bit words on
+    the stack (a double two of them), or None for what it doesn't know."""
+    out = bytearray()
+    i = 0
+    w = list(words)
+
+    def take(n):
+        if len(w) < n:
+            raise IndexError
+        v = 0
+        for j in range(n):
+            v |= w.pop(0) << (32 * j)
+        return v
+    try:
+        while i < len(fmt):
+            c = fmt[i]
+            if c != 0x25:
+                out.append(c)
+                i += 1
+                continue
+            m = re.match(rb"%([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?(hh|h|ll|l|L|I64|I32|z|j|t)?([diouxXcspfFeEgGaA%])", fmt[i:])
+            if not m:
+                return None
+            flags, width, prec, length, conv = m.groups()
+            conv = conv.decode()
+            i += m.end()
+            if conv == "%":
+                out += b"%"
+                continue
+            if width == b"*":
+                width = str(take(1) & 0x7FFFFFFF).encode()
+            if prec == b"*":
+                prec = str(take(1) & 0x7FFFFFFF).encode()
+            spec = "%" + flags.decode() + (width or b"").decode() + ("." + prec.decode() if prec is not None else "")
+            wide = length in (b"ll", b"I64", b"L") and conv not in "fFeEgGaA"
+            if conv in "di":
+                v = take(2 if wide else 1)
+                bits = 64 if wide else 32
+                if length == b"h":
+                    v, bits = v & 0xFFFF, 16
+                elif length == b"hh":
+                    v, bits = v & 0xFF, 8
+                v = v - (1 << bits) if v >> (bits - 1) & 1 else v
+                out += (spec + "d").__mod__(v).encode()
+            elif conv in "ouxX":
+                v = take(2 if wide else 1)
+                if length == b"h":
+                    v &= 0xFFFF
+                elif length == b"hh":
+                    v &= 0xFF
+                out += (spec + ("d" if conv == "u" else conv)).__mod__(v).encode()
+            elif conv == "c":
+                out.append(take(1) & 0xFF)
+            elif conv == "p":
+                out += b"%08X" % take(1)
+            elif conv == "s":
+                s = read_cstr(take(1), 0x1000)
+                s = b"(null)" if s is None else s
+                if prec is not None:
+                    s = s[:int(prec)]
+                if width:
+                    n = int(width)
+                    s = s.ljust(n) if b"-" in flags else s.rjust(n)
+                out += s
+            else:
+                f = struct.unpack("<d", struct.pack("<Q", take(2)))[0]
+                if conv in "aA":
+                    return None
+                out += (spec + conv).__mod__(f).encode()
+    except (IndexError, ValueError, OverflowError, TypeError):
+        return None
+    return bytes(out)
 
 
 def to_x87(f):
@@ -2907,6 +3086,7 @@ def test_function(m, man_dir, f, symbols, trials, seed):
             m.arg_mem = arg_memory_for(seed, t)
             inputs = inputs_for(params, rng, t)
             a = m.run(run_at, inputs, params, ret, conv, binary=True)
+            a_pops_unknown = m.pops_unknown
             b = m.run(placed.entry, inputs, params, ret, conv)
             ends = (a[0][0], b[0][0])
             # Runs that didn't finish, or faulted on both sides (garbage
@@ -2927,6 +3107,15 @@ def test_function(m, man_dir, f, symbols, trials, seed):
                       and same_calls(qa, qb[:len(qa)]))
             if unread:
                 why["fault/" + ends[1]] = why.get("fault/" + ends[1], 0) + 1
+                continue
+            # The binary faulting after a call to code that isn't there,
+            # its arguments taken off by the callee (32-bit x86's
+            # thiscall), which the stand-in can't do: its stack wasn't the
+            # binary's after; no verdict (MSVC tinyxml2's
+            # `XMLPrinter::PrintString`, its `Write` through a garbage
+            # vtable). DIFFTEST_UNKNOWN_POPS_TRUSTED: compared as before.
+            if a_pops_unknown and ends[0] == "fault" and ends[1] != "fault":
+                why["fault after unknown code/" + ends[1]] = why.get("fault after unknown code/" + ends[1], 0) + 1
                 continue
             # The binary dividing by zero where the recompiled code went on,
             # after the same calls: C leaves that undefined, and a compiler

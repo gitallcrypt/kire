@@ -90,11 +90,12 @@ const CALL_IMPORT: &str = "(SELECT i2.id FROM imports i2 WHERE i2.binary_id = c.
 /// The calls made by function `id` (at most `limit`).
 pub fn callees(conn: &Connection, id: i64, limit: i64) -> rusqlite::Result<Vec<Callee>> {
     let sql = format!(
-        "SELECT c.site, c.target, c.import_library, c.import_name,
+        "SELECT c.site, c.target, c.import_library, COALESCE(u.name, c.import_name),
                 g.id, g.binary_id, gb.name, {lg}, g.address,
                 p.id, p.name,
                 h.id, h.binary_id, p.name, {lh}, h.address, c.tail
          FROM calls c
+         LEFT JOIN user_import_names u ON u.library = c.import_library COLLATE NOCASE AND u.import = c.import_name
          LEFT JOIN functions g ON g.id = c.callee_id
          LEFT JOIN binaries gb ON gb.id = g.binary_id
          LEFT JOIN imports i ON c.import_name IS NOT NULL AND i.id = {CALL_IMPORT}

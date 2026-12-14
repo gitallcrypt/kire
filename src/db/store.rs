@@ -26,6 +26,52 @@ fn decompress(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Read kept bytes directly from an open project connection, checked
+/// against `sha256`.
+pub fn read_stored_conn(conn: &Connection, sha256: &str) -> Option<Vec<u8>> {
+    let blob: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM binary_files WHERE sha256 = ?1",
+            [sha256],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let data = decompress(&blob)?;
+    (super::extract::sha256_hex(&data) == sha256).then_some(data)
+}
+
+/// Keep one binary's bytes in the project (`binary_files`), returning
+/// `(raw_size, compressed_size, already_kept)`.
+pub fn keep_one(conn: &Connection, binary_id: i64) -> Result<(usize, usize, bool), String> {
+    let (path, sha): (String, String) = conn
+        .query_row(
+            "SELECT path, sha256 FROM binaries WHERE id = ?1",
+            [binary_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(e)?;
+    let have: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT size, LENGTH(data) FROM binary_files WHERE sha256 = ?1",
+            [&sha],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(e)?;
+    if let Some((raw, kept)) = have {
+        return Ok((raw.max(0) as usize, kept.max(0) as usize, true));
+    }
+    let b = super::funcs::load_binary(&path, &sha)?;
+    let z = compress(&b.data);
+    let kept = z.len();
+    conn.execute(
+        "INSERT OR REPLACE INTO binary_files(sha256, size, data) VALUES (?1, ?2, ?3)",
+        params![sha, b.data.len() as i64, z],
+    )
+    .map_err(e)?;
+    Ok((b.data.len(), kept, false))
+}
+
 /// The kept copy of the binary with this SHA-256 in the project at
 /// `project` (its name as added, and its bytes), checked against the
 /// SHA-256.

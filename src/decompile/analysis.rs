@@ -1002,7 +1002,7 @@ fn round<'a>(
 /// A function's direct calls: (where, the callee, whether the path ends
 /// after it as one that doesn't return). Calls known by name or summary not
 /// to return count too (they say nothing new).
-fn call_ends(f: &super::passes::Func) -> Vec<(u64, u64, bool)> {
+fn call_ends(f: &super::passes::Func, int3_at: &dyn Fn(u64) -> bool) -> Vec<(u64, u64, u8)> {
     let mut v = Vec::new();
     for b in &f.blocks {
         for (i, st) in b.stmts.iter().enumerate() {
@@ -1014,16 +1014,30 @@ fn call_ends(f: &super::passes::Func) -> Vec<(u64, u64, bool)> {
             {
                 // (Or `int3` after it, MSVC's padding: the function's code
                 // ends with the call.)
+                // (2: `int3` right after the call, padding, the function's
+                // code ending with it: the compiler knew the callee never
+                // returns, whatever other calls of it seem to do. Not
+                // another function after it: a function found in two
+                // pieces, stripped cl x86 Lua's `luaM_malloc_`.)
                 let end = match b.stmts.get(i + 1).map(|x| &x.kind) {
-                    Some(ir::StmtKind::NoReturn) => true,
+                    Some(ir::StmtKind::NoReturn) => 1,
+                    // (An `int3` the function's code goes on after: a
+                    // `__debugbreak()` of its own, SDL3's `SDL_LogError(...);
+                    // SDL_TriggerBreakpoint()`, saying nothing decisive.)
                     Some(ir::StmtKind::Call {
                         callee: ir::Callee::Named(n),
                         ..
-                    }) => n == "__debugbreak",
+                    }) if n == "__debugbreak" => 1,
                     // (The last instruction found of the function: padding
                     // or another function after it.)
-                    Some(ir::StmtKind::Asm { text, .. }) => text.starts_with("/* falls through to "),
-                    _ => false,
+                    Some(ir::StmtKind::Asm { text, .. }) if text.starts_with("/* falls through to ") => {
+                        let at = text
+                            .trim_start_matches("/* falls through to ")
+                            .trim_end_matches(" */")
+                            .trim_start_matches("0x");
+                        if u64::from_str_radix(at, 16).is_ok_and(int3_at) { 2 } else { 1 }
+                    }
+                    _ => 0,
                 };
                 if let Some(&a) = st.addrs.first() {
                     v.push((a, *c, end));
@@ -1042,22 +1056,35 @@ fn call_ends(f: &super::passes::Func) -> Vec<(u64, u64, bool)> {
 /// written after their calls is elsewhere's). A call lifted in more than
 /// one function (code a jump reaches from another) ends its path if it does
 /// in one of them. `ends`: by call site, (the callee, whether it ends).
-fn ended_by_callers(ends: HashMap<u64, (u64, bool)>, sizes: &HashMap<u64, u64>) -> HashSet<u64> {
+fn ended_by_callers(ends: HashMap<u64, (u64, u8)>, sizes: &HashMap<u64, u64>) -> HashSet<u64> {
     if crate::switches::on("KIRE_CALLERS_NORETURN_OFF") {
         return HashSet::default();
     }
-    // By callee: (some call of it ends, some goes on).
-    let mut by: HashMap<u64, (bool, bool)> = HashMap::default();
+    // By callee: (some call of it ends, some goes on, some ends its
+    // function's code).
+    let mut by: HashMap<u64, (bool, bool, bool)> = HashMap::default();
     for (_, (c, end)) in ends {
         let x = by.entry(c).or_default();
-        if end {
-            x.0 = true;
-        } else {
-            x.1 = true;
+        match end {
+            0 => x.1 = true,
+            1 => x.0 = true,
+            _ => {
+                x.0 = true;
+                x.2 = true;
+            }
         }
     }
+    // (A call the function's code ends with, `int3` after it, is enough,
+    // other calls seeming to go on: stripped MSVC bzip2's `exit`, called
+    // last by `configError` and three more, but by the C runtime's
+    // start-up in an `ebp` frame, `exit(r); _cexit();` laid out after it,
+    // where nothing said the path ended. Change 833,
+    // `KIRE_CALLERS_NORETURN_LAST_OFF`.)
+    let last_wins = !crate::switches::on("KIRE_CALLERS_NORETURN_LAST_OFF");
     by.into_iter()
-        .filter(|(c, (end, goes_on))| *end && !*goes_on && sizes.contains_key(c))
+        .filter(|(c, (end, goes_on, last))| {
+            *end && (!*goes_on || (*last && last_wins)) && sizes.contains_key(c)
+        })
         .map(|(c, _)| c)
         .collect()
 }
@@ -1165,7 +1192,7 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
     let pieces_found: Mutex<HashMap<u64, Outside>> = Mutex::new(HashMap::default());
     // For each call of a function of the binary: (the callee, whether the
     // path ends after it in some function's code that has it).
-    let ends: Mutex<HashMap<u64, (u64, bool)>> = Mutex::new(HashMap::default());
+    let ends: Mutex<HashMap<u64, (u64, u8)>> = Mutex::new(HashMap::default());
     let starts: HashSet<u64> = sizes.keys().copied().collect();
     let lifted_n = std::sync::atomic::AtomicUsize::new(0);
     run_parallel(&mut ctxs, nodes.len(), &|c: &Ctx, i| {
@@ -1225,8 +1252,10 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
             let sl = super::passes::slot_uses(&f, &*c.is_code);
             {
                 let mut e = ends.lock().unwrap_or_else(|e| e.into_inner());
-                for (site, callee, end) in call_ends(&f) {
-                    e.entry(site).or_insert((callee, false)).1 |= end;
+                let int3_at = |a: u64| (c.code_from)(a, 1).is_some_and(|b| b.first() == Some(&0xcc));
+                for (site, callee, end) in call_ends(&f, &int3_at) {
+                    let x = e.entry(site).or_insert((callee, 0));
+                    x.1 = x.1.max(end);
                 }
             }
             calls

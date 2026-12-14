@@ -1944,6 +1944,24 @@ pub(crate) fn summarize_with(
             ctx.callee_proto(c).is_some() || ctx.via(c).is_some()
         });
     let mut s = passes::summary(&f, callee);
+    // (32-bit x86: a function taking its stack arguments off as it returns
+    // (`ret 8`: stdcall, thiscall) is no variadic one, which can't; the
+    // address of one of its arguments isn't `va_start`'s. MSVC tinyxml2's
+    // `XMLElement::IntAttribute(name, defaultValue)` passes `&i`, kept in
+    // `defaultValue`'s slot, to `XMLUtil::ToInt`: taken for variadic, it
+    // was declared cdecl and run so side by side, `this` on the stack.
+    // As many stack arguments as it takes off. Change 813,
+    // `KIRE_X86_POPS_NOT_VARIADIC_OFF`.)
+    if f.conv == Conv::Cdecl32
+        && f.proto.is_none()
+        && !crate::switches::on("KIRE_X86_POPS_NOT_VARIADIC_OFF")
+        && let Some(n) = x86::ret_pops(ctx, start)
+        && n > 0
+        && n % 4 == 0
+    {
+        s.variadic = false;
+        s.stack_args = Some(s.stack_args.unwrap_or(0).max(n as usize / 4));
+    }
     // What its callers say it takes, when it passes on what came in
     // through a pointer (EVP_PKEY_verify's `jmp r9` with rdi to r8).
     // (And what nine in ten of its calls set beyond what any function's
@@ -2226,6 +2244,39 @@ pub(crate) fn summarize_with(
         }
     }
     s.ret_type = passes::infer_ret_type(&f, &s.param_types);
+    // (A `float` in the vector register's low 4 bytes, every return giving
+    // the bits of a 4-byte float there: `movss xmm0, [rsp+0x40]` or a
+    // `float` parameter as it came, MSVC tinyxml2's
+    // `XMLElement::FloatAttribute(name, defaultValue)`, which had been a
+    // `double`. Change 816, `KIRE_FLOAT_RESULT_LOW_OFF`.)
+    if s.ret_type.is_none()
+        && f.proto.is_none()
+        && !crate::switches::on("KIRE_FLOAT_RESULT_LOW_OFF")
+        && matches!(f.conv, Conv::Win64 | Conv::SysV)
+        && matches!(f.returns, Some((ir::Loc::Reg(r), 8)) if Some(r) == f.ret_regs.1)
+    {
+        let mut any = false;
+        let mut all = true;
+        for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+            if let ir::StmtKind::Return(Some(e)) = &st.kind {
+                any = true;
+                let low = match e {
+                    ir::Expr::Bits(x, 8, true) => match &**x {
+                        ir::Expr::Load(_, 4, true) => true,
+                        // (A 4-byte parameter that came in a vector register.)
+                        ir::Expr::Param(k, 4) => matches!(f.params.get(*k as usize),
+                            Some((ir::Loc::Reg(r), 4)) if simplify::is_vec(*r)),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                all &= low;
+            }
+        }
+        if any && all {
+            s.ret_type = Some(proto::base_type("float", ctx.ptr));
+        }
+    }
     // (A `float` in the vector register: change 491.)
     if s.ret_type.is_none()
         && f.proto.is_none()
@@ -6091,6 +6142,7 @@ fn prepare_with(
             let pe = obj.format_name.starts_with("pe") || obj.format_name.starts_with("pei");
             (64, if pe { Conv::Win64 } else { Conv::SysV })
         }
+        Arch::X86 if obj.is_16bit() => (16, Conv::Cdecl32),
         Arch::X86 => (32, Conv::Cdecl32),
         Arch::Aarch64 => (64, Conv::Aapcs64),
         Arch::Arm => (32, Conv::Aapcs32),
@@ -10250,7 +10302,22 @@ impl Ctx<'_> {
         if variadic || ret_mem || self.ret_mem_of(&ir::Callee::Addr(a), self.conv?).is_some() {
             return None;
         }
-        let pops = x86::ret_pops(self, a)?;
+        let pops = match x86::ret_pops(self, a) {
+            Some(n) => n,
+            // (A virtual method, `this` in ecx, that jumps on through a
+            // pointer with the stack as it came: thiscall, the method it
+            // jumps to taking off the arguments it was passed. MSVC
+            // tinyxml2's `XMLComment::Accept(visitor)`, `return
+            // visitor->Visit(*this)`. Change 819, `KIRE_X86_TAIL_POPS_OFF`.)
+            None if regs.as_slice() == [x86::RCX]
+                && !crate::switches::on("KIRE_X86_TAIL_POPS_OFF")
+                && self.method_classes().contains_key(&a)
+                && x86::jumps_on_through_pointer(self, a) =>
+            {
+                4 * stack_args? as u32
+            }
+            None => return None,
+        };
         if pops % 4 != 0 {
             return None;
         }
@@ -10495,8 +10562,17 @@ pub fn compilable_with(ctx: &Ctx, u: &UnitTypes, texts: &[String]) -> String {
         // `double`, `__asinl_finite`. Change 626, `KIRE_V0_WIDE_DECL_OFF`.)
         let wide = s.ret_type.as_ref().is_some_and(|t| t.size == 16)
             && !crate::switches::on("KIRE_V0_WIDE_DECL_OFF");
+        // (A `float` its own code gives, in xmm0 or v0: the unit
+        // calling it declares it so, as its own unit does. SDL3 x64's
+        // `SDL_GetDefaultSDRWhitePoint` jumping on to
+        // `SDL_GetSurfaceSDRWhitePoint`, declared `double` there, `float`
+        // since 816: run side by side, the binary's 4 bytes of a double.
+        // Change 817, `KIRE_FLOAT_DECL_OFF`.)
+        let float4 = s.ret_type.as_ref().is_some_and(|t| t.kind == proto::TKind::Float && t.size == 4)
+            && !crate::switches::on("KIRE_FLOAT_DECL_OFF");
         match s.ret {
             Some(ir::Loc::Reg(r)) if r == arm64::V0 && wide => Some("__m128"),
+            Some(ir::Loc::Reg(r)) if (r == x86::XMM0 || r == arm64::V0) && float4 => Some("float"),
             Some(ir::Loc::Reg(r)) if r == x86::XMM0 || r == arm64::V0 || simplify::is_fpu(r) => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::D0 => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::S0 => Some("float"),
@@ -10645,8 +10721,17 @@ pub fn compilable_many_at(
         // `double`, `__asinl_finite`. Change 626, `KIRE_V0_WIDE_DECL_OFF`.)
         let wide = s.ret_type.as_ref().is_some_and(|t| t.size == 16)
             && !crate::switches::on("KIRE_V0_WIDE_DECL_OFF");
+        // (A `float` its own code gives, in xmm0 or v0: the unit
+        // calling it declares it so, as its own unit does. SDL3 x64's
+        // `SDL_GetDefaultSDRWhitePoint` jumping on to
+        // `SDL_GetSurfaceSDRWhitePoint`, declared `double` there, `float`
+        // since 816: run side by side, the binary's 4 bytes of a double.
+        // Change 817, `KIRE_FLOAT_DECL_OFF`.)
+        let float4 = s.ret_type.as_ref().is_some_and(|t| t.kind == proto::TKind::Float && t.size == 4)
+            && !crate::switches::on("KIRE_FLOAT_DECL_OFF");
         match s.ret {
             Some(ir::Loc::Reg(r)) if r == arm64::V0 && wide => Some("__m128"),
+            Some(ir::Loc::Reg(r)) if (r == x86::XMM0 || r == arm64::V0) && float4 => Some("float"),
             Some(ir::Loc::Reg(r)) if r == x86::XMM0 || r == arm64::V0 || simplify::is_fpu(r) => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::D0 => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::S0 => Some("float"),

@@ -1863,7 +1863,7 @@ fn dos_program_as_a_file() {
     let out = p.run(&["strings", "--binary", "prog.exe", "hello from dos"]);
     assert_has(&out, "20       40  ascii   load module");
     let out = p.run(&["functions", "prog.exe"]);
-    assert_has(&out, "a DOS program, kept as a file without code");
+    assert_has(&out, "entry");
     let out = p.run(&["unpack", "prog.exe"]);
     assert_has(
         &out,
@@ -1898,8 +1898,9 @@ fn unreadable_files_say_what_they_are() {
             ": an OS/2 LX executable that can't be read: past the end",
         ),
         (
+            // (An NE header truncated before its 64-byte end: can't be read.)
             "ne.exe",
-            mz(b"NE"),
+            mz(b"NE")[..0x90].to_vec(),
             "(an NE executable (16-bit Windows 3.x or OS/2 1.x)",
         ),
         ("le.exe", mz(b"LE"), "(an LE executable"),
@@ -3033,7 +3034,7 @@ fn unpacked_on_aarch64() {
     let q = Project::new("unpack-aarch64-off");
     q.run(&["add", "--no-deps", &fx("packed/fnptrs-a64-upx")]);
     let (ok, _, err) = q.try_run_env(&["unpack", "fnptrs-a64-upx"], &[("KIRE_UNPACK_AARCH64_OFF", "1")]);
-    assert!(!ok && err.contains("only x86-64 and AArch64"), "{err}");
+    assert!(!ok && err.contains("only x86, x86-64, and AArch64"), "{err}");
 }
 
 #[test]
@@ -6703,13 +6704,15 @@ fn frame_pointer_register_like_any_other() {
     // its own, not the first's on both.
     let out = decompiled("decompile/fpreg-O2", "pick");
     assert!(!out.contains("stack pointer differs"), "{out}");
-    assert_has(&out, "rbp = &var_78;\n        fill(&var_78, 32);");
-    assert_has(&out, "rbp = &var_50;\n        fill(&var_58, 48);");
+    // (Each a buffer of the size passed with it since change 826: the
+    // second pointer 8 bytes into it, not a variable of its own.)
+    assert_has(&out, "rbp = var_78;\n        fill(var_78, 32);");
+    assert_has(&out, "rbp = &var_58[8];\n        fill(var_58, 48);");
     assert_has(&out, "rbx = use(rbp);");
     // Off: as before.
     let out = objdump_env(&["--decompile=pick", &fx("decompile/fpreg-O2")], &[("KIRE_FP_MERGE_OFF", "1")]);
     assert_has(&out, "stack pointer differs");
-    assert_has(&out, "rbx = use(&var_78);");
+    assert_has(&out, "rbx = use(var_78);");
 }
 
 #[test]

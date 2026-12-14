@@ -59,6 +59,7 @@ pub fn reg_name(r: u8, bits: u32, width: u8) -> String {
         (_, 1) if i < 8 => format!("{}l", &NAMES32[i][1..]),
         (_, 1) => format!("{}b", NAMES64[i]),
         _ if bits == 32 && i < 8 => NAMES32[i].to_string(),
+        _ if bits == 16 && i < 8 => NAMES32[i][1..].to_string(),
         _ => NAMES64[i].to_string(),
     }
 }
@@ -4190,6 +4191,22 @@ impl<'a> Lifter<'a> {
                 // The value returned is decided later.
                 out.push(StmtKind::Return(None));
             }
+            M::Retf if self.bits == 16 => {
+                out.push(StmtKind::Return(None));
+            }
+            M::Int if self.bits == 16 => {
+                let vec = ins.immediate8();
+                out.push(StmtKind::Call {
+                    ret: Some(Loc::Reg(RAX)),
+                    ret2: None,
+                    callee: Callee::Named(format!("int_{vec:02x}h")),
+                    args: vec![Expr::Loc(Loc::Reg(RAX)), Expr::Loc(Loc::Reg(RDX))],
+                    clobbers: vec![Loc::Reg(RAX)],
+                    arg_regs: Vec::new(),
+                    tail: false,
+                    hints: CallHints::default(),
+                });
+            }
             // ecx (rcx) counted down, or tested: `loop`, `loope`, `loopne`,
             // `jecxz`.
             M::Loop | M::Loope | M::Loopne | M::Jecxz | M::Jrcxz
@@ -5381,7 +5398,16 @@ impl<'a> Lifter<'a> {
 
     fn callee(&self, ins: &Instruction) -> Callee {
         match ins.op0_kind() {
-            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            OpKind::NearBranch16 => {
+                let target = (ins.ip() & !0xffff) | ins.near_branch16() as u64;
+                follow_thunks(self.ctx, target, self.bits)
+            }
+            OpKind::FarBranch16 => {
+                let target =
+                    ((ins.far_branch_selector() as u64) << 16) | ins.far_branch16() as u64;
+                follow_thunks(self.ctx, target, self.bits)
+            }
+            OpKind::NearBranch32 | OpKind::NearBranch64 => {
                 follow_thunks(self.ctx, ins.near_branch_target(), self.bits)
             }
             OpKind::Memory => {
@@ -5657,10 +5683,81 @@ pub fn ret_pops(ctx: &Ctx, t: u64) -> Option<u32> {
                 pops = Some(pops.map_or(n, |p| p.max(n)));
             }
         }
+        // No `ret`: a function that jumps on to others with the stack as
+        // it came takes off what they take off (`add ecx, 4; jmp
+        // GetStr`, MSVC tinyxml2's `XMLAttribute::Name()`: thiscall like
+        // the function it jumps to). Change 819, `KIRE_X86_TAIL_POPS_OFF`.
+        if pops.is_none()
+            && !crate::switches::on("KIRE_X86_TAIL_POPS_OFF")
+            && let Some(exits) = tail_exits(&d)
+            && !exits.is_empty()
+        {
+            let mut all: Option<u32> = None;
+            for e in exits {
+                let n = ret_pops(ctx, e?)?;
+                if all.is_some_and(|a| a != n) {
+                    return None;
+                }
+                all = Some(n);
+            }
+            pops = all;
+        }
         pops
     })();
     ctx.pops.borrow_mut().insert(t, r);
     r
+}
+
+/// A function without `ret` that only jumps on, with the stack as it
+/// came (nothing pushed, popped, called or put in esp): where it jumps
+/// out of its code to, None for a jump through a register or memory.
+/// None when it does anything else to the stack.
+pub fn tail_exits(d: &Decoded) -> Option<Vec<Option<u64>>> {
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut exits = Vec::new();
+    for ins in d.insns.values() {
+        if ins.stack_pointer_increment() != 0
+            || matches!(ins.flow_control(), FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return)
+            || info.info(ins).used_registers().iter().any(|u| {
+                u.register().full_register() == Register::RSP
+                    && matches!(u.access(), iced_x86::OpAccess::Write | iced_x86::OpAccess::CondWrite
+                        | iced_x86::OpAccess::ReadWrite | iced_x86::OpAccess::ReadCondWrite)
+            })
+        {
+            return None;
+        }
+        match ins.flow_control() {
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch if is_near(ins) => {
+                let to = ins.near_branch_target();
+                if !d.insns.contains_key(&to) {
+                    exits.push(Some(to));
+                }
+            }
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => return None,
+            FlowControl::IndirectBranch => {
+                // (A jump table's targets are its own code.)
+                if d.tables.contains_key(&ins.ip()) {
+                    return None;
+                }
+                exits.push(None);
+            }
+            FlowControl::Interrupt | FlowControl::Exception => return None,
+            _ => {}
+        }
+    }
+    Some(exits)
+}
+
+/// A function without `ret` that only jumps on (`tail_exits`), one of
+/// its jumps through a register or memory: what it takes off isn't in
+/// its code.
+pub fn jumps_on_through_pointer(ctx: &Ctx, t: u64) -> bool {
+    let Some(code) = (ctx.code_from)(t, 0x10000) else {
+        return false;
+    };
+    let d = discover(&code, t, 32, ctx, &[], false);
+    !d.insns.values().any(|i| i.mnemonic() == Mnemonic::Ret)
+        && tail_exits(&d).is_some_and(|e| e.contains(&None))
 }
 
 /// The import slot a call goes through: `call [slot]`, or a call to a
@@ -7223,5 +7320,47 @@ fn reads_rdx(ins: &Instruction) -> bool {
             .iter()
             .any(|r| *r != Register::None && r.full_register() == Register::RDX),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    fn decoded(hex: &str, at: u64) -> Decoded {
+        let code: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut dec = Decoder::with_ip(32, &code, at, DecoderOptions::NONE);
+        let mut insns = BTreeMap::new();
+        while dec.can_decode() {
+            let i = dec.decode();
+            insns.insert(i.ip(), i);
+        }
+        Decoded {
+            insns,
+            leaders: BTreeSet::new(),
+            tables: HashMap::default(),
+            data: Vec::new(),
+            sizes: HashMap::default(),
+            start: at,
+            reached: 0,
+            junk: 0,
+            zeros: 0,
+        }
+    }
+
+    /// `add ecx, 4; jmp f` jumps on to f with the stack as it came; `mov
+    /// edx, ecx; ...; jmp eax` through a register; a push before the jump
+    /// changes the stack (change 819).
+    #[test]
+    fn jumps_on_with_the_stack_as_it_came() {
+        let d = decoded("83c104e968f6ffff", 0x40dec0);
+        assert_eq!(tail_exits(&d), Some(vec![Some(0x40d530)]));
+        let d = decoded("8bd18b4c24048b01895424048b4018ffe0", 0x40c190);
+        assert_eq!(tail_exits(&d), Some(vec![None]));
+        let d = decoded("51e968f6ffff", 0x40dec0);
+        assert_eq!(tail_exits(&d), None);
     }
 }

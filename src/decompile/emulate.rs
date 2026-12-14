@@ -338,6 +338,8 @@ pub struct Machine<'a> {
     pub mips_kseg_alias: bool,
     /// Per-DSO relocated `(lo, hi, gp)` ranges for MIPS shared-library calls.
     mips_module_gps: Vec<(u64, u64, u64)>,
+    /// MIPS FPU control registers (`cfc1`/`ctc1`, e.g. FCSR = reg 31).
+    mips_fcsr: [u32; 32],
     /// Embedded ARM32 / Cortex-M exception vector table base (e.g. `0x0`,
     /// `0xFFFF_0000`, or Cortex-M VTOR such as `0x0800_0000`). When set,
     /// `svc` dispatches to the vector table instead of Linux EABI syscalls.
@@ -1576,6 +1578,7 @@ impl<'a> Machine<'a> {
                     .iter()
                     .any(|s| s.alloc && (0x8000_0000..0xc000_0000).contains(&s.vma)),
             mips_module_gps: Vec::new(),
+            mips_fcsr: [0; 32],
             arm_vector_base: if obj.arch == crate::model::Arch::Arm {
                 // Auto-enable ARM exception vector dispatch for bare-metal images
                 // mapped at 0x0 or high vectors 0xFFFF_0000 (not Linux ELFs at 0x10000+).
@@ -1712,7 +1715,7 @@ impl<'a> Machine<'a> {
             .is_some_and(|s| b >= s.vma && b < s.vma + s.size)
     }
 
-    fn region(&self, a: u64) -> Option<&'static str> {
+    pub fn region(&self, a: u64) -> Option<&'static str> {
         let rs = &self.mem.regions;
         let (n, lo, hi, kind) = self.mem.last.get();
         if n == rs.len() && a >= lo && a < hi {
@@ -6650,13 +6653,18 @@ impl<'a> Machine<'a> {
             }
             // (Not where code goes on into bytes written in its own
             // section: a later stage of the stub decrypting itself where
-            // it runs, as ASProtect's loader does in `.data`.)
+            // it runs, as ASProtect's loader does in `.data`. Nor where
+            // it jumps into VirtualAlloc'd `heap`/`mapped` memory or the
+            // stack: multi-stage protector loaders unpack a second stage
+            // there before decrypting the real program into the PE's own
+            // image sections (`binary`).)
             // (Nor, in the stub's own section, unless the code that went
             // there is somewhere else and jumped: a loader that wrote the
             // program over its own first stage, ASProtect's, going to it
             // from memory it allocated. Not a call: ASProtect's test of a
             // `ret` it writes there and calls.)
             if let Some((lo, hi)) = self.stop_on_written
+                && self.region(pc) == Some("binary")
                 && (pc < lo
                     || pc >= hi
                     || (own_section && prev.is_some_and(|p| (p < lo || p >= hi) && !self.called_from(p))))
@@ -6909,24 +6917,25 @@ impl<'a> Machine<'a> {
         }
         // The instruction there and the next ones, as the disassembly
         // prints them (in the order they lie, not as they will run).
-        let thumb = self.arm32 && self.thumb;
+        let thumb = self.arm32 && (self.thumb || (pc & 1) != 0);
+        let base_pc = if self.arm32 { pc & !1 } else { pc };
         let mut next = Vec::new();
-        if let (Ok(bytes), Some(mut d)) = (self.read(pc, 128), crate::disasm::code_decoder(self.obj.arch, self.big, thumb)) {
+        if let (Ok(bytes), Some(mut d)) = (self.read(base_pc, 128), crate::disasm::code_decoder(self.obj.arch, self.big, thumb)) {
             let names = |a: u64| self.name_of(a);
             let mut off = 0usize;
             while next.len() < 10 && off + 16 <= bytes.len() {
-                let i = d.decode(&bytes[off..], pc + off as u64, false, &names);
+                let i = d.decode(&bytes[off..], base_pc + off as u64, false, &names);
                 if i.len == 0 {
                     break;
                 }
-                next.push(json!({ "address": format!("{:x}", pc + off as u64), "text": i.text }));
+                next.push(json!({ "address": format!("{:x}", base_pc + off as u64), "text": i.text }));
                 off += i.len;
             }
         }
         let text = next.first().map(|n| n["text"].clone());
         json!({
-            "pc": format!("{pc:x}"),
-            "function": self.name_of(pc).or_else(|| (self.ctx.inside)(pc).map(|(n, off)| format!("{n}+0x{off:x}"))),
+            "pc": format!("{base_pc:x}"),
+            "function": self.name_of(base_pc).or_else(|| (self.ctx.inside)(base_pc).map(|(n, off)| format!("{n}+0x{off:x}"))),
             "instruction": text,
             "next": next,
             "thumb": self.arm32.then_some(thumb),
@@ -7853,7 +7862,9 @@ impl<'a> Machine<'a> {
         };
         // (A call of the program's own: counted by its name; an import's
         // where its thunk is reached.)
-        let call = matches!(ctl, Ctl::Call(_) | Ctl::CallReg(_)) || (matches!(ctl, Ctl::CallIf(..)) && to != after);
+        let call = matches!(ctl, Ctl::Call(_) | Ctl::CallReg(_))
+            || (matches!(ctl, Ctl::CallIf(..)) && to != after)
+            || matches!(ctl, Ctl::JumpReg(r) if r == super::mips::T9);
         if call && self.thunk_name(to).is_none() {
             let label = self.name_of(to).unwrap_or_else(|| format!("sub_{to:x}"));
             if self.trace_calls && !label.starts_with("sub_") && !label.contains("+0x") {
@@ -10890,7 +10901,17 @@ impl<'a> Machine<'a> {
                     // `swl`, `swr`: the bytes from the address to the word's
                     // end or start, as the byte order puts them).
                     "__builtin_thread_pointer" | "__rdhwr29" if self.mips.is_some() => V::I(self.fs_base),
-                    n if self.mips.is_some() && (n.starts_with("__cfc1_") || n.starts_with("__ctc1_")) => V::I(0),
+                    n if self.mips.is_some() && n.starts_with("__cfc1_") => {
+                        let idx = n.strip_prefix("__cfc1_").and_then(|s| s.parse::<usize>().ok()).unwrap_or(31) & 31;
+                        V::I(self.mips_fcsr[idx] as u64)
+                    }
+                    n if self.mips.is_some() && n.starts_with("__ctc1_") => {
+                        let idx = n.strip_prefix("__ctc1_").and_then(|s| s.parse::<usize>().ok()).unwrap_or(31) & 31;
+                        if let Some(v) = vals.first() {
+                            self.mips_fcsr[idx] = as_u(*v, 4) as u32;
+                        }
+                        V::I(0)
+                    }
                     "__lwl" | "__lwr" | "__swl" | "__swr" if self.mips.is_some() && vals.len() == 2 => {
                         return self.mips_unaligned(&name, as_u(vals[0], 4), as_u(vals[1], 4));
                     }

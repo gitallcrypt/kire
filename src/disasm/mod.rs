@@ -83,6 +83,9 @@ pub fn code_decoder(arch: Arch, big: bool, thumb: bool) -> Option<Box<dyn InsnDe
 /// The decoder for `obj`'s code: as `make_decoder`, MIPS by its byte
 /// order and ISA level.
 fn decoder_for(obj: &Obj, intel: bool) -> Option<Box<dyn InsnDecoder>> {
+    if obj.is_16bit() {
+        return Some(Box::new(x86::X86Decoder::new(16, intel)));
+    }
     if obj.arch == Arch::Mips {
         if let Some(object::File::Elf32(f)) = &obj.file {
             let level = mips::level(object::read::elf::FileHeader::e_flags(f.elf_header(), f.endian()).0)?;

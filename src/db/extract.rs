@@ -305,6 +305,11 @@ pub fn extract(
             }
         };
         f.functions = Some(fx);
+    } else if functions && obj.is_16bit() {
+        let _s = crate::progress::step(format!("{name}: 16-bit functions found"));
+        let fx = crate::functions::find_with(obj, true, None, hints);
+        crate::progress::say(&format!("{name}: {} functions", fx.list.len()));
+        f.functions = Some(fx);
     }
     // How it was built: with its debug file and its functions' prologues.
     let funcs: Vec<u64> = f
@@ -330,12 +335,62 @@ pub fn extract(
 
     f.kind = match file.map(|f| f.kind()) {
         None if obj.format_name == "msdos" => "executable",
+        None if obj.format_name == "ne-i8086" => {
+            if crate::ne::parse(obj.data).is_some_and(|n| n.is_dll) {
+                "shared-library"
+            } else {
+                "executable"
+            }
+        }
         Some(ObjectKind::Relocatable) => "object",
         Some(ObjectKind::Executable) => "executable",
         Some(ObjectKind::Dynamic) => "shared-library",
         Some(ObjectKind::Core) => "core",
         _ => "unknown",
     };
+
+    if file.is_none() && obj.format_name == "ne-i8086"
+        && let Some(n) = crate::ne::parse(obj.data)
+    {
+        if let Some(e) = n.entry_vma {
+            f.entry = e;
+        }
+        if !n.module_name.is_empty() {
+            f.soname = Some(n.module_name.clone());
+        }
+        for m in n.imported_modules {
+            f.deps.push(DepRow {
+                library: m,
+                kind: "needed",
+            });
+        }
+        for e in n.exports {
+            let sec_name = obj
+                .sections
+                .iter()
+                .find(|s| s.contains(e.vma))
+                .map(|s| s.name.clone());
+            f.symbols.push(SymRow {
+                name: e.name,
+                version: None,
+                address: e.vma,
+                size: 0,
+                kind: "text",
+                binding: "global",
+                section: sec_name,
+                exported: true,
+                ordinal: Some(e.ordinal as u32),
+                forwarder: None,
+            });
+        }
+    } else if file.is_none() && obj.format_name == "msdos"
+        && let Some(m) = crate::mz::parse(obj.data)
+    {
+        let entry = (m.cs as u64).wrapping_mul(16).wrapping_add(m.ip as u64);
+        if obj.sections.iter().any(|s| s.contains(entry)) {
+            f.entry = entry;
+        }
+    }
 
     if let Some(file) = file {
         match file {
@@ -362,7 +417,7 @@ pub fn extract(
         let code: HashSet<&str> = obj
             .sections
             .iter()
-            .filter(|s| s.code)
+            .filter(|s| s.code && obj.format_name != "msdos")
             .map(|s| s.name.as_str())
             .collect();
         // Without `scan_strings` (the file is in the project already), only

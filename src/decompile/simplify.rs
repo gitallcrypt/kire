@@ -277,6 +277,24 @@ fn step(e: Expr) -> Expr {
             // [rsp+8], xmm0`). Change 728.)
             Expr::Const(0, _) if !fl => Expr::Const(0, w),
             Expr::FConst(v, _) if !fl && v == 0.0 && v.is_sign_positive() => Expr::Const(0, w),
+            // (The low lane of a packed conversion of a scalar, `movss
+            // xmm0, [esp+0xd0]; cvtps2pd xmm0, xmm0`, MSVC's float to
+            // double: the conversion, `(double)a2`, not the vector's bits
+            // passed on (`_mm_cvtps_pd(a2)` given to `printf`'s `%g`, 16
+            // bytes on the stack, MSVC tinyxml2's
+            // `XMLAttribute::SetAttribute(float)`). Change 827,
+            // `KIRE_PACKED_CVT_LOW_OFF`.)
+            Expr::Call(ref c, ref args)
+                if fl
+                    && let [a] = args.as_slice()
+                    && let Callee::Named(n) = &**c
+                    && ((n == "_mm_cvtps_pd" && w == 8 && width(a) == 4)
+                        || (n == "_mm_cvtpd_ps" && w == 4 && width(a) == 8))
+                    && !crate::switches::on("KIRE_PACKED_CVT_LOW_OFF") =>
+            {
+                let from = width(a);
+                simplify(Expr::FloatToFloat(b(a.clone()), from, w))
+            }
             x => Expr::Bits(b(x), w, fl),
         },
         // A float constant widened: the double, where it reads the same
@@ -1140,6 +1158,13 @@ mod tests {
     #[test]
     fn folds() {
         let rax = Expr::reg(0);
+        // The low lane of `cvtps2pd` of a 4-byte float: `(double)x`
+        // (change 827).
+        let cvt = Expr::Call(Box::new(Callee::Named("_mm_cvtps_pd".into())), vec![Expr::Param(1, 4)]);
+        assert_eq!(
+            simplify(Expr::Bits(Box::new(cvt), 8, true)),
+            Expr::FloatToFloat(Box::new(Expr::Param(1, 4)), 4, 8)
+        );
         // (rax + 8) - 8
         let e = Expr::bin(
             BinOp::Sub,

@@ -590,6 +590,30 @@ fn param_used_as_a_float() {
     assert_eq!(super::passes::param_float_width(&f, 0), None);
 }
 
+/// A stack parameter kept in its slot from the start (its address is
+/// taken) and returned on the x87 stack by a float load of the slot is a
+/// `double` (change 818); one whose slot is also given another value
+/// isn't.
+#[test]
+fn param_in_its_slot_returned_as_a_float() {
+    let slot = || Expr::StackAddr(4);
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            StmtKind::Store(slot(), Expr::Param(0, 8), 8),
+            StmtKind::Return(Some(Expr::Load(Box::new(slot()), 8, true))),
+        ],
+    )]);
+    f.params = vec![(Loc::Stack(4, 8), 8)];
+    f.returns = Some((Loc::Reg(super::x86::FPU0), 8));
+    assert_eq!(super::passes::param_float_width(&f, 0), Some(8));
+    f.blocks[0].stmts.insert(
+        1,
+        Stmt::new(StmtKind::Store(slot(), Expr::c(1, 8), 8), 0x1001),
+    );
+    assert_eq!(super::passes::param_float_width(&f, 0), None);
+}
+
 #[test]
 fn jump_without_an_address_out_of_the_function() {
     // A jump put in where a block was split has no address of its own; one
@@ -1120,4 +1144,63 @@ fn a_conditional_move_before_its_branch_is_the_move() {
     // (`KIRE_ARM32_CHOICE_BRANCHED_OFF`: the choice both times.)
     assert!(matches!(func(false), StmtKind::Assign(Loc::Reg(3), Expr::Loc(Loc::Reg(1)))));
     assert!(matches!(func(true), StmtKind::Assign(Loc::Reg(3), Expr::Select(..))));
+}
+
+/// 32-bit x86: the low stack parameter compared unsigned only on the way
+/// where the high one was tested, past a branch never taken (MSVC's 64-bit
+/// compare in SQLite's `sqlite3Malloc(n)`: `test ecx, ecx; ja; jb; cmp
+/// esi, 0x7ffffeff; ja`) is one 64-bit parameter (change 808); not where
+/// the test is of what the high one points to (`dropCell`'s `*pRC`).
+#[test]
+fn a_64_bit_compare_of_two_stack_parameters_is_a_pair() {
+    use super::ir::CmpOp;
+    let p = |i: u32| Expr::Param(i, 4);
+    let func = |hi: Expr| {
+        let test = Expr::Cmp(CmpOp::Ne, Box::new(hi), Box::new(Expr::c(0, 4)), 4);
+        let low = Expr::Cmp(CmpOp::Ugt, Box::new(p(0)), Box::new(Expr::c(0x7ffffeff, 4)), 4);
+        let mut f = Func::from_stmts(&[
+            (0x1000, vec![StmtKind::Branch(test, 0x1030, 0x1010)]),
+            (0x1010, vec![StmtKind::Branch(Expr::c(0, 1), 0x1040, 0x1020)]),
+            (0x1020, vec![StmtKind::Branch(low, 0x1030, 0x1040)]),
+            (0x1030, vec![StmtKind::Return(None)]),
+            (0x1040, vec![StmtKind::Return(None)]),
+        ]);
+        f.conv = Conv::Cdecl32;
+        f.full = 4;
+        f.params = vec![(Loc::Stack(4, 4), 4), (Loc::Stack(8, 4), 4)];
+        f
+    };
+    assert_eq!(super::passes::pair_params(&func(p(1)), false), vec![0]);
+    let loaded = Expr::Load(Box::new(p(1)), 4, false);
+    assert_eq!(super::passes::pair_params(&func(loaded), false), Vec::<u8>::new());
+}
+
+/// 32-bit x86 without a prototype: a jump on to MSVC's `__allshl` (edx:eax
+/// by cl) is the function's result, the shift, as with one (change 809:
+/// cl x86 Lua's `luaV_shiftl` had `return __allshl();`).
+#[test]
+fn a_blind_jump_on_to_a_shift_helper_is_the_shift() {
+    let tail = StmtKind::Call {
+        ret: None,
+        ret2: None,
+        callee: Callee::Named("__allshl".into()),
+        args: Vec::new(),
+        clobbers: Vec::new(),
+        arg_regs: Vec::new(),
+        tail: true,
+        hints: CallHints::default(),
+    };
+    let mut f = Func::from_stmts(&[(0x1000, vec![tail])]);
+    f.conv = Conv::Cdecl32;
+    f.full = 4;
+    super::passes::helper_operators(&mut f, &|c| match c {
+        Callee::Named(n) => Some(n.clone()),
+        _ => None,
+    });
+    let kinds: Vec<&StmtKind> = f.blocks[0].stmts.iter().map(|s| &s.kind).collect();
+    assert!(
+        matches!(kinds.first(), Some(StmtKind::Assign(Loc::Stack(..), Expr::Bin(BinOp::Shl, ..)))),
+        "{kinds:?}"
+    );
+    assert!(matches!(kinds.last(), Some(StmtKind::Return(None))));
 }

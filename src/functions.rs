@@ -1,4 +1,4 @@
-//! Finding the functions in a binary, and the calls between them.
+﻿//! Finding the functions in a binary, and the calls between them.
 //!
 //! Functions are gathered from every source the file offers, so that
 //! stripped binaries still give a useful list:
@@ -235,6 +235,9 @@ pub fn find_with(
     hints: &CodeHints,
 ) -> Functions {
     let Some(file) = obj.file.as_ref() else {
+        if obj.is_16bit() {
+            return find_16bit(obj, hints);
+        }
         return Functions::default();
     };
     let mut f = Finder::new(obj);
@@ -426,6 +429,181 @@ fn dotnet_functions(obj: &Obj, asm: &crate::dotnet::Assembly) -> Functions {
                 callee,
                 target: c.target,
                 import,
+                tail: false,
+            });
+        }
+    }
+
+    Functions {
+        list,
+        calls,
+        refs: Vec::new(),
+        data: Vec::new(),
+    }
+}
+
+/// Discover functions and call edges in 16-bit x86 (`i8086`) binaries:
+/// - **16-bit NE** (Windows 3.x / OS/2 1.x): seeds from `entry_vma` and the
+///   Entry Table / Resident & Non-Resident Name Tables.
+/// - **DOS MZ**: seeds from `CS:IP` (`cs * 16 + ip`).
+///
+/// Follows 16-bit near (`call rel16`) and far (`call seg:off`) calls using
+/// `iced_x86::Decoder::with_ip(16, ...)`, stopping each function at `ret`/`retf`/`iret`.
+fn find_16bit(obj: &Obj, hints: &CodeHints) -> Functions {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+
+    let code_sec = |va: u64| {
+        obj.sections
+            .iter()
+            .find(|s| s.code && s.contents && va >= s.vma && va < s.vma + s.data.len() as u64)
+    };
+
+    // va -> (name, sources, exported)
+    let mut seeds: BTreeMap<u64, (Option<String>, u16, bool)> = BTreeMap::new();
+    if obj.format_name == "ne-i8086"
+        && let Some(n) = crate::ne::parse(obj.data)
+    {
+        if let Some(e) = n.entry_vma
+            && code_sec(e).is_some()
+        {
+            seeds.insert(e, (None, FROM_ENTRY, false));
+        }
+        for ex in n.exports {
+            if code_sec(ex.vma).is_some() {
+                let e = seeds.entry(ex.vma).or_insert((None, 0, false));
+                e.0 = Some(ex.name);
+                e.1 |= FROM_SYMBOL;
+                e.2 = true;
+            }
+        }
+    } else if obj.format_name == "msdos"
+        && let Some(m) = crate::mz::parse(obj.data)
+    {
+        let entry = (m.cs as u64).wrapping_mul(16).wrapping_add(m.ip as u64);
+        if code_sec(entry).is_some() {
+            seeds.insert(entry, (None, FROM_ENTRY, false));
+        }
+    }
+    for &a in &hints.functions {
+        if code_sec(a).is_some() {
+            let e = seeds.entry(a).or_insert((None, 0, false));
+            e.1 |= FROM_USER;
+        }
+    }
+
+    let mut work: Vec<u64> = seeds.keys().copied().collect();
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut fn_ends: HashMap<u64, u64> = HashMap::new();
+    let mut raw_calls: Vec<(u64, u64, u64)> = Vec::new(); // (caller_va, site, target_va)
+
+    while let Some(start) = work.pop() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let Some(sec) = code_sec(start) else {
+            continue;
+        };
+        // Follow basic blocks within the same segment (up to 512 instructions)
+        let mut bb_work = vec![start];
+        let mut bb_seen: HashSet<u64> = HashSet::new();
+        let mut max_end = start + 1;
+        let mut steps = 0usize;
+        while let Some(bb) = bb_work.pop() {
+            if !bb_seen.insert(bb) || bb < sec.vma || bb >= sec.vma + sec.data.len() as u64 {
+                continue;
+            }
+            let off = (bb - sec.vma) as usize;
+            let mut dec = Decoder::with_ip(16, &sec.data[off..], bb, DecoderOptions::NONE);
+            let mut ins = Instruction::default();
+            while dec.can_decode() && steps < 512 {
+                dec.decode_out(&mut ins);
+                steps += 1;
+                if ins.is_invalid() {
+                    break;
+                }
+                let next_ip = ins.next_ip();
+                max_end = max_end.max(next_ip);
+                match ins.flow_control() {
+                    FlowControl::Return | FlowControl::Exception => break,
+                    FlowControl::UnconditionalBranch => {
+                        if ins.op0_kind() == OpKind::NearBranch16 {
+                            let seg_base = sec.vma & !0xffff;
+                            let target = seg_base | ins.near_branch16() as u64;
+                            if target >= start && target < sec.vma + sec.data.len() as u64 {
+                                bb_work.push(target);
+                            }
+                        }
+                        break;
+                    }
+                    FlowControl::ConditionalBranch => {
+                        if ins.op0_kind() == OpKind::NearBranch16 {
+                            let seg_base = sec.vma & !0xffff;
+                            let target = seg_base | ins.near_branch16() as u64;
+                            if target >= start && target < sec.vma + sec.data.len() as u64 {
+                                bb_work.push(target);
+                            }
+                        }
+                    }
+                    FlowControl::Call => {
+                        let target = match ins.op0_kind() {
+                            OpKind::NearBranch16 => {
+                                Some((sec.vma & !0xffff) | ins.near_branch16() as u64)
+                            }
+                            OpKind::FarBranch16 => Some(
+                                ((ins.far_branch_selector() as u64) << 16)
+                                    | (ins.far_branch16() as u64),
+                            ),
+                            _ => None,
+                        };
+                        if let Some(t) = target
+                            && code_sec(t).is_some()
+                        {
+                            raw_calls.push((start, ins.ip(), t));
+                            if let std::collections::btree_map::Entry::Vacant(e) = seeds.entry(t) {
+                                e.insert((None, FROM_CALL, false));
+                                work.push(t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn_ends.insert(start, max_end);
+    }
+
+    let mut list: Vec<Function> = Vec::new();
+    let mut idx_by_va: HashMap<u64, usize> = HashMap::new();
+    for (va, (name, sources, exported)) in &seeds {
+        let Some(sec) = code_sec(*va) else { continue };
+        let end = fn_ends.get(va).copied().unwrap_or(va + 1).max(va + 1);
+        idx_by_va.insert(*va, list.len());
+        list.push(Function {
+            section: sec.index,
+            section_name: sec.name.clone(),
+            address: *va,
+            size: end - *va,
+            size_known: false,
+            size_measured: true,
+            name: name.clone(),
+            name_rank: if name.is_some() { 3 } else { 0 },
+            sources: *sources,
+            exported: *exported,
+            import: None,
+            sig: None,
+            thumb: false,
+        });
+    }
+
+    let mut calls = Vec::new();
+    for (caller_va, site, target_va) in raw_calls {
+        if let Some(&caller) = idx_by_va.get(&caller_va) {
+            calls.push(Call {
+                caller,
+                site,
+                callee: idx_by_va.get(&target_va).copied(),
+                target: Some(target_va),
+                import: None,
                 tail: false,
             });
         }
@@ -3509,7 +3687,9 @@ fn name_main(obj: &Obj, list: &mut [Function], calls: &[Call], stored: &[crate::
             f.name_rank = 9;
         }
     }
-    if let Some((m, name)) = msvc_winmain(obj, list, calls) {
+    if let Some((m, name)) = msvc_winmain(obj, list, calls)
+        .or_else(|| msvc_console_or_dllmain(obj, list, calls))
+    {
         if let Some(f) = list.iter_mut().find(|f| f.address == m)
             && f.name.is_none()
         {
@@ -3697,6 +3877,127 @@ fn msvc_winmain(obj: &Obj, list: &[Function], calls: &[Call]) -> Option<(u64, &'
                     }
                     _ => false,
                 };
+            }
+        }
+    }
+    None
+}
+
+/// An MSVC console program's `main` / `wmain` or a DLL's `DllMain` from the
+/// C runtime's start-up (`__scrt_common_main_seh` / `dllmain_dispatch`).
+fn msvc_console_or_dllmain(
+    obj: &Obj,
+    list: &[Function],
+    calls: &[Call],
+) -> Option<(u64, &'static str)> {
+    use object::Object;
+    if !matches!(obj.arch, Arch::X86 | Arch::X86_64) || crate::switches::on("KIRE_WINMAIN_OFF") {
+        return None;
+    }
+    let file = obj.file.as_ref()?;
+    if file.format() != object::BinaryFormat::Pe {
+        return None;
+    }
+    // Already named by symbols/PDB.
+    if list
+        .iter()
+        .any(|f| matches!(f.name.as_deref(), Some("main" | "wmain" | "DllMain" | "_DllMain@12")))
+    {
+        return None;
+    }
+    let is_dll = matches!(
+        file.flags(),
+        object::FileFlags::Coff { characteristics }
+            if characteristics.0 & object::pe::IMAGE_FILE_DLL.0 != 0
+    );
+
+    // Gather functions within 3 hops of `entry`.
+    let mut reached: Vec<usize> = (0..list.len())
+        .filter(|&i| list[i].sources & FROM_ENTRY != 0)
+        .collect();
+    let mut from = 0;
+    for _ in 0..3 {
+        let to = reached.len();
+        for k in from..to {
+            let f = reached[k];
+            for c in calls.iter().filter(|c| c.caller == f) {
+                if let Some(t) = c.callee
+                    && list[t].import.is_none()
+                    && !reached.contains(&t)
+                {
+                    reached.push(t);
+                }
+            }
+        }
+        from = to;
+    }
+
+    if is_dll {
+        // In MSVC `dllmain_dispatch` (1 hop from `_DllMainCRTStartup`),
+        // `DllMain(hinst, reason, reserved)` is the non-import, non-entry
+        // callee with the most call sites inside `dllmain_dispatch` (called
+        // on both attach and detach, or directly once from a small dispatch).
+        for &fi in reached.iter().skip(1) {
+            let mut by_callee: Vec<usize> = calls
+                .iter()
+                .filter(|c| c.caller == fi)
+                .filter_map(|c| c.callee)
+                .filter(|&t| {
+                    list[t].import.is_none()
+                        && list[t].sources & FROM_ENTRY == 0
+                        && list[t].name.is_none()
+                })
+                .collect();
+            by_callee.sort_unstable();
+            // Look for a callee invoked >= 2 times in dllmain_dispatch (attach + detach)
+            let mut best: Option<(usize, usize)> = None;
+            let mut i = 0;
+            while i < by_callee.len() {
+                let mut j = i + 1;
+                while j < by_callee.len() && by_callee[j] == by_callee[i] {
+                    j += 1;
+                }
+                let cnt = j - i;
+                if cnt >= 2 && best.is_none_or(|(bc, _)| cnt > bc) {
+                    best = Some((cnt, by_callee[i]));
+                }
+                i = j;
+            }
+            if let Some((_, target)) = best {
+                return Some((list[target].address, "DllMain"));
+            }
+        }
+        return None;
+    }
+
+    // Console EXE: look for the startup function that calls `__getmainargs`,
+    // `__wgetmainargs`, `__p___argv`, `__p___wargv`, or
+    // `_get_initial_narrow_environment` / `_get_initial_wide_environment`,
+    // and pick the next non-import call before `exit` / `_cexit` / `ExitProcess`.
+    for &fi in &reached {
+        let mut fcalls: Vec<&Call> = calls.iter().filter(|c| c.caller == fi).collect();
+        fcalls.sort_by_key(|c| c.site);
+        let mut saw_args: Option<bool> = None; // Some(wide)
+        for c in fcalls {
+            if let Some(imp) = &c.import {
+                match imp.name.as_str() {
+                    "__getmainargs" | "__p___argv" | "_get_initial_narrow_environment" => {
+                        saw_args = Some(false);
+                    }
+                    "__wgetmainargs" | "__p___wargv" | "_get_initial_wide_environment" => {
+                        saw_args = Some(true);
+                    }
+                    "exit" | "_cexit" | "_exit" | "ExitProcess" if saw_args.is_some() => {
+                        break;
+                    }
+                    _ => {}
+                }
+            } else if let Some(wide) = saw_args
+                && let Some(t) = c.callee
+                && list[t].import.is_none()
+                && list[t].name.is_none()
+            {
+                return Some((list[t].address, if wide { "wmain" } else { "main" }));
             }
         }
     }

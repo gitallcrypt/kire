@@ -391,6 +391,57 @@ fn handle(conn: &Connection, mut req: Request, state: &State) {
     } else if let Some(id) = req
         .url()
         .strip_prefix("/api/binary/")
+        .and_then(|r| r.strip_suffix("/download"))
+        .and_then(|id| id.parse::<i64>().ok())
+    {
+        // Download the raw binary bytes (from kept bytes in the project or disk).
+        let row: Result<(String, String, String), _> = conn.query_row(
+            "SELECT name, path, sha256 FROM binaries WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        );
+        match row.map_err(db_err).and_then(|(name, path, sha)| {
+            let bytes = super::store::read_stored_conn(conn, &sha)
+                .or_else(|| super::funcs::load_binary(&path, &sha).ok().map(|b| (*b.data).clone()))
+                .ok_or_else(|| {
+                    (
+                        404,
+                        format!("binary bytes not kept in project and not readable at {path}"),
+                    )
+                })?;
+            Ok((name, bytes))
+        }) {
+            Ok((name, bytes)) => {
+                let file: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let resp = Response::from_data(bytes)
+                    .with_header(header("Content-Type", "application/octet-stream"))
+                    .with_header(header(
+                        "Content-Disposition",
+                        &format!("attachment; filename=\"{file}\""),
+                    ))
+                    .with_header(header("X-Content-Type-Options", "nosniff"))
+                    .with_header(header("Cache-Control", "no-store"));
+                let _ = req.respond(resp);
+                return;
+            }
+            Err((code, msg)) => (
+                code,
+                "application/json",
+                json!({ "error": msg }).to_string(),
+            ),
+        }
+    } else if let Some(id) = req
+        .url()
+        .strip_prefix("/api/binary/")
         .and_then(|r| r.strip_suffix("/compilable"))
         .and_then(|id| id.parse::<i64>().ok())
     {
@@ -801,6 +852,11 @@ pub(crate) fn change(
             )
             .map_err(bad)?;
             Ok(json!({ "output": out }))
+        }
+        (Method::Post, ["binary", id, "keep"]) => {
+            let (raw, kept, already) =
+                super::store::keep_one(conn, parse_id(id)?).map_err(bad)?;
+            Ok(json!({ "kept": true, "size": raw, "compressed": kept, "already": already }))
         }
         (Method::Post, ["binary", id, "name_callbacks"]) => {
             let b = parse_id(id)?;
@@ -1849,8 +1905,9 @@ pub(crate) fn api(
                 .map_err(|_| (404, format!("no type {name} in binary {b}")))?;
             type_detail(conn, tid)
         }
+        ["goto"] => super::goto::goto_any(conn, None, &p.text("q")),
         ["binary", id, "function", addr] => function_at(conn, parse_id(id)?, addr),
-        ["binary", id, "goto"] => super::goto::goto(conn, parse_id(id)?, &p.text("q")),
+        ["binary", id, "goto"] => super::goto::goto_any(conn, Some(parse_id(id)?), &p.text("q")),
         ["binary", id, "protos"] => protos(conn, parse_id(id)?, &p.text("names")),
         ["headers"] => super::headers::list(conn).map_err(|m| (500, m)),
         ["consts"] => super::consts::list(conn).map_err(|m| (500, m)),
@@ -2202,7 +2259,9 @@ fn binary(conn: &Connection, id: i64) -> ApiResult {
         "SELECT id, name, path, sha256, size, format, arch, kind, bits, endian, printf('%x', entry) AS entry,
                 CASE WHEN image_base IS NULL THEN NULL ELSE printf('%x', image_base) END AS image_base,
                 soname, interpreter, rpath, runpath, build_id, pdb_path, explicit, added_at,
-                debug_file, debug_kind, debug_note
+                debug_file, debug_kind, debug_note,
+                EXISTS(SELECT 1 FROM binary_files f WHERE f.sha256 = binaries.sha256) AS bytes_kept,
+                (SELECT LENGTH(f.data) FROM binary_files f WHERE f.sha256 = binaries.sha256) AS bytes_kept_size
          FROM binaries WHERE id = ?1",
         &[&id],
     )?;
@@ -5515,7 +5574,19 @@ fn decompile_links(
         let Some(r) = c.remote.as_ref() else { continue };
         let mut ns: Vec<String> = Vec::new();
         if let Some(imp) = &c.import {
-            ns.push(imp.rsplit('!').next().unwrap_or(imp).to_string());
+            if let Some((lib, sym)) = imp.split_once('!') {
+                ns.push(sym.to_string());
+                if let Some(ord) = sym.strip_prefix('#').and_then(|s| s.parse::<u64>().ok())
+                    && let Some(ord_name) = crate::decompile::looked_up::ordinal_name(lib, ord)
+                {
+                    ns.push(ord_name);
+                }
+            } else {
+                ns.push(imp.clone());
+            }
+        }
+        if !r.label.is_empty() && !r.label.starts_with('#') {
+            ns.push(r.label.clone());
         }
         if let Some(t) = c.target
             && let Some(n) = names.get(&(t as u64))

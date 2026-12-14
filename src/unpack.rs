@@ -995,8 +995,8 @@ pub fn unpack(obj: &Obj, max_steps: Option<u64>) -> Result<Outcome, String> {
     let mut steps = 0;
     while let Some(at) = r.reached
         && let Some(ret) = m.top_of_stack()
-        && ret >= stub.vma
-        && ret < stub.end()
+        && ((ret >= stub.vma && ret < stub.end())
+            || matches!(m.region(ret), Some("heap") | Some("mapped")))
         && called.len() < 16
     {
         called.push(at);
@@ -1023,6 +1023,27 @@ pub fn unpack(obj: &Obj, max_steps: Option<u64>) -> Result<Outcome, String> {
     if r.reached.is_none() {
         m.restore_pre_error_if_any();
     }
+    // Multi-layer packer stubs (e.g. double-packed UPX): if the first OEP
+    // itself starts with a known packer stub prologue (`pushad; mov esi, ...`
+    // or `pushfq`/UPX x64 stub), keep unpacking through up to 4 layers.
+    let mut layer_steps = r.steps;
+    for _ in 0..3 {
+        let Some(oep) = r.reached else { break };
+        if !looks_like_nested_stub(&mut m, oep, obj.bits64) {
+            break;
+        }
+        let oep_page = oep & !0xfff;
+        m.written.clear();
+        m.stop_on_written = Some((oep_page, oep_page.saturating_add(0x2000)));
+        let next = m.resume(oep);
+        layer_steps = layer_steps.saturating_add(next.steps);
+        if next.reached.is_some() {
+            r = next;
+        } else {
+            break;
+        }
+    }
+    r.steps = layer_steps;
     let mut facts = Vec::new();
     crate::packing::facts(obj, &mut facts);
     let packer = facts
@@ -1244,10 +1265,12 @@ fn unpack_elf(obj: &Obj, step_limit: u64) -> Result<Outcome, String> {
     // (The stub runs as Linux starts it on either: what it does is the
     // system's, its own machine's instructions run by the emulator.)
     let machine: u16 = match obj.arch {
+        Arch::X86 => 3,
         Arch::X86_64 => 62,
         Arch::Aarch64 if !crate::switches::on("KIRE_UNPACK_AARCH64_OFF") => 183,
-        _ => return Err("only x86-64 and AArch64 ELF programs are unpacked so far".into()),
+        _ => return Err("only x86, x86-64, and AArch64 ELF programs are unpacked so far".into()),
     };
+    let is_32 = obj.arch == Arch::X86;
     let entry = file.entry();
     let ctx = crate::decompile::context_with(obj, Box::new(|_| None), Vec::new());
     let mut m = Machine::with_libraries(obj, &ctx, Vec::new())?;
@@ -1265,10 +1288,14 @@ fn unpack_elf(obj: &Obj, step_limit: u64) -> Result<Outcome, String> {
         b[..n].copy_from_slice(&d[o..o + n]);
         u64::from_le_bytes(b)
     };
-    if d.len() < 64 {
+    if d.len() < if is_32 { 52 } else { 64 } {
         return Err("not an ELF file".into());
     }
-    let (phoff, phentsize, phnum) = (rd(32, 8), rd(54, 2).max(56), rd(56, 2));
+    let (phoff, phentsize, phnum) = if is_32 {
+        (rd(28, 4), rd(42, 2).max(32), rd(44, 2))
+    } else {
+        (rd(32, 8), rd(54, 2).max(56), rd(56, 2))
+    };
     // The program's own code segments other than the stub's (the entry's,
     // DT_INIT's): a protector decrypts the program there in place, and
     // running what it wrote there is the program starting.
@@ -1285,17 +1312,28 @@ fn unpack_elf(obj: &Obj, step_limit: u64) -> Result<Outcome, String> {
     let mut load_phdr_va: Option<u64> = None;
     for i in 0..phnum as usize {
         let o = phoff as usize + i * phentsize as usize;
-        if o + 56 > d.len() {
+        if o + if is_32 { 32 } else { 56 } > d.len() {
             break;
         }
-        let (t, fl, poff, va, fsz, msz) = (
-            rd(o, 4),
-            rd(o + 4, 4),
-            rd(o + 8, 8),
-            rd(o + 16, 8),
-            rd(o + 32, 8),
-            rd(o + 40, 8),
-        );
+        let (t, fl, poff, va, fsz, msz) = if is_32 {
+            (
+                rd(o, 4),
+                rd(o + 24, 4),
+                rd(o + 4, 4),
+                rd(o + 8, 4),
+                rd(o + 16, 4),
+                rd(o + 20, 4),
+            )
+        } else {
+            (
+                rd(o, 4),
+                rd(o + 4, 4),
+                rd(o + 8, 8),
+                rd(o + 16, 8),
+                rd(o + 32, 8),
+                rd(o + 40, 8),
+            )
+        };
         if t == 6 && va != 0 {
             phdr_va = Some(va);
         } else if t == 1 && load_phdr_va.is_none() && poff <= phoff && phoff < poff + fsz {
@@ -1489,13 +1527,21 @@ fn rebuild_elf(
     in_place: Option<(Option<u64>, &[u8])>,
 ) -> Result<Vec<u8>, String> {
     let h = match in_place {
-        Some((_, file)) => file.get(..64).ok_or("not an ELF file")?.to_vec(),
+        Some((_, file)) => file.get(..64.min(file.len())).ok_or("not an ELF file")?.to_vec(),
         None => m.read(base, 64)?,
     };
+    if h.len() < 52 {
+        return Err("not an ELF file".into());
+    }
+    let is_32 = h[4] == 1;
     let u16at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u64;
     let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().expect("4")) as u64;
     let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().expect("8"));
-    let (phoff, phentsize, phnum) = (u64at(&h, 32), u16at(&h, 54), u16at(&h, 56));
+    let (phoff, phentsize, phnum) = if is_32 {
+        (u32at(&h, 28), u16at(&h, 42).max(32), u16at(&h, 44))
+    } else {
+        (u64at(&h, 32), u16at(&h, 54).max(56), u16at(&h, 56))
+    };
     let ph = match in_place {
         Some((_, file)) => file
             .get(phoff as usize..(phoff + phentsize * phnum) as usize)
@@ -1507,14 +1553,25 @@ fn rebuild_elf(
     let segs: Vec<(u64, u64, u64, u64, u64, u64)> = (0..phnum as usize)
         .map(|i| {
             let o = i * phentsize as usize;
-            (
-                u32at(&ph, o),
-                u32at(&ph, o + 4),
-                u64at(&ph, o + 8),
-                u64at(&ph, o + 16),
-                u64at(&ph, o + 32),
-                u64at(&ph, o + 40),
-            )
+            if is_32 {
+                (
+                    u32at(&ph, o),
+                    u32at(&ph, o + 24),
+                    u32at(&ph, o + 4),
+                    u32at(&ph, o + 8),
+                    u32at(&ph, o + 16),
+                    u32at(&ph, o + 20),
+                )
+            } else {
+                (
+                    u32at(&ph, o),
+                    u32at(&ph, o + 4),
+                    u64at(&ph, o + 8),
+                    u64at(&ph, o + 16),
+                    u64at(&ph, o + 32),
+                    u64at(&ph, o + 40),
+                )
+            }
         })
         .collect();
     let mut segs = segs;
@@ -1729,10 +1786,10 @@ fn rebuild_elf(
             secs.push((name.into(), 4, 2 | info_flag, a, o, n, dynsym_ix, 0, 8, 24));
         }
     }
+    let entry_val = if is_32 { u32at(&out, 24) } else { u64at(&out, 24) };
     let mut note = format!(
-        "{NOTE} from {from}; packer: {}; the stub at 0x{stub:x} ran {steps} instructions; the program's entry point 0x{:x}; section headers made from its segments",
+        "{NOTE} from {from}; packer: {}; the stub at 0x{stub:x} ran {steps} instructions; the program's entry point 0x{entry_val:x}; section headers made from its segments",
         packer.as_deref().unwrap_or("unknown"),
-        u64at(&out, 24)
     )
     .into_bytes();
     note.push(0);
@@ -1772,22 +1829,41 @@ fn rebuild_elf(
         out.push(0);
     }
     let shoff = out.len() as u64;
-    for (i, s) in secs.iter().enumerate() {
-        out.extend(name_at[i].to_le_bytes());
-        out.extend(s.1.to_le_bytes());
-        out.extend(s.2.to_le_bytes());
-        out.extend(s.3.to_le_bytes());
-        out.extend(s.4.to_le_bytes());
-        out.extend(s.5.to_le_bytes());
-        out.extend(s.6.to_le_bytes());
-        out.extend(s.7.to_le_bytes());
-        out.extend(s.8.to_le_bytes());
-        out.extend(s.9.to_le_bytes());
+    if is_32 {
+        for (i, s) in secs.iter().enumerate() {
+            out.extend(name_at[i].to_le_bytes());
+            out.extend((s.1).to_le_bytes());
+            out.extend((s.2 as u32).to_le_bytes());
+            out.extend((s.3 as u32).to_le_bytes());
+            out.extend((s.4 as u32).to_le_bytes());
+            out.extend((s.5 as u32).to_le_bytes());
+            out.extend(s.6.to_le_bytes());
+            out.extend(s.7.to_le_bytes());
+            out.extend((s.8 as u32).to_le_bytes());
+            out.extend((s.9 as u32).to_le_bytes());
+        }
+        out[32..36].copy_from_slice(&(shoff as u32).to_le_bytes());
+        out[46..48].copy_from_slice(&40u16.to_le_bytes());
+        out[48..50].copy_from_slice(&(secs.len() as u16).to_le_bytes());
+        out[50..52].copy_from_slice(&(last as u16).to_le_bytes());
+    } else {
+        for (i, s) in secs.iter().enumerate() {
+            out.extend(name_at[i].to_le_bytes());
+            out.extend(s.1.to_le_bytes());
+            out.extend(s.2.to_le_bytes());
+            out.extend(s.3.to_le_bytes());
+            out.extend(s.4.to_le_bytes());
+            out.extend(s.5.to_le_bytes());
+            out.extend(s.6.to_le_bytes());
+            out.extend(s.7.to_le_bytes());
+            out.extend(s.8.to_le_bytes());
+            out.extend(s.9.to_le_bytes());
+        }
+        out[40..48].copy_from_slice(&shoff.to_le_bytes());
+        out[58..60].copy_from_slice(&64u16.to_le_bytes());
+        out[60..62].copy_from_slice(&(secs.len() as u16).to_le_bytes());
+        out[62..64].copy_from_slice(&(last as u16).to_le_bytes());
     }
-    out[40..48].copy_from_slice(&shoff.to_le_bytes());
-    out[58..60].copy_from_slice(&64u16.to_le_bytes());
-    out[60..62].copy_from_slice(&(secs.len() as u16).to_le_bytes());
-    out[62..64].copy_from_slice(&(last as u16).to_le_bytes());
     Ok(out)
 }
 
@@ -2010,7 +2086,8 @@ pub fn rebuild(obj: &Obj, u: &Unpacked, from: &str) -> Result<Vec<u8>, String> {
         flags: u32,
     }
     let mut outs: Vec<Out> = Vec::new();
-    let code_end = unwind_end(d, dirs, ndirs, &u.sections, base);
+    let code_end = unwind_end(d, dirs, ndirs, &u.sections, base)
+        .or_else(|| (!plus).then(|| heuristic_code_end_32(&u.sections, u.original_entry, &u.imports)).flatten());
     let mut matched_u = vec![false; u.sections.len()];
     for i in 0..nsec {
         let h = table + 40 * i;
@@ -2152,7 +2229,101 @@ pub fn rebuild(obj: &Obj, u: &Unpacked, from: &str) -> Result<Vec<u8>, String> {
     // (The signature no longer holds, nor the packer's bound imports.)
     dir(4, 0, 0);
     dir(11, 0, 0);
+    // Keep a DLL's base relocations usable: if directory 5 (BASERELOC) is
+    // present and non-zero, make sure IMAGE_FILE_RELOCS_STRIPPED (0x0001) is
+    // cleared in COFF characteristics.
+    if ndirs > 5 {
+        let reloc_rva = get32(&out, dirs + 40);
+        let reloc_sz = get32(&out, dirs + 44);
+        if reloc_rva != 0 && reloc_sz != 0 {
+            let chars = get16(&out, coff + 18);
+            put16(&mut out, coff + 18, chars & !0x0001);
+        }
+    }
     Ok(out)
+}
+
+/// Heuristic check for a nested packer stub (multi-layer UPX): detects common
+/// x86 (`pushad; mov esi, imm32`) and x86-64 UPX stub prologues at `oep`.
+fn looks_like_nested_stub(m: &mut Machine, oep: u64, bits64: bool) -> bool {
+    let Ok(b) = m.read(oep, 16) else {
+        return false;
+    };
+    if !bits64 {
+        // Classic 32-bit UPX stub: `60 be ?? ?? ?? ??` (pushad; mov esi, imm32)
+        if b.len() >= 6 && b[0] == 0x60 && matches!(b[1], 0xbe | 0xe8) {
+            return true;
+        }
+    } else {
+        // 64-bit UPX stub: `53 55 56 57 48 8d 35` or `9c 50 53 51 52 55 56 57`
+        if b.len() >= 7 && &b[..7] == b"\x53\x55\x56\x57\x48\x8d\x35" {
+            return true;
+        }
+        if b.len() >= 6 && b[0] == 0x9c && b[1] == 0x50 && b[2] == 0x53 && b[3] == 0x51 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Heuristic code/data split for 32-bit PE binaries unpacked from a single
+/// packer section (e.g. UPX `UPX0`) where there is no 64-bit `.pdata` unwind
+/// table. Uses the lowest import-slot page after `oep` (MSVC/MinGW place the
+/// IAT at the start of `.rdata` immediately after `.text`), or falls back to
+/// scanning 4 KiB pages for the first string/data-heavy page without x86
+/// function prologues.
+fn heuristic_code_end_32(
+    sections: &[(String, u64, Vec<u8>)],
+    oep: u64,
+    imports: &[Import],
+) -> Option<u64> {
+    let (_, vma, bytes) = sections
+        .iter()
+        .find(|s| oep >= s.1 && oep < s.1 + s.2.len() as u64)?;
+    let sec_end = vma + bytes.len() as u64;
+    let first_after_oep = (oep & !0xfff) + 0x1000;
+    if first_after_oep >= sec_end {
+        return None;
+    }
+    // 1. Lowest IAT page strictly after OEP inside the same section.
+    let min_iat_page = imports
+        .iter()
+        .map(|i| i.slot & !0xfff)
+        .filter(|&p| p >= first_after_oep && p < sec_end)
+        .min();
+
+    // 2. Scan pages up to min_iat_page for the first data/string page with no
+    //    standard x86 function prologues (`push ebp; mov ebp, esp`).
+    let limit = min_iat_page.unwrap_or(sec_end);
+    let mut page = first_after_oep;
+    while page < limit {
+        let off = (page - vma) as usize;
+        let end = (off + 0x1000).min(bytes.len());
+        let sl = &bytes[off..end];
+        let has_prologue = sl
+            .windows(3)
+            .any(|w| w == [0x55, 0x8b, 0xec] || w == [0x55, 0x89, 0xe5]);
+        if !has_prologue {
+            // Count null-terminated printable ASCII strings of length >= 5
+            let mut str_runs = 0usize;
+            let mut run = 0usize;
+            for &b in sl {
+                if (0x20..0x7f).contains(&b) {
+                    run += 1;
+                } else {
+                    if b == 0 && run >= 5 {
+                        str_runs += 1;
+                    }
+                    run = 0;
+                }
+            }
+            if str_runs >= 4 {
+                return Some(page);
+            }
+        }
+        page += 0x1000;
+    }
+    min_iat_page
 }
 
 /// Where the code ends, by the unwind table (64-bit code's exception

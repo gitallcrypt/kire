@@ -155,6 +155,31 @@ pub fn decompress_xz(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Decompress raw LZMA2 chunks (used by 7z `0x21` coder) given the 1-byte
+/// dictionary-size property.
+pub fn decompress_lzma2_raw(data: &[u8], dict_prop: u8, max_out: usize) -> Result<Vec<u8>, String> {
+    let dict_size = lzma2_dict_size(dict_prop)?;
+    let mut out = Vec::new();
+    decompress_lzma2_into(data, dict_size, max_out, &mut out)?;
+    Ok(out)
+}
+
+/// Decompress raw LZMA1 stream (used by 7z `0x030101` coder and NSIS LZMA)
+/// given the 5-byte LZMA properties (`lc/lp/pb` + LE32 dict size) and an
+/// optional expected uncompressed size.
+pub fn decompress_lzma_props(
+    props: &[u8; 5],
+    data: &[u8],
+    unpack_size: Option<u64>,
+    max_out: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(13 + data.len());
+    buf.extend_from_slice(props);
+    buf.extend_from_slice(&unpack_size.unwrap_or(u64::MAX).to_le_bytes());
+    buf.extend_from_slice(data);
+    decompress_lzma_alone(&buf, max_out)
+}
+
 fn read_vli(data: &[u8]) -> Result<(u64, usize), String> {
     let mut val = 0u64;
     for (i, &b) in data.iter().take(9).enumerate() {

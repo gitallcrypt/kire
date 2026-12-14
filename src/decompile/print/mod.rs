@@ -1539,7 +1539,20 @@ impl<'a> Printer<'a> {
             });
         }
         // (Slots past the last parameter the code uses: parameters too.)
-        if gaps && f.params.iter().all(|(l, _)| matches!(l, Loc::Stack(..))) {
+        // (Also past register ones first, thiscall's `this` in ecx: MSVC
+        // tinyxml2's `XMLPrinter::PrintString(p, restricted)` reads its
+        // `bool` as `arg_8`, which was a local of its own beside the
+        // `unused_2` it was declared with. Change 814,
+        // `KIRE_X86_REG_PARAM_GAPS_OFF`.)
+        let stack_after_regs = if crate::switches::on("KIRE_X86_REG_PARAM_GAPS_OFF") {
+            f.params.iter().all(|(l, _)| matches!(l, Loc::Stack(..)))
+        } else {
+            f.params
+                .iter()
+                .skip_while(|(l, _)| matches!(l, Loc::Reg(_)))
+                .all(|(l, _)| matches!(l, Loc::Stack(..)))
+        };
+        if gaps && stack_after_regs {
             let end = self
                 .slot_widths
                 .keys()
@@ -1562,12 +1575,20 @@ impl<'a> Printer<'a> {
         // C that compiles, 32-bit Windows: as many 4-byte parameters as it
         // takes off the stack (and in registers) where it reads fewer
         // (`Ctx::guessed_conv`: its callers pass that many).
+        // (Counted in 4-byte words: a `double` or 64-bit parameter is two,
+        // MSVC tinyxml2's `DoubleAttribute(name, defaultValue)` taking 12
+        // bytes off, not given a fourth (change 813).)
+        let wide: usize = if crate::switches::on("KIRE_X86_POPS_NOT_VARIADIC_OFF") {
+            0
+        } else {
+            f.params.iter().map(|(_, w)| (*w as usize).div_ceil(4).saturating_sub(1)).sum()
+        };
         if self.ctx.compilable.get()
             && f.proto.is_none()
             && let Some((_, n)) = self.ctx.guessed_conv(self.start.get())
-            && params.len() < n
+            && params.len() + wide < n
         {
-            for k in params.len()..n {
+            for k in params.len() + wide..n {
                 params.push(format!("int32_t unused_{k}"));
             }
         }

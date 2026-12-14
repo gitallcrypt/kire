@@ -363,6 +363,9 @@ fn escaping_objects(
     let mut covers: HashMap<i64, i64> = HashMap::default();
     // Constants passed right after a slot's address (see `look`).
     let mut sized_by: HashMap<i64, Vec<i64>> = HashMap::default();
+    // The same, by a callee of the binary nothing declares (not a string
+    // instruction's count of words, `__movs4(p, &var_e0, 55)`).
+    let mut sized_unknown: HashMap<i64, Vec<i64>> = HashMap::default();
     // Passed to a callee nothing declares (what it reads through the
     // pointer not known: `passed_neighbours`, change 610).
     let mut unknown_callee: HashSet<i64> = HashSet::default();
@@ -396,6 +399,9 @@ fn escaping_objects(
             // perhaps its size, whatever the callee is.)
             if let Some(n) = konst(args.get(k + 1)).filter(|n| (2..=0x10000).contains(n)) {
                 sized_by.entry(*o).or_default().push(n);
+                if p.is_none() && !matches!(c, Callee::Named(_)) {
+                    sized_unknown.entry(*o).or_default().push(n);
+                }
             }
             let opaque = match &p {
                 None => true,
@@ -599,6 +605,7 @@ fn escaping_objects(
     passed.dedup();
     held.sort_unstable();
     held.dedup();
+    let held_all = held.clone();
     held.retain(|o| passed.binary_search(o).is_err());
     // (Held: only slots read and never written as themselves follow, up
     // to the last of them: what else would write them is the pointer.)
@@ -740,6 +747,38 @@ fn escaping_objects(
                 .unwrap_or(o);
             end = end.max(top_indexed + 1);
         }
+        // (Passed to a callee nothing declares with a constant after it,
+        // and the address of a slot within that many bytes taken too, or
+        // nothing else there read or written, the slot itself read or
+        // written as bytes at most: a buffer of that size. MSVC
+        // tinyxml2's `XMLAttribute::SetAttribute(int)`: `char buf[200]`
+        // given to its `snprintf`, then `strlen(buf)` inlined, `lea ecx,
+        // [buf+1]` ... `sub edi, ecx`, had been `int32_t var_cc` and
+        // `var_cb`, two variables C lays out as it likes;
+        // `XMLElement::SetText(float)` an `int32_t` the text overran.
+        // Change 826, `KIRE_PASSED_SIZE_BUFFER_OFF`.)
+        let mut sized_cap: Option<i64> = None;
+        if !held
+            && unknown_callee.contains(&o)
+            && !crate::switches::on("KIRE_PASSED_SIZE_BUFFER_OFF")
+            // (One size wherever it is passed: an object passed with
+            // other numbers after it, a printer's `PushText(&p, 11)` and
+            // more, says nothing of its size.)
+            && let Some(&b) = sized_unknown.get(&o).filter(|v| v.iter().all(|x| *x == v[0])).and_then(|v| v.first())
+            && o + b <= 0
+            && b > w0
+            && b >= f.full as i64
+            // (Read or written here as bytes at most: a number kept in the
+            // slot passed with a code after it, `send(ctx, msg, &rep, 19)`,
+            // is no buffer of 19.)
+            && w0 <= 1
+            && (addressed.keys().chain(held_all.iter()).any(|h| *h > o && *h < o + b)
+                || width.range(o + w0.max(1)..o + b).next().is_none())
+            && o + b > end
+        {
+            end = o + b;
+            sized_cap = Some(end);
+        }
         // (At least what a string instruction or `memset` covers.)
         if let Some(&b) = covers.get(&o)
             && o + b > end
@@ -762,8 +801,9 @@ fn escaping_objects(
                 end
             };
             let next = width.range(end..).next().map_or(top, |(&n, _)| n.min(top));
-            if next > end {
-                end = next;
+            // (Not past the size it was passed with.)
+            if next > end && sized_cap.is_none_or(|c| c > end) {
+                end = next.min(sized_cap.unwrap_or(i64::MAX));
             }
             // (Indexed: the slots after it read and written as themselves
             // are its elements too, `yy[1]` beside `yy[i]`, up to a

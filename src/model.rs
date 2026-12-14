@@ -123,7 +123,12 @@ impl<'a> Obj<'a> {
         } else {
             data
         };
-        // A DOS program: a file without code (see `mz`).
+        // A 16-bit New Executable (Windows 3.x / OS/2 1.x): segments mapped
+        // at `seg_idx * 0x10000`, disassembled as 16-bit x86 (`i8086`).
+        if !lx && let Some(n) = crate::ne::parse(data) {
+            return Ok(Obj::ne(path, data, &n));
+        }
+        // A DOS MZ executable (16-bit real mode).
         if !lx
             && !crate::switches::on("KIRE_MZ_OFF")
             && let Some(m) = crate::mz::parse(data)
@@ -199,9 +204,69 @@ impl<'a> Obj<'a> {
         })
     }
 
-    /// A DOS program: its load module as one section of data (16-bit code
-    /// isn't disassembled), at the address of its offset in the load
-    /// module.
+    /// Whether this binary uses 16-bit x86 (`i8086`) instructions (DOS MZ or 16-bit NE).
+    pub fn is_16bit(&self) -> bool {
+        self.arch_name == "i8086"
+    }
+
+    /// A 16-bit NE executable or DLL (Windows 3.x / OS/2 1.x).
+    pub fn ne(path: &str, data: &'a [u8], n: &crate::ne::Ne) -> Obj<'a> {
+        let sections: Vec<Section<'a>> = n
+            .segments
+            .iter()
+            .map(|s| {
+                let mut flags = vec!["ALLOC".to_string()];
+                if !s.data.is_empty() {
+                    flags.push("CONTENTS".into());
+                    flags.push("LOAD".into());
+                }
+                if s.is_code {
+                    flags.push("CODE".into());
+                } else {
+                    flags.push("DATA".into());
+                }
+                Section {
+                    index: None,
+                    name: format!(
+                        "{}{}",
+                        if s.is_code { "CODE" } else { "DATA" },
+                        s.index
+                    ),
+                    size: s.mem_size,
+                    header_size: s.file_len as u64,
+                    vma: s.vma,
+                    lma: s.vma,
+                    file_off: s.file_off,
+                    align_pow: 4,
+                    flags,
+                    contents: !s.data.is_empty(),
+                    alloc: true,
+                    code: s.is_code,
+                    data: Cow::Owned(s.data.clone()),
+                }
+            })
+            .collect();
+        Obj {
+            path: path.to_string(),
+            data,
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections,
+            bits64: false,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(false),
+            pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
+            arm_code: std::sync::Mutex::new(None),
+            machine: None,
+            format_name: "ne-i8086".into(),
+            arch_name: "i8086".into(),
+            arch: Arch::X86,
+            relocatable: false,
+        }
+    }
+
+    /// A DOS MZ program: its load module as 16-bit x86 code & data, at offset 0.
     pub fn dos(path: &str, data: &'a [u8], m: &crate::mz::Mz) -> Obj<'a> {
         let body = &data[m.header as usize..m.load_end as usize];
         let section = Section {
@@ -213,13 +278,13 @@ impl<'a> Obj<'a> {
             lma: 0,
             file_off: m.header,
             align_pow: 4,
-            flags: ["CONTENTS", "ALLOC", "LOAD", "DATA"]
+            flags: ["CONTENTS", "ALLOC", "LOAD", "CODE", "DATA"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
             contents: true,
             alloc: true,
-            code: false,
+            code: true,
             data: Cow::Borrowed(body),
         };
         Obj {
@@ -237,7 +302,7 @@ impl<'a> Obj<'a> {
             machine: None,
             format_name: "msdos".into(),
             arch_name: "i8086".into(),
-            arch: Arch::Other,
+            arch: Arch::X86,
             relocatable: false,
         }
     }
@@ -944,7 +1009,7 @@ pub fn what_it_is(data: &[u8]) -> Option<&'static str> {
     let new_header = |sig: &[u8]| -> Option<&'static str> {
         match sig {
             b"LE" => Some("an LE executable (a Windows VxD or a DOS extender's): not supported"),
-            b"NE" => Some("an NE executable (16-bit Windows 3.x or OS/2 1.x): not supported"),
+            b"NE" => Some("an NE executable (16-bit Windows 3.x or OS/2 1.x) whose headers can't be read"),
             b"PE" => Some("a PE executable whose headers can't be read"),
             _ => None,
         }

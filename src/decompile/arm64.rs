@@ -462,6 +462,20 @@ fn jump_table(
             }
             break;
         }
+        // (No range check found: not an entry leading into the table read
+        // so far, the padding after it (an offset of 0 from the table).
+        // MSVC ARM64 Lua's `markmt`: its table of 8
+        // read as 13, the four zeros after it taken for jumps on to
+        // `markmt+0x14c`, with every argument register, and so seven
+        // parameters for it and all that call it. Change 806,
+        // `KIRE_ARM64_TABLE_INTO_ITSELF_OFF`.)
+        if count.is_none()
+            && t >= table
+            && t < table + (i + 1) * w
+            && !crate::switches::on("KIRE_ARM64_TABLE_INTO_ITSELF_OFF")
+        {
+            break;
+        }
         out.push(t);
     }
     let how = if given {

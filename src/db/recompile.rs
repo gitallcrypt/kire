@@ -261,6 +261,7 @@ static __inline float __bf_v(__m128 x) { return x.f32[0]; }
 static __inline float __bf_f(float x) { return x; }
 #define __bits_float(x) _Generic((x), __m128: __bf_v, float: __bf_f, double: __bf_f, default: __bf_i)(x)
 void __debugbreak(void);
+unsigned short _byteswap_ushort(unsigned short);
 unsigned long _byteswap_ulong(unsigned long);
 unsigned __int64 _byteswap_uint64(unsigned __int64);
 long long _InterlockedExchange64(volatile long long *, long long);
@@ -298,6 +299,7 @@ unsigned __int64 __readfsqword(unsigned long);
 #define __builtin_fabsf(x) ((x) < 0 ? -(x) : (x))
 double sqrt(double);
 #define __builtin_sqrt(x) sqrt(x)
+#define __builtin_bswap16(x) _byteswap_ushort(x)
 #define __builtin_bswap32(x) _byteswap_ulong(x)
 #define __builtin_bswap64(x) _byteswap_uint64(x)
 long _InterlockedExchange(long volatile *, long);

@@ -27,7 +27,20 @@ pub(crate) struct Region {
 pub(crate) fn layout(obj: &crate::model::Obj) -> (Vec<Region>, u64) {
     let len = obj.data.len() as u64;
     let mut parts: Vec<Region> = Vec::new();
-    // (A DOS program: its header, load module and overlay.)
+    // (16-bit NE executable/DLL or DOS MZ program: headers, segments/load module, overlay.)
+    if obj.format_name == "ne-i8086"
+        && let Some((p, past)) = crate::ne::file_layout(obj.data)
+    {
+        let parts = p
+            .into_iter()
+            .map(|x| Region {
+                start: x.0,
+                end: x.1,
+                what: x.2,
+            })
+            .collect();
+        return (parts, past);
+    }
     if obj.format_name == "msdos"
         && let Some((p, past)) = crate::mz::file_layout(obj.data)
     {
@@ -341,9 +354,13 @@ fn scan(data: &[u8], base: u64, max: usize) -> Vec<Value> {
         } else if rest.starts_with(b"PK\x03\x04") {
             found = Some(("zip archive entry".into(), 4));
         } else if rest.starts_with(b"MSCF\0\0\0\0") {
-            found = Some(("cabinet archive".into(), 8));
+            found = Some((crate::sfx::list_cab(rest), 8));
         } else if rest.starts_with(b"7z\xbc\xaf\x27\x1c") {
-            found = Some(("7-zip archive".into(), 6));
+            found = Some((crate::sfx::list_7z(rest), 6));
+        } else if rest.len() >= 28 && &rest[4..20] == crate::sfx::NSIS_MAGIC {
+            found = Some((crate::sfx::list_nsis(rest), 28));
+        } else if rest.starts_with(crate::sfx::INNO_MAGIC) {
+            found = Some((crate::sfx::list_inno(rest), crate::sfx::INNO_MAGIC.len()));
         } else if rest.starts_with(b"Rar!\x1a\x07\x01\x00") {
             found = Some(("RAR 5 archive".into(), 8));
         } else if rest.starts_with(b"Rar!\x1a\x07\x00") {
@@ -710,6 +727,20 @@ pub(crate) fn unpack(
         if let Some(res) = crate::firmware::extract_firmware(&own) {
             let fw = res?;
             return Ok(Got::Archive(fw.files, fw.summary));
+        }
+        // Self-extracting archives (CAB, 7-Zip, NSIS, Inno Setup): extract
+        // their files directly without running the stub.
+        {
+            let past = match (obj.format_name == "lx-i386")
+                .then(|| crate::lx::file_layout(&own))
+                .flatten()
+            {
+                Some((_, o)) => o as usize,
+                None => layout(obj).1 as usize,
+            };
+            if let Some(Ok(sfx)) = crate::sfx::extract_sfx(&own, past) {
+                return Ok(Got::Archive(sfx.files, sfx.summary));
+            }
         }
         // A RAR archive after the program (a self-extractor's): its files
         // unpacked here, each checked by its CRC32, the stub not run.

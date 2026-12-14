@@ -573,6 +573,7 @@ async function renderBinary(page, id, tab, params, seq) {
   const facts = [
     ["Kind", kindName(b.kind)], ["Format", b.format], ["Architecture", `${b.arch}, ${b.bits}-bit, ${b.endian}-endian`],
     ["Size", size(b.size)], ["Added", b.explicit ? "By you" : "As a dependency"],
+    ["Bytes", b.bytes_kept ? `Kept in project (${size(b.bytes_kept_size)} compressed)` : "On disk only"],
   ];
   if (b.soname && b.soname !== b.name) facts.push([b.format.startsWith("pe") ? "Export name" : "Soname", b.soname]);
   const head = h("div", { class: "title-row" }, h("h1", {}, b.name));
@@ -594,6 +595,27 @@ async function renderBinary(page, id, tab, params, seq) {
     };
     head.append(h("span", { class: "title-tools" }, rm, msg));
   }
+  // Keep bytes in the project, or download the raw binary.
+  if (writable() && !b.bytes_kept) {
+    const keepMsg = h("span", { class: "note" });
+    const keepBtn = h("button", { type: "button", class: "quiet",
+      title: "Store a compressed copy of this binary's bytes inside the project database so it travels without the original file" }, "Keep bytes");
+    keepBtn.onclick = async () => {
+      keepBtn.disabled = true;
+      keepMsg.textContent = "Keeping…";
+      try {
+        await send("POST", `binary/${id}/keep`);
+        state.detail.delete(id);
+        await route();
+      } catch (err) {
+        keepMsg.textContent = err.message;
+        keepBtn.disabled = false;
+      }
+    };
+    head.append(keepBtn, keepMsg);
+  }
+  head.append(h("a", { class: "button quiet", href: `/api/binary/${id}/download`, download: b.name,
+    title: "Download the raw binary file (from the copy kept in the project, or from disk)" }, "Download binary"));
   // The whole program as C that compiles: for tools that search source.
   head.append(h("a", { class: "button quiet", href: `/api/binary/${id}/compilable`, download: `${b.name}.c`,
     title: "Every function decompiled, as one C file that compiles (gcc or clang, -std=gnu17 -fno-strict-aliasing -fwrapv) with the types, globals and prototypes they use: to search, or to give to tools that read source code. A big program takes a while." }, "Download as C"));
@@ -4061,9 +4083,18 @@ function initTheme() {
 
 async function start() {
   initTheme();
-  document.getElementById("search").addEventListener("submit", (ev) => {
+  document.getElementById("search").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const q = document.getElementById("search-q").value.trim();
+    if (q && /[+!(]/.test(q)) {
+      try {
+        const r = await api("goto?q=" + enc(q));
+        if (r && r.href) {
+          location.hash = r.call_before ? `${r.href}&call=${r.call_before}` : r.href;
+          return;
+        }
+      } catch { /* not a module+offset expression; fall through to symbol search */ }
+    }
     location.hash = "#/symbols" + (q ? "?q=" + enc(q) : "");
   });
   document.getElementById("filter").addEventListener("input", debounce(renderSidebar, 80));

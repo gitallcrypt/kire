@@ -144,11 +144,94 @@ fn number(t: &str) -> Option<u64> {
     u64::from_str_radix(h, 16).ok()
 }
 
+/// Normalize a module name by stripping directory prefixes and common
+/// executable/library extensions.
+fn module_stem(name: &str) -> String {
+    let n = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let s = n.to_ascii_lowercase();
+    // Strip versioned ELF soname suffixes like `.so.6` or `.so.1.2.3`.
+    if let Some((a, rest)) = s.split_once(".so.")
+        && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return a.to_string();
+    }
+    match s.rsplit_once('.') {
+        Some((a, "exe" | "dll" | "so" | "sys" | "dylib" | "efi")) => a.to_string(),
+        _ => s,
+    }
+}
+
+/// Extract a leading module name from a crash-address expression such as
+/// `libfoo.so+0x1234`, `prog.exe!main+0x10`, or `./libfoo.so(+0x1234)`.
+fn extract_module(q: &str) -> Option<&str> {
+    let q = q.trim();
+    if let Some((o, c)) = q.find('(').zip(q.rfind(')'))
+        && o < c
+    {
+        let m = q[..o].trim();
+        if !m.is_empty() && !m.contains(' ') {
+            return Some(m);
+        }
+    }
+    if let Some(i) = q.find('!') {
+        let m = q[..i].trim();
+        if !m.is_empty() && !m.contains(' ') {
+            return Some(m);
+        }
+    }
+    if let Some(i) = q.find(['+', '-']) {
+        let m = q[..i].trim();
+        if !m.is_empty() && !m.contains(' ') && number(m).is_none() {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Find a binary in the project matching a module name (by exact name/soname
+/// first, then by normalized stem).
+fn find_binary_for_module(conn: &Connection, module: &str) -> Option<i64> {
+    let base = module.rsplit(['/', '\\']).next().unwrap_or(module).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let mut st = conn
+        .prepare("SELECT id, name, soname FROM binaries ORDER BY explicit DESC, id")
+        .ok()?;
+    let rows: Vec<(i64, String, Option<String>)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .ok()?
+        .filter_map(|r| r.ok())
+        .collect();
+    // 1. Exact case-insensitive match on name or soname.
+    for (id, name, soname) in &rows {
+        if name.eq_ignore_ascii_case(base)
+            || soname.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(base))
+        {
+            return Some(*id);
+        }
+    }
+    // 2. Stem match (`prog` matches `prog.exe`, `libfoo.so` matches `libfoo.so.6`).
+    let want = module_stem(base);
+    if want.is_empty() {
+        return None;
+    }
+    for (id, name, soname) in &rows {
+        if module_stem(name) == want
+            || soname.as_deref().is_some_and(|s| module_stem(s) == want)
+        {
+            return Some(*id);
+        }
+    }
+    None
+}
+
 /// A binary of the project, for `resolve`.
 struct Project<'c> {
     conn: &'c Connection,
     binary_id: i64,
     name: String,
+    soname: Option<String>,
     base: u64,
 }
 
@@ -174,14 +257,15 @@ impl Names for Project<'_> {
 
     fn is_module(&self, name: &str) -> bool {
         let n = name.rsplit(['/', '\\']).next().unwrap_or(name);
-        let stem = |s: &str| {
-            let s = s.to_ascii_lowercase();
-            match s.rsplit_once('.') {
-                Some((a, "exe" | "dll" | "so" | "sys" | "dylib" | "efi")) => a.to_string(),
-                _ => s,
-            }
-        };
-        !n.is_empty() && stem(n) == stem(&self.name)
+        if n.is_empty() {
+            return false;
+        }
+        let want = module_stem(n);
+        want == module_stem(&self.name)
+            || self
+                .soname
+                .as_deref()
+                .is_some_and(|s| want == module_stem(s))
     }
 
     fn base(&self) -> u64 {
@@ -189,14 +273,34 @@ impl Names for Project<'_> {
     }
 }
 
+/// `/api/goto?q=...` and `/api/binary/ID/goto?q=...`: resolve an address
+/// expression, switching to the named binary when `q` begins with a module
+/// name in the project (e.g. `libfoo.so+0x1234`, `core.dll!func+0x10`,
+/// `./libfoo.so(+0x1234)`).
+pub fn goto_any(
+    conn: &Connection,
+    default_binary: Option<i64>,
+    q: &str,
+) -> Result<Value, (u16, String)> {
+    if let Some(m) = extract_module(q)
+        && let Some(bid) = find_binary_for_module(conn, m)
+    {
+        return goto(conn, bid, q);
+    }
+    if let Some(bid) = default_binary {
+        return goto(conn, bid, q);
+    }
+    Err((404, format!("no binary in the project matches {q:?}")))
+}
+
 /// `/api/binary/ID/goto?q=...`: where an address expression is: the
 /// function (and the instruction) or the data.
 pub fn goto(conn: &Connection, binary_id: i64, q: &str) -> Result<Value, (u16, String)> {
-    let (name, format, base): (String, String, Option<i64>) = conn
+    let (name, soname, format, base): (String, Option<String>, String, Option<i64>) = conn
         .query_row(
-            "SELECT name, format, image_base FROM binaries WHERE id = ?1",
+            "SELECT name, soname, format, image_base FROM binaries WHERE id = ?1",
             [binary_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|e| (404, e.to_string()))?;
     let pe = format.starts_with("pe");
@@ -204,12 +308,14 @@ pub fn goto(conn: &Connection, binary_id: i64, q: &str) -> Result<Value, (u16, S
         conn,
         binary_id,
         name,
+        soname,
         base: if pe { base.unwrap_or(0) as u64 } else { 0 },
     };
     let r = resolve(q, &p).map_err(|m| (400, m))?;
     let a = r.address;
     let hexa = format!("{a:x}");
     let mut v = super::data::at(conn, binary_id, &hexa)?;
+    v["binary_id"] = json!(binary_id);
     v["how"] = json!(r.how);
     // In a function: the instruction, and, for an address a call returns
     // to (a backtrace's frames after the first), the call.
@@ -294,5 +400,18 @@ mod tests {
         assert_eq!(at("main+#16"), 0x1160);
         assert!(resolve("nothing+4", &T).is_err());
         assert!(resolve("0x10-0x20", &T).is_err());
+    }
+
+    #[test]
+    fn module_extraction_and_stemming() {
+        assert_eq!(extract_module("libfoo.so+0x1234"), Some("libfoo.so"));
+        assert_eq!(extract_module("libfoo.so.6(+0x1234)"), Some("libfoo.so.6"));
+        assert_eq!(extract_module("./libfoo.so(func+0x10)"), Some("./libfoo.so"));
+        assert_eq!(extract_module("core.dll!main+0x10"), Some("core.dll"));
+        assert_eq!(extract_module("0x1000+0x20"), None);
+        assert_eq!(extract_module("401000"), None);
+        assert_eq!(module_stem("/usr/lib/libfoo.so.6"), "libfoo");
+        assert_eq!(module_stem("libfoo.so"), "libfoo");
+        assert_eq!(module_stem("CORE.DLL"), "core");
     }
 }
