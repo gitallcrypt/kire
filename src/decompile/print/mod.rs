@@ -7,6 +7,25 @@ use std::fmt::Write as _;
 
 /// Each instruction address and the line it is printed on.
 pub type LineMap = Vec<(u64, u32)>;
+/// The start of the mark a call's cast as one whose callee takes its
+/// arguments off carries, `/*kire-pops 0x40c1dc 8*/`, which the function's
+/// text takes out (change 848).
+pub(super) const POPS_MARK: &str = "/*kire-pops ";
+/// A statement's call (Some): its callee taking bytes off at the call's
+/// address, and whether its object is in ecx (`Printer::call_pops`).
+pub(super) type CallPops = Option<(Option<(u64, u32)>, bool)>;
+/// The mark before a call of a member of a class's vtable struct, C that
+/// compiles (`/*kire-vslot tinyxml2::XMLVisitor|2|__fastcall|void*,
+/// int32_t, void*||13*/visitor->vptr->VisitEnter(...)`: the class, the
+/// slot, the member's convention and parameters (none: `()`), the name
+/// for a const method's if another slot has its name (`ToText_const`), the
+/// length of the vtable pointer's text after it), from which `emit`
+/// declares the struct and writes the call through it (change 850).
+pub const VSLOT_MARK: &str = "/*kire-vslot ";
+/// The note naming those calls (`// note: calls whose callee takes its
+/// arguments off: 0x40c1dc (8 bytes)`), which `recompile --objects` reads
+/// for the run side by side (change 848).
+pub const POPS_NOTE: &str = "// note: calls whose callee takes its arguments off: ";
 /// Data the text names: as written, and its address.
 pub type DataRefs = Vec<(String, u64)>;
 
@@ -58,6 +77,14 @@ pub struct Printer<'a> {
     /// A `__finally` block's lines: its copy on the normal path, right
     /// after the block, isn't printed again.
     skip_lines: std::collections::VecDeque<String>,
+    /// A `__finally` block (its first line and its closing brace) whose
+    /// normal-path copy `skip_lines` is looking for (change 840), and the
+    /// lines taken for that copy so far.
+    finally_open: Option<(usize, usize)>,
+    skipped: Vec<(String, Vec<u64>)>,
+    /// Those whose copy wasn't the next lines: judged at the function's
+    /// end (`guard_finallies`).
+    finally_pending: Vec<(usize, usize)>,
     /// What calls decode (`decoders`), said above them once.
     decoded: Vec<(u64, String)>,
     lines: Vec<String>,
@@ -103,6 +130,11 @@ pub struct Printer<'a> {
     inferred: std::cell::RefCell<HashMap<super::typing::Var, super::proto::CType>>,
     /// The call being printed: its result is used.
     result_used: std::cell::Cell<bool>,
+    /// The call being printed is a statement's (Some), whose callee takes
+    /// this many bytes of arguments off at this call (its `pops_at` and
+    /// `callee_pops`, change 846; 848), and whether its object is in ecx
+    /// (`this_ecx`, 852).
+    call_pops: std::cell::Cell<CallPops>,
     /// Register variables named from how they are used (`fd` for what
     /// `fileno` returns), where nothing gives them a name.
     named: std::cell::RefCell<HashMap<(u8, u16), String>>,
@@ -128,6 +160,8 @@ pub struct Printer<'a> {
     /// Each location given a value in one place only: that value (a
     /// call's result as the call), for where a compared value comes from.
     single_defs: std::cell::OnceCell<HashMap<Loc, Expr>>,
+    /// The stack slots the code writes (`written_slots`, change 837).
+    written: std::cell::OnceCell<HashSet<i64>>,
     /// C that compiles: stack slots declared narrower than the 16 bytes
     /// the code also moves through them (`vector_companions`).
     vec_comp: std::cell::OnceCell<std::collections::BTreeSet<i64>>,
@@ -296,6 +330,80 @@ fn declare(t: &super::proto::CType, name: &str) -> String {
     t.declare(name)
 }
 
+/// Format MSVC-PDB Rust type names (`ref$<slice2$<u64> >`, `ref$<str$>`,
+/// `ptr_const$<u8>`, `ref_mut$<T>`) in idiomatic Rust syntax for readability mode.
+fn format_rust_type(ty: &str) -> String {
+    let mut s = ty.trim().to_string();
+    for _ in 0..6 {
+        let prev = s.clone();
+        s = rewrite_rust_wrapper(&s, "ref$<", "&");
+        s = rewrite_rust_wrapper(&s, "ref_mut$<", "&mut ");
+        s = rewrite_rust_wrapper(&s, "ptr_const$<", "*const ");
+        s = rewrite_rust_wrapper(&s, "ptr_mut$<", "*mut ");
+        s = rewrite_rust_slice(&s);
+        s = s.replace("str$", "str");
+        if s == prev {
+            break;
+        }
+    }
+    s
+}
+
+fn rewrite_rust_wrapper(s: &str, prefix: &str, repl: &str) -> String {
+    let Some(start) = s.find(prefix) else {
+        return s.to_string();
+    };
+    let rest = &s[start + prefix.len()..];
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return s.to_string();
+    };
+    let inner = rest[..end].trim();
+    format!("{}{repl}{inner}{}", &s[..start], &rest[end + 1..])
+}
+
+fn rewrite_rust_slice(s: &str) -> String {
+    let prefix = "slice2$<";
+    let Some(start) = s.find(prefix) else {
+        return s.to_string();
+    };
+    let rest = &s[start + prefix.len()..];
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return s.to_string();
+    };
+    let inner = rest[..end].trim();
+    format!("{}[{inner}]{}", &s[..start], &rest[end + 1..])
+}
+
 /// A floating point constant as C writes it.
 fn float_text(v: f64) -> String {
     if v.is_nan() {
@@ -364,6 +472,7 @@ pub const PAIR_STRUCT: &str = "__pair128";
 
 pub fn int_type(w: u8, signed: bool) -> String {
     match w {
+        32 => "__m256".into(),
         16 => "__m128".into(),
         1..=8 => format!("{}int{}_t", if signed { "" } else { "u" }, w as u32 * 8),
         _ => format!("{}int{}_t", if signed { "" } else { "u" }, 64),
@@ -437,13 +546,16 @@ fn float_type(w: u8) -> &'static str {
     // fit. `KIRE_FLOAT16_RESULT_OFF` too.)
     match w {
         4 => "float",
+        32 => "__m256",
         16 if !crate::switches::on("KIRE_FLOAT16_RESULT_OFF") => "__m128",
         _ => "double",
     }
 }
 
 fn type_of(w: u8, float: bool) -> String {
-    if w > 8 {
+    if w >= 32 {
+        "__m256".into()
+    } else if w > 8 {
         "__m128".into()
     } else if float {
         float_type(w).into()
@@ -806,10 +918,12 @@ impl<'a> Printer<'a> {
             no_string: Default::default(),
             inferred: Default::default(),
             result_used: Default::default(),
+            call_pops: Default::default(),
             named: Default::default(),
             param_named: Default::default(),
             slot_named: Default::default(),
             single_defs: Default::default(),
+            written: Default::default(),
             vec_comp: Default::default(),
             env: ctx.types.borrow().clone(),
             overlaid: Vec::new(),
@@ -873,6 +987,9 @@ impl<'a> Printer<'a> {
             catch_used: Default::default(),
             pad_sel: Default::default(),
             skip_lines: Default::default(),
+            finally_open: None,
+            skipped: Vec::new(),
+            finally_pending: Vec::new(),
             decoded: f.decoded.iter().map(|d| (d.at, d.text.clone())).collect(),
             lines: Vec::new(),
             map: Vec::new(),
@@ -1449,6 +1566,7 @@ impl<'a> Printer<'a> {
         for n in &f.notes {
             self.line(format!("// note: {n}"), &[]);
         }
+        let notes_end = self.lines.len();
         let one = |r: Option<(Loc, u8)>| match r {
             // (A `float` where only its low 4 bytes are given, unless
             // `KIRE_FLOAT_RET_DOUBLE`: change 491.)
@@ -1532,6 +1650,9 @@ impl<'a> Printer<'a> {
                         && !crate::switches::on("KIRE_ANON_STRUCT_PARAM_KEPT") =>
                 {
                     declare(t, &n)
+                }
+                Some((_, t)) if self.ctx.rust && !self.ctx.compilable.get() => {
+                    format_rust_type(&t.declare(&n))
                 }
                 Some((_, t)) => t.declare(&n),
                 None if self.param_is_float(i as u32) => format!("{} {n}", self.float_type(*w)),
@@ -1623,6 +1744,8 @@ impl<'a> Printer<'a> {
             })
             // (Nor those inside a wider slot: part of it.)
             .filter(|o| self.inside_slot(**o).is_none())
+            // (Nor those inside a parameter: part of it, change 837.)
+            .filter(|o| self.inside_param(**o).is_none())
             .map(|&o| (o, self.main_width(o)))
             .collect();
         let mut slots = slots;
@@ -1707,6 +1830,7 @@ impl<'a> Printer<'a> {
                 match self.vector_width(r, n) {
                     4 => "float".to_string(),
                     8 => "double".to_string(),
+                    32 => "__m256".to_string(),
                     _ => "__m128".to_string(),
                 }
             } else {
@@ -1861,6 +1985,7 @@ impl<'a> Printer<'a> {
         self.nodes(nodes);
         self.indent = 0;
         self.line("}".into(), &[]);
+        self.guard_finallies();
         // A variable whose only line a switch took (`eax = e->k - 9;`): no
         // declaration either.
         for name in std::mem::take(&mut self.dropped) {
@@ -1891,6 +2016,42 @@ impl<'a> Printer<'a> {
                     if m.1 > removed {
                         m.1 -= 1;
                     }
+                }
+            }
+        }
+        // (32-bit x86 on Windows, C that compiles: the calls cast as ones
+        // whose callee takes its arguments off (change 846), by the marks
+        // their casts carry, taken out: named in a note, which the run side
+        // by side reads, so what its stand-in for code that isn't there
+        // takes off is what the C's call leaves to it. Change 848.)
+        let mut cast: BTreeMap<u64, u32> = BTreeMap::new();
+        for l in self.lines.iter_mut() {
+            // (A cast to the same narrow type twice, `(uint8_t)(uint8_t)~x`:
+            // once. 859's narrow complement under a cast of its own.)
+            for t in ["(uint8_t)", "(uint16_t)"] {
+                let twice = format!("{t}{t}");
+                while l.contains(&twice) {
+                    *l = l.replace(&twice, t);
+                }
+            }
+            while let Some(i) = l.find(POPS_MARK) {
+                let Some(j) = l[i..].find("*/") else { break };
+                if let Some((a, n)) = l[i + POPS_MARK.len()..i + j].split_once(' ')
+                    && let Some(a) = a.strip_prefix("0x").and_then(|a| u64::from_str_radix(a, 16).ok())
+                    && let Ok(n) = n.parse::<u32>()
+                {
+                    cast.insert(a, n);
+                }
+                l.replace_range(i..i + j + 2, "");
+            }
+        }
+        if !cast.is_empty() {
+            let list: Vec<String> = cast.iter().map(|(a, n)| format!("{a:#x} ({n} bytes)")).collect();
+            self.lines.insert(notes_end, format!("{POPS_NOTE}{}", list.join(", ")));
+            let at = notes_end as u32 + 1;
+            for m in self.map.iter_mut() {
+                if m.1 >= at {
+                    m.1 += 1;
                 }
             }
         }
@@ -1993,6 +2154,9 @@ impl Printer<'_> {
         // from the first bytes.)
         if let Some(t) = self.slot_type(o) {
             declare(&t, &name)
+        } else if w == 32 {
+            // Thirty-two bytes moved at once: a 256-bit AVX vector.
+            format!("__m256 {name}")
         } else if w == 16 {
             // Sixteen bytes moved at once: a vector.
             format!("__m128 {name}")

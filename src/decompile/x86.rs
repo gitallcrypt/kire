@@ -46,7 +46,7 @@ pub fn reg_name(r: u8, bits: u32, width: u8) -> String {
         return SEG_NAMES[(r - SEG0) as usize].to_string();
     }
     if r >= XMM0 {
-        return format!("xmm{}", r - XMM0);
+        return format!("{}{}", if width == 32 { "ymm" } else { "xmm" }, r - XMM0);
     }
     let i = r as usize;
     match (bits, width) {
@@ -92,7 +92,7 @@ pub fn call_regs(conv: Conv) -> (Vec<Loc>, Vec<Loc>) {
                 .collect(),
             Vec::new(),
         ),
-        Conv::Aapcs64 | Conv::Aapcs32 | Conv::O32 => (Vec::new(), Vec::new()),
+        Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 | Conv::O32 => (Vec::new(), Vec::new()),
         // Every register but rsp, rbp, r14 (the goroutine) and r15.
         Conv::GoAmd64 => (
             [RAX, RBX, RCX, RDX, RSI, RDI, R8, R9, 10, 11, 12, 13]
@@ -728,6 +728,9 @@ pub fn fpu_depths_with(
                 work.push((ins.near_branch_target(), after, guess));
             }
             for t in d.tables.get(&a).into_iter().flatten() {
+                if *t == super::TABLE_HOLE {
+                    continue;
+                }
                 work.push((*t, after, guess));
             }
         }
@@ -901,7 +904,7 @@ pub fn discover_with(
                         if let Some((targets, table, how)) =
                             jump_table(&d, ip, bits, ctx, start, end, &inside)
                         {
-                            for &t in &targets {
+                            for &t in targets.iter().filter(|t| **t != super::TABLE_HOLE) {
                                 d.leaders.insert(t);
                                 work.push(t);
                                 uncounted.insert(t);
@@ -1628,6 +1631,29 @@ fn jump_table(
             if count.is_some() && !given {
                 return None;
             }
+            // (No range check: an entry into the padding just after the
+            // function, with a case of the function among the next two
+            // entries, is a value the code never switches on, clang's
+            // `default: __builtin_unreachable()`; read on past it. Lua's
+            // `luaC_barrierback_` had lost its `case 10`. Change 867,
+            // `KIRE_TABLE_HOLES_OFF`.)
+            if count.is_none()
+                && !given
+                && t >= end
+                && t - end < 16
+                && !crate::switches::on("KIRE_TABLE_HOLES_OFF")
+                && (1..=2).any(|j| {
+                    let k2 = match bytes_table {
+                        Some(t2) => read(t2 + i + j, 1),
+                        None => Some(i + j),
+                    };
+                    k2.and_then(|k2| decode(table + k2 * esize))
+                        .is_some_and(inside)
+                })
+            {
+                out.push(super::TABLE_HOLE);
+                continue;
+            }
             break;
         }
         out.push(t);
@@ -2271,7 +2297,7 @@ impl<'a> Lifter<'a> {
     }
 
     fn read_reg(&self, r: Register) -> Expr {
-        if r.is_xmm() {
+        if r.is_xmm() || r.is_ymm() {
             return Expr::reg(reg_no(r));
         }
         if r.is_segment_register() {
@@ -2295,7 +2321,7 @@ impl<'a> Lifter<'a> {
 
     fn write_reg(&self, r: Register, v: Expr, out: &mut Vec<StmtKind>) {
         let n = reg_no(r);
-        if r.is_xmm() || r.is_segment_register() {
+        if r.is_xmm() || r.is_ymm() || r.is_segment_register() {
             out.push(StmtKind::Assign(Loc::Reg(n), v));
             return;
         }
@@ -2408,6 +2434,18 @@ impl<'a> Lifter<'a> {
                 // or added to, it is a number that happens to be one,
                 // `nCcalls < 0x10000`.)
                 let moved = matches!(ins.mnemonic(), Mnemonic::Mov | Mnemonic::Push);
+                // (`movabs r8, 0x208440`, an address in a 64-bit immediate
+                // with a relocation of its own: FreeBSD's `_start` passing
+                // `main` to `__libc_start1`. Change 867,
+                // `KIRE_IMM64_ADDR_OFF`.)
+                // (Only one with a name, a function's or a variable's: a
+                // VM's entry inside its code, `movabs rax, 0x402035`, is
+                // left a number for the devirtualizer.)
+                let wide = wide
+                    || (ins.op_kind(i) == OpKind::Immediate64
+                        && moved
+                        && (self.ctx.name_at)(v).is_some()
+                        && !crate::switches::on("KIRE_IMM64_ADDR_OFF"));
                 if wide
                     && !(self.ctx.pic && self.full() == 8)
                     && (w == self.full() || (w == 4 && (self.full() == 4 || moved)))
@@ -3545,6 +3583,15 @@ impl<'a> Lifter<'a> {
                     FlagOp::Mul
                 };
                 out.push(Self::flags(fop, ax.clone(), x.clone(), w));
+                // (`mul sil`: ax = al * sil, the product's 16 bits, not al
+                // the low byte: gcc divides a byte by a constant so,
+                // `(x * 109) >> 8`, xz's `lzma_lzma_lclppb_decode`. Change
+                // 860, `KIRE_MUL8_AX_OFF`.)
+                if w == 1 && ins.op_count() == 1 && !crate::switches::on("KIRE_MUL8_AX_OFF") {
+                    let ext = |e: Expr| if m == M::Mul { Expr::zext(e, 1, 2) } else { Expr::sext(e, 1, 2) };
+                    self.write_reg(Register::AX, Expr::bin(BinOp::Mul, ext(ax), ext(x), 2), &mut out);
+                    return Some(out);
+                }
                 let mut tmp = Vec::new();
                 if w > 1 {
                     tmp.push((
@@ -4420,18 +4467,51 @@ impl<'a> Lifter<'a> {
                     out.push(StmtKind::Store(self.addr(ins), v, 8));
                 }
             }
-            M::Movaps | M::Movapd | M::Movups | M::Movupd | M::Movdqa | M::Movdqu => {
-                // 16 bytes at a time: copying or clearing memory.
+            M::Movaps
+            | M::Movapd
+            | M::Movups
+            | M::Movupd
+            | M::Movdqa
+            | M::Movdqu
+            | M::Movntdq
+            | M::Movntps
+            | M::Movntpd
+            | M::Movntdqa
+            | M::Vmovaps
+            | M::Vmovapd
+            | M::Vmovups
+            | M::Vmovupd
+            | M::Vmovdqa
+            | M::Vmovdqu
+            | M::Vmovntdq
+            | M::Vmovntps
+            | M::Vmovntpd
+            | M::Vmovntdqa
+                if matches!(self.op_width(ins, 0).max(self.op_width(ins, 1)), 16 | 32) =>
+            {
+                // 16 or 32 bytes at a time: copying or clearing memory (`xmm` / `ymm`).
+                let w = self.op_width(ins, 0).max(self.op_width(ins, 1));
                 let v = match ins.op_kind(1) {
-                    OpKind::Memory => Expr::load(self.addr(ins), 16),
-                    _ => self.read(ins, 1, 16),
+                    OpKind::Memory => Expr::load(self.addr(ins), w),
+                    _ => self.read(ins, 1, w),
                 };
                 match ins.op_kind(0) {
-                    OpKind::Memory => out.push(StmtKind::Store(self.addr(ins), v, 16)),
+                    OpKind::Memory => out.push(StmtKind::Store(self.addr(ins), v, w)),
                     _ => {
                         self.write(ins, 0, v, &mut out);
                     }
                 }
+            }
+            M::Vpxor | M::Vxorps | M::Vxorpd
+                if ins.op_count() == 3
+                    && ins.op_kind(0) == OpKind::Register
+                    && ins.op_kind(1) == OpKind::Register
+                    && ins.op_kind(2) == OpKind::Register
+                    && ins.op_register(1) == ins.op_register(2)
+                    && ins.op_register(0).is_ymm() =>
+            {
+                let v = Expr::Call(Box::new(Callee::Named("_mm256_setzero_si256".into())), vec![]);
+                self.write(ins, 0, v, &mut out);
             }
             M::Pxor | M::Xorps | M::Xorpd
                 if ins.op_kind(1) == OpKind::Register
@@ -4729,20 +4809,46 @@ impl<'a> Lifter<'a> {
                 );
                 out.push(Self::flags(FlagOp::Fixed, v, Expr::c(0, 8), 8));
             }
+            // `ptest a, b` / `vptest a, b`: ZF = ((a & b) == 0).
+            M::Ptest | M::Vptest
+                if ins.op_count() == 2
+                    && ins.op_kind(0) == OpKind::Register
+                    && (ins.op_register(0).is_xmm() || ins.op_register(0).is_ymm()) =>
+            {
+                let ymm = ins.op_register(0).is_ymm();
+                let w = if ymm { 32 } else { 16 };
+                let a = self.read(ins, 0, w);
+                let b = match ins.op_kind(1) {
+                    OpKind::Memory => Expr::load(self.addr(ins), w),
+                    _ => self.read(ins, 1, w),
+                };
+                let name = if ymm {
+                    "_mm256_testz_si256"
+                } else {
+                    "_mm_testz_si128"
+                };
+                let v = Expr::Call(Box::new(Callee::Named(name.into())), vec![a, b]);
+                // ZF is 1 iff testz == 1, so `je` tests `testz == 1` and `jne` tests `testz != 1`.
+                out.push(Self::flags(FlagOp::Sub, v, Expr::c(1, 4), 4));
+            }
             // A mask of a vector's lanes' top bits in a general register:
-            // `pmovmskb eax, xmm0` as `_mm_movemask_epi8(xmm0)`.
+            // `pmovmskb eax, xmm0` as `_mm_movemask_epi8(xmm0)` (or `_mm256_*` for `ymm`).
             M::Pmovmskb | M::Vpmovmskb | M::Movmskps | M::Vmovmskps | M::Movmskpd | M::Vmovmskpd
                 if ins.op_count() == 2
                     && ins.op_kind(1) == OpKind::Register
-                    && ins.op_register(1).is_xmm()
+                    && (ins.op_register(1).is_xmm() || ins.op_register(1).is_ymm())
                     && !crate::switches::on("KIRE_X86_VEC_GPR_OFF") =>
             {
-                let name = match m {
-                    M::Pmovmskb | M::Vpmovmskb => "_mm_movemask_epi8",
-                    M::Movmskps | M::Vmovmskps => "_mm_movemask_ps",
-                    _ => "_mm_movemask_pd",
+                let ymm = ins.op_register(1).is_ymm();
+                let name = match (m, ymm) {
+                    (M::Pmovmskb | M::Vpmovmskb, false) => "_mm_movemask_epi8",
+                    (M::Pmovmskb | M::Vpmovmskb, true) => "_mm256_movemask_epi8",
+                    (M::Movmskps | M::Vmovmskps, false) => "_mm_movemask_ps",
+                    (M::Movmskps | M::Vmovmskps, true) => "_mm256_movemask_ps",
+                    (_, false) => "_mm_movemask_pd",
+                    (_, true) => "_mm256_movemask_pd",
                 };
-                let x = self.read(ins, 1, 16);
+                let x = self.read(ins, 1, if ymm { 32 } else { 16 });
                 let v = Expr::Call(Box::new(Callee::Named(name.into())), vec![x]);
                 self.write(ins, 0, v, &mut out);
             }
@@ -5588,6 +5694,29 @@ fn sse_intrinsic(m: Mnemonic) -> Option<(&'static str, VecForm)> {
         M::Aesdec | M::Vaesdec => ("_mm_aesdec_si128", Bin),
         M::Aesdeclast | M::Vaesdeclast => ("_mm_aesdeclast_si128", Bin),
         M::Aesimc | M::Vaesimc => ("_mm_aesimc_si128", Un),
+        // AVX / AVX2 broadcasts, lane permutes, and FMA.
+        M::Vpbroadcastb => ("_mm_broadcastb_epi8", Un),
+        M::Vpbroadcastw => ("_mm_broadcastw_epi16", Un),
+        M::Vpbroadcastd => ("_mm_broadcastd_epi32", Un),
+        M::Vpbroadcastq => ("_mm_broadcastq_epi64", Un),
+        M::Vbroadcastss => ("_mm_broadcast_ss", Un),
+        M::Vbroadcastsd => ("_mm_broadcast_sd", Un),
+        M::Vbroadcasti128 => ("_mm256_broadcastsi128_si256", Un),
+        M::Vbroadcastf128 => ("_mm256_broadcast_f128", Un),
+        M::Vperm2i128 => ("_mm256_permute2x128_si256", Bin),
+        M::Vperm2f128 => ("_mm256_permute2f128_ps", Bin),
+        M::Vpermq => ("_mm256_permute4x64_epi64", Un),
+        M::Vpermd => ("_mm256_permutevar8x32_epi32", Bin),
+        M::Vpermps => ("_mm256_permutevar8x32_ps", Bin),
+        M::Vpermpd => ("_mm256_permute4x64_pd", Un),
+        M::Vinserti128 => ("_mm256_inserti128_si256", Bin),
+        M::Vinsertf128 => ("_mm256_insertf128_ps", Bin),
+        M::Vextracti128 => ("_mm256_extracti128_si256", Un),
+        M::Vextractf128 => ("_mm256_extractf128_ps", Un),
+        M::Vfmadd132ps | M::Vfmadd213ps | M::Vfmadd231ps => ("_mm_fmadd_ps", Bin),
+        M::Vfmadd132pd | M::Vfmadd213pd | M::Vfmadd231pd => ("_mm_fmadd_pd", Bin),
+        M::Vfmsub132ps | M::Vfmsub213ps | M::Vfmsub231ps => ("_mm_fmsub_ps", Bin),
+        M::Vfmsub132pd | M::Vfmsub213pd | M::Vfmsub231pd => ("_mm_fmsub_pd", Bin),
         M::Aeskeygenassist | M::Vaeskeygenassist => ("_mm_aeskeygenassist_si128", Un),
         M::Pclmulqdq | M::Vpclmulqdq => ("_mm_clmulepi64_si128", Bin),
         // SHA (change 500; `sha256rnds2`'s xmm0 its third argument).
@@ -5659,6 +5788,13 @@ pub fn ret_pops(ctx: &Ctx, t: u64) -> Option<u32> {
         let code = (ctx.code_from)(t, 0x10000)?;
         // A stub `jmp [slot]` to an import: what the import pops, when
         // the Windows API's table says (`CoTaskMemFree` is stdcall: 4).
+        // (Also after the hot-patchable frame that does nothing, `mov
+        // edi, edi; push ebp; mov ebp, esp; pop ebp`: MSVC's CRT
+        // `__acrt_FlsSetValue`, which jumps on to `FlsSetValue`, 8. Before
+        // change 839 none, so its callers seemed to leave 8 bytes more on
+        // the stack. `KIRE_HOTPATCH_STUB_POPS_OFF`.)
+        let skip = hotpatch_frame_len(&code);
+        let code = &code[skip..];
         if !crate::switches::on("KIRE_STUB_POPS_OFF")
             && code.len() >= 6
             && code[0] == 0xff
@@ -5671,7 +5807,7 @@ pub fn ret_pops(ctx: &Ctx, t: u64) -> Option<u32> {
                 return Some(b);
             }
         }
-        let d = discover(&code, t, 32, ctx, &[], false);
+        let d = discover(code, t, 32, ctx, &[], false);
         let mut pops: Option<u32> = None;
         for ins in d.insns.values() {
             if ins.mnemonic() == Mnemonic::Ret {
@@ -5706,6 +5842,25 @@ pub fn ret_pops(ctx: &Ctx, t: u64) -> Option<u32> {
     })();
     ctx.pops.borrow_mut().insert(t, r);
     r
+}
+
+/// The bytes of a frame that does nothing at a function's start, before
+/// a `jmp [slot]` (32-bit x86): `mov edi, edi` (the hot-patch point)
+/// and `push ebp; mov ebp, esp; pop ebp` (MSVC's CRT wrappers of a
+/// Windows API function, `__acrt_FlsSetValue`). 0 if there is none, or
+/// no such jump after it. `KIRE_HOTPATCH_STUB_POPS_OFF`: 0.
+pub fn hotpatch_frame_len(code: &[u8]) -> usize {
+    if crate::switches::on("KIRE_HOTPATCH_STUB_POPS_OFF") {
+        return 0;
+    }
+    let mut k = 0;
+    if code.starts_with(&[0x8b, 0xff]) {
+        k = 2;
+    }
+    if code[k..].starts_with(&[0x55, 0x8b, 0xec, 0x5d]) {
+        k += 4;
+    }
+    if k > 0 && code[k..].starts_with(&[0xff, 0x25]) { k } else { 0 }
 }
 
 /// A function without `ret` that only jumps on, with the stack as it
@@ -7030,6 +7185,22 @@ pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(
                     && let Some(n) = nargs
                 {
                     hints.nargs.get_or_insert(n as usize);
+                }
+            }
+            // (Through a pointer, taking its arguments off: said, for the
+            // C's cast, change 846.)
+            if pops > 0 && ctx.pe && helper.is_none() && !crate::switches::on("KIRE_PTR_CALL_CONV_OFF") {
+                for s in &mut stmts {
+                    if let StmtKind::Call {
+                        hints,
+                        callee: Callee::Ptr(_),
+                        tail: false,
+                        ..
+                    } = &mut s.kind
+                    {
+                        hints.callee_pops = Some(pops);
+                        hints.pops_at = Some(a);
+                    }
                 }
             }
             if pops > 0 {

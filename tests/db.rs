@@ -7666,7 +7666,9 @@ fn cpp_catch_units_compile_as_cpp() {
     assert_has(&text, "C that compiles as C++");
     assert_has(&text, "extern \"C\" {");
     assert_has(&text, "} catch (...) {");
-    assert_has(&text, "} catch (eh__Error &e) {");
+    assert_has(&text, "namespace eh {");
+    assert_has(&text, "} catch (eh::NotFound &) {");
+    assert_has(&text, "} catch (eh::Error &e) {");
     assert!(!text.contains("extern int64_t e;") && !text.contains("int64_t catch();"), "{text}");
     if let Ok(o) = Command::new("clang++")
         .args(["-x", "c++", "-fsyntax-only", "-w", "-fcxx-exceptions", src.to_str().unwrap()])
@@ -10745,7 +10747,11 @@ fn msvc_conversions_of_64_bit_integers() {
     let u = dec("0x401150", &[]);
     assert_has(&u, "return __double_to_u64(__bits_double(a1) + 2.0);");
     assert!(!u.contains("not reached"), "{u}");
-    assert_has(&dec("0x401010", &[("KIRE_MSVC_CONVERSIONS_OFF", "1")]), "__ltod3(*(int32_t*)&arg_4, arg_8);");
+    // (The high half the bytes of `arg_4` since change 837.)
+    assert_has(
+        &dec("0x401010", &[("KIRE_MSVC_CONVERSIONS_OFF", "1")]),
+        "__ltod3(*(int32_t*)&arg_4, (*(int32_t*)((char*)&arg_4 + 4)));",
+    );
 }
 
 #[test]

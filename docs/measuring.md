@@ -99,11 +99,14 @@ undeclared call), 32-bit ARM Lua 563 of 572 (1: a unit's global).
 ## The corpus: `tools/corpus/corpus.py`
 
 The corpus is real programs built from source: zlib, bzip2, Lua, SQLite,
-tinyxml2, BusyBox, curl, OpenSSL and SDL with gcc and clang (`-O2`, with
+tinyxml2, BusyBox, curl, xz, OpenSSL and SDL with gcc and clang (`-O2`, with
 debug information), some also with MinGW and MSVC for x86, x64 and ARM64,
 with gcc for AArch64 Linux (Lua) and for 32-bit ARM (Thumb and ARM
 state) and MIPS (both byte orders) Linux (Lua, zlib, SQLite: compiled
-and compared; 32-bit ARM's also run side by side, MIPS's not), and ripgrep in Rust. `corpus.py` builds them (in WSL on the laptop,
+and compared; 32-bit ARM's also run side by side, MIPS's not), with clang
+for FreeBSD 14 on x86-64 (zlib, bzip2, Lua, SQLite, tinyxml2; when WSL
+has `ld.lld` and FreeBSD's headers and libraries from its `base.txz` in
+`FREEBSD_SYSROOT`, default `~/sysroots/freebsd-14.5-amd64`), and ripgrep in Rust. `corpus.py` builds them (in WSL on the laptop,
 through the compile server's `corpus` task) and measures, per binary:
 
 1. **functions found** in a stripped copy (`--functions`) against the

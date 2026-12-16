@@ -210,7 +210,8 @@ function setParams(changes, push = false) {
   if (push) history.pushState(null, "", hash); else history.replaceState(null, "", hash);
 }
 
-// UTF-8 text as base64url and back, for state in links.
+// UTF-8 text as base64url (optionally deflate-raw compressed with `z:` prefix
+// for shorter share links) and back, for state in links.
 function b64urlEncode(text) {
   const bytes = new TextEncoder().encode(text);
   let bin = "";
@@ -221,6 +222,35 @@ function b64urlDecode(text) {
   try {
     const bin = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
     return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+  } catch { return null; }
+}
+async function b64urlCompress(text) {
+  if (typeof CompressionStream === "undefined" || text.length < 180) return b64urlEncode(text);
+  try {
+    const cs = new CompressionStream("deflate-raw");
+    const w = cs.writable.getWriter();
+    w.write(new TextEncoder().encode(text));
+    w.close();
+    const buf = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+    let bin = "";
+    for (const b of buf) bin += String.fromCharCode(b);
+    const z = "z:" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const raw = b64urlEncode(text);
+    return z.length < raw.length ? z : raw;
+  } catch { return b64urlEncode(text); }
+}
+async function b64urlDecompress(text) {
+  if (!text) return null;
+  if (!text.startsWith("z:")) return b64urlDecode(text);
+  if (typeof DecompressionStream === "undefined") return null;
+  try {
+    const bin = atob(text.slice(2).replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const ds = new DecompressionStream("deflate-raw");
+    const w = ds.writable.getWriter();
+    w.write(bytes);
+    w.close();
+    return await new Response(ds.readable).text();
   } catch { return null; }
 }
 
@@ -338,25 +368,58 @@ function title(t) {
 const side = document.getElementById("side");
 const menuBtn = document.getElementById("menu");
 
+function jarNameFromPath(path) {
+  if (!path) return null;
+  for (const seg of path.replace(/\\/g, "/").split("/")) {
+    if (seg.endsWith(".jar.extracted")) return seg.slice(0, -".extracted".length);
+  }
+  return null;
+}
+
 function renderSidebar() {
   const q = document.getElementById("filter").value.trim().toLowerCase();
   const list = document.getElementById("bin-list");
   const match = (b) => !q || b.name.toLowerCase().includes(q) || (b.path || "").toLowerCase().includes(q);
-  const group = (label, items) => {
+  const group = (label, items, extraHeading = null) => {
     if (!items.length) return null;
-    return [h("h2", {}, `${label} (${items.length})`), h("ul", {}, items.map((b) => {
+    const h2 = h("h2", {}, `${label} (${items.length})`);
+    if (extraHeading) h2.append(" ", extraHeading);
+    return [h2, h("ul", {}, items.map((b) => {
       const missing = b.deps - b.deps_linked;
       const note = missing > 0
         ? h("span", { class: "bin-note missing", title: `${missing} of its libraries are not in the project` }, `${missing} missing`)
-        : h("span", { class: "bin-note" }, kindName(b.kind));
+        : h("span", { class: "bin-note" }, b.format === "jvm-class" ? "class" : kindName(b.kind));
       return h("li", {}, h("a", { href: `#/b/${b.id}`, "data-id": b.id, title: b.path },
         h("span", { class: "bin-name" }, b.name), note));
     }))];
   };
   const shown = state.binaries.filter(match);
+  const added = shown.filter((b) => b.explicit);
+  const byJar = new Map();
+  const plainAdded = [];
+  for (const b of added) {
+    const jar = jarNameFromPath(b.path);
+    if (jar) {
+      if (!byJar.has(jar)) byJar.set(jar, []);
+      byJar.get(jar).push(b);
+    } else {
+      plainAdded.push(b);
+    }
+  }
+  const jarGroups = [];
+  for (const [jar, items] of byJar) {
+    const dl = h("a", {
+      href: `/api/export-java?jar=${enc(jar)}`,
+      download: `${jar.replace(/\.jar$/i, "")}-src.zip`,
+      class: "bin-note",
+      title: `Download all decompiled Java sources from ${jar} as a .zip`,
+    }, "↓ .zip");
+    jarGroups.push(group(jar, items, dl));
+  }
   list.replaceChildren(...[
     writable() ? h("p", { class: "side-add" }, h("a", { href: "#/add", class: "button" }, "Add binaries…")) : null,
-    group("Added", shown.filter((b) => b.explicit)),
+    ...jarGroups,
+    group("Added", plainAdded),
     group("Dependencies", shown.filter((b) => !b.explicit)),
     shown.length ? null : h("p", { class: "empty" }, q ? "No binary matches the filter." : "The project is empty."),
   ].flat().filter(Boolean));
@@ -557,7 +620,8 @@ function drawGraph(g) {
 
 const TABS = [
   ["overview", "Overview"], ["deps", "Dependencies"], ["imports", "Imports"],
-  ["exports", "Exports"], ["functions", "Functions"], ["types", "Types"], ["structs", "Recovered structs"],
+  ["exports", "Exports"], ["functions", "Functions"], ["callgraph", "Call graph"],
+  ["types", "Types"], ["structs", "Recovered structs"],
   ["sections", "Sections"], ["data", "Data"], ["strings", "Strings"], ["run", "Run"],
 ];
 
@@ -616,9 +680,17 @@ async function renderBinary(page, id, tab, params, seq) {
   }
   head.append(h("a", { class: "button quiet", href: `/api/binary/${id}/download`, download: b.name,
     title: "Download the raw binary file (from the copy kept in the project, or from disk)" }, "Download binary"));
-  // The whole program as C that compiles: for tools that search source.
-  head.append(h("a", { class: "button quiet", href: `/api/binary/${id}/compilable`, download: `${b.name}.c`,
-    title: "Every function decompiled, as one C file that compiles (gcc or clang, -std=gnu17 -fno-strict-aliasing -fwrapv) with the types, globals and prototypes they use: to search, or to give to tools that read source code. A big program takes a while." }, "Download as C"));
+  // Export source: Java `.zip` tree for JVM classes, or compilable C for native binaries.
+  if (b.format === "jvm-class") {
+    const jar = jarNameFromPath(b.path);
+    const href = jar ? `/api/export-java?jar=${enc(jar)}` : "/api/export-java";
+    const fname = jar ? `${jar.replace(/\.jar$/i, "")}-src.zip` : "java-src.zip";
+    head.append(h("a", { class: "button quiet", href, download: fname,
+      title: jar ? `Download all decompiled Java sources from ${jar} as a .zip` : "Download all decompiled Java sources in the project as a .zip" }, "Download Java (.zip)"));
+  } else {
+    head.append(h("a", { class: "button quiet", href: `/api/binary/${id}/compilable`, download: `${b.name}.c`,
+      title: "Every function decompiled, as one C file that compiles (gcc or clang, -std=gnu17 -fno-strict-aliasing -fwrapv) with the types, globals and prototypes they use: to search, or to give to tools that read source code. A big program takes a while." }, "Download as C"));
+  }
   head.append(gotoBox(id));
   page.append(head, h("p", { class: "path" }, b.path),
     h("dl", { class: "facts" }, facts.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))));
@@ -634,6 +706,7 @@ async function renderBinary(page, id, tab, params, seq) {
   else if (tab === "imports") await importsTab(body, id, params);
   else if (tab === "exports") await exportsTab(body, id, params, seq);
   else if (tab === "functions") await functionsTab(body, d, params);
+  else if (tab === "callgraph") await binaryCallGraphTab(body, id, params);
   else if (tab === "types") await typesTab(body, d, params);
   else if (tab === "structs") await structsTab(body, id, params);
   else if (tab === "sections") await sectionsTab(body, id);
@@ -641,6 +714,40 @@ async function renderBinary(page, id, tab, params, seq) {
   else if (tab === "data") await dataTab(body, id, params);
   else if (tab === "run") await runTab(body, id, params);
   else body.append(h("p", { class: "note" }, "There is no such tab."));
+}
+
+async function binaryCallGraphTab(body, id, params) {
+  let down = Math.min(6, Math.max(1, parseInt(params.get("down") ?? "3", 10) || 3));
+  let limit = Math.min(400, Math.max(10, parseInt(params.get("limit") ?? "120", 10) || 120));
+  const downSel = h("select", { "aria-label": "Call depth" },
+    [1, 2, 3, 4, 5, 6].map((i) => h("option", { value: i, selected: i === down }, String(i))));
+  const limSel = h("select", { "aria-label": "Max nodes" },
+    [60, 120, 200, 300, 400].map((i) => h("option", { value: i, selected: i === limit }, String(i))));
+  const status = h("span", { class: "note" });
+  const box = h("div");
+  body.append(
+    h("p", { class: "lede" }, "Call graph seeded from this binary's entry point and exports."),
+    h("div", { class: "toolbar" }, h("label", {}, "Depth ", downSel), h("label", {}, "Max nodes ", limSel), h("span", { class: "grow" }), status),
+    box,
+  );
+  async function load() {
+    status.textContent = "Building call graph…";
+    try {
+      const g = await api(`binary/${id}/callgraph?down=${down}&limit=${limit}`);
+      status.textContent = g.truncated ? `Showing first ${g.nodes.length} nodes (capped at ${limit}).` : `${plural(g.nodes.length, "function")}, ${plural(g.edges.length, "edge")}`;
+      if (!g.nodes.length) {
+        box.replaceChildren(h("p", { class: "note" }, "No functions found for this binary."));
+      } else {
+        box.replaceChildren(callGraphView(g, id));
+      }
+    } catch (err) {
+      status.textContent = "";
+      box.replaceChildren(h("p", { class: "note" }, err.message));
+    }
+  }
+  downSel.onchange = () => { down = Number(downSel.value); load(); };
+  limSel.onchange = () => { limit = Number(limSel.value); load(); };
+  await load();
 }
 
 // The emulator: a function of the binary run with the arguments given,
@@ -1125,11 +1232,13 @@ function dataRow(id, r, at) {
 
 async function dataTab(body, id, params) {
   const at = params.get("at"), section = params.get("section");
+  const overlayType = params.get("type") || "", overlayCount = params.get("count") || "";
   const info = await api(`binary/${id}/data`);
   const sections = info.sections;
-  // Go to an address, or to a section.
+  // Go to an address, or to a section, with optional manual struct overlay.
   const go = h("form", { class: "data-go" });
   const input = h("input", { type: "search", placeholder: "Address (hexadecimal)", "aria-label": "Address", value: at || "" });
+  const tyInput = h("input", { type: "search", placeholder: "Struct type (optional, e.g. Foo or Foo[4])", "aria-label": "Overlay struct type", value: overlayType });
   const pick = h("select", { "aria-label": "Section" },
     h("option", { value: "" }, "Section…"),
     sections.map((s) => h("option", { value: s.address }, `${s.name}  (${s.address}, ${size(s.size)})`)));
@@ -1137,9 +1246,13 @@ async function dataTab(body, id, params) {
   go.onsubmit = (ev) => {
     ev.preventDefault();
     const v = input.value.trim().replace(/^0x/i, "");
-    if (v) location.hash = `#/b/${id}/data?at=${v}`;
+    const t = tyInput.value.trim();
+    if (v) {
+      const qs = new URLSearchParams({ at: v, ...(t && { type: t }) });
+      location.hash = `#/b/${id}/data?${qs}`;
+    }
   };
-  go.append(input, h("button", { type: "submit" }, "Go"), pick);
+  go.append(input, tyInput, h("button", { type: "submit" }, "Go"), pick);
   body.append(go);
   if (!at && !section) {
     body.append(h("p", { class: "note" }, "The sections loaded into memory. Pick one, or go to an address: each row is a pointer, an import slot, a string, an entry of a table the format defines, or bytes, with the names that start there and what refers to it."),
@@ -1160,14 +1273,23 @@ async function dataTab(body, id, params) {
     return;
   }
   const target = at ? BigInt(`0x${at.replace(/^0x/i, "")}`) : null;
-  // A global whose debug information gives it a struct type: the type
-  // laid over its bytes, field by field.
+  // A global whose debug information gives it a struct type (or a struct type
+  // chosen by hand): the type laid over its bytes, field by field.
   if (at) {
     let g = null;
-    try { g = await api(`binary/${id}/global?at=${enc(at)}`); } catch (err) { g = null; }
-    if (g && g.fields && g.fields.length) {
+    let gErr = null;
+    try {
+      const gq = new URLSearchParams({ at, ...(overlayType && { type: overlayType }), ...(overlayCount && { count: overlayCount }) });
+      g = await api(`binary/${id}/global?${gq}`);
+    } catch (err) {
+      if (overlayType) gErr = err.message;
+    }
+    if (gErr) {
+      body.append(h("p", { class: "note" }, `Overlay ${overlayType}: ${gErr}`));
+    } else if (g && g.fields && g.fields.length) {
+      const baseType = g.type.replace(/\[.*\]$/, "").replace(/^(const |volatile |struct |union |class )+/, "");
       body.append(h("h2", {}, h("code", {}, g.name), " as ",
-          h("a", { href: `#/b/${id}/t/${encodeURIComponent(g.type.replace(/^(const |volatile |struct |union |class )+/, ""))}` }, g.type)),
+          h("a", { href: `#/b/${id}/t/${encodeURIComponent(baseType)}` }, g.type)),
         g.in_file ? "" : h("p", { class: "note" }, "Its bytes aren't in the file (zero when loaded)."),
         table([{ label: "Offset", num: true }, "Field", "Type", "Value", "Bytes"], g.fields.map((f) => h("tr", {},
           h("td", { class: "num" }, f.bit_size == null ? String(f.offset) : `${f.offset}:${f.bit_offset}`),
@@ -1310,9 +1432,15 @@ const FUNCTION_HEADER = (withBinary) => [...(withBinary ? ["Binary"] : []), { la
   { label: "Size", num: true }, "Found by", { label: "Calls", num: true }, { label: "Called by", num: true }];
 
 function functionControls(params) {
+  let savedSort = "address";
+  try { savedSort = localStorage.getItem("rsobjdump-fn-sort") || "address"; } catch { /* storage unavailable */ }
+  const curSort = params.get("sort") || savedSort;
   const sort = h("select", { "aria-label": "Sort functions" },
     [["address", "By address"], ["name", "By name"], ["size", "Largest first"], ["callers", "Most called first"], ["calls", "Most calls first"]]
-      .map(([v, t]) => h("option", { value: v, selected: (params.get("sort") || "address") === v }, t)));
+      .map(([v, t]) => h("option", { value: v, selected: curSort === v }, t)));
+  sort.addEventListener("change", () => {
+    try { localStorage.setItem("rsobjdump-fn-sort", sort.value); } catch { /* storage unavailable */ }
+  });
   const stubs = h("input", { type: "checkbox", checked: params.get("stubs") !== "0" });
   const tag = h("select", { "aria-label": "Only functions that do this" },
     h("option", { value: "" }, "Doing anything"),
@@ -1647,7 +1775,7 @@ async function renderFunction(page, fid, params, seq) {
     const r = last;
     asList.setAttribute("aria-pressed", String(view === "listing"));
     asGraph.setAttribute("aria-pressed", String(view === "graph"));
-    besideLabel.hidden = view === "graph";
+    besideLabel.hidden = false;
     blocksLabel.hidden = view === "graph";
     if (view === "graph") {
       sourceLabel.hidden = true;
@@ -1660,7 +1788,71 @@ async function renderFunction(page, fid, params, seq) {
         out.replaceChildren(h("p", { class: "note" }, graph.message));
         return;
       }
-      out.replaceChildren(graphView(r, graph, at, bySite, f.binary_id));
+      const gv = graphView(r, graph, at, bySite, f.binary_id);
+      const mode = besideWanted || besidePref(hasSource(r));
+      if (mode === "decompiled" || mode === "decompiled-only") {
+        if (!decompiled) {
+          out.replaceChildren(gv);
+          status.textContent = "Decompiling…";
+          try { decompiled = await api(`function/${fid}/decompile`); } catch (err) { decompiled = err; }
+          status.textContent = "";
+          if (seq !== renderSeq || last !== r || view !== "graph") return;
+        }
+        if (!(decompiled instanceof Error)) {
+          const lines = decompiled.text.replace(/\n$/, "").split("\n");
+          const norm = (a) => String(a).replace(/^0x/, "").replace(/^0+(?=.)/, "");
+          const addrToLine = new Map();
+          const lineToAddrs = new Map();
+          for (const [a, l] of decompiled.map || []) {
+            const k = norm(a);
+            addrToLine.set(k, l);
+            if (!lineToAddrs.has(l)) lineToAddrs.set(l, []);
+            lineToAddrs.get(l).push(k);
+          }
+          const decPre = h("pre", { class: "src" }, lines.map((txt, idx) =>
+            h("span", { class: "sline", "data-line": idx + 1 }, h("span", { class: "lno" }, String(idx + 1)), txt + "\n")));
+          const decBox = h("div", { class: "srcbox kind-decompiled" },
+            h("div", { class: "src-head" }, kindBadge("decompiled"), h("span", { class: "note" }, "Click a block instruction or C line to sync")),
+            decPre);
+          const clearHi = () => {
+            for (const el of gv.querySelectorAll(".g-line.hit")) el.classList.remove("hit");
+            for (const el of decPre.querySelectorAll(".sline.hi")) el.classList.remove("hi");
+          };
+          gv.addEventListener("click", (ev) => {
+            const gl = ev.target.closest(".g-line");
+            if (!gl || ev.target.closest("a, button")) return;
+            const a = norm(gl.querySelector(".a")?.textContent || "");
+            const ln = addrToLine.get(a);
+            clearHi();
+            gl.classList.add("hit");
+            if (ln != null) {
+              const sl = decPre.querySelector(`.sline[data-line="${ln}"]`);
+              if (sl) { sl.classList.add("hi"); sl.scrollIntoView({ block: "center", behavior: "smooth" }); }
+            }
+          });
+          decPre.addEventListener("click", (ev) => {
+            const sl = ev.target.closest(".sline");
+            if (!sl) return;
+            const ln = Number(sl.dataset.line);
+            const addrs = new Set(lineToAddrs.get(ln) || []);
+            clearHi();
+            sl.classList.add("hi");
+            let first = null;
+            for (const gl of gv.querySelectorAll(".g-line")) {
+              const a = norm(gl.querySelector(".a")?.textContent || "");
+              if (addrs.has(a)) {
+                gl.classList.add("hit");
+                if (!first) first = gl;
+              }
+            }
+            if (first) first.scrollIntoView({ block: "center", behavior: "smooth" });
+          });
+          out.replaceChildren(h("div", { class: "split" }, gv, decBox));
+          remember(false);
+          return;
+        }
+      }
+      out.replaceChildren(gv);
       remember(false);
       return;
     }
@@ -2624,6 +2816,17 @@ function ehSection(x, here) {
     }
     for (const n of e.notes || []) kids.push(h("p", { class: "note" }, n));
     if (e.regions.length) {
+      const outlineLines = [];
+      for (const r of e.regions) {
+        outlineLines.push(`try [0x${r.begin}..0x${r.end}] {`);
+        for (const a of r.actions) {
+          const tgt = a.target.name || `0x${a.target.address}`;
+          const flt = a.filter ? ` (filter ${a.filter.name || "0x" + a.filter.address})` : "";
+          outlineLines.push(`  ${a.text} -> ${tgt}${flt}`);
+        }
+        outlineLines.push("}");
+      }
+      kids.push(h("pre", { class: "code", style: "overflow:auto;padding:8px 10px;border:1px solid var(--rule);border-radius:8px;background:var(--surface);margin:6px 0;" }, outlineLines.join("\n")));
       kids.push(table(["Protected code", "When an exception arrives there"], e.regions.map((r) => h("tr", {},
         h("td", { class: "code" }, `0x${r.begin} – 0x${r.end}`),
         h("td", {}, r.actions.map((a, i) => h("div", {}, h("code", {}, a.text), " → ",
@@ -4107,9 +4310,31 @@ async function start() {
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closeSide();
-    if (ev.key === "/" && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const tag = document.activeElement?.tagName || "";
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || document.activeElement?.isContentEditable) return;
+    if (ev.key === "/") {
       ev.preventDefault();
       document.getElementById("search-q").focus();
+    } else if (ev.key === "g") {
+      ev.preventDefault();
+      (document.querySelector(".goto-q") || document.getElementById("search-q"))?.focus();
+    } else if (ev.key === "n") {
+      const btn = [...main.querySelectorAll(".title-tools button")].find((b) => b.textContent.trim() === "Rename");
+      if (btn) { ev.preventDefault(); btn.click(); }
+    } else if (ev.key === ";") {
+      const btn = [...main.querySelectorAll(".fn-comment button, .title-tools button")].find((b) => /comment/i.test(b.textContent));
+      if (btn) { ev.preventDefault(); btn.click(); }
+    } else if (ev.key === "b") {
+      const btn = [...main.querySelectorAll(".title-tools button")].find((b) => /bookmark/i.test(b.textContent));
+      if (btn) { ev.preventDefault(); btn.click(); }
+    } else if (ev.key === "d") {
+      const sel = main.querySelector(".disasm-tools select");
+      if (sel && [...sel.options].some((o) => o.value === "decompiled-only")) {
+        ev.preventDefault();
+        sel.value = sel.value === "decompiled-only" ? "decompiled" : "decompiled-only";
+        sel.dispatchEvent(new Event("change"));
+      }
     }
   });
   try {
@@ -4728,18 +4953,22 @@ const cxColour = (line) => `cxc${(line * 7) % 12}`;
 
 async function renderCompiler(page, params) {
   title("Compiler");
-  // A link to this tab carries the whole state (source included).
-  const fromLink = params.get("s") ? JSON.parse(b64urlDecode(params.get("s")) || "null") : null;
+  // A link to this tab carries the whole state (source included, deflate-compressed when large).
+  const rawLink = params.get("s") ? await b64urlDecompress(params.get("s")) : null;
+  const fromLink = rawLink ? JSON.parse(rawLink) : null;
   const saved = fromLink && typeof fromLink === "object" ? { ...cxLoad(), ...fromLink } : cxLoad();
   const st = {
     source: saved.source ?? CX_EXAMPLE, server: saved.server || "", toolchain: saved.toolchain || "",
     lang: saved.lang || "c", mode: saved.mode || "asm", opt: saved.opt ?? "1", syntax: saved.syntax || "intel",
     flags: saved.flags || "", arch: saved.arch || "", auto: saved.auto ?? true,
   };
-  const linkState = debounce(() => setParams({ s: [b64urlEncode(JSON.stringify({
-    source: st.source, server: st.server, toolchain: st.toolchain, lang: st.lang, mode: st.mode,
-    opt: st.opt, syntax: st.syntax, flags: st.flags, arch: st.arch,
-  })), null] }), 300);
+  const linkState = debounce(async () => {
+    const encState = await b64urlCompress(JSON.stringify({
+      source: st.source, server: st.server, toolchain: st.toolchain, lang: st.lang, mode: st.mode,
+      opt: st.opt, syntax: st.syntax, flags: st.flags, arch: st.arch,
+    }));
+    setParams({ s: [encState, null] });
+  }, 300);
   const remember = () => { cxSave(st); linkState(); };
   page.append(h("h1", {}, "Compiler"),
     h("p", { class: "lede" }, "Compile code on one of your compile servers and see what it becomes: the compiler's assembly, or the program disassembled or decompiled by kire. Each source line has a colour, and the code it turned into has the same; point at either to see the other."));
@@ -4748,7 +4977,8 @@ async function renderCompiler(page, params) {
   const serverSel = h("select", { "aria-label": "Compile server" });
   const manageBtn = h("button", { type: "button", class: "quiet" }, "Servers…");
   const tcSel = h("select", { "aria-label": "Compiler" });
-  const langSel = h("select", { "aria-label": "Language" }, h("option", { value: "c" }, "C"), h("option", { value: "c++" }, "C++"));
+  const langSel = h("select", { "aria-label": "Language" },
+    h("option", { value: "c" }, "C"), h("option", { value: "c++" }, "C++"), h("option", { value: "rust" }, "Rust"));
   const archSel = h("select", { "aria-label": "Architecture" });
   const archLabel = h("label", { hidden: true }, "Arch", archSel);
   const modeBtns = CX_MODES.map(([v, label, tip]) => h("button", { type: "button", title: tip, "data-mode": v }, label));
@@ -4757,13 +4987,14 @@ async function renderCompiler(page, params) {
   const flags = h("input", { type: "text", placeholder: "More flags, e.g. -fno-inline -march=haswell", "aria-label": "Compiler flags", spellcheck: "false" });
   const autoBox = h("input", { type: "checkbox" });
   const goBtn = h("button", { type: "button", class: "primary", title: "Compile (Ctrl+Enter)" }, "Compile");
+  const splitBtn = h("button", { type: "button", class: "quiet", title: "Open a second output pane to compare another optimization level or compiler side by side" }, "+ Compare pane");
   const status = h("span", { class: "note" });
   langSel.value = st.lang; optSel.value = st.opt; synSel.value = st.syntax; flags.value = st.flags; autoBox.checked = st.auto;
   page.append(h("div", { class: "toolbar cx-bar" },
     h("label", {}, "Server", serverSel), manageBtn, h("label", {}, "Compiler", tcSel), h("label", {}, "Language", langSel), archLabel),
   h("div", { class: "toolbar cx-bar" },
     h("span", { class: "seg" }, modeBtns), h("label", {}, optSel), h("label", { title: "Syntax of the assembly and disassembly" }, synSel),
-    flags, h("label", { title: "Compile a moment after each change" }, autoBox, "Auto"), goBtn, h("span", { class: "grow" }), status));
+    flags, h("label", { title: "Compile a moment after each change" }, autoBox, "Auto"), goBtn, splitBtn, h("span", { class: "grow" }), status));
   const manage = h("div", { class: "cx-manage", hidden: true });
   page.append(manage);
 
@@ -4776,8 +5007,49 @@ async function renderCompiler(page, params) {
   const outHead = h("div", { class: "src-head cx-outhead" });
   const outBody = h("div", { class: "cx-out", role: "region", "aria-label": "Compiler output", tabindex: 0 });
   const outBox = h("div", { class: "srcbox cx-outbox" }, outHead, outBody);
-  page.append(h("div", { class: "split even cx-split" }, h("div", { class: "srcbox cx-srcbox" },
-    h("div", { class: "src-head" }, h("span", { class: "kind-badge source" }, "Source"), h("span", { class: "src-path" }, "example.c")), editor), outBox));
+  const splitWrap = h("div", { class: "split even cx-split" }, h("div", { class: "srcbox cx-srcbox" },
+    h("div", { class: "src-head" }, h("span", { class: "kind-badge source" }, "Source"), h("span", { class: "src-path" }, "example.c")), editor), outBox);
+  page.append(splitWrap);
+  // Optional second comparison output pane.
+  let pane2 = null;
+  splitBtn.onclick = () => {
+    if (pane2) {
+      pane2.remove();
+      pane2 = null;
+      splitBtn.textContent = "+ Compare pane";
+      return;
+    }
+    const opt2 = h("select", { "aria-label": "Pane 2 optimisation" },
+      ["0", "1", "2", "3", "s"].map((o) => h("option", { value: o, selected: o === (st.opt === "0" ? "2" : "0") }, "-O" + o)));
+    const flags2 = h("input", { type: "text", placeholder: "Extra flags", style: "width:120px" });
+    const run2 = h("button", { type: "button", class: "quiet" }, "Compile");
+    const status2 = h("span", { class: "note" });
+    const body2 = h("pre", { class: "code", style: "padding:10px;overflow:auto;margin:0;white-space:pre;" }, "(click Compile to compare)");
+    const doRun2 = async () => {
+      run2.disabled = true;
+      status2.textContent = "Compiling…";
+      try {
+        const r = await send("POST", "compile", {
+          server: serverSel.value, toolchain: tcSel.value, lang: langSel.value,
+          mode: st.mode, opt: opt2.value, syntax: synSel.value,
+          flags: flags2.value, arch: archSel.value, source: ta.value,
+        });
+        body2.textContent = r.text || r.asm || r.stderr || "(empty output)";
+        status2.textContent = r.ok === false ? "error" : "ok";
+      } catch (err) {
+        body2.textContent = err.message;
+        status2.textContent = "error";
+      } finally { run2.disabled = false; }
+    };
+    run2.onclick = doRun2;
+    opt2.onchange = doRun2;
+    pane2 = h("div", { class: "srcbox cx-outbox" },
+      h("div", { class: "src-head cx-outhead" }, h("span", { class: "kind-badge decompiled" }, "Compare"), opt2, flags2, run2, status2),
+      body2);
+    splitWrap.append(pane2);
+    splitBtn.textContent = "Close compare pane";
+    doRun2();
+  };
   const messages = h("div", { class: "cx-messages" });
   page.append(messages);
 

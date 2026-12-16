@@ -115,7 +115,7 @@ The same project can be served to an assistant over the Model Context Protocol. 
 kire db first.db mcp --install claude-desktop     # or claude-code, cursor, vscode, windsurf, codex, gemini, opencode, all
 ```
 
-Restart the app. The assistant then has about 60 tools, including:
+Restart the app. The assistant then has over 80 tools, including:
 - reading: `list_functions`, `decompile`, `disassemble`, `call_graph`, `import_callers`, `search_strings`, `search_code`, `read_data`, `what_is_at`, `event_map`, `run_function`, `sql`;
 - changing: `rename_functions`, `annotate_function` (a name, prototype, comment and variables in one call), `set_prototype`, `set_declarations`, `add_binaries`, `unpack`, `guess_names`.
 

@@ -34,6 +34,7 @@ import hmac
 import json
 import os
 import platform
+import posixpath
 import queue
 import re
 import secrets
@@ -783,13 +784,15 @@ class Request:
         # checks and fills these in).
         self.link_inputs = []
 
-    def src(self, d, name):
-        """Where source `name` is: under source_root, or the build's src/."""
-        return os.path.join(self.root or d["src"], *name.split("/"))
+    def src(self, d, name, join=os.path.join):
+        """Where source `name` is: under source_root, or the build's src/.
+        (`join`: posixpath's for WSL's paths, which Windows' os.path
+        would join with a backslash.)"""
+        return join(self.root or d["src"], *name.split("/"))
 
-    def includes(self, d):
+    def includes(self, d, join=os.path.join):
         base = self.root or d["src"]
-        return [base] + [os.path.join(base, *x.split("/")) for x in self.include_dirs]
+        return [base] + [join(base, *x.split("/")) for x in self.include_dirs]
 
 
 def flag_problem(family, f):
@@ -827,9 +830,10 @@ def check_flags(tc, flags, allow_any):
             raise UserError("flag %r isn't allowed: %s (the server's --allow-any-flags lifts this)" % (f, why))
 
 
-def unix_plan(tc, r, d):
-    """Commands for a gcc or clang style driver. d: src, obj, out dirs."""
-    j = os.path.join
+def unix_plan(tc, r, d, join=os.path.join):
+    """Commands for a gcc or clang style driver. d: src, obj, out dirs;
+    join: how their paths are joined (posixpath's for WSL's)."""
+    j = join
     if r.lang == "c++" and not tc.cxx:
         raise UserError("%s has no C++ compiler (%s)" % (tc.id, tc.cc))
     cc = tc.cxx if r.lang == "c++" else tc.cc
@@ -855,14 +859,14 @@ def unix_plan(tc, r, d):
     if r.std:
         common.append("-std=" + r.std)
     common += ["-D" + x for x in r.defines]
-    for inc in r.includes(d):
+    for inc in r.includes(d, j):
         common += ["-I", inc]
     if r.asm_syntax:
         common.append("-masm=" + r.asm_syntax)
     if r.reproducible:
         common.append("-ffile-prefix-map=%s=." % (r.root or d["src"]))
     common += r.flags
-    srcs = [r.src(d, n) for n in r.compiled]
+    srcs = [r.src(d, n, j) for n in r.compiled]
     if r.mixed:
         # (C and C++ together: each file as its own language, through the
         # C++ driver, which also links the C++ library.)
@@ -901,7 +905,7 @@ def unix_plan(tc, r, d):
         for n, stem in zip(r.compiled, r.stems):
             lang = r.langs[n]
             xl = ["-x", lang] if r.mixed and lang in ("c", "c++") else []
-            steps.append([cc] + common + ["-E"] + xl + [r.src(d, n), "-o", j(d["out"], stem + (".ii" if lang == "c++" else ".i"))])
+            steps.append([cc] + common + ["-E"] + xl + [r.src(d, n, j), "-o", j(d["out"], stem + (".ii" if lang == "c++" else ".i"))])
     else:
         raise UserError("output %s: not for %s" % (r.output, tc.id))
     return [s if isinstance(s, tuple) else (s, d["obj"]) for s in steps]
@@ -1420,7 +1424,7 @@ class Compiler:
             r.root = to_wsl(r.root) if r.root else None
             r.link_inputs = [to_wsl(x) for x in r.link_inputs]
             try:
-                steps = [([tc.wsl, "-e"] + argv, d["obj"] if cwd == dw["obj"] else d["out"] if cwd == dw["out"] else cwd) for argv, cwd in unix_plan(tc, r, dw)]
+                steps = [([tc.wsl, "-e"] + argv, d["obj"] if cwd == dw["obj"] else d["out"] if cwd == dw["out"] else cwd) for argv, cwd in unix_plan(tc, r, dw, posixpath.join)]
             finally:
                 r.root, r.link_inputs = win_root, win_links
         else:

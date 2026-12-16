@@ -187,6 +187,12 @@ const KEYWORDS: &[&str] = &[
     "__except",
     "__finally",
     "__leave",
+    // (In a `__finally` block: whether an exception goes through, change
+    // 840. A built-in of clang's and cl's, declared by neither.)
+    "_abnormal_termination",
+    // (Conventions in a cast of a pointer called, change 846.)
+    "__stdcall",
+    "__fastcall",
     "__builtin_trap",
     "__builtin_unreachable",
     "__attribute__",
@@ -212,6 +218,7 @@ const KEYWORDS: &[&str] = &[
     "a7_",
     "__pair128",
     "__m128",
+    "__m256",
     "wchar_t",
     "size_t",
     "ptrdiff_t",
@@ -269,6 +276,226 @@ pub fn ident(n: &str) -> String {
     } else {
         o
     }
+}
+
+/// A method's name as a member of a vtable struct (`~XMLNode` as
+/// `dtor_XMLNode`; a keyword with `_` after it). Change 850.
+pub fn member_ident(n: &str) -> String {
+    // (`zoo::Dog::legs() const`: the method's own name.)
+    let head = n.split('(').next().unwrap_or(n);
+    let head = head.rsplit_once("::").map_or(head, |(_, m)| m);
+    let m = ident(head.trim());
+    if KEYWORDS.contains(&m.as_str()) || CPP_KEYWORDS.contains(&m.as_str()) {
+        format!("{m}_")
+    } else {
+        m
+    }
+}
+
+/// The vtable structs the units' calls name (`print::VSLOT_MARK`): the
+/// texts with the marks taken out and each call through its class's
+/// struct's member; by class (its name as the types have it) the struct's
+/// name and its C; and the classes whose `vptr` gets a second name,
+/// `vtbl`, of the struct's type (`vptr_union`; the calls of the others
+/// cast the pointer). A slot called with two member types holds them as
+/// an anonymous union, the second named `Name_2`; a name a lower slot has
+/// is `Name_7` in slot 7. Change 850.
+fn vtable_structs(texts: &[String], env: &TypeEnv, odd: &Renames) -> VtableStructs {
+    use super::print::VSLOT_MARK;
+    // A call: (class, slot, the member type's convention and parameters,
+    // the method's name, its name as a const method's or none), and where
+    // the vtable pointer's text is.
+    type Key = (String, i64, String, String, String, String);
+    struct Call {
+        key: Key,
+        vp: (usize, usize),
+        end: usize,
+    }
+    let parse = |t: &str, i: usize| -> Option<Call> {
+        let body = i + VSLOT_MARK.len();
+        let close = body + t[body..].find("*/")?;
+        let mut it = t[body..close].split('|');
+        let class = it.next()?.to_string();
+        let slot: i64 = it.next()?.parse().ok()?;
+        let conv = it.next()?.to_string();
+        let params = it.next()?.to_string();
+        let alt = it.next()?.to_string();
+        let len: usize = it.next()?.parse().ok()?;
+        let vp = (close + 2, close + 2 + len);
+        if !t.get(vp.0..vp.1)?.ends_with("vptr") || !t[vp.1..].starts_with("->") {
+            return None;
+        }
+        let m = vp.1 + 2;
+        let n = t[m..].bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+        if n == 0 {
+            return None;
+        }
+        Some(Call {
+            key: (class, slot, conv, params, t[m..m + n].to_string(), alt),
+            vp,
+            end: m + n,
+        })
+    };
+    let mut seen: Vec<Key> = Vec::new();
+    for t in texts {
+        let mut at = 0;
+        while let Some(i) = t[at..].find(VSLOT_MARK) {
+            let i = at + i;
+            match parse(t, i) {
+                Some(c) => {
+                    if !seen.contains(&c.key) {
+                        seen.push(c.key);
+                    }
+                    at = c.vp.0;
+                }
+                None => at = i + VSLOT_MARK.len(),
+            }
+        }
+    }
+    let mut structs: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut unions: HashSet<String> = HashSet::default();
+    if seen.is_empty() {
+        return VtableStructs {
+            texts: texts.to_vec(),
+            structs,
+            unions,
+        };
+    }
+    // (Named by slot, the first a name's, a const method's after the
+    // others: the same in every unit.)
+    seen.sort_by(|a, b| (&a.0, !a.5.is_empty(), a.1, a).cmp(&(&b.0, !b.5.is_empty(), b.1, b)));
+    let mut names: HashMap<Key, String> = HashMap::default();
+    let mut classes: BTreeMap<String, BTreeMap<i64, Vec<String>>> = BTreeMap::new();
+    let mut used: HashMap<String, HashSet<String>> = HashMap::default();
+    let mut by_slot: HashMap<(String, i64), usize> = HashMap::default();
+    for k in &seen {
+        let (class, slot, conv, params, method, alt) = k;
+        let taken = used.entry(class.clone()).or_default();
+        let nth = by_slot.entry((class.clone(), *slot)).or_insert(0);
+        *nth += 1;
+        let mut n = if *nth > 1 { format!("{method}_{nth}") } else { method.clone() };
+        if taken.contains(&n) {
+            n = if !alt.is_empty() && !taken.contains(alt) { alt.clone() } else { format!("{method}_{slot}") };
+        }
+        let mut extra = 2;
+        while taken.contains(&n) {
+            n = format!("{method}_{slot}_{extra}");
+            extra += 1;
+        }
+        taken.insert(n.clone());
+        names.insert(k.clone(), n.clone());
+        let decl = if params.is_empty() && conv.is_empty() {
+            format!("int64_t (*{n})()")
+        } else {
+            let conv = if conv.is_empty() { String::new() } else { format!("{conv} ") };
+            format!("int64_t ({conv}*{n})({params})")
+        };
+        classes.entry(class.clone()).or_default().entry(*slot).or_default().push(decl);
+    }
+    // By class as the calls name it: the struct's name.
+    let mut struct_of: HashMap<String, String> = HashMap::default();
+    for (class, slots) in &classes {
+        // (As `clean_env` names the class.)
+        let key = c_words(&sanitize(class, odd));
+        let bare = tag_split(&key).map_or(key.as_str(), |(_, rest)| rest);
+        let name = format!("{bare}__vtbl");
+        let taken = &used[class];
+        let last = slots.keys().copied().max().unwrap_or(0);
+        let mut s = format!("struct {name} {{\n");
+        for slot in 0..=last {
+            match slots.get(&slot).map(|v| v.as_slice()) {
+                None => {
+                    let mut pad = format!("slot_{slot}");
+                    while taken.contains(&pad) {
+                        pad.push('_');
+                    }
+                    let _ = writeln!(s, "    void* {pad};");
+                }
+                Some([d]) => {
+                    let _ = writeln!(s, "    {d};");
+                }
+                Some(more) => {
+                    let _ = writeln!(s, "    union {{ {}; }};", more.join("; "));
+                }
+            }
+        }
+        s.push_str("};\n");
+        // (`vtbl` beside `vptr` where the class's C has that member as
+        // `vptr_union` finds it.)
+        if let Some(r) = env.records.get(&key)
+            && vptr_union(&record_text(&key, r, odd), &name).is_some()
+        {
+            unions.insert(key.clone());
+        }
+        struct_of.insert(class.clone(), name.clone());
+        structs.insert(key, (name, s));
+    }
+    // The calls: through `vtbl` (or the pointer cast), the member named.
+    let out = texts
+        .iter()
+        .map(|t| {
+            let mut o = String::with_capacity(t.len());
+            let mut at = 0;
+            while let Some(i) = t[at..].find(VSLOT_MARK) {
+                let i = at + i;
+                o.push_str(&t[at..i]);
+                match parse(t, i) {
+                    Some(c) => {
+                        let key = c_words(&sanitize(&c.key.0, odd));
+                        let member = names.get(&c.key).map_or(c.key.4.as_str(), |n| n.as_str());
+                        let vp = &t[c.vp.0..c.vp.1];
+                        let st = struct_of.get(&c.key.0).map_or("", |s| s.as_str());
+                        if unions.contains(&key) {
+                            let _ = write!(o, "{}vtbl->{member}", &vp[..vp.len() - 4]);
+                        } else {
+                            let _ = write!(o, "((struct {st}*){vp})->{member}");
+                        }
+                        at = c.end;
+                    }
+                    None => {
+                        o.push_str(VSLOT_MARK);
+                        at = i + VSLOT_MARK.len();
+                    }
+                }
+            }
+            o.push_str(&t[at..]);
+            o
+        })
+        .collect();
+    VtableStructs {
+        texts: out,
+        structs,
+        unions,
+    }
+}
+
+/// What `vtable_structs` gives.
+struct VtableStructs {
+    /// The functions' texts, the calls through the structs' members.
+    texts: Vec<String>,
+    /// By class: the struct's name and its C.
+    structs: BTreeMap<String, (String, String)>,
+    /// The classes whose `vptr` is also `vtbl`.
+    unions: HashSet<String>,
+}
+
+/// A class's C with its vtable pointer (`void* vptr;`, its first member)
+/// also as `vtbl`, a pointer to its vtable struct `vtbl`: `union { void*
+/// vptr; struct X__vtbl* vtbl; };` (change 850). None if it has no such
+/// line.
+fn vptr_union(text: &str, vtbl: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut done = false;
+    for l in text.split_inclusive('\n') {
+        if !done && l.trim() == "void* vptr;" {
+            let ind = &l[..l.len() - l.trim_start().len()];
+            let _ = writeln!(out, "{ind}union {{ void* vptr; struct {vtbl}* vtbl; }};");
+            done = true;
+        } else {
+            out.push_str(l);
+        }
+    }
+    done.then_some(out)
 }
 
 /// Replace names that aren't C identifiers (`f.isra.0`, `ns::f`, `T<int>`)
@@ -392,6 +619,78 @@ fn no_refs(decl: &str) -> String {
 /// C++ words C doesn't have: `class x` is `struct x`. And a pointer to a
 /// function pointer as a type (`void (*)(int)*`) as C writes it
 /// (`void (**)(int)`).
+/// A function's text with each string literal's contents a mark
+/// (`"\u{1}0\u{1}"`), and the contents in order: what rewrites C's words
+/// leaves them as they are (`string_literals_back`). Comments and
+/// character literals are skipped over as they are. Change 858.
+fn string_literals_out(text: &str) -> (String, Vec<String>) {
+    let b = text.as_bytes();
+    if !text.contains('"') {
+        return (text.to_string(), Vec::new());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut lits = Vec::new();
+    let mut i = 0;
+    let mut from = 0;
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = text[i..].find('\n').map_or(b.len(), |k| i + k);
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..].find("*/").map_or(b.len(), |k| i + 2 + k + 2);
+            }
+            q @ (b'"' | b'\'') => {
+                let start = i + 1;
+                let mut j = start;
+                while j < b.len() && b[j] != q && b[j] != b'\n' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                if j >= b.len() || b[j] != q {
+                    // (Not closed on its line: left as it is.)
+                    i = j;
+                    continue;
+                }
+                if q == b'"' {
+                    out.push_str(&text[from..start]);
+                    let _ = write!(out, "\u{1}{}\u{1}", lits.len());
+                    lits.push(text[start..j].to_string());
+                    from = j;
+                }
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&text[from..]);
+    (out, lits)
+}
+
+/// `string_literals_out`'s marks given back their contents.
+fn string_literals_back(text: &str, lits: &[String]) -> String {
+    if lits.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + lits.iter().map(|l| l.len()).sum::<usize>());
+    let mut rest = text;
+    while let Some(i) = rest.find('\u{1}') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('\u{1}').and_then(|e| Some((e, after[..e].parse::<usize>().ok()?))) {
+            Some((e, k)) if k < lits.len() => {
+                out.push_str(&lits[k]);
+                rest = &after[e + 1..];
+            }
+            _ => {
+                out.push('\u{1}');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn c_only(text: &str) -> String {
     // `f(...)`: C before C23 needs a parameter before `...`; unprototyped
     // takes the same calls.
@@ -968,6 +1267,7 @@ fn types_c(
     wanted: &BTreeSet<String>,
     odd: &Renames,
     taken: &BTreeSet<String>,
+    vtbls: &HashMap<String, String>,
 ) -> String {
     // All the names needed (closing over field and typedef types).
     let mut all: BTreeSet<String> = BTreeSet::new();
@@ -1030,7 +1330,18 @@ fn types_c(
         let r = &env.records[*n];
         let kw = if r.union { "union" } else { "struct" };
         let s = sanitize(n, odd);
-        let _ = writeln!(out, "typedef {kw} {s} {s};");
+        // (A name FreeBSD's `<sys/_types.h>`, which `<stdint.h>` brings,
+        // gives an unnamed record of its own: its typedef left to the
+        // header there, the record kept under its tag. Change 867,
+        // `KIRE_HEADER_RECORD_TYPEDEF_OFF`.)
+        match header_record_guard(&s) {
+            Some(g) if !crate::switches::on("KIRE_HEADER_RECORD_TYPEDEF_OFF") => {
+                let _ = writeln!(out, "#ifndef {g}\ntypedef {kw} {s} {s};\n#endif");
+            }
+            _ => {
+                let _ = writeln!(out, "typedef {kw} {s} {s};");
+            }
+        }
     }
     // Types nothing describes (`typedef void BZFILE`, a struct only
     // declared): opaque.
@@ -1097,6 +1408,7 @@ fn types_c(
         odd,
         done: HashSet::default(),
         out,
+        vtbls,
     };
     for n in &all {
         e.need(n, 0);
@@ -1109,6 +1421,9 @@ struct Emit<'a> {
     odd: &'a Renames,
     done: HashSet<String>,
     out: String,
+    /// Classes whose vtable pointer points at the unit's vtable struct:
+    /// the struct's name (change 850).
+    vtbls: &'a HashMap<String, String>,
 }
 
 impl Emit<'_> {
@@ -1240,7 +1555,13 @@ impl Emit<'_> {
                 f.ty.size = held.size;
             }
         }
-        self.out.push_str(&record_text(n, &r, self.odd));
+        let text = record_text(n, &r, self.odd);
+        // (A class whose vtable struct the unit declares: its vtable
+        // pointer also as a pointer to one, `vtbl`. Change 850.)
+        match self.vtbls.get(n).and_then(|v| vptr_union(&text, v)) {
+            Some(t) => self.out.push_str(&t),
+            None => self.out.push_str(&text),
+        }
     }
 }
 
@@ -1515,6 +1836,7 @@ fn field_name(n: &str) -> String {
 /// Helpers the decompiled code uses that C doesn't have (no system
 /// header: its declarations would clash with the binary's own).
 const HELPERS: &str = "typedef float __m128 __attribute__((vector_size(16), may_alias));\n\
+typedef float __m256 __attribute__((vector_size(32), may_alias));\n\
 typedef long long __v2di_ __attribute__((vector_size(16)));\n\
 typedef int __v4si_ __attribute__((vector_size(16)));\n\
 typedef double __v2df_ __attribute__((vector_size(16)));\n\
@@ -1950,6 +2272,74 @@ const SSE: &[(&str, &str)] = &[
         "_mm_div_pd",
         "(a, b) ((__m128)((__v2df_)__as_vec(a) / (__v2df_)__as_vec(b)))",
     ),
+    (
+        "_mm_broadcastb_epi8",
+        "(a) ({ signed char _b = ((__v16qi_)__as_vec(a))[0]; (__m128)(__v16qi_){_b,_b,_b,_b,_b,_b,_b,_b,_b,_b,_b,_b,_b,_b,_b,_b}; })",
+    ),
+    (
+        "_mm_broadcastw_epi16",
+        "(a) ({ short _w = ((__v8hi_)__as_vec(a))[0]; (__m128)(__v8hi_){_w,_w,_w,_w,_w,_w,_w,_w}; })",
+    ),
+    (
+        "_mm_broadcastd_epi32",
+        "(a) ({ int _d = ((__v4si_)__as_vec(a))[0]; (__m128)(__v4si_){_d,_d,_d,_d}; })",
+    ),
+    (
+        "_mm_broadcastq_epi64",
+        "(a) ({ long long _q = ((__v2di_)__as_vec(a))[0]; (__m128)(__v2di_){_q,_q}; })",
+    ),
+    (
+        "_mm_broadcast_ss",
+        "(a) ({ float _f = (__as_vec(a))[0]; (__m128){_f,_f,_f,_f}; })",
+    ),
+    (
+        "_mm_broadcast_sd",
+        "(a) ({ double _d = ((__v2df_)__as_vec(a))[0]; (__m128)(__v2df_){_d,_d}; })",
+    ),
+    (
+        "_mm_fmadd_ps",
+        "(a, b, c) ((__m128)(__as_vec(a) * __as_vec(b) + __as_vec(c)))",
+    ),
+    (
+        "_mm_fmadd_pd",
+        "(a, b, c) ((__m128)((__v2df_)__as_vec(a) * (__v2df_)__as_vec(b) + (__v2df_)__as_vec(c)))",
+    ),
+    (
+        "_mm_fmsub_ps",
+        "(a, b, c) ((__m128)(__as_vec(a) * __as_vec(b) - __as_vec(c)))",
+    ),
+    (
+        "_mm_fmsub_pd",
+        "(a, b, c) ((__m128)((__v2df_)__as_vec(a) * (__v2df_)__as_vec(b) - (__v2df_)__as_vec(c)))",
+    ),
+    (
+        "_mm_testz_si128",
+        "(a, b) ({ __v2du_ _t = (__v2du_)__as_vec(a) & (__v2du_)__as_vec(b); (_t[0] | _t[1]) == 0; })",
+    ),
+    (
+        "_mm256_testz_si256",
+        "(a, b) ({ __m256 _a = (a), _b = (b); const unsigned long long *_pa = (const unsigned long long*)&_a, *_pb = (const unsigned long long*)&_b; ((_pa[0] & _pb[0]) | (_pa[1] & _pb[1]) | (_pa[2] & _pb[2]) | (_pa[3] & _pb[3])) == 0; })",
+    ),
+    (
+        "_mm256_setzero_si256",
+        "() ((__m256){0})",
+    ),
+    (
+        "_mm256_cmpeq_epi8",
+        "(a, b) ({ __m256 _a = (a), _b = (b), _r; const signed char *_pa = (const signed char*)&_a, *_pb = (const signed char*)&_b; signed char *_pr = (signed char*)&_r; for (int _i = 0; _i < 32; _i++) _pr[_i] = _pa[_i] == _pb[_i] ? -1 : 0; _r; })",
+    ),
+    (
+        "_mm256_movemask_epi8",
+        "(a) ({ __m256 _a = (a); const unsigned char *_p = (const unsigned char*)&_a; unsigned int _m = 0; for (int _i = 0; _i < 32; _i++) _m |= ((unsigned int)(_p[_i] >> 7)) << _i; (int)_m; })",
+    ),
+    (
+        "_mm256_movemask_ps",
+        "(a) ({ __m256 _a = (a); const unsigned int *_p = (const unsigned int*)&_a; int _m = 0; for (int _i = 0; _i < 8; _i++) _m |= (int)((_p[_i] >> 31) << _i); _m; })",
+    ),
+    (
+        "_mm256_movemask_pd",
+        "(a) ({ __m256 _a = (a); const unsigned long long *_p = (const unsigned long long*)&_a; int _m = 0; for (int _i = 0; _i < 4; _i++) _m |= (int)((_p[_i] >> 63) << _i); _m; })",
+    ),
 ];
 
 /// Overflow of an operation at a width (`jo` after `add`, `imul`), in
@@ -2138,6 +2528,18 @@ const DEFINED: &[&str] = &[
 ];
 
 /// Types the compiler has (`__builtin_va_list`).
+/// The include guard of the system header that typedefs `n` to an
+/// unnamed record of its own, where the decompiled C's typedef of it to
+/// its debug information's record would clash: FreeBSD's
+/// `<sys/_types.h>` (from `<stdint.h>`), `typedef union { ... }
+/// __mbstate_t;`, which glibc's `<stdint.h>` doesn't bring.
+fn header_record_guard(n: &str) -> Option<&'static str> {
+    match n {
+        "__mbstate_t" | "__max_align_t" => Some("_SYS__TYPES_H_"),
+        _ => None,
+    }
+}
+
 fn builtin(n: &str) -> bool {
     let n = n.strip_prefix("struct ").unwrap_or(n);
     n.starts_with("__builtin_")
@@ -2225,6 +2627,13 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     };
     let odd = &p.odd;
     let env = &p.env;
+    // (Classes' vtable structs the calls name: change 850.)
+    let VtableStructs {
+        texts,
+        structs: vtbls,
+        unions: vtbl_unions,
+    } = vtable_structs(texts, env, odd);
+    let texts = &texts[..];
     // (Whether it is C++: a `try` with a `catch`, `is_cpp`.)
     let cpp = !crate::switches::on("KIRE_CPP_UNITS_OFF") && texts.iter().any(|t| is_cpp(t));
     CPP_UNIT.with(|c| c.set(cpp));
@@ -2234,7 +2643,13 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     // What isn't a function (one that couldn't be decompiled: why).
     let mut others: Vec<String> = Vec::new();
     for t in texts {
-        let r = parse_function(&seh_c(&c_only(&sanitize(t, odd))).replace("* const ", "* "));
+        // (The rewriting of C's words left out of string literals: an
+        // `assert`'s function, `"const char *f(const char **const)"`, had
+        // lost its `const`s, and the call passed another string: xz's
+        // `parse_lzma12`, clang's 10 of 13 differing. Change 858.)
+        let (code, lits) = string_literals_out(t);
+        let code = seh_c(&c_only(&sanitize(&code, odd))).replace("* const ", "* ");
+        let r = parse_function(&string_literals_back(&code, &lits));
         match r {
             Some(f) => funcs.push(f),
             None => others.push(t.trim_end().to_string()),
@@ -2508,6 +2923,14 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                     Some(false) if !used.contains(c.as_str()) => format!("void {cv}{c}({ps});"),
                     // Intrinsics: a vector.
                     _ if c.starts_with("_mm_") => format!("__m128 {c}();"),
+                    _ if c.starts_with("_mm256_") => format!(
+                        "{} {c}();",
+                        if c.contains("extract") {
+                            "__m128"
+                        } else {
+                            "__m256"
+                        }
+                    ),
                     _ if let Some(t) = (names.float_ret)(c) => format!("{t} {cv}{c}({ps});"),
                     // (A Windows API function's result is eax: `!= 0` on
                     // an `int64_t` would read edx too, which it leaves as
@@ -2647,7 +3070,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     if crate::switches::on("KIRE_VECTOR_UNALIGNED_OFF") {
         out.push_str(HELPERS);
     } else {
-        out.push_str(&HELPERS.replacen("may_alias)", "may_alias, aligned(1))", 1));
+        out.push_str(&HELPERS.replace("may_alias)", "may_alias, aligned(1))"));
     }
     // The intrinsics used, and those they are made of (macros: in any order).
     let mut sse: BTreeSet<&str> = SSE
@@ -2731,10 +3154,23 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
         .collect();
     lap("globals, type names");
     let taken: BTreeSet<String> = calls.iter().chain(globals.iter()).cloned().collect();
-    let t = types_c(env, &types, odd, &taken);
+    // (The classes whose `vptr` is also `vtbl`: declared, whether or not
+    // anything else names them.)
+    let vtbl_names: HashMap<String, String> = vtbls
+        .iter()
+        .filter(|(c, _)| vtbl_unions.contains(*c))
+        .map(|(c, (n, _))| (c.clone(), n.clone()))
+        .collect();
+    let mut types = types;
+    types.extend(vtbl_names.keys().cloned());
+    let t = types_c(env, &types, odd, &taken, &vtbl_names);
     lap("types");
-    if !t.is_empty() {
+    if !t.is_empty() || !vtbls.is_empty() {
         out.push_str("\n/* Types */\n");
+        // (The vtable structs first: their members' types are C's own.)
+        for (_, s) in vtbls.values() {
+            out.push_str(s);
+        }
         out.push_str(&t);
     }
     if !externs.is_empty() {
@@ -2832,6 +3268,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     // pads): the unit is for a C++ compiler (`is_cpp`), its functions and
     // globals still with C's names and linkage (change 508).
     if is_cpp(&out) && !crate::switches::on("KIRE_CPP_UNITS_OFF") {
+        out = cpp_catch_namespaces(out, env);
         let at = out
             .find("\n/* Globals */\n")
             .or_else(|| out.find("\n/* Functions */\n"))
@@ -2844,7 +3281,112 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
             1,
         );
     }
-    c_only(&out)
+    // (Not inside string literals: change 858.)
+    let (code, lits) = string_literals_out(&out);
+    string_literals_back(&c_only(&code), &lits)
+}
+
+/// For C++ `try`/`catch` units, declare caught namespaced types (`eh2::Error`)
+/// inside their real C++ `namespace` blocks and restore their qualified names
+/// in `catch (...)` clauses so the recompiled RTTI matches what the original
+/// binary throws (e.g. `.?AUError@eh2@@` instead of `.?AUeh2__Error@@`).
+fn cpp_catch_namespaces(mut out: String, env: &TypeEnv) -> String {
+    let mut caught_san: BTreeSet<String> = BTreeSet::new();
+    for l in out.lines() {
+        let t = l.trim();
+        if let Some(c) = t.strip_prefix("} catch (").and_then(|c| c.strip_suffix(") {"))
+            && c != "..."
+            && let Some(first) = c.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').next()
+            && first.contains("__")
+        {
+            caught_san.insert(first.to_string());
+        }
+    }
+    if caught_san.is_empty() {
+        return out;
+    }
+    // Map sanitized name (`eh2__Error`) -> original C++ qualified name (`eh2::Error`).
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for orig in env.records.keys() {
+        if !orig.contains("::") {
+            continue;
+        }
+        let valid_parts = orig.split("::").all(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !p.as_bytes()[0].is_ascii_digit()
+        });
+        if !valid_parts {
+            continue;
+        }
+        let san = ident(orig);
+        if caught_san.contains(&san) {
+            map.insert(san, orig.clone());
+        }
+    }
+    // `env.records` may already hold sanitized names (`eh2__Error`): recover
+    // `ns::Name` by splitting on `__` when every segment is a clean identifier.
+    for san in &caught_san {
+        if map.contains_key(san) {
+            continue;
+        }
+        let parts: Vec<&str> = san.split("__").collect();
+        let valid = parts.len() >= 2
+            && parts.iter().all(|p| {
+                !p.is_empty()
+                    && !p.starts_with('_')
+                    && !p.ends_with('_')
+                    && !p.as_bytes()[0].is_ascii_digit()
+                    && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+        if valid {
+            map.insert(san.clone(), parts.join("::"));
+        }
+    }
+    if map.is_empty() {
+        return out;
+    }
+    for (san, orig) in &map {
+        let parts: Vec<&str> = orig.split("::").collect();
+        let (ns_parts, leaf) = (&parts[..parts.len() - 1], parts[parts.len() - 1]);
+        let ns_open: String = ns_parts.iter().map(|p| format!("namespace {p} {{ ")).collect();
+        let ns_close: String = ns_parts.iter().map(|_| "}").collect::<Vec<_>>().join(" ");
+
+        // Replace `typedef struct <san> <san>;\nstruct <san> { ... }...;` with
+        // a `#ifdef __cplusplus` namespaced definition + `using <san> = <orig>;`.
+        let td = format!("typedef struct {san} {san};\n");
+        let struct_head = format!("struct {san} {{");
+        if let Some(s_start) = out.find(&struct_head)
+            && let Some(brace_end) = out[s_start..].find("\n}")
+            && let Some(semi_end) = out[s_start + brace_end..].find(";\n")
+        {
+            let s_end = s_start + brace_end + semi_end + 2;
+            let struct_def = out[s_start..s_end].to_string();
+            let leaf_def = struct_def.replacen(&struct_head, &format!("struct {leaf} {{"), 1);
+            let replacement = format!(
+                "#ifdef __cplusplus\n{ns_open}\n{leaf_def}{ns_close}\nusing {san} = {orig};\n#else\n{struct_def}#endif\n"
+            );
+            out.replace_range(s_start..s_end, &replacement);
+            // Also guard the forward `typedef struct <san> <san>;` under `#ifndef __cplusplus`.
+            if let Some(td_pos) = out.find(&td) {
+                let guarded_td = format!("#ifndef __cplusplus\n{td}#endif\n");
+                out.replace_range(td_pos..td_pos + td.len(), &guarded_td);
+            }
+        } else if let Some(td_pos) = out.find(&td) {
+            let replacement = format!(
+                "#ifdef __cplusplus\n{ns_open}struct {leaf} {{}}; {ns_close}\nusing {san} = {orig};\n#else\n{td}#endif\n"
+            );
+            out.replace_range(td_pos..td_pos + td.len(), &replacement);
+        }
+
+        // Restore the real C++ qualified name in `catch (...)` clauses.
+        for suffix in [" ", "&", "*", ")"] {
+            let from = format!("}} catch ({san}{suffix}");
+            let to = format!("}} catch ({orig}{suffix}");
+            out = out.replace(&from, &to);
+        }
+    }
+    out
 }
 
 /// Whether a unit holds a C++ `try` block with a `catch` clause, which only
@@ -3329,6 +3871,66 @@ mod tests {
         assert!(u.contains("int puts(char* "), "{u}");
         assert!(u.contains("eax_2 = g_isra_0(rbx, counter);"), "{u}");
         assert!(u.contains("int32_t f(struct node* a1);"), "{u}");
+    }
+
+    /// Calls through a class's vtable as calls of its vtable struct's
+    /// members: the struct declared from the marks the calls carry, one
+    /// name per slot (a const method's `_const`, two member types a
+    /// union), the class's `vptr` also `vtbl` (change 850).
+    #[test]
+    fn vtable_structs_from_the_calls() {
+        let m = super::super::print::VSLOT_MARK;
+        let texts = vec![format!(
+            "// f at 0x10\nint32_t f(struct shape* a1, int32_t a2)\n{{\n    int32_t r;\n\n    r = {m}struct shape|2|__fastcall|void*, int32_t, int32_t||8*/a1->vptr->area(a1, 0, a2);\n    r += {m}struct shape|1||||8*/a1->vptr->area(a1);\n    r += {m}struct shape|1||||8*/a1->vptr->area(a1);\n    r += {m}struct shape|4|||area_const|8*/a1->vptr->area(a1);\n    r += {m}struct shape|4|__stdcall|void*||8*/a1->vptr->area(a1);\n    return r;\n}}\n"
+        )];
+        let mut env = TypeEnv::default();
+        let (mine, _) = super::super::ctypes::parse_header(
+            "struct shape { void *vptr; int sides; };",
+            super::super::ctypes::Abi::new(4, false),
+            &TypeEnv::default(),
+        );
+        env.extend(&mine);
+        let names = Names {
+            platform: None,
+            proto: &|_| None,
+            returns: &|_| None,
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|_| None,
+            global_type: &|_| None,
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &env, &names, &[]);
+        assert!(!u.contains("kire-vslot"), "{u}");
+        assert!(
+            u.contains(
+                "struct shape__vtbl {\n    void* slot_0;\n    int64_t (*area)();\n    int64_t (__fastcall *area_2)(void*, int32_t, int32_t);\n    void* slot_3;\n    union { int64_t (__stdcall *area_4)(void*); int64_t (*area_const)(); };\n};"
+            ),
+            "{u}"
+        );
+        assert!(u.contains("    union { void* vptr; struct shape__vtbl* vtbl; };\n"), "{u}");
+        assert!(u.contains("r = a1->vtbl->area_2(a1, 0, a2);"), "{u}");
+        assert!(u.contains("r += a1->vtbl->area(a1);"), "{u}");
+        assert!(u.contains("r += a1->vtbl->area_const(a1);"), "{u}");
+        assert!(u.contains("r += a1->vtbl->area_4(a1);"), "{u}");
+    }
+
+    /// The rewriting of C's words leaves string literals as they are: an
+    /// `assert`'s function and a C++ keyword in a message (change 858).
+    #[test]
+    fn string_literals_left_as_they_are() {
+        let t = "void f(const char *s) // it's \"x\"\n{\n    g(\"const char *f(const char **const, ...)\", 'x', \"class != 1\");\n    h(\"a \\\" (...)\");\n}\n";
+        let (code, lits) = string_literals_out(t);
+        assert_eq!(lits.len(), 3, "{code}");
+        let back = string_literals_back(&c_only(&code), &lits);
+        assert!(back.contains("\"const char *f(const char **const, ...)\""), "{back}");
+        assert!(back.contains("\"class != 1\""), "{back}");
+        assert!(back.contains("\"a \\\" (...)\""), "{back}");
+        assert!(back.starts_with("void f(char *s)"), "{back}");
     }
 
     /// MSVC's structured exception handling in the C that is compiled:

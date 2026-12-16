@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS symbols (
     forwarder TEXT                          -- PE forwarder, e.g. NTDLL.RtlAllocateHeap
 );
 CREATE INDEX IF NOT EXISTS symbols_binary ON symbols(binary_id);
+CREATE INDEX IF NOT EXISTS symbols_binary_address ON symbols(binary_id, address);
+CREATE INDEX IF NOT EXISTS symbols_binary_exported ON symbols(binary_id) WHERE exported = 1;
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name);
 
 CREATE TABLE IF NOT EXISTS imports (
@@ -142,6 +144,7 @@ CREATE TABLE IF NOT EXISTS functions (
                                             -- (basic-block reordered): that function's id
 );
 CREATE INDEX IF NOT EXISTS functions_binary ON functions(binary_id, address);
+CREATE INDEX IF NOT EXISTS functions_binary_matched ON functions(binary_id) WHERE matched_name IS NOT NULL;
 CREATE INDEX IF NOT EXISTS functions_name ON functions(name);
 
 CREATE TABLE IF NOT EXISTS calls (

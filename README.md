@@ -9,9 +9,11 @@ program, its libraries and your work on them in a project that you can
 browse in a web browser or hand to an AI assistant over MCP.
 
 It reads Windows (PE), Linux and BSD (ELF) and macOS (Mach-O) programs,
-OS/2 LX executables, `.NET` assemblies (decompiled to C#), object files
-and archives, and decompiles x86-64, 32-bit x86, AArch64, 32-bit ARM and
-MIPS code.
+OS/2 LX, 16-bit NE and DOS MZ executables, `.NET` assemblies (decompiled
+to C#), embedded ARM/MIPS firmware images, object files and archives, and
+decompiles x86-64, 32-bit x86, AArch64, 32-bit ARM, MIPS and basic 16-bit
+x86 (`i8086`) code. Native C++ binaries decompile to compilable C (with
+demangled names, `this`, and `try`/`catch` blocks in the readable view).
 
 **Kire doesn't run the programs it analyses.** Where running is needed
 (unpacking, arbitrary assembly snippets via the built-in multi-architecture
@@ -50,16 +52,19 @@ there ([The objdump side](docs/guide/objdump.md)).
 - **The whole program as C:** one file of the program's own code
   (without the library code linked in and what the compiler made), with
   its types and globals, for searching, indexing, or building again.
-- **Packed programs:** UPX, VMProtect's demo and ASProtect unpacked by
-  running their stubs in the emulator; self-extractors' files taken out.
+- **Packed & self-extracting programs:** UPX (PE 32/64-bit, ELF 32/64-bit
+  & AArch64, multi-layer stubs), VMProtect (unpacked and devirtualised via
+  VM IR) and ASProtect unpacked in the emulator; CAB, 7-Zip, NSIS, Inno
+  Setup and RAR self-extractors unpacked statically without running stubs.
 - **Projects, debugger & tooling:** a program with the libraries it loads,
   analysed once and kept (with `KIRE_MEMORY_BUDGET` scheduling for very
   large binaries); names, comments, types, bookmarks, and BinSync-style
   JSONL annotations export/import (`export-annotations` / `import-annotations`);
   YARA rule generation (`db yara`); live GDB RSP & WinDbg (`cdb.exe`)
-  debugging with explicit fact persistence; a web viewer with Debug and
-  Emulate/defuse.ca views; an HTTP API; an MCP server with 60+ tools for
-  AI assistants.
+  debugging with explicit fact persistence; a web viewer with Debug,
+  Emulate/defuse.ca, cross-binary `goto` (`libfoo.so+0x1234`), and
+  binary Keep/Download controls; an HTTP API; an MCP server with 80+ tools
+  for AI assistants.
 
 Compared with IDA 9.3 and Ghidra 12.2 on five programs kept apart from
 tuning (19,803 functions), Kire's C compiled for 81.6% of the functions
@@ -130,6 +135,8 @@ the files in the repository, including connecting an AI assistant.
   [strings](docs/guide/strings.md), [the objdump side](docs/guide/objdump.md).
 - [How Kire works](docs/README.md): the architecture, the data, how
   information propagates, how it is measured, every switch.
+- [HTTP API reference](docs/api.md): every `/api/...` endpoint served by
+  `kire db PROJECT serve`.
 - [Developing Kire](docs/guide/developing.md): building, the source
   layout, the compile server for test programs, the tests.
 

@@ -1026,6 +1026,39 @@ impl Printer<'_> {
                 let o = if matches!(e, Expr::Neg(..)) { '-' } else { '~' };
                 (format!("{o}(intptr_t){}", self.expr(a, 15)), 15)
             }
+            // (A narrow unsigned value's complement or negation: C does it
+            // in `int`, which sets the bits above the width: `(uint8_t)~r10b
+            // & -64`, not `~r10b & -64`, never 0: xz's `sparc_code`, gcc's
+            // `not eax; test al, 0xc0`. Change 859, `KIRE_NARROW_NOT_OFF`.)
+            Expr::Neg(a, w) | Expr::Not(a, w)
+                if *w < 4
+                    && !matches!(**a, Expr::Const(..))
+                    && !crate::switches::on("KIRE_NARROW_NOT_OFF")
+                    && {
+                        let t = self.expr(a, 15);
+                        // (Or a variable declared unsigned, read at its width:
+                        // `Trunc(r10, 1)`, `uint8_t r10b`.)
+                        let var = match &**a {
+                            Expr::Trunc(x, tw) if tw == w => &**x,
+                            x => x,
+                        };
+                        self.sign_of(a, &t) == Some(false)
+                            || (matches!(var, Expr::Loc(Loc::Reg(_) | Loc::Web(..)))
+                                && (self.declared_signed(var) == Some(false)
+                                    || match var {
+                                        Expr::Loc(Loc::Reg(r)) => {
+                                            self.unsigned.contains(&(*r, 0)) && self.declared_width(*r, 0) == *w
+                                        }
+                                        Expr::Loc(Loc::Web(r, n)) => {
+                                            self.unsigned.contains(&(*r, *n)) && self.declared_width(*r, *n) == *w
+                                        }
+                                        _ => false,
+                                    }))
+                    } =>
+            {
+                let o = if matches!(e, Expr::Neg(..)) { '-' } else { '~' };
+                (format!("({}){o}{}", int_type(*w, false), self.expr(a, 15)), 15)
+            }
             // Of a value narrower than the operation (a 32-bit variable
             // the processor zero-extended): widened first (`-(uint64_t)
             // (uint32_t)eax`; `-(uint32_t)eax` would negate in 32 bits,
@@ -2111,7 +2144,40 @@ impl Printer<'_> {
             && (matches!(**a, Expr::Zext(_, f, 8) if f < 8)
                 || ["(uint32_t)", "(uint16_t)", "(uint8_t)"]
                     .iter()
-                    .any(|c| ta.starts_with(c) && qa >= 14))
+                    .any(|c| ta.starts_with(c) && qa >= 14)
+                // (A variable declared narrower, the processor's
+                // zero-extended register: `lea rax, [rax+rax*2]` of a
+                // 32-bit `eax` is `(uint64_t)eax * 2` in the sum, not
+                // `eax * 2`, which multiplies in 32 bits: xz's
+                // `lzma_lzma2_block_size`. Change 859,
+                // `KIRE_NARROW_VAR_WIDEN_OFF`.)
+                || (!crate::switches::on("KIRE_NARROW_VAR_WIDEN_OFF")
+                    && self.f.full == 8
+                    && !self.ptr_like(a)
+                    && !self.c_type(a).is_some_and(|t| t.kind == crate::decompile::proto::TKind::Pointer)
+                    && ({
+                        // (Only where C's arithmetic in 32 bits can overflow:
+                        // not `dl * 2` of an 8-bit `dl`, nor a product with a
+                        // 64-bit variable, which C widens anyway.)
+                        let width_of = |x: &Expr| match *x {
+                            Expr::Loc(Loc::Reg(r)) if !self.vector(r) => Some(self.declared_width(r, 0)),
+                            Expr::Loc(Loc::Web(r, n)) if !self.vector(r) => Some(self.declared_width(r, n)),
+                            _ => None,
+                        };
+                        match width_of(a) {
+                            Some(dw) if dw < 8 => {
+                                let bits = 8 * u32::from(dw);
+                                match (op, &**b) {
+                                    (BinOp::Shl, Expr::Const(k, _)) => bits + (*k as u32) > 31,
+                                    (BinOp::Mul, Expr::Const(c, _)) => bits + (64 - c.leading_zeros()) > 31,
+                                    (BinOp::Mul, y) => width_of(y).is_some_and(|v| v < 8),
+                                    (BinOp::Add | BinOp::Sub, _) => dw == 4,
+                                    _ => false,
+                                }
+                            }
+                            _ => false,
+                        }
+                    })))
         {
             // A narrower value the processor zero-extended, shifted
             // (multiplied, added to) in 64 bits: widened first
@@ -2135,6 +2201,24 @@ impl Printer<'_> {
             left
         };
         let mut right = self.expr(b, p + 1);
+        // `n + &g` too: the address on the right (`lea -0x170(,%rdx,8),
+        // %rsi; add %rbp,%rsi` with a frame pointer, FreeBSD's SQLite's
+        // `rowSetEntrySort`: `edx * 8 - 368 + &var_8` had stepped by 8s).
+        // Change 867, `KIRE_ADDR_RIGHT_BYTES_OFF`.
+        // (Not a byte's address, `x + &buf[24]`: bytes already.)
+        let bytes = |e: &Expr| match e {
+            Expr::StackAddr(o) => crate::decompile::typing::stack_addr(self, *o)
+                .is_some_and(|p| p.ty.size == 1 && p.ty.kind != crate::decompile::proto::TKind::Aggregate),
+            _ => false,
+        };
+        if *op == BinOp::Add
+            && matches!(**b, Expr::Global(_) | Expr::StackAddr(_))
+            && right.starts_with('&')
+            && !bytes(b)
+            && !crate::switches::on("KIRE_ADDR_RIGHT_BYTES_OFF")
+        {
+            right = format!("(char*){right}");
+        }
         // (A signed division's divisor C takes for unsigned, `(uint64_t)lo
         // | (uint64_t)hi << 32`: signed too, else C divides unsigned;
         // MSVC's `__allrem` named by its code, 439.)

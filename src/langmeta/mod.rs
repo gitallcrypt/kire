@@ -188,6 +188,25 @@ pub fn detect(obj: &Obj) -> LangInfo {
     for c in cs {
         info.facts.push(("compiler".into(), c));
     }
+    if let Some(cf) = obj.jvm() {
+        info.languages.push("Java".into());
+        info.facts
+            .push(("class".into(), cf.this_class.replace('/', ".")));
+        info.facts.push((
+            "bytecode".into(),
+            format!("{} (classfile v{}.{})", cf.java_version(), cf.major_version, cf.minor_version),
+        ));
+        info.facts
+            .push(("fields".into(), cf.fields.len().to_string()));
+        info.facts
+            .push(("methods".into(), cf.methods.len().to_string()));
+        if let Some(sf) = &cf.source_file {
+            info.facts.push(("source".into(), sf.clone()));
+        }
+        if let Some(jar) = crate::jvm::jar::jar_name_from_path(&obj.path) {
+            info.facts.push(("jar".into(), jar));
+        }
+    }
     if let Some(asm) = obj.dotnet() {
         info.languages.push(".NET".into());
         if let Some(a) = &asm.assembly {

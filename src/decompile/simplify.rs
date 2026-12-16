@@ -188,6 +188,20 @@ fn step(e: Expr) -> Expr {
                 // A 32-bit constant written to a 64-bit register stays one,
                 // so it prints as `eax = 10`.
                 Expr::Const(v, 4) if f == 4 && t == 8 => Expr::Zext(b(Expr::Const(v, 4)), 4, 8),
+                // An address put in a 32-bit register of 64-bit code that
+                // isn't position-independent (`mov esi, offset string`,
+                // FreeBSD's programs): the 64-bit register holds the
+                // address, not a 32-bit number (`"os_unix.c:%d"`, not
+                // `(uint32_t)("os_unix.c:%d")`: 1,079 in FreeBSD's SQLite).
+                // Change 867, `KIRE_GLOBAL_ZEXT_OFF`.
+                Expr::Global(g)
+                    if f == 4
+                        && t == 8
+                        && g <= u32::MAX as u64
+                        && !crate::switches::on("KIRE_GLOBAL_ZEXT_OFF") =>
+                {
+                    Expr::Global(g)
+                }
                 Expr::Const(v, _) => Expr::c(v, t),
                 Expr::Zext(y, f2, _) => Expr::Zext(y, f2, t),
                 x => Expr::Zext(b(x), f, t),
@@ -584,6 +598,27 @@ fn bin(op: BinOp, x: Expr, y: Expr, w: u8) -> Expr {
         // (A byte index: one scaled, `&a + (i * 4 + 4)`, is an element of
         // an array of words, left to be read as `(&a[1])[i]`.)
         && !matches!(**i, Expr::Bin(BinOp::Mul | BinOp::Shl, ..))
+    {
+        let d = sign_extend(v, w);
+        let o2 = if *inner == BinOp::Add { o + d } else { o - d };
+        return Expr::Bin(BinOp::Add, Box::new(Expr::StackAddr(o2)), i.clone(), w);
+    }
+    // `(i * 8 - 368) + rbp`, the frame pointer on the right (`lea
+    // -0x170(,%rdx,8),%rsi; add %rbp,%rsi`: FreeBSD's SQLite's
+    // `rowSetEntrySort`, kept frame pointers): the constant into the
+    // address, a scaled index too, as the frame pointer's own slot (the
+    // saved one, just below the return address) is no array: `&aBucket[i]`
+    // rather than `&var_8 - 368 + i * 8`, which steps out of `var_8` and
+    // which the compiler then takes for no `aBucket` element. Change 867,
+    // `KIRE_FRAME_INDEX_FOLD_OFF`.
+    if op == BinOp::Add
+        && let Expr::StackAddr(o) = y
+        && o == -(w as i64)
+        && let Expr::Bin(inner @ (BinOp::Add | BinOp::Sub), i, k, w2) = &x
+        && *w2 == w
+        && let Some(v) = konst(k)
+        && !crate::switches::on("KIRE_STACK_FOLD_OFF")
+        && !crate::switches::on("KIRE_FRAME_INDEX_FOLD_OFF")
     {
         let d = sign_extend(v, w);
         let o2 = if *inner == BinOp::Add { o + d } else { o - d };

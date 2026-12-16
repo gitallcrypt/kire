@@ -31,6 +31,7 @@ void *memcpy(void *dst, const void *src, size_t n)
 void *memmove(void *dst, const void *src, size_t n)
 void *memset(void *s, int c, size_t n)
 int memcmp(const void *a, const void *b, size_t n)
+int bcmp(const void *a, const void *b, size_t n)
 void *memchr(const void *s, int c, size_t n)
 void *mempcpy(void *dst, const void *src, size_t n)
 size_t wcslen(const wchar_t *s)
@@ -160,6 +161,11 @@ void *__cxa_begin_catch(void *exc)
 void __cxa_end_catch(void)
 void _Unwind_Resume(void *exc)
 int __libc_start_main(int (*main)(int, char **, char **), int argc, char **argv, void (*init)(void), void (*fini)(void), void (*rtld_fini)(void), void *stack_end)
+# (FreeBSD's C library: its start-up from FreeBSD 14, `errno`'s place,
+# `getc`'s refill. Change 867.)
+void __libc_start1(int argc, char **argv, char **env, void (*cleanup)(void), int (*main)(int, char **, char **))
+int *__error(void)
+int __srget(FILE *f)
 
 # C: math
 double sqrt(double x)
@@ -839,3 +845,12 @@ int uci_load(void *ctx, const char *name, void **package)
 const char *uci_lookup_option_string(void *ctx, void *s, const char *name)
 int uci_set(void *ctx, void *ptr)
 int uci_commit(void *ctx, void **p, int overwrite)
+
+# Rust runtime allocator & panic helpers (prevents callers from inheriting
+# spurious extra arguments when calling through __rust_alloc / etc.).
+void *__rust_alloc(size_t size, size_t align)
+void *__rust_alloc_zeroed(size_t size, size_t align)
+void __rust_dealloc(void *ptr, size_t size, size_t align)
+void *__rust_realloc(void *ptr, size_t old_size, size_t align, size_t new_size)
+void __rust_alloc_error_handler(size_t size, size_t align)
+void rust_begin_unwind(void *info)

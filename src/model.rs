@@ -96,6 +96,8 @@ pub struct Obj<'a> {
     pub pdata: std::sync::OnceLock<Vec<(u64, u64)>>,
     /// .NET (ECMA-335) assembly metadata, parsed once on demand.
     pub dotnet: std::sync::OnceLock<Option<crate::dotnet::Assembly>>,
+    /// Java / JVM `.class` metadata, parsed once on load.
+    pub jvm: std::sync::OnceLock<Option<crate::jvm::ClassFile>>,
     /// 32-bit ARM: the functions' code once they are found (start, end,
     /// Thumb), for what reads the code without them (`strings::xrefs`: the
     /// addresses it makes). Since change 700.
@@ -123,6 +125,10 @@ impl<'a> Obj<'a> {
         } else {
             data
         };
+        // A Java / JVM `.class` file (`0xCAFEBABE`, major version >= 45).
+        if !lx && let Some(cf) = crate::jvm::parse(data) {
+            return Ok(Obj::from_jvm(path, data, cf));
+        }
         // A 16-bit New Executable (Windows 3.x / OS/2 1.x): segments mapped
         // at `seg_idx * 0x10000`, disassembled as 16-bit x86 (`i8086`).
         if !lx && let Some(n) = crate::ne::parse(data) {
@@ -193,6 +199,7 @@ impl<'a> Obj<'a> {
             disasm_bits64: std::sync::atomic::AtomicBool::new(false),
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             relocatable: file.kind() == ObjectKind::Relocatable,
@@ -257,6 +264,7 @@ impl<'a> Obj<'a> {
             disasm_bits64: std::sync::atomic::AtomicBool::new(false),
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             format_name: "ne-i8086".into(),
@@ -298,6 +306,7 @@ impl<'a> Obj<'a> {
             disasm_bits64: std::sync::atomic::AtomicBool::new(false),
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             format_name: "msdos".into(),
@@ -345,6 +354,7 @@ impl<'a> Obj<'a> {
             disasm_bits64: std::sync::atomic::AtomicBool::new(false),
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: Some((arch_name.to_string(), bits64)),
             format_name: if arch_name.to_ascii_lowercase().ends_with("be")
@@ -388,11 +398,59 @@ impl<'a> Obj<'a> {
         )
     }
 
+    /// Construct an `Obj` for a parsed JVM `.class` file.
+    pub fn from_jvm(path: &str, data: &'a [u8], cf: crate::jvm::ClassFile) -> Obj<'a> {
+        let section = Section {
+            index: Some(object::SectionIndex(0)),
+            name: ".class".into(),
+            size: data.len() as u64,
+            header_size: data.len() as u64,
+            vma: 0,
+            lma: 0,
+            file_off: 0,
+            align_pow: 0,
+            flags: ["CONTENTS", "ALLOC", "LOAD", "CODE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            contents: true,
+            alloc: true,
+            code: true,
+            data: Cow::Borrowed(data),
+        };
+        let jvm_cell = std::sync::OnceLock::new();
+        let _ = jvm_cell.set(Some(cf));
+        Obj {
+            path: path.to_string(),
+            data,
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections: vec![section],
+            bits64: false,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(false),
+            pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
+            jvm: jvm_cell,
+            arm_code: std::sync::Mutex::new(None),
+            machine: None,
+            format_name: "jvm-class".into(),
+            arch_name: "jvm".into(),
+            arch: Arch::Other,
+            relocatable: false,
+        }
+    }
+
     /// Parsed .NET (ECMA-335) metadata, when the binary is a .NET assembly.
     pub fn dotnet(&self) -> Option<&crate::dotnet::Assembly> {
         self.dotnet
             .get_or_init(|| crate::dotnet::parse(self))
             .as_ref()
+    }
+
+    /// Parsed JVM `.class` metadata, when the binary is a Java class file.
+    pub fn jvm(&self) -> Option<&crate::jvm::ClassFile> {
+        self.jvm.get().and_then(|o| o.as_ref())
     }
 }
 

@@ -376,7 +376,7 @@ impl Proto {
             && t.size > 0
             && match conv {
                 Conv::Win64 => !matches!(t.size, 1 | 2 | 4 | 8),
-                Conv::Aapcs64 => t.size > 16,
+                Conv::Aapcs64 | Conv::GoArm64 => t.size > 16,
                 _ => false,
             }
             && !crate::switches::on("KIRE_STRUCT_BY_ADDRESS_OFF")
@@ -394,7 +394,7 @@ impl Proto {
                 Conv::Aapcs32 | Conv::O32 => self.ret.size > 4,
                 Conv::Cdecl32 => self.ret.size > 8,
                 // Go spreads results over registers, or the stack.
-                Conv::GoAmd64 => false,
+                Conv::GoAmd64 | Conv::GoArm64 => false,
             }
     }
 
@@ -442,7 +442,7 @@ impl Proto {
             Conv::Cdecl32 if self.returns_in_memory(conv) && !crate::switches::on("KIRE_X86_RET_MEM_OFF") => 8,
             Conv::Cdecl32 => 4,
             Conv::SysV | Conv::GoAmd64 => 8,
-            Conv::Aapcs64 | Conv::Aapcs32 => 0,
+            Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 => 0,
             // (o32: what doesn't fit in a0-a3 goes where it would be if
             // they too were on the stack, from sp + 16.)
             Conv::O32 => 16,
@@ -583,8 +583,12 @@ impl Proto {
                         on_stack(&mut stack)
                     }
                 }
-                Conv::SysV | Conv::Aapcs64 | Conv::GoAmd64 => {
-                    let max_f = if conv == Conv::GoAmd64 { 15 } else { 8 };
+                Conv::SysV | Conv::Aapcs64 | Conv::GoAmd64 | Conv::GoArm64 => {
+                    let max_f = match conv {
+                        Conv::GoAmd64 => 15,
+                        Conv::GoArm64 => 16,
+                        _ => 8,
+                    };
                     if p.ty.is_float() {
                         if nf < max_f.min(float_regs.len()) {
                             nf += 1;
@@ -814,6 +818,27 @@ pub fn library(name: &str, ptr: u32) -> Option<Proto> {
         && !bare.ends_with("_64")
     {
         return Some(p.clone());
+    }
+    // Rust v0-mangled allocator shims (`_RNvCs..._7___rustc11___rdl_alloc` -> `__rust_alloc`).
+    if n.starts_with("_R") {
+        let rust_alloc = if n.ends_with("___rdl_alloc") || n.ends_with("___rust_alloc") {
+            Some("__rust_alloc")
+        } else if n.ends_with("___rdl_alloc_zeroed") || n.ends_with("___rust_alloc_zeroed") {
+            Some("__rust_alloc_zeroed")
+        } else if n.ends_with("___rdl_dealloc") || n.ends_with("___rust_dealloc") {
+            Some("__rust_dealloc")
+        } else if n.ends_with("___rdl_realloc") || n.ends_with("___rust_realloc") {
+            Some("__rust_realloc")
+        } else if n.ends_with("___rust_alloc_error_handler") {
+            Some("__rust_alloc_error_handler")
+        } else {
+            None
+        };
+        if let Some(key) = rust_alloc
+            && let Some(p) = table.get(key)
+        {
+            return Some(p.clone());
+        }
     }
     let chk = bare.strip_suffix("_chk")?;
     let p = table.get(chk)?;

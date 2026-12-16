@@ -471,6 +471,229 @@ pub fn call_graph(conn: &Connection, id: i64, lim: &Limits) -> Result<Value, Str
     )
 }
 
+/// Whole-binary call graph seeded from the binary's entry point and exports,
+/// expanded downward up to `lim.down` levels and `lim.max_nodes` nodes.
+pub fn binary_call_graph(conn: &Connection, binary_id: i64, lim: &Limits) -> Result<Value, String> {
+    let label_sql = funcs::label("f");
+    let mut roots: Vec<FnRef> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let push_rows = |roots: &mut Vec<FnRef>,
+                     seen_ids: &mut std::collections::HashSet<i64>,
+                     sql: &str,
+                     params: &[&dyn rusqlite::ToSql]|
+     -> Result<(), String> {
+        let mut st = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rs = st
+            .query_map(params, |r| {
+                Ok(FnRef {
+                    id: r.get(0)?,
+                    binary_id: r.get(1)?,
+                    binary: r.get(2)?,
+                    label: r.get(3)?,
+                    address: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rs.flatten() {
+            if seen_ids.insert(r.id) {
+                roots.push(r);
+            }
+        }
+        Ok(())
+    };
+    push_rows(
+        &mut roots,
+        &mut seen_ids,
+        &format!(
+            "SELECT f.id, f.binary_id, b.name, {label_sql}, f.address
+             FROM functions f JOIN binaries b ON b.id = f.binary_id
+             WHERE f.binary_id = ?1 AND b.entry IS NOT NULL AND f.address = b.entry AND f.import_name IS NULL
+             LIMIT 1"
+        ),
+        &[&binary_id],
+    )?;
+    push_rows(
+        &mut roots,
+        &mut seen_ids,
+        &format!(
+            "SELECT f.id, f.binary_id, b.name, {label_sql}, f.address
+             FROM functions f JOIN binaries b ON b.id = f.binary_id
+             WHERE f.binary_id = ?1 AND f.import_name IS NULL
+               AND f.name IN ('main', 'wmain', 'WinMain', 'wWinMain', 'DllMain', '_start')
+             ORDER BY f.address LIMIT 10"
+        ),
+        &[&binary_id],
+    )?;
+    push_rows(
+        &mut roots,
+        &mut seen_ids,
+        &format!(
+            "SELECT f.id, f.binary_id, b.name, {label_sql}, f.address
+             FROM functions f JOIN binaries b ON b.id = f.binary_id
+             WHERE f.binary_id = ?1 AND f.exported = 1 AND f.import_name IS NULL
+             ORDER BY f.calls DESC, f.address LIMIT 40"
+        ),
+        &[&binary_id],
+    )?;
+    if roots.is_empty() {
+        push_rows(
+            &mut roots,
+            &mut seen_ids,
+            &format!(
+                "SELECT f.id, f.binary_id, b.name, {label_sql}, f.address
+                 FROM functions f JOIN binaries b ON b.id = f.binary_id
+                 WHERE f.binary_id = ?1 AND f.import_name IS NULL
+                 ORDER BY f.calls DESC, f.address LIMIT 12"
+            ),
+            &[&binary_id],
+        )?;
+    }
+
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut edges: HashMap<(usize, usize), Edge> = HashMap::new();
+    let add = |nodes: &mut Vec<Node>, index: &mut HashMap<String, usize>, n: Node| -> usize {
+        if let Some(&i) = index.get(&n.key) {
+            return i;
+        }
+        index.insert(n.key.clone(), nodes.len());
+        nodes.push(n);
+        nodes.len() - 1
+    };
+    let node_of = |f: &FnRef, depth: i32| Node {
+        key: fn_key(f),
+        label: f.label.clone(),
+        function: Some(f.clone()),
+        import: false,
+        depth,
+        indirect: 0,
+        more_callers: 0,
+        more_callees: 0,
+        expanded_up: true,
+        expanded_down: false,
+    };
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut root_indices = Vec::new();
+    for r in roots.into_iter().take(lim.max_nodes) {
+        let i = add(&mut nodes, &mut index, node_of(&r, 0));
+        root_indices.push(i);
+        queue.push_back(i);
+    }
+    const PER_NODE: i64 = 200;
+    while let Some(i) = queue.pop_front() {
+        let depth = nodes[i].depth;
+        if nodes[i].import || nodes[i].expanded_down || depth >= lim.down {
+            continue;
+        }
+        let Some(f) = nodes[i].function.clone() else {
+            continue;
+        };
+        nodes[i].expanded_down = true;
+        let calls = funcs::callees(conn, f.id, PER_NODE).map_err(|e| e.to_string())?;
+        let mut indirect = 0;
+        for cl in calls {
+            let (target, via) = if let Some(r) = &cl.remote {
+                (node_of(r, depth + 1), cl.import.clone())
+            } else if let Some(imp) = &cl.import {
+                (
+                    Node {
+                        key: format!("i{imp}"),
+                        label: imp.clone(),
+                        function: cl.local.clone(),
+                        import: true,
+                        ..node_of(&f, depth + 1)
+                    },
+                    None,
+                )
+            } else if let Some(l) = &cl.local {
+                (node_of(l, depth + 1), None)
+            } else if let Some(t) = cl.target {
+                (
+                    Node {
+                        key: format!("a{}:{t:x}", f.binary_id),
+                        label: format!("sub_{t:x}"),
+                        function: None,
+                        ..node_of(&f, depth + 1)
+                    },
+                    None,
+                )
+            } else {
+                indirect += 1;
+                continue;
+            };
+            let j = match index.get(&target.key).copied() {
+                Some(j) => j,
+                None if nodes.len() >= lim.max_nodes => {
+                    nodes[i].more_callees += 1;
+                    continue;
+                }
+                None => {
+                    let j = add(&mut nodes, &mut index, target);
+                    queue.push_back(j);
+                    j
+                }
+            };
+            let e = edges.entry((i, j)).or_default();
+            if !e.sites.contains(&cl.site) {
+                if e.sites.is_empty() {
+                    e.tail = cl.tail;
+                } else {
+                    e.tail &= cl.tail;
+                }
+                e.sites.push(cl.site);
+                if e.via.is_none() {
+                    e.via = via;
+                }
+            }
+        }
+        nodes[i].indirect = indirect;
+    }
+    let nodes_json: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            let f = n.function.as_ref();
+            json!({
+                "key": n.key,
+                "id": f.map(|f| f.id),
+                "label": n.label,
+                "binary_id": f.map(|f| f.binary_id),
+                "binary": f.map(|f| f.binary.clone()),
+                "address": f.filter(|_| !n.import).map(|f| format!("{:x}", f.address)),
+                "import": n.import,
+                "depth": n.depth,
+                "indirect": n.indirect,
+                "more_callers": n.more_callers,
+                "more_callees": n.more_callees,
+                "callers_shown": n.expanded_up,
+                "callees_shown": n.expanded_down,
+            })
+        })
+        .collect();
+    let mut edge_list: Vec<(&(usize, usize), &Edge)> = edges.iter().collect();
+    edge_list.sort_by_key(|(k, _)| **k);
+    let edges_json: Vec<Value> = edge_list
+        .into_iter()
+        .map(|((a, b), e)| {
+            json!({
+                "from": a, "to": b, "calls": e.sites.len(), "refs": e.refs.len(),
+                "vcalls": e.vsites.len(), "vcall_via": e.vcall_via,
+                "tail": e.tail, "via": e.via, "callback_for": e.registered,
+                "sites": e.sites.iter().take(20).map(|s| format!("{s:x}")).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "center": root_indices.first().copied().unwrap_or(0),
+        "roots": root_indices,
+        "nodes": nodes_json,
+        "edges": edges_json,
+        "up": 0,
+        "down": lim.down,
+        "max_nodes": lim.max_nodes,
+        "truncated": nodes.len() >= lim.max_nodes,
+    }))
+}
+
 /// The call graph as text: one line per call, indented by depth (for the
 /// command line and the MCP server).
 pub fn as_text(g: &Value) -> String {

@@ -4,7 +4,7 @@
 /// is there): a macro, so that `VERSION` can name it.
 macro_rules! analysis_version {
     () => {
-        "221"
+        "222"
     };
 }
 
@@ -37,6 +37,7 @@ mod functions;
 mod headers;
 mod hmap;
 mod isa_asm;
+mod jvm;
 mod langmeta;
 mod lines;
 mod link;
@@ -725,7 +726,11 @@ fn dump_object(
         );
     }
     if let Some(pattern) = &opts.decompile {
-        if opts.compilable
+        if let Some(cf) = obj.jvm()
+            && pattern.is_empty()
+        {
+            out.push_str(&jvm::decompile::decompile_class(cf));
+        } else if opts.compilable
             && let Some(asm) = obj.dotnet()
         {
             out.push_str(&dotnet::decompile::decompile_assembly(obj, asm));
@@ -930,6 +935,21 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
         obj.sections[0].code = true;
         dump_object(&obj, opts, None, &mut out, seen);
         return emit(&mut out).map_err(|e| e.to_string());
+    }
+
+    if let Some(jar) = jvm::jar::extract_jar(data) {
+        if !opts.strings_only_machine() {
+            out.push_str(&format!("In JAR {path} ({} classes):\n", jar.classes.len()));
+        }
+        for entry in jar.classes {
+            let entry_bytes: &'static [u8] = Box::leak(entry.data.into_boxed_slice());
+            match Obj::parse(&entry.path, entry_bytes) {
+                Ok(obj) => dump_object(&obj, opts, None, &mut out, seen),
+                Err(e) => eprintln!("kire: {}: {e}", entry.path),
+            }
+            emit(&mut out).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
 
     if let Ok(archive) = ArchiveFile::parse(data) {

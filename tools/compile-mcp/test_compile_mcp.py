@@ -86,6 +86,22 @@ class Units(unittest.TestCase):
         with self.assertRaises(cm.UserError):
             cm.unix_plan(mingw, cm.Request({"sources": [{"name": "m.c"}], "arch": "arm64"}, mingw), d)
 
+    def test_unix_plan_wsl_paths(self):
+        # (WSL's paths joined with "/" even where os.path is Windows': the
+        # wsl-clang build of `src\\hello.c` that clang couldn't find.)
+        import ntpath
+        import posixpath
+        tc = cm.Toolchain("wsl-clang", "clang", "clang", "clang++", "x86_64-pc-linux-gnu")
+        d = {"src": "/mnt/c/b/src", "obj": "/mnt/c/b/obj", "out": "/mnt/c/b/out"}
+        r = cm.Request({"sources": [{"name": "m.c"}, {"name": "sub/u.c"}], "include_dirs": [], "target": "x86_64-unknown-freebsd14"}, tc)
+        (argv, _), = cm.unix_plan(tc, r, d, posixpath.join)
+        self.assertIn("/mnt/c/b/src/m.c", argv)
+        self.assertIn("/mnt/c/b/src/sub/u.c", argv)
+        self.assertEqual(argv[argv.index("-o") + 1], "/mnt/c/b/out/m")
+        self.assertFalse(any("\\" in a for a in argv), argv)
+        (argv, _), = cm.unix_plan(tc, r, d, ntpath.join)
+        self.assertIn("/mnt/c/b/src\\m.c", argv)
+
     def make_ewdk(self, root, arches=("x64", "x86", "arm64"), km=True):
         """An EWDK-shaped tree: just the files and directories looked at."""
         vc = os.path.join(root, "Program Files", "Microsoft Visual Studio", "2022", "BuildTools", "VC", "Tools", "MSVC", "14.38.33130")

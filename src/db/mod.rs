@@ -632,6 +632,17 @@ pub enum DbAction {
         #[arg(long, num_args = 2, value_names = ["OLD", "NEW"])]
         rename: Option<Vec<String>>,
     },
+    /// Export all decompiled Java `.class` binaries in the project as a
+    /// standard Java package directory tree (`.zip` archive if OUTPUT ends
+    /// with `.zip`, otherwise an unpacked directory).
+    ExportJava {
+        /// Destination `.zip` file or directory
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+        /// Only export classes originating from this JAR (e.g. `demo.jar`)
+        #[arg(long, value_name = "JAR")]
+        jar: Option<String>,
+    },
     /// A binary's functions decompiled as one C file that compiles (gcc,
     /// clang: -std=gnu17 -fno-strict-aliasing -fwrapv), with the types,
     /// globals and prototypes they use:
@@ -1001,7 +1012,43 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
                 }
                 wrapped
             } else {
-                files.clone()
+                let mut expanded = Vec::with_capacity(files.len());
+                for f in files {
+                    if let Ok(bytes) = std::fs::read(f)
+                        && let Some(jar) = crate::jvm::jar::extract_jar(&bytes)
+                    {
+                        let stem = f
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("archive");
+                        let dir = args
+                            .project
+                            .with_extension("carved")
+                            .join(format!("{stem}.jar.extracted"));
+                        for entry in &jar.classes {
+                            let safe = entry.path.replace('\\', "/");
+                            if safe.starts_with('/') || safe.contains("..") {
+                                continue;
+                            }
+                            let dst = dir.join(&safe);
+                            if let Some(parent) = dst.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            std::fs::write(&dst, &entry.data)
+                                .map_err(|e| format!("{}: {e}", dst.display()))?;
+                            expanded.push(dst);
+                        }
+                        out.push_str(&format!(
+                            "extracted {} class{} from {}\n",
+                            jar.classes.len(),
+                            if jar.classes.len() == 1 { "" } else { "es" },
+                            f.display()
+                        ));
+                    } else {
+                        expanded.push(f.clone());
+                    }
+                }
+                expanded
             };
             let files = &effective_files;
             let no_deps = *no_deps || *raw;
@@ -1571,6 +1618,48 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
                 }
             }
         }
+        DbAction::ExportJava { output, jar } => {
+            let conn = open(&args.project, false)?;
+            let entries = export_java_entries(&conn, jar.as_deref())?;
+            if entries.is_empty() {
+                return Err("no JVM .class binaries found in the project".into());
+            }
+            let n = entries.len();
+            if output
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                let zip_bytes = crate::jvm::jar::write_zip(&entries);
+                if let Some(parent) = output.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(output, zip_bytes)
+                    .map_err(|e| format!("{}: {e}", output.display()))?;
+                out.push_str(&format!(
+                    "wrote {} Java source file{} to {}\n",
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    output.display()
+                ));
+            } else {
+                for (rel, bytes) in &entries {
+                    let dst = output.join(rel);
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::write(&dst, bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+                }
+                out.push_str(&format!(
+                    "wrote {} Java source file{} into {}\n",
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    output.display()
+                ));
+            }
+        }
         DbAction::ExportC { binary, output, asm, all } => {
             let conn = open(&args.project, false)?;
             let b = query::one(&conn, binary)?;
@@ -2119,6 +2208,17 @@ pub(crate) fn open(path: &Path, create: bool) -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// Tune a SQLite connection for large projects: memory-map up to 1 GiB so
+/// the OS page cache keeps hot B-tree pages in RAM across requests, and
+/// raise the per-connection page cache from SQLite's 2 MiB default to 64 MiB.
+pub(crate) fn tune_connection(conn: &Connection) {
+    let _ = conn.execute_batch(
+        "PRAGMA mmap_size = 1073741824;
+         PRAGMA cache_size = -65536;
+         PRAGMA temp_store = MEMORY;",
+    );
+}
+
 /// `open` without analysing the project again when an older Kire
 /// analysed it (the MCP server and the viewer: they answer at once and
 /// do that in the background, `analysis::refresh_in_background`).
@@ -2135,6 +2235,7 @@ pub(crate) fn open_quick(path: &Path, create: bool) -> Result<Connection, String
     // Wait for readers (e.g. a running `serve`) instead of failing at once.
     conn.busy_timeout(std::time::Duration::from_secs(30))
         .map_err(e)?;
+    tune_connection(&conn);
     conn.execute_batch(include_str!("schema.sql")).map_err(e)?;
     let version: Option<String> = conn
         .query_row(
@@ -2168,8 +2269,10 @@ fn open_read_only(path: &Path) -> Result<Connection, String> {
     if !path.exists() {
         return Err(format!("{}: no such project", path.display()));
     }
-    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|err| format!("{}: {err}", path.display()))
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    tune_connection(&conn);
+    Ok(conn)
 }
 
 fn now() -> String {
@@ -2195,6 +2298,13 @@ fn inputs<'d>(path: &Path, data: &'d [u8], want_arch: Option<(&str, &str)>) -> V
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path_s.clone());
+    if crate::jvm::is_class_file(data) {
+        return vec![Input {
+            path: path_s,
+            name,
+            data,
+        }];
+    }
     match object::FileKind::parse(data) {
         Ok(object::FileKind::Archive) => {
             let mut v = Vec::new();
@@ -3822,4 +3932,45 @@ fn progress(line: &str) {
             h(line);
         }
     });
+}
+
+/// Decompile all `jvm-class` binaries in the project (optionally filtered to
+/// one source JAR) into `(package/ClassName.java, utf8_bytes)` pairs.
+pub(crate) fn export_java_entries(
+    conn: &Connection,
+    jar_filter: Option<&str>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut st = conn
+        .prepare("SELECT path, sha256 FROM binaries WHERE format = 'jvm-class' ORDER BY path")
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::new();
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    for (path, sha) in rows {
+        if let Some(jf) = jar_filter {
+            let matches = crate::jvm::jar::jar_name_from_path(&path)
+                .is_some_and(|j| j.eq_ignore_ascii_case(jf));
+            if !matches {
+                continue;
+            }
+        }
+        let Ok(bin) = funcs::load_binary(&path, &sha) else {
+            continue;
+        };
+        let Some(cf) = crate::jvm::parse(&bin.data) else {
+            continue;
+        };
+        let rel = format!("{}.java", cf.this_class);
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        let java = crate::jvm::decompile::decompile_class(&cf);
+        entries.push((rel, java.into_bytes()));
+    }
+    Ok(entries)
 }

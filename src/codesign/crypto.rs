@@ -17,10 +17,10 @@ pub enum Alg {
 impl Alg {
     pub fn from_oid(o: &str) -> Option<Alg> {
         Some(match o {
-            "1.3.14.3.2.26" | "1.2.840.113549.1.1.5" => Alg::Sha1,
-            "2.16.840.1.101.3.4.2.1" | "1.2.840.113549.1.1.11" => Alg::Sha256,
-            "2.16.840.1.101.3.4.2.2" | "1.2.840.113549.1.1.12" => Alg::Sha384,
-            "2.16.840.1.101.3.4.2.3" | "1.2.840.113549.1.1.13" => Alg::Sha512,
+            "1.3.14.3.2.26" | "1.2.840.113549.1.1.5" | "1.2.840.10045.4.1" => Alg::Sha1,
+            "2.16.840.1.101.3.4.2.1" | "1.2.840.113549.1.1.11" | "1.2.840.10045.4.3.2" => Alg::Sha256,
+            "2.16.840.1.101.3.4.2.2" | "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => Alg::Sha384,
+            "2.16.840.1.101.3.4.2.3" | "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => Alg::Sha512,
             _ => return None,
         })
     }
@@ -323,6 +323,268 @@ pub fn rsa_verify(n: &[u8], e: &[u8], sig: &[u8], digest: &[u8]) -> Option<bool>
     Some(d.tag == super::der::OCTET_STRING && d.value == digest)
 }
 
+/// Supported NIST prime curves for ECDSA signature verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcCurve {
+    P256,
+    P384,
+}
+
+fn from_hex(s: &str) -> Big {
+    let bytes: Vec<u8> = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect();
+    from_be(&bytes)
+}
+
+fn is_zero(a: &[u32]) -> bool {
+    a.iter().all(|&x| x == 0)
+}
+
+fn eq_big(a: &[u32], b: &[u32]) -> bool {
+    let n = a.len().max(b.len());
+    (0..n).all(|i| a.get(i).copied().unwrap_or(0) == b.get(i).copied().unwrap_or(0))
+}
+
+fn norm(mut a: Big, k: usize) -> Big {
+    a.resize(k, 0);
+    a
+}
+
+fn mod_reduce(mut a: Big, m: &[u32]) -> Big {
+    let k = m.len();
+    a.resize(k + 1, 0);
+    while geq(&a, m) {
+        sub_in(&mut a, m);
+    }
+    a.truncate(k);
+    a
+}
+
+fn mod_add(a: &[u32], b: &[u32], m: &[u32]) -> Big {
+    let k = m.len();
+    let mut r = vec![0u32; k + 1];
+    let mut carry = 0u64;
+    for (i, ri) in r.iter_mut().enumerate().take(k) {
+        let v = a.get(i).copied().unwrap_or(0) as u64
+            + b.get(i).copied().unwrap_or(0) as u64
+            + carry;
+        *ri = v as u32;
+        carry = v >> 32;
+    }
+    r[k] = carry as u32;
+    if geq(&r, m) {
+        sub_in(&mut r, m);
+    }
+    r.truncate(k);
+    r
+}
+
+fn mod_sub(a: &[u32], b: &[u32], m: &[u32]) -> Big {
+    let k = m.len();
+    if geq(a, b) {
+        let mut r = norm(a.to_vec(), k);
+        sub_in(&mut r, b);
+        r
+    } else {
+        let mut r = vec![0u32; k + 1];
+        let mut carry = 0u64;
+        for i in 0..k {
+            let v = a.get(i).copied().unwrap_or(0) as u64 + m[i] as u64 + carry;
+            r[i] = v as u32;
+            carry = v >> 32;
+        }
+        r[k] = carry as u32;
+        sub_in(&mut r, b);
+        r.truncate(k);
+        r
+    }
+}
+
+/// Montgomery-backed modular multiplication `a * b mod m` for odd `m`.
+fn mod_mul(a: &[u32], b: &[u32], m: &[u32]) -> Big {
+    let k = m.len();
+    let mut inv = 1u32;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u32.wrapping_sub(m[0].wrapping_mul(inv)));
+    }
+    let ninv = inv.wrapping_neg();
+    let mut r2 = vec![0u32; k + 1];
+    r2[0] = 1;
+    for _ in 0..(64 * k) {
+        let mut c = 0u64;
+        for x in &mut r2 {
+            let v = (*x as u64) * 2 + c;
+            *x = v as u32;
+            c = v >> 32;
+        }
+        if geq(&r2, m) {
+            sub_in(&mut r2, m);
+        }
+    }
+    r2.truncate(k);
+    let a_red = mod_reduce(a.to_vec(), m);
+    let b_red = mod_reduce(b.to_vec(), m);
+    let am = mont_mul(&a_red, &r2, m, ninv);
+    let bm = mont_mul(&b_red, &r2, m, ninv);
+    let prod = mont_mul(&am, &bm, m, ninv);
+    let mut one = vec![0u32; k];
+    one[0] = 1;
+    mont_mul(&prod, &one, m, ninv)
+}
+
+/// Modular inverse `a^-1 mod m` via Fermat's little theorem (`m` prime).
+fn mod_inv(a: &[u32], m: &[u32]) -> Option<Big> {
+    if is_zero(a) {
+        return None;
+    }
+    let mut exp = m.to_vec();
+    let two = vec![2u32];
+    sub_in(&mut exp, &two);
+    mod_pow(&a.to_vec(), &exp, &m.to_vec())
+}
+
+#[derive(Clone)]
+struct EcPoint {
+    x: Big,
+    y: Big,
+    inf: bool,
+}
+
+fn ec_add(p1: &EcPoint, p2: &EcPoint, a_coef: &[u32], p: &[u32]) -> EcPoint {
+    if p1.inf {
+        return p2.clone();
+    }
+    if p2.inf {
+        return p1.clone();
+    }
+    let k = p.len();
+    if eq_big(&p1.x, &p2.x) {
+        let y_sum = mod_add(&p1.y, &p2.y, p);
+        if is_zero(&y_sum) {
+            return EcPoint { x: vec![0; k], y: vec![0; k], inf: true };
+        }
+        // Point doubling: lambda = (3*x1^2 + a) / (2*y1)
+        let x2 = mod_mul(&p1.x, &p1.x, p);
+        let x2_2 = mod_add(&x2, &x2, p);
+        let x2_3 = mod_add(&x2_2, &x2, p);
+        let num = mod_add(&x2_3, a_coef, p);
+        let den = mod_add(&p1.y, &p1.y, p);
+        let Some(den_inv) = mod_inv(&den, p) else {
+            return EcPoint { x: vec![0; k], y: vec![0; k], inf: true };
+        };
+        let lam = mod_mul(&num, &den_inv, p);
+        let lam2 = mod_mul(&lam, &lam, p);
+        let x3 = mod_sub(&mod_sub(&lam2, &p1.x, p), &p1.x, p);
+        let y3 = mod_sub(&mod_mul(&lam, &mod_sub(&p1.x, &x3, p), p), &p1.y, p);
+        EcPoint { x: x3, y: y3, inf: false }
+    } else {
+        // Point addition: lambda = (y2 - y1) / (x2 - x1)
+        let num = mod_sub(&p2.y, &p1.y, p);
+        let den = mod_sub(&p2.x, &p1.x, p);
+        let Some(den_inv) = mod_inv(&den, p) else {
+            return EcPoint { x: vec![0; k], y: vec![0; k], inf: true };
+        };
+        let lam = mod_mul(&num, &den_inv, p);
+        let lam2 = mod_mul(&lam, &lam, p);
+        let x3 = mod_sub(&mod_sub(&lam2, &p1.x, p), &p2.x, p);
+        let y3 = mod_sub(&mod_mul(&lam, &mod_sub(&p1.x, &x3, p), p), &p1.y, p);
+        EcPoint { x: x3, y: y3, inf: false }
+    }
+}
+
+fn ec_mul(scalar: &[u32], base: &EcPoint, a_coef: &[u32], p: &[u32]) -> EcPoint {
+    let k = p.len();
+    let mut acc = EcPoint { x: vec![0; k], y: vec![0; k], inf: true };
+    let mut cur = base.clone();
+    for &word in scalar {
+        for bit in 0..32 {
+            if (word >> bit) & 1 != 0 {
+                acc = ec_add(&acc, &cur, a_coef, p);
+            }
+            cur = ec_add(&cur, &cur, a_coef, p);
+        }
+    }
+    acc
+}
+
+/// Verify a DER-encoded ECDSA signature (`SEQUENCE { INTEGER r, INTEGER s }`)
+/// against an uncompressed SEC1 public key (`0x04 || X || Y`) and message digest
+/// on NIST P-256 or P-384.
+pub fn ecdsa_verify(
+    curve: EcCurve,
+    pubkey: &[u8],
+    der_sig: &[u8],
+    digest: &[u8],
+) -> Option<bool> {
+    let (coord_len, p_hex, n_hex, gx_hex, gy_hex) = match curve {
+        EcCurve::P256 => (
+            32usize,
+            "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        ),
+        EcCurve::P384 => (
+            48usize,
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+        ),
+    };
+    if pubkey.len() != 1 + 2 * coord_len || pubkey[0] != 0x04 {
+        return None;
+    }
+    let (seq, _) = super::der::read(der_sig)?;
+    let parts = super::der::children(&seq);
+    let r_tlv = parts.first()?;
+    let s_tlv = parts.get(1)?;
+    if r_tlv.tag != 0x02 || s_tlv.tag != 0x02 {
+        return Some(false);
+    }
+    let p = from_hex(p_hex);
+    let n = from_hex(n_hex);
+    let k = p.len();
+    let mut a_coef = p.clone();
+    sub_in(&mut a_coef, &[3u32]); // a = p - 3 for both P-256 and P-384
+
+    let r = norm(from_be(r_tlv.value), k);
+    let s = norm(from_be(s_tlv.value), k);
+    if is_zero(&r) || geq(&r, &n) || is_zero(&s) || geq(&s, &n) {
+        return Some(false);
+    }
+    let z_bytes = if digest.len() > coord_len {
+        &digest[..coord_len]
+    } else {
+        digest
+    };
+    let z = mod_reduce(from_be(z_bytes), &n);
+    let w = mod_inv(&s, &n)?;
+    let u1 = mod_mul(&z, &w, &n);
+    let u2 = mod_mul(&r, &w, &n);
+
+    let g = EcPoint {
+        x: norm(from_hex(gx_hex), k),
+        y: norm(from_hex(gy_hex), k),
+        inf: false,
+    };
+    let q = EcPoint {
+        x: norm(from_be(&pubkey[1..1 + coord_len]), k),
+        y: norm(from_be(&pubkey[1 + coord_len..]), k),
+        inf: false,
+    };
+    let p1 = ec_mul(&u1, &g, &a_coef, &p);
+    let p2 = ec_mul(&u2, &q, &a_coef, &p);
+    let pt = ec_add(&p1, &p2, &a_coef, &p);
+    if pt.inf {
+        return Some(false);
+    }
+    let x_mod_n = mod_reduce(pt.x, &n);
+    Some(eq_big(&x_mod_n, &r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +620,29 @@ mod tests {
             x = x * b % m;
         }
         assert_eq!(to_be(&r, 8), (x as u64).to_be_bytes().to_vec());
+    }
+
+    #[test]
+    fn ecdsa_p256_known_vector() {
+        // RFC 6979 A.2.5 (ECDSA P-256 + SHA-256, message = "sample").
+        let unhex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let pubkey = unhex(
+            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+             7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+        );
+        // DER SEQUENCE { INTEGER r, INTEGER s } for RFC 6979 A.2.5 "sample"
+        let der_sig = unhex(
+            "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716\
+             022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+        );
+        let digest = Alg::Sha256.digest(&[b"sample"]);
+        assert_eq!(ecdsa_verify(EcCurve::P256, &pubkey, &der_sig, &digest), Some(true));
+        let bad = Alg::Sha256.digest(&[b"tampered"]);
+        assert_eq!(ecdsa_verify(EcCurve::P256, &pubkey, &der_sig, &bad), Some(false));
     }
 }

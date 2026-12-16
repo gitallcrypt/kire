@@ -109,7 +109,8 @@ pub fn register_abi(obj: &Obj) -> bool {
         let major: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
         let minor: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
         if major > 0 {
-            return major > 1 || minor >= 17;
+            let min_minor = if obj.arch == crate::model::Arch::Aarch64 { 18 } else { 17 };
+            return major > 1 || minor >= min_minor;
         }
     }
     match find_pclntab(obj) {

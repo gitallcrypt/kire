@@ -1,6 +1,6 @@
 # What works and what doesn't yet
 
-An honest map for a first-time user (as of 2026.12.12; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
+An honest map for a first-time user (as of 2026.12.14; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
 
 ## Latest measures
 
@@ -15,18 +15,16 @@ How the measures are made: [Measuring](measuring.md). "Behave the same" counts t
 | MSVC builds with their PDB, c572 | 90.5% compile, 95.0% behave the same (94.0% at c513; 544's MSVC bitfield padding) |
 | Against IDA 9.3 and Ghidra 12.2 (2026-11-06; five programs kept apart from tuning, gcc, clang and MSVC, 19,803 functions) | on the symbols-only copies Kire's C compiles for 81.6% of functions (IDA 60.4%, Ghidra 40.4%) and has the right parameter types for 58% (36%, 40%); IDA finds more functions in stripped MSVC binaries (86% against 54%) and writes control flow closer to the source |
 
-## Programs tried once (one-off tests, 2026-12-01)
-
-Programs Kire had never seen, run once to see what breaks (not part of the corpus): Ubuntu's own binaries and libraries (x86-64; python3, perl, git, bash, OpenSSL, curl, ...), the cross toolchains' ARM, AArch64 and MIPS C libraries, MinGW's runtime DLLs (64- and 32-bit), Rust binaries. No crashes. x86-64 programs compile 93-100%; the C libraries of other architectures and the quad-precision and Ada runtimes less (libquadmath 50%, libgnarl 50%, MIPS libm 70% before change 601). The causes found that several programs share were fixed in changes 590-601.
-
 ## File formats
 
 | Format | State |
 |---|---|
 | ELF (Linux, BSD), PE/COFF (Windows EXE, DLL, OBJ), Mach-O (and universal binaries, per slice), `ar` archives | Read in full: headers, symbols, relocations, imports and exports, debug information. The objdump views match GNU objdump's output almost line for line on x86. |
 | OS/2 LX (32-bit OS/2 programs and DLLs) | Read by rebuilding them as a PE image in memory: objects, fixups, imports by ordinal named for the system DLLs. 16-bit objects are kept as data. Self-extractors run in the emulator with OS/2's functions as stand-ins. |
-| DOS MZ (16-bit real mode) | Read as a file without code: the header, the load module and the overlay, strings, and `unpack` of an archive after it. Its code isn't disassembled or decompiled. |
-| NE (16-bit Windows, OS/2 1.x), LE (VxDs, DOS extenders) | Not read: recognized and named in the error. |
+| DOS MZ (16-bit real mode) | Header, load module, overlay, strings, and `unpack` of an archive after it; 16-bit x86 (`i8086`) disassembly, function/call-graph discovery, and basic lifting (`retf`, `int 21h`). Segments, far pointers and `DX:AX` pairs are not yet lifted. |
+| NE (16-bit Windows 3.x, OS/2 1.x) | Parsed (`src/ne.rs`): segments, entry table, resident/non-resident exports, imported modules; 16-bit x86 (`i8086`) disassembly, function discovery, and basic lifting (`retf`, `int 21h`). |
+| LE (VxDs, DOS extenders) | Not read: recognized and named in the error. |
+| Embedded firmware images | Raw ARM/MIPS blobs (`--find-base`), U-Boot uImage & FIT/FDT, TRX, vendor headers (Netgear/SEAMA/TP-Link/CFE), SquashFS (gzip/xz/lzma/zstd), CPIO `newc`, JFFS2, UBI, VxWorks symbol tables and U-Boot command tables (`src/firmware/`). |
 | .NET assemblies | Full static ECMA-335 metadata, `ildasm`-style CIL disassembly, structured C# decompilation with compiler-lowering recovery (`using`, `lock`, `foreach`, string `switch`, `??`/`?.`, interpolation, `async`/`await`, iterators, lambdas, records, Portable PDB locals), static deobfuscation, Single-File bundle unpacking, and compilable whole-assembly C# export (`--decompile --compilable`). |
 
 ## Architectures
@@ -37,8 +35,9 @@ Programs Kire had never seen, run once to see what breaks (not part of the corpu
 | x86 (32-bit) | yes | yes (cdecl, stdcall, thiscall, fastcall, GCC's regparm, MSVC and GCC; 64-bit numbers in edx:eax and their helpers as operators) | yes |
 | AArch64 | yes | yes | `run`: Linux, Windows on ARM, macOS; `unpack`: Linux (UPX); built-in assembler (`isa/arm64.isa`) |
 | 32-bit ARM (ARM and Thumb) | yes (no NEON) | first version (the whole-program analysis; 64-bit numbers in pairs; the division helpers as `/` and `%`) | `run`: Linux (its system calls too); `unpack`: no; built-in assembler (common A32) |
-| MIPS (32-bit, MIPS I to MIPS32r2) | yes (no ASEs), from a description (`isa/mips.isa`) | first version (o32; the whole-program analysis; 64-bit numbers in pairs) | `run`: Linux, o32, both byte orders (system calls; the C library's stand-ins, its libraries not loaded); `unpack`: no; built-in assembler (`isa/mips.isa`) |
-| 16-bit x86, PowerPC, others | no | no | no |
+| MIPS (32-bit, MIPS I to MIPS32r2) | yes (no ASEs), from a description (`isa/mips.isa`) | first version (o32; the whole-program analysis; 64-bit numbers in pairs) | `run`: Linux, o32, both byte orders (system calls, per-DSO shared-library loading, `$gp` setup, `cfc1`/`ctc1`, `jr $t9` stand-ins); `unpack`: no; built-in assembler (`isa/mips.isa`) |
+| 16-bit x86 (`i8086`, NE & DOS MZ) | yes (`iced-x86` 16-bit) | basic (function discovery, `retf`, `int 21h`; segments/far pointers/`DX:AX` still TODO) | no |
+| PowerPC, others | no | no | no |
 
 Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db coverage`) is kept per binary and shown on the code: how much of each function ran, and the instructions and decompiled lines that did. The emulator runs x86's SSE instructions (SSE2 to SSE4.1; AVX's 256-bit ones not yet), 32-bit ARM's Linux system calls, and MIPS programs (o32, both byte orders). The viewer's Emulate view steps through a function (or arbitrary assembly / hex bytes, assembled natively by Kire's built-in assembler with no external tools, with an optional **defuse.ca** output view showing Raw Hex, String Literal, Array Literal, and offset disassembly) using an in-memory session (registers, flags, stack, memory, breakpoints, step back), also on memory dumps (core files, minidumps, raw memory) or from a dump's thread. The emulator also runs code that isn't in a project (`kire --run=SPEC FILE`): an executable, an object file a compiler made (laid out as a program first; x86-64, 32-bit x86, AArch64, 32-bit ARM) or raw machine code.
 
@@ -49,9 +48,9 @@ Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db cover
 - Shown the same with a solver (`db same`): two functions (two builds of one, a function and a variant) run symbolically and an SMT solver (z3, cvc5, Python's z3 module, found on the machine) asked for an input telling them apart; integer code, loops to a bound.
 - Checked by running: each function and its decompiled C compiled again, run side by side in an independent emulator (Unicorn) on the same inputs, for x86-64, 32-bit x86 (PE), AArch64 (ELF and PE) and 32-bit ARM ([Latest measures](#latest-measures)).
 - Types from debug information and from the whole program: structs recovered from how pointers are used, prototypes from library headers, Windows API constants by name.
-- C++: classes from RTTI and vtables, virtual calls, `this`, mangled names.
+- C++: classes from RTTI and vtables, virtual calls, `this`, mangled names. Types are printed as C++ declarations (`--types`); the readable decompiler view shows C with light C++ touches (demangled `Class::method` names, `this`, `try`/`catch` blocks), while compilable output (`Download as C` / `recompile`) is strict C.
 - Windows GUI programs: window procedures, dialogs, menus and their handlers (`events`, `event_map`).
-- Reading from the binary alone: file formats a program parses, decoders of obfuscated strings run, control-flow flattening put back, functions looked up with `GetProcAddress` (by name or by ordinal) or `dlsym` (x86-64 and AArch64 ELF) and kept in globals named and called with their prototypes.
+- Reading from the binary alone: file formats a program parses, decoders of obfuscated strings run, control-flow flattening put back, functions looked up with `GetProcAddress` (by name or by ordinal) or `dlsym` (x86-64/AArch64/32-bit PIC ELF, Mach-O, PE x86/x64/AArch64; globals, locals, struct fields and tail calls) named and called with their prototypes.
 
 **Usable with care:**
 - Control flow against the source: more `goto`s and different loop shapes than IDA writes.
@@ -70,20 +69,20 @@ Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db cover
 
 | | State |
 |---|---|
-| UPX (PE 32/64-bit, x86-64 and AArch64 Linux ELF) | Unpacked by running its stub in the emulator; the imports are rebuilt. |
-| A packer of the program's own | Unpacked the same way, if its stub only uses the Windows functions that have stand-ins (memory, libraries, files, resources). It stops and says where if it needs more. |
-| Self-extractors writing files | The files are kept and the programs among them added. RAR 1.5-4 archives after a program are read directly (RAR 2.0's method and stored files); zlib, gzip and deflate streams in an overlay are found and inflated by `file --scan` and `carve`. |
+| UPX (PE 32/64-bit, ELF 32/64-bit & AArch64, multi-layer stubs) | Unpacked by running its stub in the emulator; imports, 32-bit code/data sections and DLL relocations are rebuilt. |
+| A packer of the program's own | Unpacked the same way, if its stub only uses the Windows functions that have stand-ins (memory, libraries, files, resources). Multi-stage `VirtualAlloc` loaders run through to the real OEP in the binary image. It stops and says where if it needs more. |
+| Self-extractors writing files | Microsoft CAB, 7-Zip (Copy/Deflate/LZMA1/LZMA2/BCJ), NSIS, Inno Setup (`src/sfx.rs`), and RAR 1.5-4 archives after a program are listed (`file --scan`) and extracted statically without running stubs; zlib, gzip and deflate streams in an overlay are found and inflated by `file --scan` and `carve`; other stubs run in the emulator and the files they write are kept and added. |
 | Self-extractors on MSVC's C library | msvcrt.dll's start-up runs in the emulator, and a DLL the stub writes and loads is loaded and run (the Ardamax keylogger's installer: its seven files taken out). |
-| ASPack, ASProtect, MPRESS, PECompact, Themida, VMProtect and others | Detected by their marks; not unpacked. ASProtect (Ardamax's DPBJ.exe): unpacked by running its loader in the emulator, 146.9 million instructions to the program's entry point (MSVC's `mainCRTStartup`), its 384 imports rebuilt; the loader finds a kernel32 of the emulator's, checks ntdll's functions for hooks and runs copies of their first instructions, writes its trial marks in the registry (kept nowhere). VMProtect (Linux): its code is read from the segments, and `unpack` runs its stub to the end of its decryption and writes the program as decrypted in place (the demo program: 452.7 million instructions, about 5 minutes); functions it virtualised stay the virtual machine's bytecode (not decoded yet). |
+| ASPack, ASProtect, MPRESS, PECompact, Themida, VMProtect and others | Detected by their marks. ASProtect (Ardamax's DPBJ.exe): unpacked by running its loader in the emulator, 146.9 million instructions to the program's entry point (MSVC's `mainCRTStartup`), its 384 imports rebuilt; the loader finds a kernel32 of the emulator's, checks ntdll's functions for hooks and runs copies of their first instructions, writes its trial marks in the registry (kept nowhere). VMProtect 3.x (PE and ELF): `unpack` runs its stub to decryption completion, and virtualised functions are devirtualised via VM IR (`src/decompile/vmir.rs`). |
 
 ## Projects, the viewer and MCP
 
 - **Projects:** large programs with their libraries are routine (with `KIRE_MEMORY_BUDGET` batch scheduling and thread capping for very large binaries). A test project holds Access 97, Office 97's DLLs and Windows' system DLLs: 42 binaries, 96,000 functions.
 - **Sharing & signatures:** BinSync-style deterministic JSONL annotations export/import (`db PROJECT export-annotations` / `import-annotations`, HTTP API, MCP `sync_annotations`) keyed by binary SHA-256; YARA rule generation (`db PROJECT yara FUNCTION`, HTTP API, MCP `yara_rule`, Function view button) masking relocatable displacements and immediates.
 - **Live debugger:** GDB RSP and WinDbg (`cdb.exe`) live debugging in the Debug view and MCP, with explicit-only persistence of runtime facts (`regs`, `modules`, `indirect_call`, `memory_value`, `crash_stack`) into the project DB (`debugger_facts`, MCP `debug_facts`).
-- **Viewer:** browsing, naming, comments and bookmarks, **Decompiled only** mode, whole-class C# view on `.NET` types, live Debug view, and Debug-style Emulate view; a type's page says where the type is used (members, globals, functions, the fields read and written through its pointers), and can be linked by its binary and name (`#/b/BID/t/NAME`); a global of a struct type is shown on the Data tab with the type laid over its bytes, field by field.
+- **Viewer:** browsing, naming, comments and bookmarks, **Decompiled only** mode, whole-class C# view on `.NET` types, live Debug view, Debug-style Emulate view, cross-binary `goto` (`libfoo.so+0x1234`) from the top search box, and binary-page bytes-kept status with Keep and Download buttons; a type's page says where the type is used (members, globals, functions, the fields read and written through its pointers), and can be linked by its binary and name (`#/b/BID/t/NAME`); a global of a struct type is shown on the Data tab with the type laid over its bytes, field by field.
 - **Names guessed for stripped binaries** (by `add` since change 520; `guess-names`, `guess_names`): from a function's own message naming it (right for 13 of 13 functions on SDL3), tables of names and functions in the data (Lua's `luaL_Reg`: 145 of gcc's stripped Lua, all as Lua registers them) and wrappers of one import (named as wrappers: `guess_CloseHandleWrapper`). Few functions get one in programs without such tables: 41 of SDL3's 6,872 without a name. Each starts `guess_` and says in its comment what it came from.
-- **MCP server:** about 60 tools, with each call on a thread of its own. Long calls (`search_code` over a big program) report their progress, and `decompile_status` gives the answer if the client stopped waiting.
+- **MCP server:** over 80 tools, with each call on a thread of its own. Long calls (`search_code` over a big program) report their progress, and `decompile_status` gives the answer if the client stopped waiting.
 - **Debug information:** PDB (also from symbol servers), DWARF (also from debuginfod) and dSYM bundles.
 
 ## Known rough edges

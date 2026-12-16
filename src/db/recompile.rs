@@ -42,6 +42,11 @@ pub struct Recipe {
     pub flags: Vec<String>,
     /// A Windows binary (gcc and clang then target MinGW).
     pub pe: bool,
+    /// A FreeBSD binary (its build facts' target): recompiled with clang
+    /// for FreeBSD against its headers (`KIRE_FREEBSD_SYSROOT`), not
+    /// Linux's, whose types differ (`blksize_t` an `int`, not a `long`).
+    /// Change 866.
+    pub freebsd: bool,
 }
 
 impl Recipe {
@@ -121,6 +126,10 @@ pub fn recipe(conn: &Connection, binary_id: i64, arch: Arch, pe: bool) -> Recipe
     let family = family
         .unwrap_or(if pe { "msvc" } else { "gcc" })
         .to_string();
+    let freebsd = !pe
+        && facts
+            .iter()
+            .any(|(what, v)| what == "target" && v.starts_with("FreeBSD"));
     let mut optimization = None;
     let mut flags: Vec<String> = Vec::new();
     for (what, v) in &facts {
@@ -200,6 +209,7 @@ pub fn recipe(conn: &Connection, binary_id: i64, arch: Arch, pe: bool) -> Recipe
     }
     Recipe {
         pe,
+        freebsd,
         family,
         version,
         arch: arch_name(arch),
@@ -213,23 +223,29 @@ pub fn recipe(conn: &Connection, binary_id: i64, arch: Arch, pe: bool) -> Recipe
 // ---------------------------------------------------------------------------
 
 const MSVC_HELPERS: &str = r#"typedef union __declspec(align(16)) { float f32[4]; double f64[2]; int64_t i64[2]; int32_t i32[4]; } __m128;
+typedef union __declspec(align(32)) { float f32[8]; double f64[4]; int64_t i64[4]; int32_t i32[8]; __m128 v128[2]; } __m256;
 static __inline __m128 __vec_i64_(int64_t x) { __m128 v = {0}; v.i64[0] = x; return v; }
 static __inline __m128 __vec_i32_(int32_t x) { __m128 v = {0}; v.i32[0] = x; return v; }
 static __inline __m128 __vec_f64_(double x) { __m128 v = {0}; v.f64[0] = x; return v; }
 static __inline __m128 __vec_f32_(float x) { __m128 v = {0}; v.f32[0] = x; return v; }
 static __inline __m128 __vec_v(__m128 x) { return x; }
-#define __vec_i64(x) _Generic((x), __m128: __vec_v, default: __vec_i64_)(x)
-#define __vec_i32(x) _Generic((x), __m128: __vec_v, default: __vec_i32_)(x)
-#define __vec_f64(x) _Generic((x), __m128: __vec_v, default: __vec_f64_)(x)
-#define __vec_f32(x) _Generic((x), __m128: __vec_v, default: __vec_f32_)(x)
+static __inline __m128 __vec_v256(__m256 x) { return x.v128[0]; }
+#define __vec_i64(x) _Generic((x), __m128: __vec_v, __m256: __vec_v256, default: __vec_i64_)(x)
+#define __vec_i32(x) _Generic((x), __m128: __vec_v, __m256: __vec_v256, default: __vec_i32_)(x)
+#define __vec_f64(x) _Generic((x), __m128: __vec_v, __m256: __vec_v256, default: __vec_f64_)(x)
+#define __vec_f32(x) _Generic((x), __m128: __vec_v, __m256: __vec_v256, default: __vec_f32_)(x)
 static __inline int64_t __lo_i64_(__m128 x) { return x.i64[0]; }
 static __inline int32_t __lo_i32_(__m128 x) { return x.i32[0]; }
 static __inline double __lo_f64_(__m128 x) { return x.f64[0]; }
 static __inline float __lo_f32_(__m128 x) { return x.f32[0]; }
-#define __lo_i64(x) _Generic((x), __m128: __lo_i64_, default: __b64_i)(x)
-#define __lo_i32(x) _Generic((x), __m128: __lo_i32_, default: __b32_i)(x)
-#define __lo_f64(x) _Generic((x), __m128: __lo_f64_, default: __bd_d)(x)
-#define __lo_f32(x) _Generic((x), __m128: __lo_f32_, default: __bf_f)(x)
+static __inline int64_t __lo_i64_256(__m256 x) { return x.i64[0]; }
+static __inline int32_t __lo_i32_256(__m256 x) { return x.i32[0]; }
+static __inline double __lo_f64_256(__m256 x) { return x.f64[0]; }
+static __inline float __lo_f32_256(__m256 x) { return x.f32[0]; }
+#define __lo_i64(x) _Generic((x), __m128: __lo_i64_, __m256: __lo_i64_256, default: __b64_i)(x)
+#define __lo_i32(x) _Generic((x), __m128: __lo_i32_, __m256: __lo_i32_256, default: __b32_i)(x)
+#define __lo_f64(x) _Generic((x), __m128: __lo_f64_, __m256: __lo_f64_256, default: __bd_d)(x)
+#define __lo_f32(x) _Generic((x), __m128: __lo_f32_, __m256: __lo_f32_256, default: __bf_f)(x)
 static __inline uint64_t __rol(uint64_t x, int n) { return x << (n & 63) | x >> (-n & 63); }
 static __inline uint64_t __ror(uint64_t x, int n) { return x >> (n & 63) | x << (-n & 63); }
 static __inline uint32_t __rol32(uint32_t x, int n) { return x << (n & 31) | x >> (-n & 31); }
@@ -240,26 +256,32 @@ static __inline uint8_t __rol8(uint8_t x, int n) { return (uint8_t)(x << (n & 7)
 static __inline uint8_t __ror8(uint8_t x, int n) { return (uint8_t)(x >> (n & 7) | x << (-n & 7)); }
 static __inline int64_t __b64_d(double x) { union { double d; int64_t i; } u; u.d = x; return u.i; }
 static __inline int64_t __b64_v(__m128 x) { return x.i64[0]; }
+static __inline int64_t __b64_v256(__m256 x) { return x.i64[0]; }
 static __inline int64_t __b64_i(int64_t x) { return x; }
-#define __bits_int64_t(x) _Generic((x), __m128: __b64_v, double: __b64_d, float: __b64_d, default: __b64_i)(x)
+#define __bits_int64_t(x) _Generic((x), __m128: __b64_v, __m256: __b64_v256, double: __b64_d, float: __b64_d, default: __b64_i)(x)
 static __inline int32_t __b32_f(float x) { union { float f; int32_t i; } u; u.f = x; return u.i; }
 static __inline int32_t __b32_v(__m128 x) { return x.i32[0]; }
+static __inline int32_t __b32_v256(__m256 x) { return x.i32[0]; }
 static __inline int32_t __b32_i(int64_t x) { return (int32_t)x; }
-#define __bits_int32_t(x) _Generic((x), __m128: __b32_v, float: __b32_f, double: __b32_f, default: __b32_i)(x)
+#define __bits_int32_t(x) _Generic((x), __m128: __b32_v, __m256: __b32_v256, float: __b32_f, double: __b32_f, default: __b32_i)(x)
 static __inline int16_t __b16_v(__m128 x) { return (int16_t)x.i32[0]; }
+static __inline int16_t __b16_v256(__m256 x) { return (int16_t)x.i32[0]; }
 static __inline int16_t __b16_i(int64_t x) { return (int16_t)x; }
-#define __bits_int16_t(x) _Generic((x), __m128: __b16_v, default: __b16_i)(x)
+#define __bits_int16_t(x) _Generic((x), __m128: __b16_v, __m256: __b16_v256, default: __b16_i)(x)
 static __inline int8_t __b8_v(__m128 x) { return (int8_t)x.i32[0]; }
+static __inline int8_t __b8_v256(__m256 x) { return (int8_t)x.i32[0]; }
 static __inline int8_t __b8_i(int64_t x) { return (int8_t)x; }
-#define __bits_int8_t(x) _Generic((x), __m128: __b8_v, default: __b8_i)(x)
+#define __bits_int8_t(x) _Generic((x), __m128: __b8_v, __m256: __b8_v256, default: __b8_i)(x)
 static __inline double __bd_i(int64_t x) { union { int64_t i; double d; } u; u.i = x; return u.d; }
 static __inline double __bd_v(__m128 x) { return x.f64[0]; }
+static __inline double __bd_v256(__m256 x) { return x.f64[0]; }
 static __inline double __bd_d(double x) { return x; }
-#define __bits_double(x) _Generic((x), __m128: __bd_v, double: __bd_d, float: __bd_d, default: __bd_i)(x)
+#define __bits_double(x) _Generic((x), __m128: __bd_v, __m256: __bd_v256, double: __bd_d, float: __bd_d, default: __bd_i)(x)
 static __inline float __bf_i(int32_t x) { union { int32_t i; float f; } u; u.i = x; return u.f; }
 static __inline float __bf_v(__m128 x) { return x.f32[0]; }
+static __inline float __bf_v256(__m256 x) { return x.f32[0]; }
 static __inline float __bf_f(float x) { return x; }
-#define __bits_float(x) _Generic((x), __m128: __bf_v, float: __bf_f, double: __bf_f, default: __bf_i)(x)
+#define __bits_float(x) _Generic((x), __m128: __bf_v, __m256: __bf_v256, float: __bf_f, double: __bf_f, default: __bf_i)(x)
 void __debugbreak(void);
 unsigned short _byteswap_ushort(unsigned short);
 unsigned long _byteswap_ulong(unsigned long);
@@ -487,7 +509,10 @@ fn thiscall_as_fastcall(unit: &str) -> String {
         }
         let e = i + b[i..].iter().take_while(|&&c| ident(c)).count();
         let word = &text[i..e];
-        if !names.iter().any(|n| n == word) || b.get(e) != Some(&b'(') {
+        // (Not a member of that name, a vtable struct's method called
+        // through it: `p->vptr->Value(p)`, change 850.)
+        let member = text[..i].ends_with("->") || text[..i].ends_with('.');
+        if !names.iter().any(|n| n == word) || b.get(e) != Some(&b'(') || member {
             i = e;
             continue;
         }
@@ -664,7 +689,11 @@ pub fn to_msvc(unit: &str) -> String {
         let t = line.trim_start();
         let base = crate::decompile::neon::BASE.trim_end();
         let lane = helper_name(t);
-        let lane_helper = lane.is_some_and(|n| n.starts_with("__s_mm_") || base.lines().any(|l| helper_name(l) == Some(n)));
+        let lane_helper = lane.is_some_and(|n| {
+            n.starts_with("__s_mm_")
+                || n.starts_with("__s_mm256_")
+                || base.lines().any(|l| helper_name(l) == Some(n))
+        });
         if let Some(n) = lane.filter(|_| lane_helper) {
             if !lanes_done {
                 lane_lines.extend(base.lines().filter_map(helper_name).map(String::from));
@@ -755,14 +784,21 @@ pub fn to_msvc(unit: &str) -> String {
             ));
             continue;
         }
-        // GNU C's SSE intrinsics: MSVC's own take its `__m128i`, not the
-        // code's `__m128`; lane by lane instead.
-        if let Some(rest) = t
+        // GNU C's SSE/AVX intrinsics: MSVC's own take its `__m128i`/`__m256i`,
+        // not the code's `__m128`/`__m256`; lane by lane instead.
+        if let Some((prefix, rest)) = t
             .strip_prefix("#define _mm_")
             .or_else(|| t.strip_prefix("__m128 _mm_").filter(|r| r.ends_with("();")))
+            .map(|r| ("_mm_", r))
+            .or_else(|| {
+                t.strip_prefix("#define _mm256_")
+                    .or_else(|| t.strip_prefix("__m256 _mm256_").filter(|r| r.ends_with("();")))
+                    .map(|r| ("_mm256_", r))
+            })
             && let Some((name, _)) = rest.split_once('(')
         {
-            match crate::decompile::neon::sse(&format!("_mm_{name}")) {
+            let full = format!("{prefix}{name}");
+            match crate::decompile::neon::sse(&full) {
                 Some(d) => {
                     if !lanes_done {
                         lane_lines.extend(base.lines().filter_map(helper_name).map(String::from));
@@ -777,7 +813,16 @@ pub fn to_msvc(unit: &str) -> String {
                         out.push(fresh.join("\n"));
                     }
                 }
-                None => out.push(format!("__m128 _mm_{name}();")),
+                None => {
+                    let ret = if crate::decompile::neon::sse_scalar(&full) {
+                        "int"
+                    } else if prefix == "_mm256_" {
+                        "__m256"
+                    } else {
+                        "__m128"
+                    };
+                    out.push(format!("{ret} {full}();"));
+                }
             }
             continue;
         }
@@ -994,6 +1039,31 @@ fn local_compiler(r: &Recipe) -> Result<(String, Vec<String>), String> {
                     ));
                 }
                 return Ok((cc, opts));
+            }
+            // A FreeBSD program: clang for FreeBSD 14 against FreeBSD's
+            // headers, where they are at hand (else Linux's, as before
+            // change 866: what differs between them doesn't compile).
+            if r.freebsd
+                && !crate::switches::on("KIRE_FREEBSD_TARGET_OFF")
+                && let Some(root) = crate::switches::var_os("KIRE_FREEBSD_SYSROOT")
+                    .filter(|p| std::path::Path::new(p).join("usr/include").is_dir())
+            {
+                let triple = match r.arch {
+                    "arm64" => "aarch64-unknown-freebsd14",
+                    "x86" => "i386-unknown-freebsd14",
+                    "arm" => "armv7-unknown-freebsd14-gnueabihf",
+                    _ => "x86_64-unknown-freebsd14",
+                };
+                if !have("clang") {
+                    return Err("no clang on this machine (for a FreeBSD program)".into());
+                }
+                return Ok((
+                    "clang".into(),
+                    vec![
+                        format!("--target={triple}"),
+                        format!("--sysroot={}", root.to_string_lossy()),
+                    ],
+                ));
             }
             let cc = if r.arch == host {
                 fam.to_string()
@@ -1978,6 +2048,25 @@ pub(crate) fn cold_pieces(conn: &rusqlite::Connection, binary_id: i64, path: &st
     out
 }
 
+/// The calls C that compiles casts as ones whose callee takes its
+/// arguments off, as its note names them (`print::POPS_NOTE`): (the call's
+/// address, the bytes). Change 848.
+fn cast_pops_note(src: &str) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    for l in src.lines() {
+        let Some(list) = l.trim_start().strip_prefix(crate::decompile::print::POPS_NOTE) else { continue };
+        for item in list.split(", ") {
+            if let Some((a, n)) = item.split_once(" (")
+                && let Some(a) = a.strip_prefix("0x").and_then(|a| u64::from_str_radix(a, 16).ok())
+                && let Some(Ok(n)) = n.strip_suffix(" bytes)").map(str::parse::<u32>)
+            {
+                out.push((a, n));
+            }
+        }
+    }
+    out
+}
+
 /// `--objects DIR`: each function's object file and the C it was compiled
 /// from (`DIR/<address>.o`, `.c`), and `manifest.json`: the binary, each
 /// function (address, size, name, the C name its object defines) and the
@@ -2093,6 +2182,37 @@ fn keep_objects(
     if !import_pops.is_empty() {
         let p: serde_json::Map<String, Value> = import_pops.iter().map(|(n, k)| (n.clone(), json!(k))).collect();
         m["import_pops"] = Value::Object(p);
+    }
+    // ... and 32-bit x86 on Windows: the calls through pointers whose
+    // callee takes its arguments off, by return address, in the functions
+    // run (change 847, `KIRE_CALL_POPS_OFF`): difftest's stand-in for code
+    // that isn't there (a garbage vtable's method) takes as many off.
+    // (Only the calls the C casts so, as its note names them: a call the C
+    // makes as cdecl leaves nothing for the stand-in to take off, and it
+    // had taken off as much as the binary's callee, the recompiled code's
+    // stack then not its own: SDL3's `GetDefaultStride`. Change 848.)
+    if arch == Arch::X86
+        && kind.starts_with("pe")
+        && !crate::switches::on("KIRE_CALL_POPS_OFF")
+        && let Ok(data) = std::fs::read(path)
+        && let Ok(obj) = crate::model::Obj::parse(path, &data)
+        && !obj.bits64
+    {
+        let by_addr: HashMap<u64, String> = names.iter().map(|(a, n)| (*a, n.clone())).collect();
+        let sized: Vec<(u64, u64, String)> = funcs.iter().map(|(a, (s, n))| (*a, *s, n.clone())).collect();
+        let ctx = crate::decompile::context_with(&obj, Box::new(move |a| by_addr.get(&a).cloned()), sized);
+        let mut p = serde_json::Map::new();
+        for (_, _, res) in done {
+            let Ok((_, src)) = res else { continue };
+            for (at, n) in cast_pops_note(src) {
+                if let Some(r) = crate::decompile::indirect_call_return(&ctx, at) {
+                    p.insert(r.to_string(), json!(n));
+                }
+            }
+        }
+        if !p.is_empty() {
+            m["call_pops"] = Value::Object(p);
+        }
     }
     std::fs::write(
         dir.join("manifest.json"),
@@ -2217,6 +2337,28 @@ pub fn recompile(
                         u64::from_str_radix(rest.split_whitespace().next()?, 16).ok()
                     })
                     .max();
+                // (No `ret`: a stub that jumps on to a stdcall import,
+                // past a frame that does nothing, takes off what the
+                // import does (`__acrt_FlsSetValue`'s `jmp [FlsSetValue]`:
+                // 8), as the decompiler has it (`x86::ret_pops`). Change
+                // 839, `KIRE_HOTPATCH_STUB_POPS_OFF`.) Not a bare `jmp
+                // [slot]`: C calls such a stub through pointers it declares
+                // cdecl (SQLite's `aSyscall[]` holds them), so its stand-in
+                // taking the bytes off left the recompiled code's stack off
+                // (change 843).
+                let k = k.or_else(|| {
+                    let skip = crate::decompile::hotpatch_frame_len(&b);
+                    let c = &b[skip..];
+                    if skip == 0 || c.len() < 6 || c[0] != 0xff || c[1] != 0x25 {
+                        return None;
+                    }
+                    let slot = u32::from_le_bytes([c[2], c[3], c[4], c[5]]) as u64;
+                    let i = crate::functions::import_slots(obj).into_iter().find(|(s, _)| *s == slot)?.1;
+                    if i.library.as_deref().is_some_and(crate::decompile::is_crt_library) {
+                        return None;
+                    }
+                    crate::decompile::api_arg_bytes(&i.name).map(u64::from)
+                });
                 if let Some(k) = k.filter(|k| *k > 0) {
                     pops.push((*a, k));
                 }
@@ -2834,6 +2976,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thiscall_members_left_as_they_are() {
+        let u = "int __attribute__((thiscall)) Value(void* this, int a);\nint f(struct s* p) { return Value(p, 1) + p->vtbl->Value(p, 1); }\n";
+        let t = thiscall_as_fastcall(u);
+        assert!(t.contains("Value(p, 0, 1) + p->vtbl->Value(p, 1)"), "{t}");
+    }
+
+    #[test]
+    fn cast_pops_note_reads_the_calls() {
+        let src = "// f at 0x40c1d0: saves esi\n// note: calls whose callee takes its arguments off: 0x40c1dc (8 bytes), 0x40c20a (12 bytes)\nint f(void) {}\n";
+        assert_eq!(cast_pops_note(src), vec![(0x40c1dc, 8), (0x40c20a, 12)]);
+        assert!(cast_pops_note("// note: parameter types inferred\n").is_empty());
+    }
+
+    #[test]
     fn masks_and_mnemonics() {
         assert_eq!(mnemonic("rep stos QWORD PTR es:[rdi],rax"), "rep stos");
         assert_eq!(mnemonic("ldr x8, [x8, #9496]"), "ldr");
@@ -2961,6 +3117,34 @@ mod tests {
             assert!(names.insert(n), "{n} twice\n{m}");
         }
         assert!(m.contains("__s_mm_cmpeq_epi8(__m128 X"), "{m}");
+
+        // AVX 256-bit vectors and `_mm256_*` intrinsics: `__m256` is defined
+        // alongside `__m128`, and GNU statement-expression macros are lowered
+        // to MSVC-safe lane helpers.
+        let avx_u = "#include <stdint.h>\n#include <stdbool.h>\n\
+typedef float __m128 __attribute__((vector_size(16), may_alias));\n\
+typedef float __m256 __attribute__((vector_size(32), may_alias));\n\
+#define _mm256_setzero_si256() ((__m256){0})\n\
+#define _mm256_cmpeq_epi8(a, b) ({ __m256 _a = (a), _b = (b), _r; _r; })\n\
+#define _mm256_movemask_epi8(a) ({ __m256 _a = (a); 0; })\n\
+#define _mm256_testz_si256(a, b) ({ __m256 _a = (a), _b = (b); 1; })\n\
+#define _mm_broadcastb_epi8(a) ({ signed char _b = 0; (__m128){0}; })\n\
+/* Functions */\n\
+int f(__m256 a, __m256 b)\n{\n\
+    __m256 z = _mm256_setzero_si256();\n\
+    __m256 c = _mm256_cmpeq_epi8(a, z);\n\
+    __m128 k = _mm_broadcastb_epi8(b);\n\
+    return _mm256_movemask_epi8(c) + _mm256_testz_si256(a, b) + (int)__lo_i64(a) + (int)__lo_i64(k);\n\
+}\n";
+        let m = to_msvc(avx_u);
+        assert!(m.contains("typedef union __declspec(align(32))"), "{m}");
+        assert!(m.contains("} __m256;"), "{m}");
+        assert!(m.contains("__s_mm256_setzero_si256"), "{m}");
+        assert!(m.contains("__s_mm256_cmpeq_epi8"), "{m}");
+        assert!(m.contains("__s_mm256_movemask_epi8"), "{m}");
+        assert!(m.contains("__s_mm256_testz_si256"), "{m}");
+        assert!(m.contains("__s_mm_broadcastb_epi8"), "{m}");
+        assert!(!m.contains("({"), "GNU statement expression leaked:\n{m}");
     }
 
     #[test]

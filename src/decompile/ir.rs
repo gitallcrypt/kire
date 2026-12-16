@@ -725,6 +725,16 @@ pub struct CallHints {
     /// The callee returns a struct through memory the caller gives it (a
     /// hidden pointer, not among `args`): where (`*into = f(args)`).
     pub into: Option<Box<Expr>>,
+    /// 32-bit x86 on Windows, a call through a pointer: the bytes of
+    /// arguments the callee takes off the stack (stdcall, thiscall), as
+    /// the caller's code shows (no `add esp, N` after it). Change 846.
+    pub callee_pops: Option<u32>,
+    /// ... and the call's own address, which C that compiles names in a
+    /// note where it casts the call so (change 848).
+    pub pops_at: Option<u64>,
+    /// 32-bit x86: a virtual call whose object is in ecx, MSVC's thiscall
+    /// (`this_of_virtual`): its first argument is ecx (change 852).
+    pub this_ecx: bool,
 }
 
 #[derive(Clone, Debug)]

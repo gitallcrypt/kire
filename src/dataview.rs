@@ -429,6 +429,175 @@ impl Index {
                     });
                 }
             }
+            // Base relocation table: each block header (page RVA + size + entry count).
+            if i == 5 {
+                let mut off = 0u64;
+                let mut blocks = 0usize;
+                while off + 8 <= size as u64 && blocks < 512 {
+                    let Some(b) = read(obj, at + off, 8) else { break };
+                    let page_rva = u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64;
+                    let block_sz = u32::from_le_bytes(b[4..8].try_into().unwrap()) as u64;
+                    if block_sz < 8 || off + block_sz > size as u64 {
+                        break;
+                    }
+                    let count = (block_sz - 8) / 2;
+                    let page_va = base + page_rva;
+                    self.entry(
+                        at + off,
+                        block_sz,
+                        "relocation block",
+                        format!("page 0x{page_va:x} (RVA 0x{page_rva:x}), {count} entries"),
+                        vec![page_va],
+                    );
+                    off += block_sz;
+                    blocks += 1;
+                }
+            }
+            // TLS directory (`IMAGE_TLS_DIRECTORY32` / `64`) and its callback pointers.
+            if i == 9 {
+                let p = if obj.bits64 { 8usize } else { 4usize };
+                let dir_sz = 4 * p + 8;
+                if let Some(b) = read(obj, at, dir_sz) {
+                    let rd = |o: usize| -> u64 {
+                        if p == 8 {
+                            u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+                        } else {
+                            u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64
+                        }
+                    };
+                    let raw_start = rd(0);
+                    let raw_end = rd(p);
+                    let idx_va = rd(2 * p);
+                    let cbs_va = rd(3 * p);
+                    let mut targets = Vec::new();
+                    for v in [raw_start, idx_va, cbs_va] {
+                        if v != 0 {
+                            targets.push(v);
+                        }
+                    }
+                    self.entry(
+                        at,
+                        dir_sz as u64,
+                        "TLS directory",
+                        format!(
+                            "raw 0x{raw_start:x}..0x{raw_end:x}, index 0x{idx_va:x}, callbacks 0x{cbs_va:x}"
+                        ),
+                        targets,
+                    );
+                    if cbs_va != 0 {
+                        self.area(cbs_va, "TLS callbacks".into());
+                        for k in 0..64u64 {
+                            let slot = cbs_va + k * p as u64;
+                            let Some(cb_bytes) = read(obj, slot, p) else { break };
+                            let cb = if p == 8 {
+                                u64::from_le_bytes(cb_bytes[..8].try_into().unwrap())
+                            } else {
+                                u32::from_le_bytes(cb_bytes[..4].try_into().unwrap()) as u64
+                            };
+                            if cb == 0 {
+                                break;
+                            }
+                            self.entry(
+                                slot,
+                                p as u64,
+                                "TLS callback",
+                                format!("callback[{k}] -> 0x{cb:x}"),
+                                vec![cb],
+                            );
+                        }
+                    }
+                }
+            }
+            // Load configuration directory (`IMAGE_LOAD_CONFIG_DIRECTORY32` / `64`, SecurityCookie & CFG).
+            if i == 10 {
+                let p = if obj.bits64 { 8usize } else { 4usize };
+                let read_sz = (size as usize).min(256);
+                if read_sz >= 72
+                    && let Some(b) = read(obj, at, read_sz)
+                {
+                    let rd = |o: usize| -> Option<u64> {
+                        if o + p > b.len() {
+                            return None;
+                        }
+                        Some(if p == 8 {
+                            u64::from_le_bytes(b[o..o + 8].try_into().ok()?)
+                        } else {
+                            u32::from_le_bytes(b[o..o + 4].try_into().ok()?) as u64
+                        })
+                    };
+                    let struct_sz = u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64;
+                    let cookie = rd(if p == 8 { 0x58 } else { 0x3c }).unwrap_or(0);
+                    let cfg_check = rd(if p == 8 { 0x70 } else { 0x48 }).unwrap_or(0);
+                    let cfg_dispatch = rd(if p == 8 { 0x78 } else { 0x4c }).unwrap_or(0);
+                    let cfg_table = rd(if p == 8 { 0x80 } else { 0x50 }).unwrap_or(0);
+                    let cfg_count = rd(if p == 8 { 0x88 } else { 0x54 }).unwrap_or(0);
+                    let mut parts = vec![format!("size {struct_sz}")];
+                    let mut targets = Vec::new();
+                    if cookie != 0 {
+                        parts.push(format!("cookie 0x{cookie:x}"));
+                        targets.push(cookie);
+                    }
+                    if cfg_check != 0 {
+                        parts.push(format!("CFG check 0x{cfg_check:x}"));
+                        targets.push(cfg_check);
+                    }
+                    if cfg_dispatch != 0 {
+                        parts.push(format!("CFG dispatch 0x{cfg_dispatch:x}"));
+                        targets.push(cfg_dispatch);
+                    }
+                    if cfg_table != 0 {
+                        parts.push(format!("CFG table 0x{cfg_table:x} ({cfg_count} fns)"));
+                        targets.push(cfg_table);
+                        self.area(cfg_table, format!("CFG function table ({cfg_count} entries)"));
+                    }
+                    self.entry(
+                        at,
+                        struct_sz.clamp(72, size as u64),
+                        "load config",
+                        parts.join(", "),
+                        targets,
+                    );
+                }
+            }
+            // Delay import directory (`ImgDelayDescr`, 32 bytes each).
+            if i == 13 {
+                for k in 0..(size as u64 / 32).min(256) {
+                    let e = at + 32 * k;
+                    let Some(b) = read(obj, e, 32) else { break };
+                    let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
+                    let attrs = w(0);
+                    let dll_rva = w(4);
+                    let iat_rva = w(12);
+                    let int_rva = w(16);
+                    if dll_rva == 0 && iat_rva == 0 && int_rva == 0 {
+                        break;
+                    }
+                    let is_rva = (attrs & 1) != 0;
+                    let to_va = |v: u64| if v == 0 { 0 } else if is_rva { base + v } else { v };
+                    let dll_va = to_va(dll_rva);
+                    let iat_va = to_va(iat_rva);
+                    let int_va = to_va(int_rva);
+                    let dll_name = read(obj, dll_va, 128)
+                        .and_then(|s| {
+                            let end = s.iter().position(|&c| c == 0)?;
+                            Some(String::from_utf8_lossy(&s[..end]).into_owned())
+                        })
+                        .unwrap_or_else(|| format!("0x{dll_va:x}"));
+                    let mut targets = Vec::new();
+                    for v in [dll_va, iat_va, int_va] {
+                        if v != 0 {
+                            targets.push(v);
+                        }
+                    }
+                    self.entry(
+                        e,
+                        32,
+                        "delay import",
+                        format!("{dll_name}, IAT 0x{iat_va:x}, INT 0x{int_va:x}"),
+                        targets,
+                    );
+                }
+            }
         }
     }
 
@@ -832,6 +1001,71 @@ impl Index {
             );
             if tag == 0 {
                 break;
+            }
+        }
+        // `.gnu.hash` header.
+        if let Some(gh) = obj
+            .sections
+            .iter()
+            .find(|s| s.name == ".gnu.hash" && s.alloc && s.contents && s.data.len() >= 16)
+        {
+            let nbuckets = u32::from_le_bytes(gh.data[0..4].try_into().unwrap());
+            let symoffset = u32::from_le_bytes(gh.data[4..8].try_into().unwrap());
+            let bloom_size = u32::from_le_bytes(gh.data[8..12].try_into().unwrap());
+            let bloom_shift = u32::from_le_bytes(gh.data[12..16].try_into().unwrap());
+            self.entry(
+                gh.vma,
+                16,
+                "gnu.hash header",
+                format!(
+                    "{nbuckets} buckets, symoffset {symoffset}, bloom {bloom_size} (shift {bloom_shift})"
+                ),
+                Vec::new(),
+            );
+        }
+        // `.eh_frame_hdr` header.
+        if let Some(eh) = obj
+            .sections
+            .iter()
+            .find(|s| s.name == ".eh_frame_hdr" && s.alloc && s.contents && s.data.len() >= 4)
+        {
+            self.entry(
+                eh.vma,
+                4,
+                "eh_frame_hdr",
+                format!(
+                    "version {}, eh_frame_ptr enc 0x{:02x}, fde_count enc 0x{:02x}, table enc 0x{:02x}",
+                    eh.data[0], eh.data[1], eh.data[2], eh.data[3]
+                ),
+                Vec::new(),
+            );
+        }
+        // `.gnu.version_r` (`ElfW(Verneed)` entries).
+        if let Some(vr) = obj
+            .sections
+            .iter()
+            .find(|s| s.name == ".gnu.version_r" && s.alloc && s.contents && s.data.len() >= 16)
+        {
+            let mut off = 0usize;
+            for _ in 0..128 {
+                if off + 16 > vr.data.len() {
+                    break;
+                }
+                let cnt = u16::from_le_bytes(vr.data[off + 2..off + 4].try_into().unwrap());
+                let file_off = u32::from_le_bytes(vr.data[off + 4..off + 8].try_into().unwrap()) as u64;
+                let next = u32::from_le_bytes(vr.data[off + 12..off + 16].try_into().unwrap()) as usize;
+                let lib = name_at(file_off).unwrap_or_else(|| format!("str+0x{file_off:x}"));
+                self.entry(
+                    vr.vma + off as u64,
+                    16,
+                    "version needed",
+                    format!("{lib} ({cnt} version(s))"),
+                    Vec::new(),
+                );
+                if next == 0 {
+                    break;
+                }
+                off = off.saturating_add(next);
             }
         }
     }

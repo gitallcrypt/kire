@@ -223,6 +223,7 @@ pub(crate) fn open(project: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("{}: {e}", project.display()))?;
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(super::e)?;
+    super::tune_connection(&conn);
     Ok(conn)
 }
 
@@ -435,6 +436,52 @@ fn handle(conn: &Connection, mut req: Request, state: &State) {
             }
             Err((code, msg)) => (
                 code,
+                "application/json",
+                json!({ "error": msg }).to_string(),
+            ),
+        }
+    } else if req.url() == "/api/export-java" || req.url().starts_with("/api/export-java?") {
+        // Export all decompiled Java `.class` binaries in the project (or one JAR)
+        // as a `.zip` archive with the standard Java package directory structure.
+        let url = req.url().to_string();
+        let params = parse_query(url.split_once('?').map(|x| x.1).unwrap_or(""));
+        let p = Params(&params);
+        let jar_opt = p.text("jar");
+        let jar_filter = (!jar_opt.is_empty()).then_some(jar_opt.as_str());
+        match super::export_java_entries(conn, jar_filter) {
+            Ok(entries) if !entries.is_empty() => {
+                let zip_bytes = crate::jvm::jar::write_zip(&entries);
+                let base = jar_filter
+                    .and_then(|j| j.strip_suffix(".jar"))
+                    .unwrap_or("java-src");
+                let file: String = format!("{base}-src.zip")
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let resp = Response::from_data(zip_bytes)
+                    .with_header(header("Content-Type", "application/zip"))
+                    .with_header(header(
+                        "Content-Disposition",
+                        &format!("attachment; filename=\"{file}\""),
+                    ))
+                    .with_header(header("X-Content-Type-Options", "nosniff"))
+                    .with_header(header("Cache-Control", "no-store"));
+                let _ = req.respond(resp);
+                return;
+            }
+            Ok(_) => (
+                404,
+                "application/json",
+                json!({ "error": "no JVM .class binaries found in the project" }).to_string(),
+            ),
+            Err(msg) => (
+                500,
                 "application/json",
                 json!({ "error": msg }).to_string(),
             ),
@@ -1891,7 +1938,17 @@ pub(crate) fn api(
             p.int("rows", 200).max(1) as usize,
         ),
         ["binary", id, "at", addr] => super::data::at(conn, parse_id(id)?, addr),
-        ["binary", id, "global"] => super::data::global_overlay(conn, parse_id(id)?, &p.text("at")),
+        ["binary", id, "global"] => {
+            let ty = p.text("type");
+            let count = p.int("count", 1).max(1) as usize;
+            super::data::global_overlay(
+                conn,
+                parse_id(id)?,
+                &p.text("at"),
+                (!ty.is_empty()).then_some(ty.as_str()),
+                count,
+            )
+        }
         // A type by its binary and name (`#/b/3/t/cfg`): as `type/ID`.
         ["binary", id, "type", name] => {
             let b = parse_id(id)?;
@@ -2045,6 +2102,16 @@ pub(crate) fn api(
         ["compile", "servers"] => Ok(super::compile::list_json()),
         ["compile", "toolchains"] => super::compile::toolchains(&p.text("server")),
         ["function", id, "graph"] => function_graph(conn, fn_id(conn, id)?),
+        ["binary", id, "callgraph"] => super::callgraph::binary_call_graph(
+            conn,
+            parse_id(id)?,
+            &super::callgraph::Limits {
+                up: 0,
+                down: p.int("down", 3).clamp(1, 6) as i32,
+                max_nodes: p.int("limit", 120).clamp(10, 400) as usize,
+            },
+        )
+        .map_err(|m| (404, m)),
         ["function", id, "callgraph"] => super::callgraph::call_graph(
             conn,
             fn_id(conn, id)?,
@@ -2055,6 +2122,7 @@ pub(crate) fn api(
             },
         )
         .map_err(|e| (500, e)),
+        ["binary", id, "exceptions"] => binary_exceptions(conn, parse_id(id)?),
         ["function", id, "exceptions"] => exceptions(conn, fn_id(conn, id)?),
         ["function", id, "yara"] => {
             let max_bytes = p.int("max_bytes", 256).clamp(16, 1024) as usize;
@@ -2598,7 +2666,6 @@ fn function_columns() -> String {
 /// name or address, sorted by `sort` (address, name, size, calls, callers).
 fn functions(conn: &Connection, id: Option<i64>, p: &Params) -> ApiResult {
     let q = p.text("q");
-    let pat = like_pattern(&q);
     let (limit, offset) = p.page();
     let label = super::funcs::label("f");
     let order = match p.text("sort").as_str() {
@@ -2606,44 +2673,90 @@ fn functions(conn: &Connection, id: Option<i64>, p: &Params) -> ApiResult {
         "size" => "f.size DESC, f.address".to_string(),
         "callers" => "f.callers DESC, f.address".to_string(),
         "calls" => "f.calls DESC, f.address".to_string(),
-        _ => "f.binary_id, f.section, f.address".to_string(),
+        _ => {
+            if id.is_some() {
+                "f.address".to_string()
+            } else {
+                "f.binary_id, f.address".to_string()
+            }
+        }
     };
     let hide_stubs = p.text("stubs") == "0";
+    // Build WHERE dynamically so SQLite can use `functions_binary(binary_id, address)`
+    // directly without index-busting `(?1 IS NULL OR ...)` / `(?2 = '' OR ...)` predicates.
+    let mut where_parts: Vec<String> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(bid) = id {
+        params.push(bid.into());
+        where_parts.push(format!("f.binary_id = ?{}", params.len()));
+    }
+    if hide_stubs {
+        where_parts.push("f.import_name IS NULL".to_string());
+    }
     // What they do (a tag), directly or through what they call.
     let tag = p.text("tag");
-    let tag_filter = if tag.is_empty() {
+    if !tag.is_empty() {
+        if tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            where_parts.push(format!(
+                "EXISTS (SELECT 1 FROM function_tags t WHERE t.function_id = f.id AND t.tag = '{tag}'{})",
+                if p.text("direct") == "1" {
+                    " AND t.direct >= 1"
+                } else {
+                    ""
+                }
+            ));
+        } else {
+            return Err((400, format!("no such tag: {tag}")));
+        }
+    }
+    if !q.is_empty() {
+        let pat = like_pattern(&q);
+        params.push(pat.into());
+        let i = params.len();
+        where_parts.push(format!(
+            "({label} LIKE ?{i} ESCAPE '\\' OR f.demangled LIKE ?{i} ESCAPE '\\'
+              OR printf('%x', f.address) LIKE ?{i} ESCAPE '\\'
+              OR ('0x' || printf('%x', f.address)) LIKE ?{i} ESCAPE '\\')"
+        ));
+    }
+    let where_sql = if where_parts.is_empty() {
         String::new()
-    } else if tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        format!(
-            "AND EXISTS (SELECT 1 FROM function_tags t WHERE t.function_id = f.id AND t.tag = '{tag}'{})",
-            if p.text("direct") == "1" {
-                " AND t.direct >= 1"
-            } else {
-                ""
-            }
-        )
     } else {
-        return Err((400, format!("no such tag: {tag}")));
+        format!("WHERE {}", where_parts.join(" AND "))
     };
-    let filter = format!(
-        "(?1 IS NULL OR f.binary_id = ?1) AND (?4 = 0 OR f.import_name IS NULL) {tag_filter}
-         AND (?2 = '' OR {label} LIKE ?3 ESCAPE '\\' OR f.demangled LIKE ?3 ESCAPE '\\'
-              OR printf('%x', f.address) LIKE ?3 ESCAPE '\\'
-              OR ('0x' || printf('%x', f.address)) LIKE ?3 ESCAPE '\\')"
-    );
+    let count_refs: Vec<&dyn ToSql> = params.iter().map(|v| v as &dyn ToSql).collect();
     let total = count(
         conn,
-        &format!("SELECT COUNT(*) FROM functions f WHERE {filter}"),
-        &[&id, &q, &pat, &hide_stubs],
+        &format!("SELECT COUNT(*) FROM functions f {where_sql}"),
+        &count_refs,
     )?;
+    // Select only the paged IDs first so the correlated subqueries in
+    // `function_columns()` run on at most `limit` rows instead of the whole table.
+    let mut page_params = params;
+    page_params.push(limit.into());
+    let limit_idx = page_params.len();
+    page_params.push(offset.into());
+    let offset_idx = page_params.len();
+    let page_refs: Vec<&dyn ToSql> = page_params.iter().map(|v| v as &dyn ToSql).collect();
     let list = rows(
         conn,
         &format!(
-            "SELECT {} FROM functions f JOIN binaries b ON b.id = f.binary_id WHERE {filter}
-             ORDER BY {order} LIMIT ?5 OFFSET ?6",
+            "WITH page AS (
+                 SELECT sub.id, ROW_NUMBER() OVER () AS rn
+                 FROM (
+                     SELECT f.id FROM functions f {where_sql}
+                     ORDER BY {order}
+                     LIMIT ?{limit_idx} OFFSET ?{offset_idx}
+                 ) sub
+             )
+             SELECT {}
+             FROM page
+             JOIN functions f ON f.id = page.id
+             JOIN binaries b ON b.id = f.binary_id
+             ORDER BY page.rn",
             function_columns()
         ),
-        &[&id, &q, &pat, &hide_stubs, &limit, &offset],
+        &page_refs,
     )?;
     Ok(json!({ "total": total, "offset": offset, "rows": list }))
 }
@@ -5599,6 +5712,63 @@ fn decompile_links(
             }
         }
     }
+    // JVM `.class` binaries: link unqualified same-class method calls
+    // (`totalValue`, `this.totalCents`) and cross-class calls/constructors
+    // (`demo.Item`, `it.totalCents`, `describe`) across classes in the project.
+    let is_jvm: bool = conn
+        .query_row(
+            "SELECT format = 'jvm-class' FROM binaries WHERE id = ?1",
+            [binary_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if is_jvm {
+        for (full, fids) in by_name {
+            let Some((_, method)) = full.rsplit_once('.') else {
+                continue;
+            };
+            let Some(&fid) = fids.iter().find(|&&f| f != id) else {
+                continue;
+            };
+            if method == "<init>" || method == "<clinit>" {
+                continue;
+            }
+            let dot_method = format!(".{method}");
+            for &w in &words {
+                if w == method || w.ends_with(&dot_method) {
+                    links.entry(w.to_string()).or_insert(json!(fid));
+                }
+            }
+        }
+        if let Ok(mut st) = conn.prepare_cached(
+            "SELECT f.name, f.id FROM functions f
+             JOIN binaries b ON b.id = f.binary_id
+             WHERE b.format = 'jvm-class' AND f.binary_id != ?1 AND f.name IS NOT NULL",
+        ) && let Ok(rows) = st.query_map([binary_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (other_name, other_fid) in rows.flatten() {
+                let Some((cls, method)) = other_name.rsplit_once('.') else {
+                    continue;
+                };
+                if method == "<init>" {
+                    let dot_cls = format!(".{cls}");
+                    for &w in &words {
+                        if w == cls || w.ends_with(&dot_cls) {
+                            links.entry(w.to_string()).or_insert(json!(other_fid));
+                        }
+                    }
+                } else if method != "<clinit>" {
+                    let dot_method = format!(".{method}");
+                    for &w in &words {
+                        if w == method || w.ends_with(&dot_method) {
+                            links.entry(w.to_string()).or_insert(json!(other_fid));
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(links)
 }
 
@@ -5758,6 +5928,74 @@ fn with_comments(
 
 /// The exception handling of a function: its handler and tables, the
 /// funclets that belong to it, and notes for the disassembly.
+/// `GET /api/binary/ID/exceptions`: readable outline of a binary's exception
+/// handling tables (functions with protected ranges, handlers, and schemes).
+fn binary_exceptions(conn: &Connection, binary_id: i64) -> ApiResult {
+    let (path, sha): (String, String) = conn
+        .query_row(
+            "SELECT path, sha256 FROM binaries WHERE id = ?1",
+            [binary_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| (404, "no such binary".to_string()))?;
+    let (names, _) = binary_names(conn, binary_id)?;
+    let ids = function_ids(conn, binary_id)?;
+    let list = super::funcs::with_binary(&path, &sha, |obj, _, _| {
+        let n = |a: u64| names.get(&a).cloned();
+        Ok(crate::eh::find(obj, &n))
+    })
+    .map_err(|msg| (409, msg))?;
+    let name_lookup = |a: u64| names.get(&a).cloned();
+    let mut entries = Vec::new();
+    let mut outline = String::new();
+    for e in list.iter().filter(|e| !e.regions.is_empty()).take(500) {
+        let fname = names
+            .get(&e.start)
+            .cloned()
+            .unwrap_or_else(|| format!("sub_{:x}", e.start));
+        let fid = ids.get(&e.start).copied();
+        let scheme = e.scheme.describe();
+        let mut regs = Vec::new();
+        outline.push_str(&format!("{fname} (0x{:x}, {scheme}):\n", e.start));
+        for r in &e.regions {
+            outline.push_str(&format!("  try [0x{:x}..0x{:x}]\n", r.begin, r.end));
+            let mut acts = Vec::new();
+            for a in &r.actions {
+                let text = a.describe(&name_lookup);
+                let target = a.target();
+                let target_name = names
+                    .get(&target)
+                    .cloned()
+                    .unwrap_or_else(|| format!("0x{target:x}"));
+                outline.push_str(&format!("    {text} -> {target_name}\n"));
+                acts.push(json!({
+                    "text": text,
+                    "target": format!("{target:x}"),
+                    "target_name": target_name,
+                    "target_id": ids.get(&target).copied(),
+                }));
+            }
+            regs.push(json!({
+                "begin": format!("{:x}", r.begin),
+                "end": format!("{:x}", r.end),
+                "actions": acts,
+            }));
+        }
+        entries.push(json!({
+            "function_id": fid,
+            "name": fname,
+            "start": format!("{:x}", e.start),
+            "scheme": scheme,
+            "regions": regs,
+        }));
+    }
+    Ok(json!({
+        "total": list.iter().filter(|e| !e.regions.is_empty()).count(),
+        "entries": entries,
+        "outline": outline,
+    }))
+}
+
 fn exceptions(conn: &Connection, id: i64) -> ApiResult {
     let (path, sha, address, size, binary_id): (String, String, i64, i64, i64) = conn
         .query_row(
@@ -6613,5 +6851,83 @@ mod tests {
         assert_eq!(like_pattern("a_b%"), "%a\\_b\\%%");
         assert_eq!(like_pattern("pthread_*"), "pthread\\_%");
         assert_eq!(like_pattern("f?o"), "f_o");
+    }
+
+    #[test]
+    fn api_docs_cover_every_route() {
+        let doc = include_str!("../../docs/api.md");
+        let src = include_str!("serve.rs");
+
+        // Collect normalized documented endpoints: (METHOD, "/api/seg1/{*}/...")
+        let normalize = |path: &str| -> String {
+            path.trim()
+                .trim_matches('`')
+                .split('/')
+                .map(|seg| {
+                    if seg.starts_with('{') && seg.ends_with('}') {
+                        "{*}"
+                    } else {
+                        seg
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let mut documented = std::collections::HashSet::new();
+        for line in doc.lines() {
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cols.len() >= 4 && cols[2].starts_with("`/api/") {
+                let method = cols[1].trim_matches('`').to_string();
+                documented.insert((method, normalize(cols[2])));
+            }
+        }
+        assert!(documented.len() >= 80, "expected >=80 documented routes, got {}", documented.len());
+
+        // Helper to turn `["binary", id, "goto"]` into `/api/binary/{*}/goto`.
+        let parse_segs = |bracketed: &str| -> Option<String> {
+            let inner = bracketed.strip_prefix('[')?.strip_suffix(']')?;
+            let mut out = String::from("/api");
+            for seg in inner.split(',').map(str::trim) {
+                if seg.is_empty() {
+                    return None;
+                }
+                out.push('/');
+                if let Some(lit) = seg.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    out.push_str(lit);
+                } else {
+                    out.push_str("{*}");
+                }
+            }
+            Some(out)
+        };
+
+        let mut missing = Vec::new();
+        for line in src.lines() {
+            let t = line.trim();
+            // Mutating routes: `(Method::Post, ["binary", id, "keep"]) =>`
+            if let Some(rest) = t.strip_prefix("(Method::")
+                && let Some((m, after)) = rest.split_once(',')
+                && let Some(start) = after.find('[')
+                && let Some(end) = after.find(']')
+                && let Some(path) = parse_segs(&after[start..=end])
+            {
+                let method = m.trim().to_ascii_uppercase();
+                if !documented.contains(&(method.clone(), path.clone())) {
+                    missing.push(format!("{method} {path}"));
+                }
+            } else if t.starts_with("[\"")
+                && let Some(end) = t.find(']')
+                && t[end..].contains("=>")
+                && let Some(path) = parse_segs(&t[..=end])
+                && !documented.contains(&("GET".to_string(), path.clone()))
+            {
+                missing.push(format!("GET {path}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "undocumented /api/ routes in src/db/serve.rs:\n{}",
+            missing.join("\n")
+        );
     }
 }

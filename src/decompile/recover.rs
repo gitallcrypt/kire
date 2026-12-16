@@ -91,6 +91,81 @@ impl Usage {
         self.same.extend(o.same);
     }
 
+    /// The struct declaration, merging with an existing `Record` when the
+    /// pointer already has a struct type (preserving existing field names and
+    /// types, and adding any missing fields seen at uncovered offsets).
+    pub fn declare_merging(
+        &self,
+        name: &str,
+        full: u8,
+        existing: Option<&super::ctypes::Record>,
+    ) -> Result<String, String> {
+        let Some(rec) = existing else {
+            return self.declare(name, full);
+        };
+        if self.seen.is_empty() {
+            return Err("it isn't read or written through at fixed offsets here".into());
+        }
+        // Build unified sorted map of (offset -> (size, declaration_line, is_new)).
+        let mut fields: BTreeMap<i64, (i64, String, bool)> = BTreeMap::new();
+        for f in &rec.fields {
+            if f.ty.size == 0 {
+                continue;
+            }
+            let off = f.offset as i64;
+            let sz = f.ty.size as i64;
+            let ty_str = f.ty.text.trim();
+            let line = format!("    {ty_str} {};\n", f.name);
+            fields.insert(off, (sz, line, false));
+        }
+        let overlaps = |fields: &BTreeMap<i64, (i64, String, bool)>, k: i64, w: i64| -> bool {
+            fields
+                .iter()
+                .any(|(&off, (sz, _, _))| k < off + *sz && k + w > off)
+        };
+        let mut added = 0usize;
+        for (&k, s) in &self.seen {
+            if overlaps(&fields, k, s.w as i64) {
+                continue;
+            }
+            let ty = match (s.w, s.fl) {
+                (4, true) => "float".to_string(),
+                (8, true) => "double".to_string(),
+                (16, _) => "unsigned char".to_string(),
+                (w, _) => format!("int{}_t", w as u32 * 8),
+            };
+            let line = if s.w == 16 {
+                format!("    {ty} f_{k:x}[16]; /* added from usage */\n")
+            } else if s.w == full && self.same.contains(&k) {
+                format!("    struct {name} *f_{k:x}; /* added from usage */\n")
+            } else {
+                format!("    {ty} f_{k:x}; /* added from usage */\n")
+            };
+            fields.insert(k, (s.w as i64, line, true));
+            added += 1;
+        }
+        if added == 0 {
+            return Err(format!(
+                "struct {name} already covers all {} offset(s) accessed here",
+                self.seen.len()
+            ));
+        }
+        let mut out = format!("struct {name} {{\n");
+        let mut at = 0i64;
+        for (k, (sz, line, _)) in fields {
+            if k < at {
+                continue;
+            }
+            if k > at {
+                out.push_str(&format!("    unsigned char _{at:x}[{}];\n", k - at));
+            }
+            out.push_str(&line);
+            at = k + sz;
+        }
+        out.push_str("};\n");
+        Ok(out)
+    }
+
     /// The struct declaration, or why there is none. `name` is the struct's
     /// name, `full` the pointer size.
     pub fn declare(&self, name: &str, full: u8) -> Result<String, String> {

@@ -87,6 +87,9 @@ pub enum Conv {
     /// rax, rbx, rcx, rdi, rsi, r8-r11, floats in xmm0-xmm14; r14 is the
     /// current goroutine.
     GoAmd64,
+    /// Go 1.18+ on AArch64 (ABIInternal): integer arguments and results in
+    /// x0-x15, floats in v0-v15; x28 is the current goroutine.
+    GoArm64,
 }
 
 /// For each function in a vtable: the class and the slot.
@@ -355,6 +358,13 @@ pub enum TableFix {
     Count(u64),
     Targets(Vec<u64>),
 }
+
+/// A jump table's entry for a value the code never switches on: clang's
+/// `default: __builtin_unreachable()` (Lua's `lua_assume`), whose
+/// entries lead to the padding after the function, between the cases
+/// it does have (`luaC_barrierback_`'s `case 9`). No case is made of it.
+/// Change 867.
+pub const TABLE_HOLE: u64 = u64::MAX;
 
 /// How a jump table's size was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1066,6 +1076,58 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// The function's calls through a slot of the vtable of the object passed
+/// first, by (the slot's byte offset, the number of arguments): each one's
+/// address and what its callee takes off (`callee_pops`), when known
+/// (`Func::vcall_pops`).
+fn vcall_pops(f: &passes::Func) -> passes::VcallPops {
+    let mut out = passes::VcallPops::default();
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if let ir::StmtKind::Call { callee, args, hints, .. } = &s.kind
+                && let Some(k) = vtable_slot_of_first(callee, args)
+            {
+                out.entry((k, args.len()))
+                    .or_default()
+                    .push((hints.pops_at.zip(hints.callee_pops), hints.this_ecx));
+            }
+        }
+    }
+    out
+}
+
+/// A call through a slot of the vtable of the object passed first
+/// (`(*(*o + 8))(o, ...)`, 32-bit): the slot's byte offset.
+pub(crate) fn vtable_slot_of_first(callee: &ir::Callee, args: &[ir::Expr]) -> Option<i64> {
+    let ir::Callee::Ptr(ir::Expr::Load(a, 4, _)) = callee else { return None };
+    let (vptr, k) = match &**a {
+        ir::Expr::Bin(ir::BinOp::Add, v, k, _) => match **k {
+            ir::Expr::Const(k, 4) => (&**v, k as u32 as i32 as i64),
+            _ => return None,
+        },
+        v => (v, 0),
+    };
+    match vptr {
+        ir::Expr::Load(obj, 4, _) if args.first() == Some(&**obj) && k >= 0 && k % 4 == 0 => Some(k),
+        _ => None,
+    }
+}
+
+/// 32-bit x86: the address a call at `at` returns to, the instruction
+/// there being a call through a pointer (for the calls C that compiles
+/// names in its note, `print::POPS_NOTE`; change 848).
+pub fn indirect_call_return(ctx: &Ctx, at: u64) -> Option<u64> {
+    let b = (ctx.read)(at, 16)?;
+    let ins = iced_x86::Decoder::with_ip(32, &b, at, iced_x86::DecoderOptions::NONE).decode();
+    (ins.flow_control() == iced_x86::FlowControl::IndirectCall).then(|| at + ins.len() as u64)
+}
+
+/// 32-bit x86: the length of a frame that does nothing before a
+/// `jmp [slot]` at a function's start (`x86::hotpatch_frame_len`).
+pub fn hotpatch_frame_len(code: &[u8]) -> usize {
+    x86::hotpatch_frame_len(code)
+}
+
 /// The bytes of arguments a Windows API function takes off the stack on
 /// 32-bit x86 (stdcall: `CreateFileA` 28), from MinGW-w64's import
 /// libraries (see tools/gen-stdcall-table.sh); also from a decorated name
@@ -1146,7 +1208,7 @@ fn window_procedure(names: &[String]) -> Option<(u32, u32)> {
 
 /// `summarize`, once per context.
 fn cached_summary(obj: &Obj, ctx: &Ctx, t: u64, depth: u32) -> Option<passes::Summary> {
-    if let Some(s) = go_special(ctx, t) {
+    if let Some(s) = go_special(obj, ctx, t) {
         return Some(s);
     }
     if let Some(s) = ctx.known_ref().get(&t) {
@@ -1816,7 +1878,7 @@ pub(crate) fn summarize_with(
     if !(ctx.is_code)(start) {
         return None;
     }
-    if let Some(s) = go_special(ctx, start) {
+    if let Some(s) = go_special(obj, ctx, start) {
         return Some(SumOut {
             s,
             uses: Vec::new(),
@@ -1853,10 +1915,10 @@ pub(crate) fn summarize_with(
         f.proto = callback_proto(ctx, cb, used);
     }
     simplify::FULL.with(|x| x.set((bits / 8) as u8));
-    let arm = f.conv == Conv::Aapcs64;
+    let arm = matches!(f.conv, Conv::Aapcs64 | Conv::GoArm64);
     simplify::VEC_BASE.with(|v| {
         v.set(match f.conv {
-            Conv::Aapcs64 => arm64::V0,
+            Conv::Aapcs64 | Conv::GoArm64 => arm64::V0,
             Conv::Aapcs32 => arm32::D0,
             Conv::O32 => mips::D0,
             _ => x86::XMM0,
@@ -2323,7 +2385,10 @@ pub(crate) fn summarize_with(
     }
     let bits_ = bits;
     let conv_ = f.conv;
+    let go_abi = ctx.go_abi;
     let reg_name = move |r: u8, w: u8| match conv_ {
+        Conv::GoAmd64 if r == 14 => "g".to_string(),
+        Conv::Aapcs64 if go_abi && r == 28 => "g".to_string(),
         Conv::Aapcs32 => arm32::reg_name(r, w),
         Conv::O32 => mips::reg_name(r, w),
         _ if arm => arm64::reg_name(r, w),
@@ -4377,6 +4442,7 @@ pub fn is_noreturn(name: &str) -> bool {
             | "errx"
             | "verr"
             | "verrx"
+            | "libc_start1"
             | "ExitProcess"
             | "ExitThread"
             | "FatalExit"
@@ -4399,14 +4465,39 @@ pub fn is_noreturn(name: &str) -> bool {
         || n.starts_with("ZSt25__throw")
         || n.starts_with("ZSt9terminate")
         || go_noreturn(name)
+        || rust_noreturn(name)
+}
+
+/// Rust panic / unwind / bounds-check functions that never return.
+fn rust_noreturn(name: &str) -> bool {
+    let d = crate::symbols::demangle(name);
+    let check = |s: &str| {
+        s.contains("core::panicking::panic")
+            || s.contains("std::panicking::begin_panic")
+            || s.contains("std::rt::begin_panic")
+            || s.contains("rust_begin_unwind")
+            || s.contains("core::result::unwrap_failed")
+            || s.contains("core::option::expect_failed")
+            || s.contains("core::option::unwrap_failed")
+            || s.contains("slice_end_index_len_fail")
+            || s.contains("slice_start_index_len_fail")
+            || s.contains("slice_index_order_fail")
+            || s.contains("slice_error_fail")
+            || s.contains("handle_alloc_error")
+            || s.contains("__rust_alloc_error_handler")
+            || s.contains("alloc::raw_vec::handle_error")
+            || s.contains("capacity_overflow")
+            || s.contains("panicking5panic")
+    };
+    check(name) || check(&d)
 }
 
 /// Go runtime helpers in assembly with conventions of their own, which
 /// their code doesn't show (they save every register they touch): the
 /// write barriers (no arguments; the buffer in r11), `duffzero` (rdi, and
 /// the zero in x15), `duffcopy` (rsi, rdi), `morestack`.
-fn go_special(ctx: &Ctx, t: u64) -> Option<passes::Summary> {
-    if !ctx.go_abi {
+fn go_special(obj: &Obj, ctx: &Ctx, t: u64) -> Option<passes::Summary> {
+    if !ctx.go_abi || obj.arch != Arch::X86_64 {
         return None;
     }
     let n = (ctx.name_at)(t)?;
@@ -4485,6 +4576,7 @@ pub fn conv_of(obj: &Obj) -> Option<Conv> {
             Conv::SysV
         }),
         Arch::X86 => Some(Conv::Cdecl32),
+        Arch::Aarch64 if crate::langmeta::go::register_abi(obj) => Some(Conv::GoArm64),
         Arch::Aarch64 => Some(Conv::Aapcs64),
         Arch::Arm => Some(Conv::Aapcs32),
         Arch::Mips => Some(Conv::O32),
@@ -4560,6 +4652,7 @@ pub fn arg_reg_lists(conv: Conv) -> (Vec<u8>, Vec<u8>) {
         ),
         Conv::Cdecl32 => (Vec::new(), Vec::new()),
         Conv::Aapcs64 => ((0..8).collect(), (0..8).map(|i| arm64::V0 + i).collect()),
+        Conv::GoArm64 => ((0..16).collect(), (0..16).map(|i| arm64::V0 + i).collect()),
         Conv::Aapcs32 => ((0..4).collect(), (0..8).map(|i| arm32::D0 + i).collect()),
         Conv::O32 => ((4..8).collect(), vec![mips::D0 + 6, mips::D0 + 7]),
         Conv::GoAmd64 => (
@@ -4583,6 +4676,7 @@ pub fn arg_reg_lists(conv: Conv) -> (Vec<u8>, Vec<u8>) {
 pub fn call_regs(conv: Conv) -> (Vec<ir::Loc>, Vec<ir::Loc>) {
     match conv {
         Conv::Aapcs64 => arm64::call_regs(),
+        Conv::GoArm64 => arm64::go_call_regs(),
         Conv::Aapcs32 => arm32::call_regs(),
         Conv::O32 => mips::call_regs(),
         _ => x86::call_regs(conv),
@@ -5056,10 +5150,17 @@ pub fn context_with<'a>(
     // (Rust's symbols are mangled like C++'s; its vtables are trait
     // objects', not classes'.)
     let rust = crate::langmeta::rust::detect(obj).is_rust;
-    let go_abi = obj.arch == Arch::X86_64 && crate::langmeta::go::register_abi(obj);
+    let go_abi =
+        matches!(obj.arch, Arch::X86_64 | Arch::Aarch64) && crate::langmeta::go::register_abi(obj);
     let lib_types = ctypes::library_types(
         if pe {
             "windows"
+        } else if obj.is_elf()
+            && obj.data.get(7) == Some(&9)
+            && !crate::switches::on("KIRE_FREEBSD_TYPES_OFF")
+        {
+            // (ELF's OS/ABI: FreeBSD. Change 875.)
+            "freebsd"
         } else if obj.is_elf() {
             "linux"
         } else {
@@ -5405,6 +5506,25 @@ fn decompile_with_reroot(
     name: &str,
     allow_reroot: bool,
 ) -> Result<Output, String> {
+    // JVM `.class` method: decompile bytecode to Java directly.
+    if let Some(cf) = obj.jvm()
+        && let Some(method) = cf
+            .methods
+            .iter()
+            .find(|m| m.code.as_ref().is_some_and(|c| c.code_offset == start))
+    {
+        return Ok(Output {
+            text: crate::jvm::decompile::decompile_method(cf, method),
+            map: Vec::new(),
+            vars: Vec::new(),
+            data: Vec::new(),
+            tables: Vec::new(),
+            cfg_loops: 0,
+            low_sp: None,
+            dispatch: Vec::new(),
+            decoded: Vec::new(),
+        });
+    }
     // .NET managed method: decompile CIL to C# directly.
     if let Some(asm) = obj.dotnet()
         && let Some(method) = asm.method_at_va(start)
@@ -5640,7 +5760,7 @@ pub fn graph(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Result<Vec<GraphBlo
                     succs.push((*t, if Some(*t) == next { "next" } else { "jump" }));
                 }
                 Some(ir::StmtKind::IndirectJump(_, ts)) => {
-                    for t in ts {
+                    for t in ts.iter().filter(|t| **t != TABLE_HOLE) {
                         if !succs.iter().any(|(x, _)| x == t) {
                             succs.push((*t, "switch"));
                         }
@@ -5752,6 +5872,108 @@ fn go_stack_check(f: &mut passes::Func, ctx: &Ctx) {
         .retain(|b| !grow.contains(&b.start) && !after.contains(&b.start));
     f.notes.push(
         "the goroutine's stack check (runtime.morestack) left out: added by the compiler".into(),
+    );
+}
+
+/// Go autogenerated pointer-receiver method wrappers start by fixing up
+/// `g->_panic->argp` (`r12 = g[4]; if (r12 != 0 && *r12 == &caller_frame) *r12 = &frame;`):
+/// compiler-inserted runtime bookkeeping, not the wrapper's logic.
+fn go_wrapper_prologue(f: &mut passes::Func) {
+    use ir::{BinOp, Expr, Loc, StmtKind};
+    let g_reg = match f.conv {
+        Conv::GoAmd64 => 14u8,
+        Conv::GoArm64 => 28u8,
+        _ => return,
+    };
+    let Some(entry_idx) = f.blocks.iter().position(|b| {
+        b.stmts.iter().any(|s| {
+            matches!(
+                &s.kind,
+                StmtKind::Assign(Loc::Reg(_), Expr::Load(addr, 8, false))
+                    if matches!(
+                        &**addr,
+                        Expr::Bin(BinOp::Add, a, b, _)
+                            if matches!(&**a, Expr::Loc(Loc::Reg(r)) if *r == g_reg)
+                                && matches!(&**b, Expr::Const(0x20, _))
+                    )
+            )
+        })
+    }) else {
+        return;
+    };
+    let p_reg = f.blocks[entry_idx].stmts.iter().find_map(|s| match &s.kind {
+        StmtKind::Assign(Loc::Reg(dst), Expr::Load(addr, 8, false))
+            if matches!(
+                &**addr,
+                Expr::Bin(BinOp::Add, a, b, _)
+                    if matches!(&**a, Expr::Loc(Loc::Reg(r)) if *r == g_reg)
+                        && matches!(&**b, Expr::Const(0x20, _))
+            ) =>
+        {
+            Some(*dst)
+        }
+        _ => None,
+    });
+    let Some(p_reg) = p_reg else { return };
+    let Some(StmtKind::Branch(_, t, e)) = f.blocks[entry_idx].stmts.last().map(|s| &s.kind) else {
+        return;
+    };
+    let (t, e) = (*t, *e);
+    let blk = |addr: u64| f.blocks.iter().find(|b| b.start == addr);
+    let check_fixup = |fixup_addr: u64, body_addr: u64| -> Option<Vec<u64>> {
+        let fb = blk(fixup_addr)?;
+        if fb.stmts.iter().any(|s| matches!(s.kind, StmtKind::Call { .. })) {
+            return None;
+        }
+        let StmtKind::Branch(_, b1, b2) = fb.stmts.last()?.kind else {
+            return None;
+        };
+        let store_addr = if b1 == body_addr {
+            b2
+        } else if b2 == body_addr {
+            b1
+        } else {
+            return None;
+        };
+        let sb = blk(store_addr)?;
+        if sb.stmts.iter().any(|s| matches!(s.kind, StmtKind::Call { .. })) {
+            return None;
+        }
+        let writes_p = sb.stmts.iter().any(|s| {
+            matches!(
+                &s.kind,
+                StmtKind::Store(addr, _, 8) if matches!(addr, Expr::Loc(Loc::Reg(r)) if *r == p_reg)
+            )
+        });
+        let jumps_body = matches!(sb.stmts.last().map(|s| &s.kind), Some(StmtKind::Jump(j)) if *j == body_addr);
+        (writes_p && jumps_body).then(|| vec![fixup_addr, store_addr])
+    };
+    let (body, drop_blocks) = if let Some(d) = check_fixup(t, e) {
+        (e, d)
+    } else if let Some(d) = check_fixup(e, t) {
+        (t, d)
+    } else {
+        return;
+    };
+    if let Some(last) = f.blocks[entry_idx].stmts.last_mut() {
+        last.kind = StmtKind::Jump(body);
+    }
+    f.blocks[entry_idx].stmts.retain(|s| {
+        !matches!(
+            &s.kind,
+            StmtKind::Assign(Loc::Reg(dst), Expr::Load(addr, 8, false))
+                if *dst == p_reg
+                    && matches!(
+                        &**addr,
+                        Expr::Bin(BinOp::Add, a, b, _)
+                            if matches!(&**a, Expr::Loc(Loc::Reg(r)) if *r == g_reg)
+                                && matches!(&**b, Expr::Const(0x20, _))
+                    )
+        )
+    });
+    f.blocks.retain(|b| !drop_blocks.contains(&b.start));
+    f.notes.push(
+        "the goroutine's panic-frame wrapper prologue left out: added by the compiler".into(),
     );
 }
 
@@ -6144,6 +6366,7 @@ fn prepare_with(
         }
         Arch::X86 if obj.is_16bit() => (16, Conv::Cdecl32),
         Arch::X86 => (32, Conv::Cdecl32),
+        Arch::Aarch64 if ctx.go_abi => (64, Conv::GoArm64),
         Arch::Aarch64 => (64, Conv::Aapcs64),
         Arch::Arm => (32, Conv::Aapcs32),
         Arch::Mips => (32, Conv::O32),
@@ -6170,7 +6393,7 @@ fn prepare_with(
                 .is_some_and(|f| !object::Object::is_little_endian(f)),
         )
     });
-    let arm = conv == Conv::Aapcs64;
+    let arm = matches!(conv, Conv::Aapcs64 | Conv::GoArm64);
     let arm32 = conv == Conv::Aapcs32;
     let mips = conv == Conv::O32;
     // (32-bit ARM: the state from the symbols; a stripped program's
@@ -6277,7 +6500,7 @@ fn prepare_with(
         .collect();
     let pad_regs = match conv {
         Conv::SysV => " (rax: the exception, edx: the selector)",
-        Conv::Aapcs64 => " (x0: the exception, w1: the selector)",
+        Conv::Aapcs64 | Conv::GoArm64 => " (x0: the exception, w1: the selector)",
         _ => "",
     };
     let fill = size != 0;
@@ -6413,6 +6636,8 @@ fn prepare_with(
         // prologue), and d8-d15 (the same on ARM64: `math_atan`'s first
         // number in d8 across `luaL_optnumber`).
         Conv::Aapcs64 => (19..=30).chain((8..16).map(|i| arm64::V0 + i)).collect(),
+        // x28 (g), x29 (fp), x30 (lr).
+        Conv::GoArm64 => vec![28, 29, 30],
         // r4-r11 and lr (saved by the prologue), d8-d15 and the singles
         // in them.
         Conv::Aapcs32 => (4..=11)
@@ -6478,6 +6703,7 @@ fn prepare_with(
         escaped: Default::default(),
         slot_webs: Default::default(),
         shared_objects: Default::default(),
+        vcall_pops: Default::default(),
         float_slots: Default::default(),
         notes,
         jump_tables,
@@ -6512,7 +6738,7 @@ fn prepare_with(
             .collect(),
         frame_shared: false,
         low_sp: None,
-        max_args: (conv == Conv::GoAmd64)
+        max_args: matches!(conv, Conv::GoAmd64 | Conv::GoArm64)
             .then(|| ctx.go_args.get(&start).map(|a| (*a / 8) as usize))
             .flatten(),
         min_args: None,
@@ -6689,8 +6915,9 @@ fn prepare_with(
         &names,
         eh32(obj, ctx, start).is_some(),
     );
-    if conv == Conv::GoAmd64 && !raw {
+    if matches!(conv, Conv::GoAmd64 | Conv::GoArm64) && !raw {
         go_stack_check(&mut f, ctx);
+        go_wrapper_prologue(&mut f);
     }
     f.link();
     // Calls and tail jumps to jump thunks: to where they lead.
@@ -7696,6 +7923,9 @@ pub(crate) fn final_ir(
                 && matches!(c, ir::Callee::Addr(_))
                 && ctx.callee_proto(c).is_none()
         };
+        // (What vtable calls' callees take off, before the calls fold:
+        // change 846.)
+        f.vcall_pops = vcall_pops(&f);
         split::fold_calls_keeping(&mut f, &keep);
     }
     split::coalesce(&mut f);
@@ -7991,8 +8221,12 @@ fn decompile_inner(
     }
     f.try_regions.retain(|r| !r.clauses.is_empty());
     let conv = f.conv;
+    let go_abi = ctx.go_abi;
     let reg_name = move |r: u8, w: u8| match conv {
-        Conv::Aapcs64 => arm64::reg_name(r, w),
+        Conv::GoAmd64 if r == 14 => "g".to_string(),
+        Conv::GoArm64 if r == 28 => "g".to_string(),
+        Conv::Aapcs64 if go_abi && r == 28 => "g".to_string(),
+        Conv::Aapcs64 | Conv::GoArm64 => arm64::reg_name(r, w),
         Conv::Aapcs32 => arm32::reg_name(r, w),
         Conv::O32 => mips::reg_name(r, w),
         _ => x86::reg_name(r, bits, w),
@@ -9853,8 +10087,12 @@ pub fn struct_from_usage(
 ) -> Result<String, String> {
     let (f, bits) = final_ir(obj, ctx, start, size)?;
     let conv = f.conv;
+    let go_abi = ctx.go_abi;
     let reg_name = move |r: u8, w: u8| match conv {
-        Conv::Aapcs64 => arm64::reg_name(r, w),
+        Conv::GoAmd64 if r == 14 => "g".to_string(),
+        Conv::GoArm64 if r == 28 => "g".to_string(),
+        Conv::Aapcs64 if go_abi && r == 28 => "g".to_string(),
+        Conv::Aapcs64 | Conv::GoArm64 => arm64::reg_name(r, w),
         Conv::Aapcs32 => arm32::reg_name(r, w),
         Conv::O32 => mips::reg_name(r, w),
         _ => x86::reg_name(r, bits, w),
@@ -9901,7 +10139,26 @@ pub fn struct_from_usage(
         }
         use_.merge(recover::usage(&g, &q));
     }
-    use_.declare(name, f.full)
+    // If the pointer already has a known struct type (or `name` is already a
+    // declared struct in `ctx.types`), merge its existing fields and offer
+    // only the missing ones.
+    let types = ctx.types.borrow();
+    let user_ty_name = ctx
+        .user_vars
+        .borrow()
+        .get(&start)
+        .and_then(|vs| vs.iter().find(|v| v.var == var || v.name.as_deref() == Some(var)))
+        .and_then(|v| v.ty.as_deref())
+        .map(|t| {
+            let s = t.trim().trim_end_matches('*').trim();
+            s.strip_prefix("struct ").unwrap_or(s).to_string()
+        });
+    let existing = types
+        .records
+        .get(name)
+        .or_else(|| user_ty_name.as_deref().and_then(|s| types.records.get(s)));
+    let merged_name = existing.map(|r| r.name.as_str()).unwrap_or(name);
+    use_.declare_merging(merged_name, f.full, existing)
         .map_err(|e| format!("{var}: {e}"))
 }
 

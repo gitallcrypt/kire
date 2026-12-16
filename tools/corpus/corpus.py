@@ -70,6 +70,13 @@ if os.environ.get("RSOBJDUMP") and not os.environ.get("KIRE"):
 RSO = os.environ.get("KIRE") or os.path.join(ROOT, "target", "release", "kire" + (".exe" if IS_WINDOWS else ""))
 COMPILE_MCP = os.path.join(ROOT, "tools", "compile-mcp")
 
+# FreeBSD 14's lib, usr/lib and usr/include (from base.txz), for the
+# FreeBSD configuration; without it that configuration is left out.
+FREEBSD_SYSROOT = os.environ.get("FREEBSD_SYSROOT") or os.path.expanduser("~/sysroots/freebsd-14.5-amd64")
+# (Kire recompiles a FreeBSD program's C against the same headers.)
+if os.path.isdir(os.path.join(FREEBSD_SYSROOT, "usr", "include")):
+    os.environ.setdefault("KIRE_FREEBSD_SYSROOT", FREEBSD_SYSROOT)
+
 # C and C++ builds: name, C compiler, C++ compiler, flags.
 CONFIGS = [
     ("gcc-O2", "gcc", "g++", ["-O2", "-g"]),
@@ -88,6 +95,11 @@ CONFIGS = [
     ("arm32a-O2", "arm-linux-gnueabihf-gcc", "arm-linux-gnueabihf-g++", ["-O2", "-g", "-marm"]),
     ("mips-O2", "mips-linux-gnu-gcc", "mips-linux-gnu-g++", ["-O2", "-g"]),
     ("mipsel-O2", "mipsel-linux-gnu-gcc", "mipsel-linux-gnu-g++", ["-O2", "-g"]),
+    # FreeBSD programs (clang's own cross compiling, `apt install lld`, and
+    # FreeBSD's headers and libraries from its base.txz: FREEBSD_SYSROOT),
+    # for the programs that say so ("bsd").
+    ("fbsd-O2", "clang", "clang++", ["-O2", "-g", "--target=x86_64-unknown-freebsd14",
+                                     f"--sysroot={FREEBSD_SYSROOT}", "-fuse-ld=lld"]),
 ]
 
 # MinGW's own tools, and the suffix its programs get.
@@ -100,6 +112,10 @@ def is_mingw(cfg):
 
 def is_arm64(cfg):
     return cfg.startswith("arm64")
+
+
+def is_bsd(cfg):
+    return cfg.startswith("fbsd")
 
 
 # Linux programs for other machines: the configuration's prefix -> the
@@ -213,27 +229,27 @@ SDL = "3.2.24"
 # Each program: where it comes from, its language, and how to build it
 # (`cc`, `cxx`, `flags` and `out` given); the binaries it makes.
 PROGRAMS = [
-    {"name": "zlib", "msvc": True, "cross32": True, "git": "https://github.com/madler/zlib.git", "tag": "v1.3.1", "lang": "c",
+    {"name": "zlib", "msvc": True, "cross32": True, "bsd": True, "git": "https://github.com/madler/zlib.git", "tag": "v1.3.1", "lang": "c",
      "build": lambda s, cc, cxx, fl, out, cfg: [
          [cc, *fl, "-DZ_HAVE_UNISTD_H", "-I", s, "-o", f"{out}/minigzip", f"{s}/test/minigzip.c",
           *[f"{s}/{f}.c" for f in ZLIB]],
      ], "bins": ["minigzip"]},
-    {"name": "bzip2", "msvc": True, "git": "https://github.com/libarchive/bzip2.git", "tag": "bzip2-1.0.8", "lang": "c",
+    {"name": "bzip2", "msvc": True, "bsd": True, "git": "https://github.com/libarchive/bzip2.git", "tag": "bzip2-1.0.8", "lang": "c",
      "build": lambda s, cc, cxx, fl, out, cfg: [
          [cc, *fl, "-D_FILE_OFFSET_BITS=64", "-o", f"{out}/bzip2", f"{s}/bzip2.c", *[f"{s}/{f}.c" for f in BZIP2]],
      ], "bins": ["bzip2"]},
-    {"name": "lua", "msvc": True, "arm64": True, "cross32": True, "git": "https://github.com/lua/lua.git", "tag": "v5.4.7", "lang": "c",
+    {"name": "lua", "msvc": True, "arm64": True, "cross32": True, "bsd": True, "git": "https://github.com/lua/lua.git", "tag": "v5.4.7", "lang": "c",
      "build": lambda s, cc, cxx, fl, out, cfg: [
          [cc, *fl, *([] if is_mingw(cfg) else ["-DLUA_USE_LINUX"]), "-o", f"{out}/lua", f"{s}/lua.c",
-          *[f"{s}/{f}.c" for f in LUA], "-lm", *([] if is_mingw(cfg) else ["-ldl"])],
+          *[f"{s}/{f}.c" for f in LUA], "-lm", *([] if is_mingw(cfg) or is_bsd(cfg) else ["-ldl"])],
      ], "bins": ["lua"]},
-    {"name": "sqlite", "msvc": True, "cross32": True, "npm": "better-sqlite3@11.10.0", "dir": "package/deps/sqlite3", "lang": "c",
+    {"name": "sqlite", "msvc": True, "cross32": True, "bsd": True, "npm": "better-sqlite3@11.10.0", "dir": "package/deps/sqlite3", "lang": "c",
      "main": ("main.c", SQLITE_MAIN),
      "build": lambda s, cc, cxx, fl, out, cfg: [
          [cc, *fl, "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-I", s, "-o", f"{out}/sqlite",
           f"{s}/main.c", f"{s}/sqlite3.c", "-lm"],
      ], "bins": ["sqlite"]},
-    {"name": "tinyxml2", "msvc": True, "git": "https://github.com/leethomason/tinyxml2.git", "tag": "10.0.0", "lang": "c++",
+    {"name": "tinyxml2", "msvc": True, "bsd": True, "git": "https://github.com/leethomason/tinyxml2.git", "tag": "10.0.0", "lang": "c++",
      "build": lambda s, cc, cxx, fl, out, cfg: [
          [cxx, *fl, "-I", s, "-o", f"{out}/xmltest", f"{s}/xmltest.cpp", f"{s}/tinyxml2.cpp"],
      ], "bins": ["xmltest"]},
@@ -260,6 +276,19 @@ PROGRAMS = [
          ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "curl"],
          ["cp", f"{s}/build/src/curl", f"{out}/curl"],
      ], "bins": ["curl"]},
+    # xz with liblzma in it: a compression library besides zlib and bzip2,
+    # for the hold-out's zstd, whose code isn't looked at (NEXT's item 6,
+    # 2026-12-15; 5.6.3, after the 5.6.0-5.6.1 backdoor, which was in
+    # those releases' autotools tarballs only).
+    {"name": "xz", "tarball": "https://github.com/tukaani-project/xz/releases/download/v5.6.3/xz-5.6.3.tar.gz",
+     "lang": "c", "configs": ["gcc-O2", "clang-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_C_COMPILER={cc}", "-DCMAKE_BUILD_TYPE=None",
+          f"-DCMAKE_C_FLAGS={' '.join(fl)}", "-DBUILD_SHARED_LIBS=OFF", "-DENABLE_NLS=OFF",
+          "-DENABLE_SANDBOX=OFF"],
+         ["cmake", "--build", s + "/build", f"-j{JOBS}", "--target", "xz"],
+         ["cp", f"{s}/build/xz", f"{out}/xz"],
+     ], "bins": ["xz"]},
     # OpenSSL's command line program with libcrypto and libssl in it (C
     # only: no-asm).
     {"name": "openssl", "tarball": "https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz",
@@ -639,7 +668,9 @@ def build(progs, out, rust, windows=True):
         for cfg, cc, cxx, flags in CONFIGS:
             if not shutil.which(cc) or (prog.get("configs") and cfg not in prog["configs"]) \
                     or (is_arm64(cfg) and not prog.get("arm64")) \
-                    or (is_cross32(cfg) and not prog.get("cross32")):
+                    or (is_cross32(cfg) and not prog.get("cross32")) \
+                    or (is_bsd(cfg) and not (prog.get("bsd") and shutil.which("ld.lld")
+                                             and os.path.isdir(os.path.join(FREEBSD_SYSROOT, "usr", "include")))):
                 continue
             cfg_out = os.path.join(out, cfg)
             os.makedirs(cfg_out, exist_ok=True)
@@ -1217,7 +1248,7 @@ def measure(built, out, recompile=True, server=None, difftest=True, stripped=Fal
                 shutil.rmtree(objs, ignore_errors=True)
                 r = run([RSO, "db", db, "recompile", e, "--json", "--server", server.url, "--objects", objs],
                         env=server.env())
-            elif c.startswith("gcc") or c.startswith("clang") or is_mingw(c) or cross_prefix(c):
+            elif c.startswith("gcc") or c.startswith("clang") or is_mingw(c) or cross_prefix(c) or is_bsd(c):
                 step(f"recompiling {c}/{p}")
                 shutil.rmtree(objs, ignore_errors=True)
                 r = run([RSO, "db", db, "recompile", e, "--json", "--objects", objs])
@@ -1230,6 +1261,7 @@ def measure(built, out, recompile=True, server=None, difftest=True, stripped=Fal
             entry = {
                 k: v.get(k) for k in ("functions", "compared", "not_compiling", "not_found", "score", "exact", "unordered", "command")
             }
+            entry["compiled"] = compiled_map(v)
             res["recompile"][f"{c}/{p}"] = entry
             errors = res.setdefault("recompile_errors", {})
             # The functions with source (the program's own; not the C
@@ -1251,6 +1283,12 @@ def measure(built, out, recompile=True, server=None, difftest=True, stripped=Fal
                     src["score"] += f["score"]
                     src["exact"] += f.get("exact") or 0
                     src["unordered"] += f.get("unordered") or 0
+                if f.get("compiled") is False and f.get("decompiled") is not False and not own:
+                    # (A function without source, the C runtime's: its
+                    # first error kept apart, change 854.)
+                    lines = [l for l in (f.get("errors") or "").splitlines() if re.search(r"\b(error|Error)\b", l)]
+                    res.setdefault("recompile_library_first_errors", {})[key] = \
+                        plain(lines[0].strip()[:300]) if lines else ""
                 if f.get("compiled") is False and f.get("decompiled") is not False and own:
                     lines = [l for l in (f.get("errors") or "").splitlines() if re.search(r"\b(error|Error)\b", l)]
                     kinds = sorted({error_kind(l) for l in lines})
@@ -1389,7 +1427,7 @@ def measure_stripped(built, out, difftest, debug_only=False, server=None):
             copies.append((c, p, dst))
             no_pdb.append(dst)
             continue
-        if not (c.startswith("gcc") or c.startswith("clang") or is_mingw(c) or cross_prefix(c)):
+        if not (c.startswith("gcc") or c.startswith("clang") or is_mingw(c) or cross_prefix(c) or is_bsd(c)):
             continue
         if run([tool(c, "strip"), *(["--strip-debug"] if debug_only else []), "-o", dst, e]).returncode == 0:
             copies.append((c, p, dst))
@@ -1427,6 +1465,7 @@ def measure_stripped(built, out, difftest, debug_only=False, server=None):
             continue
         v = json.loads(r.stdout)
         entry = {k: v.get(k) for k in ("functions", "compared", "not_compiling", "score", "exact")}
+        entry["compiled"] = compiled_map(v)
         # How much each function's C still reads like the machine code
         # (change 516; readability.py): the readable view (the project's
         # cache) and the C that compiles (recompile's units), by address.
@@ -1577,6 +1616,15 @@ def origin(name, source):
     # (No source: what the compiler makes for a class, `??_G`, `??_E`, a
     # `[thunk]`, is the program's; the rest the libraries'.)
     return "p" if (name or "").startswith(("??_G", "??_E", "[thunk]")) else "l"
+
+
+def compiled_map(v):
+    """Each function recompile tried, by address: whether its C compiled
+    ("y", "n"; change 854, so headline.py counts compiling by origin: with
+    a PDB most of what doesn't compile is the C runtime's, the program's
+    own 99.7%)."""
+    return {f["address"]: ("n" if f.get("compiled") is False else "y")
+            for f in v.get("results", []) if f.get("decompiled") is not False and "address" in f}
 
 
 def origins(db, built):

@@ -305,6 +305,93 @@ pub fn extract(
             }
         };
         f.functions = Some(fx);
+    } else if functions && let Some(cf) = obj.jvm() {
+        let _s = crate::progress::step(format!("{name}: JVM methods found"));
+        let fx = crate::functions::find_with(obj, true, None, hints);
+        crate::progress::say(&format!("{name}: {} methods", fx.list.len()));
+        // Export each method as a symbol so cross-class calls in the same JAR/project link cleanly.
+        let (_, simple) = cf.package_and_simple_name();
+        for m in &cf.methods {
+            let Some(code) = &m.code else { continue };
+            f.symbols.push(SymRow {
+                name: format!("{simple}.{}", m.name),
+                version: None,
+                address: code.code_offset,
+                size: code.code.len() as u64,
+                kind: "func",
+                binding: "global",
+                section: Some(".class".into()),
+                exported: true,
+                ordinal: None,
+                forwarder: None,
+            });
+        }
+        // Record cross-class calls as imports + dependencies for `db link`.
+        let mut seen_deps: std::collections::HashSet<String> = Default::default();
+        let mut seen_imps: std::collections::HashSet<(Option<String>, String)> = Default::default();
+        for c in &fx.calls {
+            let Some(imp) = &c.import else { continue };
+            if let Some(lib) = &imp.library
+                && seen_deps.insert(lib.clone())
+            {
+                f.deps.push(DepRow {
+                    library: lib.clone(),
+                    kind: "needed",
+                });
+            }
+            if seen_imps.insert((imp.library.clone(), imp.name.clone())) {
+                f.imports.push(ImportRow {
+                    library: imp.library.clone(),
+                    name: imp.name.clone(),
+                    ordinal: None,
+                    version: None,
+                    weak: true,
+                    delay: false,
+                });
+            }
+        }
+        // Extract JVM string literals (`CONSTANT_String`) from the constant pool
+        // (including `StringConcatFactory` recipes), with method xrefs.
+        let mut str_xrefs: std::collections::HashMap<u16, Vec<u64>> = Default::default();
+        for m in &cf.methods {
+            let Some(code) = &m.code else { continue };
+            for insn in crate::jvm::bytecode::decode(&code.code) {
+                if let crate::jvm::bytecode::Operand::Cp(idx) = insn.operand
+                    && matches!(insn.opcode, 0x12..=0x14)
+                {
+                    str_xrefs
+                        .entry(idx)
+                        .or_default()
+                        .push(code.code_offset + insn.pc as u64);
+                }
+            }
+        }
+        for (cp_idx, entry) in cf.constant_pool.iter().enumerate() {
+            if let crate::jvm::CpEntry::String(utf_idx) = entry
+                && let Some(text) = crate::jvm::cp_utf8(&cf.constant_pool, *utf_idx)
+                && !text.is_empty()
+            {
+                let xrefs = str_xrefs
+                    .get(&(cp_idx as u16))
+                    .map(|xs| {
+                        xs.iter()
+                            .map(|a| format!("{a:#x}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                f.strings.push(StringRow {
+                    address: Some(cp_idx as u64),
+                    file_offset: None,
+                    encoding: "utf8",
+                    origin: "jvm-const".into(),
+                    section: ".class".into(),
+                    text: text.to_string(),
+                    xrefs,
+                });
+            }
+        }
+        f.functions = Some(fx);
     } else if functions && obj.is_16bit() {
         let _s = crate::progress::step(format!("{name}: 16-bit functions found"));
         let fx = crate::functions::find_with(obj, true, None, hints);

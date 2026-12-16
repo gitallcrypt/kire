@@ -164,16 +164,20 @@ gets C's prototype (`int main(int argc, char **argv)`), and a frame made
 with `enter` reads as one.
 
 A DOS program (16-bit real mode MZ, no newer header after it) is read as
-a file without code, format `msdos`: its load module is one section of
-data (16-bit code isn't disassembled or decompiled), `db file` shows its
-header, load module (with the entry point `CS:IP`) and overlay, its
-strings are listed by file offset, and `unpack` takes out an archive
-after it (RAR 2.50's DOS self-extractor's 21 files, its DOS programs
-added as files too).
+format `msdos` (`i8086`): its load module is disassembled as 16-bit x86
+with function/call-graph discovery and basic lifting (`retf`, `int 21h`),
+`db file` shows its header, load module (with the entry point `CS:IP`)
+and overlay, its strings are listed by file offset, and `unpack` takes
+out an archive after it (RAR 2.50's DOS self-extractor's 21 files, its
+DOS programs added as files too). 16-bit NE executables (Windows 3.x and
+OS/2 1.x) are likewise parsed (`src/ne.rs`) with segment mapping, entry
+table, resident/non-resident exports, imported modules, `i8086`
+disassembly, function discovery, and basic 16-bit lifting.
 
 A file of a kind not read says what it is after objdump's message: `file
-format not recognized (an NE executable (16-bit Windows 3.x or OS/2 1.x):
-not supported)`, an LE executable (a VxD's or a DOS extender's).
+format not recognized (an LE executable (a Windows VxD or a DOS
+extender's): not supported)`, or a truncated NE/PE header whose headers
+can't be read.
 
 ## Known differences
 

@@ -16,6 +16,7 @@ guide.
 | [Propagation](propagation.md) | developers | How information moves: the whole-program analysis, prototypes and types, structs, names, behaviour tags, and what happens when a user changes something |
 | [Measuring](measuring.md) | developers | The tools that say how good the output is: check-decompiler, recompile, side by side (difftest), the corpus and the hold-out set |
 | [Switches](switches.md) | developers | Every `KIRE_*` environment variable: settings, the switches that turn one feature off for A/B measuring, and debug output |
+| [HTTP API](api.md) | users, developers | Every `/api/...` endpoint served by `kire db PROJECT serve` |
 
 Where it is going: [What works](status.md) (the themes and latest
 figures, beside what works).

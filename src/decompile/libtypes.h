@@ -33,11 +33,6 @@ struct tm {
 };
 struct iovec { void *iov_base; unsigned long iov_len; };
 struct pollfd { int fd; short events; short revents; };
-struct sockaddr_un { unsigned short sun_family; char sun_path[108]; };
-struct passwd {
-    char *pw_name; char *pw_passwd; unsigned int pw_uid; unsigned int pw_gid;
-    char *pw_gecos; char *pw_dir; char *pw_shell;
-};
 struct group { char *gr_name; char *gr_passwd; unsigned int gr_gid; char **gr_mem; };
 struct rlimit { unsigned long rlim_cur; unsigned long rlim_max; };
 struct winsize {
@@ -47,6 +42,13 @@ struct winsize {
 struct option { const char *name; int has_arg; int *flag; int val; };
 struct hostent {
     char *h_name; char **h_aliases; int h_addrtype; int h_length; char **h_addr_list;
+};
+
+//@ unix-glibc
+struct sockaddr_un { unsigned short sun_family; char sun_path[108]; };
+struct passwd {
+    char *pw_name; char *pw_passwd; unsigned int pw_uid; unsigned int pw_gid;
+    char *pw_gecos; char *pw_dir; char *pw_shell;
 };
 
 //@ linux
@@ -92,6 +94,49 @@ struct stat {
     int __pad2; long st_blocks;
     struct timespec st_atim; struct timespec st_mtim; struct timespec st_ctim;
     int __unused[2];
+};
+
+//@ freebsd
+struct sockaddr_un { unsigned char sun_len; unsigned char sun_family; char sun_path[104]; };
+struct passwd {
+    char *pw_name; char *pw_passwd; unsigned int pw_uid; unsigned int pw_gid;
+    long pw_change; char *pw_class; char *pw_gecos; char *pw_dir; char *pw_shell;
+    long pw_expire; int pw_fields;
+};
+struct addrinfo {
+    int ai_flags; int ai_family; int ai_socktype; int ai_protocol;
+    unsigned int ai_addrlen; char *ai_canonname; struct sockaddr *ai_addr;
+    struct addrinfo *ai_next;
+};
+struct msghdr {
+    void *msg_name; unsigned int msg_namelen; struct iovec *msg_iov;
+    int msg_iovlen; void *msg_control; unsigned int msg_controllen;
+    int msg_flags;
+};
+struct dirent {
+    unsigned long d_fileno; long d_off; unsigned short d_reclen;
+    unsigned char d_type; unsigned char d_pad0; unsigned short d_namlen;
+    unsigned short d_pad1; char d_name[256];
+};
+struct utsname {
+    char sysname[256]; char nodename[256]; char release[256];
+    char version[256]; char machine[256];
+};
+struct sigaction {
+    void (*sa_handler)(int);
+    int sa_flags;
+    unsigned int sa_mask[4];
+};
+
+//@ freebsd-64
+struct stat {
+    unsigned long st_dev; unsigned long st_ino; unsigned long st_nlink;
+    unsigned short st_mode; short st_bsdflags; unsigned int st_uid;
+    unsigned int st_gid; int st_padding1; unsigned long st_rdev;
+    struct timespec st_atim; struct timespec st_mtim; struct timespec st_ctim;
+    struct timespec st_birthtim;
+    long st_size; long st_blocks; int st_blksize; unsigned int st_flags;
+    unsigned long st_gen; unsigned long st_filerev; unsigned long st_spare[9];
 };
 
 //@ windows

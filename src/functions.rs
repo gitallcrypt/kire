@@ -234,6 +234,9 @@ pub fn find_with(
     debug: Option<&crate::debuginfo::DebugInfo>,
     hints: &CodeHints,
 ) -> Functions {
+    if let Some(cf) = obj.jvm() {
+        return jvm_functions(cf);
+    }
     let Some(file) = obj.file.as_ref() else {
         if obj.is_16bit() {
             return find_16bit(obj, hints);
@@ -367,6 +370,68 @@ pub fn find_with(
 
 /// Build Kire's `Functions` list and call graph for an IL-only `.NET` assembly
 /// directly from ECMA-335 `MethodDef` metadata and CIL call instructions.
+fn jvm_functions(cf: &crate::jvm::ClassFile) -> Functions {
+    let mut list: Vec<Function> = Vec::new();
+    let mut idx_by_off: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let (_, simple) = cf.package_and_simple_name();
+    for m in &cf.methods {
+        let Some(code) = &m.code else { continue };
+        let va = code.code_offset;
+        if idx_by_off.contains_key(&va) {
+            continue;
+        }
+        let idx = list.len();
+        idx_by_off.insert(va, idx);
+        let mut sources = FROM_META;
+        if m.name == "main" && m.descriptor == "([Ljava/lang/String;)V" {
+            sources |= FROM_ENTRY;
+        }
+        list.push(Function {
+            section: Some(object::SectionIndex(0)),
+            section_name: ".class".into(),
+            address: va,
+            size: code.code.len().max(1) as u64,
+            size_known: true,
+            size_measured: false,
+            name: Some(format!("{simple}.{}", m.name)),
+            name_rank: 3,
+            sources,
+            exported: (m.access_flags & crate::jvm::ACC_PUBLIC) != 0,
+            import: None,
+            sig: None,
+            thumb: false,
+        });
+    }
+    let mut calls: Vec<Call> = Vec::new();
+    for m in &cf.methods {
+        let Some(code) = &m.code else { continue };
+        let Some(&caller) = idx_by_off.get(&code.code_offset) else {
+            continue;
+        };
+        for c in crate::jvm::bytecode::method_calls(cf, m) {
+            let callee = c.target.and_then(|t| idx_by_off.get(&t).copied());
+            let import = c.import_name.map(|name| Import {
+                library: c.import_lib,
+                name,
+            });
+            calls.push(Call {
+                caller,
+                site: c.site,
+                callee,
+                target: c.target,
+                import,
+                tail: false,
+            });
+        }
+    }
+    Functions {
+        list,
+        calls,
+        refs: Vec::new(),
+        data: Vec::new(),
+    }
+}
+
 fn dotnet_functions(obj: &Obj, asm: &crate::dotnet::Assembly) -> Functions {
     let mut list: Vec<Function> = Vec::new();
     let mut idx_by_va: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -3707,14 +3772,17 @@ fn name_main(obj: &Obj, list: &mut [Function], calls: &[Call], stored: &[crate::
         }
         return;
     }
+    // (FreeBSD 14's `__libc_start1(argc, argv, env, cleanup, main)`:
+    // `main` its fifth argument. Change 867.)
     let Some(call) = calls.iter().find(|c| {
         c.import
             .as_ref()
-            .is_some_and(|i| i.name == "__libc_start_main")
+            .is_some_and(|i| i.name == "__libc_start_main" || i.name == "__libc_start1")
             && list[c.caller].sources & FROM_ENTRY != 0
     }) else {
         return;
     };
+    let fifth = call.import.as_ref().is_some_and(|i| i.name == "__libc_start1");
     let caller = &list[call.caller];
     let Some(sec) = obj.sections.iter().find(|s| {
         s.code && s.contents && caller.address >= s.vma && call.site < s.vma + s.data.len() as u64
@@ -3730,7 +3798,11 @@ fn name_main(obj: &Obj, list: &mut [Function], calls: &[Call], stored: &[crate::
             let mut d = Decoder::with_ip(bits, code, caller.address, DecoderOptions::NONE);
             while d.can_decode() {
                 let ins = d.decode();
-                let first = matches!(ins.op0_register(), Register::RDI | Register::EDI);
+                let first = if fifth {
+                    matches!(ins.op0_register(), Register::R8 | Register::R8D)
+                } else {
+                    matches!(ins.op0_register(), Register::RDI | Register::EDI)
+                };
                 match ins.mnemonic() {
                     // x86-64: the first argument in rdi.
                     Mnemonic::Lea if first && ins.is_ip_rel_memory_operand() => {
@@ -3751,14 +3823,14 @@ fn name_main(obj: &Obj, list: &mut [Function], calls: &[Call], stored: &[crate::
                         main = stored.iter().find(|p| p.at == slot).map(|p| p.value);
                     }
                     // x86: pushed last.
-                    Mnemonic::Push if bits == 32 && ins.op0_kind() == OpKind::Immediate32 => {
+                    Mnemonic::Push if bits == 32 && !fifth && ins.op0_kind() == OpKind::Immediate32 => {
                         main = Some(ins.immediate(0));
                     }
                     _ => {}
                 }
             }
         }
-        Arch::Aarch64 => {
+        Arch::Aarch64 if !fifth => {
             // adrp x0, page; add x0, x0, #off (or ldr x0, [x0, #off] from the GOT).
             let mut pc = caller.address;
             let mut x0: Option<u64> = None;
@@ -3785,7 +3857,7 @@ fn name_main(obj: &Obj, list: &mut [Function], calls: &[Call], stored: &[crate::
                 pc += 4;
             }
         }
-        Arch::Arm | Arch::Mips | Arch::Other => {}
+        Arch::Aarch64 | Arch::Arm | Arch::Mips | Arch::Other => {}
     }
     if let Some(m) = main
         && let Some(f) = list.iter_mut().find(|f| f.address == m)

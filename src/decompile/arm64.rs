@@ -45,6 +45,20 @@ pub fn call_regs() -> (Vec<Loc>, Vec<Loc>) {
     (clobbers, args)
 }
 
+/// Go 1.18+ ARM64 register ABI (`ABIInternal`): 16 integer argument registers
+/// (`x0`–`x15`), 16 floating-point argument registers (`v0`–`v15`), `x28` is
+/// the goroutine pointer `g`, and all other non-reserved registers are
+/// caller-saved.
+pub fn go_call_regs() -> (Vec<Loc>, Vec<Loc>) {
+    let clobbers = (0..=27u8)
+        .chain([LR])
+        .chain((0..32).map(|v| V0 + v))
+        .map(Loc::Reg)
+        .collect();
+    let args = (0..16u8).map(Loc::Reg).collect();
+    (clobbers, args)
+}
+
 pub struct Decoded {
     pub insns: BTreeMap<u64, Instruction>,
     pub leaders: BTreeSet<u64>,
@@ -551,9 +565,14 @@ impl<'a> Lifter<'a> {
                 let x = self.reg(*r, width(*s), false);
                 shifted(x, *style, *amt, width(*s), w)?
             }
+            // (A byte or 16 bits of a vector register, `str b16, [x8,
+            // #0x100]` ending MSVC ARM64's zeroing of 257 bytes in
+            // `_setmbcp_nolock`: those bits, as a number, not a float of
+            // that width, which C has none of (printed `*(double*)`, eight
+            // bytes stored). Change 841, `KIRE_ARM64_NARROW_SIMD_FLOAT`.)
             Operand::SIMDRegister(sz, r) => {
                 let _ = sz;
-                Expr::Bits(Box::new(Expr::reg(V0 + *r as u8)), w, true)
+                Expr::Bits(Box::new(Expr::reg(V0 + *r as u8)), w, w >= 4 || narrow_simd_off())
             }
             _ => return None,
         })
@@ -811,7 +830,7 @@ impl<'a> Lifter<'a> {
                 if matches!(ins.opcode, O::ORN | O::BIC | O::EON | O::BICS) {
                     b = Expr::Not(Box::new(b), w0);
                 }
-                let op = match ins.opcode {
+                let mut op = match ins.opcode {
                     O::ADD | O::ADDS => BinOp::Add,
                     O::SUB | O::SUBS => BinOp::Sub,
                     O::AND | O::ANDS | O::BIC | O::BICS => BinOp::And,
@@ -820,6 +839,25 @@ impl<'a> Lifter<'a> {
                 };
                 let sets = matches!(ins.opcode, O::ADDS | O::SUBS | O::ANDS | O::BICS);
                 let to_zero = matches!(ops[0], Operand::Register(_, 31));
+                // (`cmn x0, #n` sets every flag as `cmp x0, #-n` does, n
+                // neither 0 nor the sign bit alone: as that, so `b.hi`
+                // after it reads too (MSVC ARM64's `_malloc_base`, `cmn
+                // x0, #0x20; b.hi` for `size > _HEAP_MAXREQ`, had been
+                // `__unknown("hi")`, its call never made). Change 842,
+                // `KIRE_ARM64_CMN_AS_CMP_OFF`.)
+                if sets
+                    && to_zero
+                    && op == BinOp::Add
+                    && !crate::switches::on("KIRE_ARM64_CMN_AS_CMP_OFF")
+                    && let Expr::Const(n, cw) = b.clone()
+                {
+                    let m = if w0 >= 8 { u64::MAX } else { (1u64 << (8 * w0 as u32)) - 1 };
+                    let n = n & m;
+                    if n != 0 && n != (m >> 1) + 1 {
+                        op = BinOp::Sub;
+                        b = Expr::Const(n.wrapping_neg() & m, cw);
+                    }
+                }
                 if sets && to_zero {
                     // cmp, cmn, tst
                     let (fop, a2, b2) = match op {
@@ -1120,7 +1158,9 @@ impl<'a> Lifter<'a> {
                     O::LDRSW | O::LDURSW => (4, true),
                     _ => (w0, false),
                 };
-                let fl = matches!(ops[0], Operand::SIMDRegister(..));
+                // (A byte or 16 bits into a vector register, `ldr b0`/`ldr
+                // h0`: bits, as no C float is that wide; change 841.)
+                let fl = matches!(ops[0], Operand::SIMDRegister(..)) && (mw >= 4 || narrow_simd_off());
                 let mut v = Expr::Load(Box::new(a), mw, fl);
                 if mw < w0 && !fl {
                     v = if signed {
@@ -2520,4 +2560,10 @@ pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
         );
     }
     blocks.finish()
+}
+
+/// `KIRE_ARM64_NARROW_SIMD_FLOAT`: a byte or 16 bits of a vector register
+/// read or loaded as a float, as before change 841.
+fn narrow_simd_off() -> bool {
+    crate::switches::on("KIRE_ARM64_NARROW_SIMD_FLOAT")
 }

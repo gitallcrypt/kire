@@ -71,6 +71,20 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         {
                             8
                         }
+                        // A 256-bit AVX vector load or `_mm256_*` result.
+                        Expr::Load(_, 32, _) => 32,
+                        Expr::Call(c, _)
+                            if matches!(
+                                c.as_ref(),
+                                Callee::Named(n)
+                                    if n.starts_with("_mm256_")
+                                        && !n.contains("extract")
+                                        && !n.contains("movemask")
+                                        && !n.contains("testz")
+                            ) =>
+                        {
+                            32
+                        }
                         _ => 16,
                     };
                     let e = vec.entry(k).or_insert(0);
@@ -2498,10 +2512,26 @@ impl Printer<'_> {
         if let Some(want) = self.skip_lines.front() {
             if *want == text.trim() {
                 self.skip_lines.pop_front();
+                if self.finally_open.is_some() {
+                    if self.skip_lines.is_empty() {
+                        self.finally_open = None;
+                        self.skipped.clear();
+                    } else {
+                        self.skipped.push((text, addrs.to_vec()));
+                    }
+                }
                 self.pending.extend(addrs.iter().copied());
                 return;
             }
             self.skip_lines.clear();
+            // (Not the copy: the lines taken for it put back, and the
+            // funclet's code only for an exception, change 840.)
+            if let Some((h, e)) = self.finally_open.take() {
+                for (t, a) in std::mem::take(&mut self.skipped) {
+                    self.line(t, &a);
+                }
+                self.finally_pending.push((h, e));
+            }
         }
         // (A label right before a block's end gets an empty statement: C
         // before C23 wants one after every label, MSVC said "missing ';'
@@ -2667,6 +2697,15 @@ impl Printer<'_> {
         if t.starts_with('(') || t.starts_with("*(") {
             return None;
         }
+        // (A shift is its left operand's type in C: a variable typed
+        // unsigned shifted left is unsigned (`eax_2 << 7`, then `sar`'d:
+        // xz's `sparc_code`). Change 859, `KIRE_TYPED_UNSIGNED_VAR_OFF`.)
+        if let Expr::Bin(BinOp::Shl | BinOp::Shr, x, _, w) = e
+            && matches!(&**x, Expr::Loc(Loc::Reg(_) | Loc::Web(..)) | Expr::Trunc(..))
+            && self.unsigned_arith(x, *w)
+        {
+            return Some(false);
+        }
         if let Some(ty) = crate::decompile::typing::expr_type(self, e) {
             return match ty.kind {
                 crate::decompile::proto::TKind::Int => Some(true),
@@ -2747,12 +2786,23 @@ impl Printer<'_> {
         if crate::switches::on("KIRE_UNSIGNED_EXPR_CAST_OFF") || !matches!(w, 4 | 8) {
             return false;
         }
+        // (A variable whose type says unsigned (`uint32_t eax_2`, from the
+        // typing, not the uses' vote): as declared. `eax_2 << 7 >> 9` of
+        // `sar` had shifted logically: xz's `sparc_code`. Change 859,
+        // `KIRE_TYPED_UNSIGNED_VAR_OFF`.)
+        let typed = |e: &Expr, r: u8, n: u16| {
+            self.declared_width(r, n) == w
+                && !crate::switches::on("KIRE_TYPED_UNSIGNED_VAR_OFF")
+                && self
+                    .c_type(e)
+                    .is_some_and(|t| t.kind == crate::decompile::proto::TKind::Uint && t.size == u32::from(w))
+        };
         match e {
             Expr::Loc(Loc::Web(r, n)) if !self.vector(*r) => {
-                self.unsigned.contains(&(*r, *n)) && self.declared_width(*r, *n) == w
+                (self.unsigned.contains(&(*r, *n)) && self.declared_width(*r, *n) == w) || typed(e, *r, *n)
             }
             Expr::Loc(Loc::Reg(r)) if !self.vector(*r) => {
-                self.unsigned.contains(&(*r, 0)) && self.declared_width(*r, 0) == w
+                (self.unsigned.contains(&(*r, 0)) && self.declared_width(*r, 0) == w) || typed(e, *r, 0)
             }
             // (A member or parameter declared unsigned and as wide: shifted,
             // `db->mDbFlags << 27 >= 0`, always true in C, where the
@@ -2767,6 +2817,15 @@ impl Printer<'_> {
                 })
             }
             Expr::Neg(x, v) | Expr::Not(x, v) if *v == w => self.unsigned_arith(x, w),
+            // (A wider register's variable read at its declared width:
+            // the variable, `eax_2`. Change 859.)
+            Expr::Trunc(x, v)
+                if *v == w
+                    && matches!(**x, Expr::Loc(Loc::Reg(_) | Loc::Web(..)))
+                    && !crate::switches::on("KIRE_TYPED_UNSIGNED_VAR_OFF") =>
+            {
+                self.unsigned_arith(x, w)
+            }
             Expr::Bin(BinOp::Shl | BinOp::Shr, x, _, v) if *v == w => self.unsigned_arith(x, w),
             Expr::Bin(
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor,
@@ -3106,6 +3165,20 @@ impl Printer<'_> {
         if let Some((start, ty)) = self.inside_slot(o) {
             let name = self.slot_name(start);
             return format!("(*({ty}*)((char*)&{name} + {}))", o - start);
+        }
+        // Inside a wider parameter (the high half of a `double` passed on
+        // the stack, `int32_t arg_8; // [sp+0x8]` read as `arg_4`'s sign
+        // in MSVC x86's `_fpclass(double)`): its bytes there, not a local
+        // of its own the C never sets. Change 837,
+        // `KIRE_PARAM_PART_OFF`.
+        if let Some(start) = self.inside_param(o) {
+            let w = self.main_width(o);
+            let ty = if self.f.float_slots.contains(&o) {
+                self.float_type(w).to_string()
+            } else {
+                int_type(w, true)
+            };
+            return format!("(*({ty}*)((char*)&{} + {}))", self.slot_name(start), o - start);
         }
         // An object given its own offset (sharing another's bytes): named
         // after where it is.
@@ -3462,6 +3535,69 @@ impl Printer<'_> {
 
     /// A slot inside a wider one (by the widths it is used with), with
     /// no type of its own: the wider slot and the type of its bytes.
+    /// The stack parameter whose bytes slot `o` (no parameter's own
+    /// start, no value of its own) is inside, all of it: its start.
+    pub(super) fn inside_param(&self, o: i64) -> Option<i64> {
+        if o <= 0
+            || crate::switches::on("KIRE_PARAM_PART_OFF")
+            || self.param_slots.contains_key(&o)
+            || self.slot_params.borrow().contains(&o)
+            || self.f.slot_webs.contains_key(&o)
+            // (Only a slot the code reads and never writes, nor takes the
+            // address of: else a variable of its own MSVC keeps in a
+            // parameter's dead bytes, Lua x86's `l_str2int` and its `char`
+            // at `[esp+7]`, clearer so.)
+            || self.f.escaped.contains(&o)
+            || self.written_slots().contains(&o)
+            // (Nor one holding other values in turn, `arg_8_2`.)
+            || self.f.slot_webs.values().any(|(s, _)| *s == o)
+        {
+            return None;
+        }
+        // (A parameter of the prototype, as wide as it is passed, declared
+        // or read whole; or a slot the declaration makes one, `fill` in
+        // the header: as wide as it is declared.)
+        let mut best: Option<(i64, i64)> = None;
+        for (&s, &i) in &self.param_slots {
+            if s > 0 && s < o && let Some((_, w)) = self.f.params.get(i as usize) {
+                let pw = i64::from(*w)
+                    .max(self.param_decl(i).map_or(0, |(_, t)| i64::from(t.size)))
+                    .max(i64::from(self.main_width(s)));
+                if best.is_none_or(|b| s > b.0) {
+                    best = Some((s, pw));
+                }
+            }
+        }
+        for &s in self.slot_params.borrow().iter() {
+            if s > 0 && s < o && best.is_none_or(|b| s > b.0) {
+                best = Some((s, i64::from(self.main_width(s))));
+            }
+        }
+        let (start, pw) = best?;
+        (o + i64::from(self.main_width(o)) <= start + pw).then_some(start)
+    }
+
+    /// The stack slots the code writes (assigns or stores to).
+    fn written_slots(&self) -> &HashSet<i64> {
+        self.written.get_or_init(|| {
+            let mut w = HashSet::default();
+            for b in &self.f.blocks {
+                for st in &b.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(Loc::Stack(o, _), _) => {
+                            w.insert(*o);
+                        }
+                        StmtKind::Store(Expr::StackAddr(o), _, _) => {
+                            w.insert(*o);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            w
+        })
+    }
+
     pub(super) fn inside_slot(&self, o: i64) -> Option<(i64, String)> {
         use crate::decompile::typing::Types;
         if o >= 0 || self.stack_var(o).is_some() || self.f.slot_webs.contains_key(&o) {

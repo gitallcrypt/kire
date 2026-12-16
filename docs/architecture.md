@@ -10,7 +10,7 @@ how what is learnt about one function reaches others in
 ```
                       ┌──────────────── kire FILE [options] ────────────────┐
  file ──► model::Obj ─┤  headers, symbols, relocs, disassembly, strings, types,  │──► text
-                      │  functions, build, exceptions, decompiled C              │
+                      │  functions, build, exceptions, decompiled C / C#         │
                       └──────────────────────────────────────────────────────────┘
                       ┌──────────────── kire db PROJECT add FILE ───────────┐
  file ──► model::Obj ─┤  db::extract::extract  ──►  Facts  ──►  SQLite tables     │
@@ -41,7 +41,7 @@ and architecture names, and the raw bytes. Everything else reads `Obj`.
 | `symbols.rs` | `-t`, `-T`: symbol tables, versions, demangling; the address-to-symbol map the disassembler uses |
 | `relocs.rs` | `-r`, `-R`: relocations, and relocations shown inline in disassembly |
 | `lines.rs` | DWARF line tables for `-l` and `-S` |
-| `disasm/` | `-d`, `-D`: x86 and x86-64 with iced-x86 (AT&T or Intel syntax), AArch64 with yaxpeax-arm, laid out like GNU objdump |
+| `disasm/` | `-d`, `-D`: x86, x86-64 and 16-bit `i8086` with iced-x86 (AT&T or Intel syntax), AArch64 and 32-bit ARM/Thumb with yaxpeax-arm, MIPS from `isa/mips.isa`, laid out like GNU objdump |
 | `strings/` | `--strings`: a raw scan (`scan.rs`), structured strings of PE files (`pe.rs`: resources, .NET heaps, import names), and what refers to each (`xrefs.rs`: instructions computing the address, pointers in data, relocations) |
 | `debuginfo.rs`, `symsrv.rs` | Separate debug files: PDBs (from a symbol path or server, as WinDbg reads `_NT_SYMBOL_PATH`), ELF `.debug` files by build ID or debuglink, `.dSYM` bundles; each used only when it belongs to the binary |
 | `types/` | `--types`: classes, structs, unions, enums and typedefs from DWARF (`dwarf.rs`), PDB type records (`pdb.rs`) and C++ RTTI (`rtti.rs`), printed as C++ declarations with their layout (`cpp.rs`) |
@@ -58,7 +58,7 @@ and architecture names, and the raw bytes. Everything else reads `Obj`.
 
 ## The decompiler
 
-`decompile/` turns one function's machine code into C. The entry is
+`decompile/` turns one native function's machine code into C (compilable C, or readable C with light C++ touches such as demangled names and `try`/`catch` for C++ binaries), while `dotnet/` turns `.NET` CIL methods and types into structured C#. The native entries are
 `decompile::decompile` (one function) and `decompile::analyze_binary`
 (the whole-program analysis, run once per binary when it is added).
 
@@ -66,12 +66,13 @@ and architecture names, and the raw bytes. Everything else reads `Obj`.
 
 ```
 code ──► discover ──► lift ──► passes ──► split ──► structure ──► print ──► C text
-        (x86.rs,     (ir.rs   (passes.rs, (split.rs) (structure.rs) (print.rs,  + line map
-         arm64.rs)    statements) ssa.rs,                         typing.rs)
-                               simplify.rs, arith.rs, built.rs)
+        (x86.rs,     (ir.rs   (passes.rs, (split.rs) (structure.rs) (print/*,  + line map
+         arm64.rs,    statements) ssa.rs,                         typing.rs)
+         arm32.rs,             simplify.rs, arith.rs, built.rs)
+         mips.rs)
 ```
 
-1. **Discover and lift** (`x86.rs`, `arm64.rs`): the code is followed
+1. **Discover and lift** (`x86.rs`, `arm64.rs`, `arm32.rs`, `mips.rs`): the code is followed
    from the start through every branch, jump tables decoded (with their
    size worked out, or given by the user), and each instruction lifted to
    a few statements (`ir.rs`): assignments to registers, stores, calls,
@@ -206,13 +207,19 @@ above.
 |---|---|
 | `main.rs` | The three ways in |
 | `model.rs`, `headers.rs`, `private.rs`, `symbols.rs`, `relocs.rs`, `lines.rs`, `disasm/*` | Reading a file |
+| `lx.rs`, `lx_ordinals.rs`, `ne.rs`, `mz.rs`, `packing.rs`, `rar.rs`, `sfx.rs`, `unpack.rs`, `dumps.rs` | Containers, packers, SFX overlays, dumps |
+| `dotnet/*` (ECMA-335 metadata, CIL disasm, C# decompiler, lowerings, deobfuscator, Portable PDB, Single-File bundle) | `.NET` / C# |
+| `firmware/*` (raw blobs, uImage, FIT/FDT, TRX, vendor headers, SquashFS, CPIO, JFFS2, UBI, LZMA, RTOS symbols) | Embedded firmware |
+| `asm.rs`, `isa_asm.rs`, `objlink.rs`, `runcode.rs` | Built-in multi-arch assembler & standalone `run` |
 | `strings/*`, `debuginfo.rs`, `symsrv.rs`, `types/*`, `langmeta/*`, `build.rs`, `eh.rs` | Reading a file |
-| `pointers.rs`, `functions.rs`, `sigs.rs`, `consts.rs`, `dataview.rs`, `cheaders/*`, `hmap.rs`, `util.rs`, `switches.rs` | Reading a file |
+| `pointers.rs`, `functions.rs`, `sigs.rs`, `consts.rs`, `dataview.rs`, `cheaders/*`, `hmap.rs`, `util.rs`, `switches.rs`, `progress.rs` | Reading a file |
 | `codesign/*` (DER, CMS and X.509, SHA-1 and RSA checking) | Reading a file: code signatures |
-| `decompile/mod.rs`, `x86.rs`, `arm64.rs`, `lift.rs`, `ir.rs`, `passes.rs`, `ssa.rs`, `simplify.rs`, `arith.rs`, `built.rs`, `split.rs`, `structure.rs`, `print/*`, `typing.rs`, `ctypes.rs`, `proto.rs`, `emit.rs`, `neon.rs`, `consts.rs`, `compare.rs`, `recover.rs` | The decompiler: one function |
+| `decompile/mod.rs`, `x86.rs`, `arm64.rs`, `arm32.rs`, `mips.rs`, `lift.rs`, `ir.rs`, `passes.rs`, `ssa.rs`, `simplify.rs`, `arith.rs`, `built.rs`, `split.rs`, `structure.rs`, `print/*`, `typing.rs`, `ctypes.rs`, `proto.rs`, `emit.rs`, `neon.rs`, `neon_crypto.rs`, `sse_emu.rs`, `consts.rs`, `compare.rs`, `recover.rs` | The decompiler: one function |
+| `decompile/emulate.rs`, `vmir.rs`, `looked_up.rs`, `unflatten.rs`, `decoders.rs`, `dialogs.rs`, `dispatch.rs`, `chains.rs`, `implied.rs`, `pairs.rs`, `same.rs`, `cfg.rs` | Emulator, devirtualisation, deobfuscation, equivalence |
 | `decompile/analysis.rs`, `decompile/structs.rs` | The decompiler: the whole program |
-| `db/mod.rs`, `extract.rs`, `resolve.rs`, `link.rs`, `analysis.rs` | The project: adding |
-| `db/query.rs`, `funcs.rs`, `callgraph.rs`, `data.rs`, `goto.rs` | The project: querying |
-| `db/decls.rs`, `headers.rs`, `notes.rs`, `pending.rs`, `store.rs` | The project: the decompiler in a project |
-| `db/diff.rs`, `check.rs`, `layouts.rs`, `recompile.rs`, `compile.rs`, `decompile/fingerprint.rs` (what a function computes, in canonical forms: `db diff`'s fingerprints) | The project: comparing |
+| `db/mod.rs`, `extract.rs`, `resolve.rs`, `link.rs`, `analysis.rs`, `libpaths.rs`, `projects.rs`, `jobs.rs` | The project: adding & management |
+| `db/query.rs`, `funcs.rs`, `callgraph.rs`, `data.rs`, `goto.rs`, `grep.rs`, `events.rs`, `filebytes.rs`, `code.rs`, `consts.rs`, `coverage.rs`, `guess.rs` | The project: querying & overlays |
+| `db/decls.rs`, `headers.rs`, `notes.rs`, `pending.rs`, `store.rs`, `kept.rs`, `sync.rs`, `yara.rs` | The project: decompiler state, annotations sync, YARA |
+| `db/diff.rs`, `check.rs`, `layouts.rs`, `recompile.rs`, `compile.rs`, `asmfile.rs`, `same.rs`, `decompile/fingerprint.rs` | The project: comparing & equivalence |
+| `db/run.rs`, `external.rs`, `debug.rs`, `debug_windbg.rs`, `debug_facts.rs` | The project: emulator & live debugger |
 | `db/serve.rs`, `mcp.rs`, `mcp_setup.rs`, `web/*` | The project: serving |

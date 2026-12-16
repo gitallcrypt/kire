@@ -2721,7 +2721,7 @@ fn kind_of(unsigned: bool) -> TKind {
 }
 
 /// The types of the C library, POSIX and Windows (`libtypes.h`) for a
-/// target: `os` is "linux", "macos" or "windows"; `arch` "x86_64",
+/// target: `os` is "linux", "freebsd", "macos" or "windows"; `arch` "x86_64",
 /// "aarch64" or "x86". Parsed once for each.
 pub fn library_types(os: &str, arch: &str, abi: Abi) -> std::sync::Arc<TypeEnv> {
     use std::sync::{Arc, Mutex, OnceLock};
@@ -2748,10 +2748,23 @@ fn library_text(os: &str, arch: &str, ptr: u32) -> String {
     match os {
         "linux" => {
             want.push("unix".into());
+            want.push("unix-glibc".into());
             want.push("linux".into());
             want.push(format!("linux-{arch}"));
         }
-        "macos" => want.push("unix".into()),
+        "macos" => {
+            want.push("unix".into());
+            want.push("unix-glibc".into());
+        }
+        // (FreeBSD's own layouts: `struct stat`, `addrinfo` with
+        // `ai_canonname` before `ai_addr`. Change 875.)
+        "freebsd" => {
+            want.push("unix".into());
+            want.push("freebsd".into());
+            if ptr == 8 {
+                want.push("freebsd-64".into());
+            }
+        }
         "windows" => {
             want.push("windows".into());
             want.push(format!("windows-{}", ptr * 8));
@@ -2804,6 +2817,7 @@ mod tests {
             ("linux", "aarch64", 8),
             ("linux", "x86", 4),
             ("macos", "aarch64", 8),
+            ("freebsd", "x86_64", 8),
             ("windows", "x86_64", 8),
             ("windows", "x86", 4),
         ] {
@@ -2820,6 +2834,16 @@ mod tests {
         assert_eq!(size(&lx, "sigaction"), Some(152));
         let la = library_types("linux", "aarch64", Abi::new(8, false));
         assert_eq!(size(&la, "stat"), Some(128));
+        // (FreeBSD's, as its headers give them: change 875.)
+        let fb = library_types("freebsd", "x86_64", Abi::new(8, false));
+        assert_eq!(size(&fb, "stat"), Some(224));
+        assert_eq!(size(&fb, "dirent"), Some(280));
+        assert_eq!(size(&fb, "addrinfo"), Some(48));
+        assert_eq!(size(&fb, "sigaction"), Some(32));
+        assert_eq!(size(&fb, "msghdr"), Some(48));
+        assert_eq!(size(&fb, "sockaddr_un"), Some(106));
+        assert_eq!(size(&fb, "passwd"), Some(80));
+        assert_eq!(size(&fb, "utsname"), Some(1280));
         let w64 = library_types("windows", "x86_64", Abi::new(8, true));
         let rec = |env: &TypeEnv, t: &str| {
             env.record_of(&env.parse_type(t, Abi::new(8, true)).unwrap())

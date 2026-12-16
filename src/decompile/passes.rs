@@ -7,6 +7,13 @@ use super::Conv;
 use super::ir::*;
 use super::simplify::simplify;
 
+/// 32-bit x86 on Windows: the calls through a slot of the vtable of the
+/// object passed first, by (the slot's byte offset, the number of
+/// arguments): each one's address and the bytes its callee takes off, when
+/// known, and whether its object is in ecx (`Func::vcall_pops`, change
+/// 848; 852).
+pub type VcallPops = std::collections::BTreeMap<(i64, usize), Vec<(Option<(u64, u32)>, bool)>>;
+
 /// The function being decompiled.
 #[derive(Clone)]
 pub struct Func {
@@ -40,6 +47,14 @@ pub struct Func {
     /// Objects given their own offsets where they shared another's stack
     /// bytes (`split::shared_objects`): offset given -> the real one.
     pub shared_objects: std::collections::BTreeMap<i64, i64>,
+    /// 32-bit x86 on Windows: the calls through a slot of the vtable of
+    /// the object passed first, by (the slot's byte offset, the number of
+    /// arguments): each one's address and the bytes its callee takes off,
+    /// when the caller's code shows it does (taken before the calls fold
+    /// into what reads their result, which keeps no hints). For the C's
+    /// cast, change 846; only a slot and count called once is cast folded,
+    /// its call known (change 848).
+    pub vcall_pops: VcallPops,
     /// Stack slots holding floating point values.
     pub float_slots: BTreeSet<i64>,
     /// Notes for the header comment (what the decompiler did or couldn't).
@@ -204,7 +219,7 @@ impl Func {
                 Some(StmtKind::IndirectJump(_, ts)) => {
                     let ts = ts.clone();
                     let mut v = Vec::new();
-                    for t in ts {
+                    for t in ts.into_iter().filter(|t| *t != super::TABLE_HOLE) {
                         let x = outside(t, &mut extra, &mut by_start, at);
                         if !v.contains(&x) {
                             v.push(x);
@@ -2611,7 +2626,7 @@ pub fn summary(f: &Func, callee: &dyn Fn(u64) -> Option<Summary>) -> Summary {
         Conv::Cdecl32 => (4i64, 4i64),
         Conv::Win64 => (0x28, 8),
         Conv::SysV | Conv::GoAmd64 => (8, 8),
-        Conv::Aapcs64 => (0, 8),
+        Conv::Aapcs64 | Conv::GoArm64 => (0, 8),
         Conv::Aapcs32 => (0, 4),
         Conv::O32 => (16, 4),
     };
@@ -3345,7 +3360,7 @@ pub fn hidden_result_reg(conv: Conv, int_regs: &[u8]) -> Option<u8> {
     match conv {
         Conv::Aapcs64 => Some(8),
         Conv::SysV | Conv::Win64 | Conv::Aapcs32 | Conv::O32 => int_regs.first().copied(),
-        Conv::Cdecl32 | Conv::GoAmd64 => None,
+        Conv::Cdecl32 | Conv::GoAmd64 | Conv::GoArm64 => None,
     }
 }
 
@@ -4402,12 +4417,15 @@ pub fn call_args(
             let mut new_args: Vec<Expr> = arg_regs[..count].iter().map(|l| Expr::Loc(*l)).collect();
             // 32-bit x86: what the callee takes in registers (`this` in
             // ecx), or `this` of a virtual call (MSVC's thiscall).
+            let mut this_ecx = false;
             if conv == Conv::Cdecl32 && pr.is_none() {
                 let regs = match &known {
                     Some(k) => k.regs.clone(),
-                    None => this_of_virtual(&b.stmts[..i], &b.stmts[i])
-                        .into_iter()
-                        .collect(),
+                    None => {
+                        let r: Vec<u8> = this_of_virtual(&b.stmts[..i], &b.stmts[i]).into_iter().collect();
+                        this_ecx = !r.is_empty();
+                        r
+                    }
                 };
                 new_args.extend(regs.iter().map(|r| Expr::Loc(Loc::Reg(*r))));
             }
@@ -4473,6 +4491,7 @@ pub fn call_args(
                         Conv::Aapcs64 => k.args < 8,
                         Conv::Aapcs32 | Conv::O32 => k.args < 4,
                         Conv::GoAmd64 => k.args < 9,
+                        Conv::GoArm64 => k.args < 16,
                         Conv::Cdecl32 => false,
                     }
             });
@@ -4493,7 +4512,7 @@ pub fn call_args(
                 // the stack aligned. Unless what the callee takes says.)
                 !matches!(
                     conv,
-                    Conv::SysV | Conv::Aapcs64 | Conv::Aapcs32 | Conv::O32 | Conv::GoAmd64
+                    Conv::SysV | Conv::Aapcs64 | Conv::Aapcs32 | Conv::O32 | Conv::GoAmd64 | Conv::GoArm64
                 ) || count >= arg_regs.len()
                     || nargs.is_some()
                     || pr.is_some()
@@ -4510,7 +4529,7 @@ pub fn call_args(
                     Conv::Cdecl32 if tail => (sp + 4, 4),
                     Conv::Cdecl32 => (sp, 4),
                     Conv::SysV | Conv::GoAmd64 => (sp, 8),
-                    Conv::Aapcs64 => (sp, 8),
+                    Conv::Aapcs64 | Conv::GoArm64 => (sp, 8),
                     Conv::Aapcs32 => (sp, 4),
                     Conv::O32 => (sp + 16, 4),
                 };
@@ -4766,7 +4785,7 @@ pub fn call_args(
                 }
                 // Where the stack arguments are, seen from the caller: the
                 // call pushes the return address on x86 (a jump doesn't).
-                let ra = if matches!(conv, Conv::Aapcs64 | Conv::Aapcs32 | Conv::O32) || tail {
+                let ra = if matches!(conv, Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 | Conv::O32) || tail {
                     0
                 } else {
                     full as i64
@@ -5115,6 +5134,7 @@ pub fn call_args(
                 *args = new_args;
                 hints.by_proto = fixed;
                 hints.into = into;
+                hints.this_ecx = this_ecx;
             }
         }
     }
@@ -5283,7 +5303,7 @@ pub fn liveness(f: &Func) -> (Vec<HashSet<Loc>>, Vec<HashSet<Loc>>) {
     let pads = f.pad_edges();
     let pad_regs: Vec<Loc> = match f.conv {
         Conv::SysV => vec![Loc::Reg(0), Loc::Reg(2)],
-        Conv::Aapcs64 => vec![Loc::Reg(0), Loc::Reg(1)],
+        Conv::Aapcs64 | Conv::GoArm64 => vec![Loc::Reg(0), Loc::Reg(1)],
         _ => Vec::new(),
     };
     let mut changed = true;
@@ -6358,7 +6378,7 @@ fn params_with(f: &mut Func, regs: usize, entry: &HashSet<Loc>) {
         Conv::Win64 => 0x28,
         Conv::Cdecl32 => 4,
         Conv::SysV | Conv::GoAmd64 => 8,
-        Conv::Aapcs64 | Conv::Aapcs32 => 0,
+        Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 => 0,
         Conv::O32 => 16,
     };
     let mut stack_params: Vec<(i64, u8)> = entry
@@ -7397,7 +7417,11 @@ pub fn second_return(f: &mut Func) {
     if Some(r) != Some(f.ret_regs.0) {
         return;
     }
-    let l = Loc::Reg(int_ret_reg(r, 1, f.ret_regs.1));
+    let l = Loc::Reg(if f.conv == Conv::GoAmd64 && r == super::x86::RAX {
+        super::x86::RBX
+    } else {
+        int_ret_reg(r, 1, f.ret_regs.1)
+    });
     if unset_on_some_path(f, l) {
         return;
     }
@@ -7988,7 +8012,7 @@ pub fn calls_through_pointer(f: &Func, known: &dyn Fn(&Callee) -> bool) -> bool 
 pub fn calls_through_link_register(f: &Func) -> bool {
     let lr = match f.conv {
         Conv::Aapcs32 => super::arm32::LR,
-        Conv::Aapcs64 => super::arm64::LR,
+        Conv::Aapcs64 | Conv::GoArm64 => super::arm64::LR,
         Conv::O32 => super::mips::RA,
         _ => return false,
     };

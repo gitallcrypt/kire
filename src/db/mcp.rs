@@ -436,6 +436,8 @@ fn tools(read_only: bool) -> Vec<Value> {
                 "inputSchema": schema(json!({ "binary_id": id("Binary id"), "address": { "type": "string", "description": "Start here (hexadecimal)" }, "section": { "type": "string", "description": "Or from the start of this section (.rdata, .data, ...)" }, "rows": { "type": "integer", "description": "How many rows (default 60, at most 1000)" },
                     "type": { "type": "string", "enum": crate::dataview::VALUE_TYPES.iter().map(|t| t.0).collect::<Vec<_>>(), "description": "Or the bytes at address read as values of this type (f80: x87's long double; ptr: the binary's pointers, with what they point to)" },
                     "count": { "type": "integer", "description": "With type: how many values one after the other (default 1, at most 1000)" } }), &["binary_id"]) }),
+        json!({ "name": "read_global", "description": "Read a global variable or arbitrary address overlaid with a struct/union type (from debug info, or a struct name chosen by hand), including nested struct fields, arrays of structs (`count` or `Foo[4]`), and little/big-endian bit fields.",
+                "inputSchema": schema(json!({ "binary_id": id("Binary id"), "address": text("Hexadecimal address"), "type": { "type": "string", "description": "Optional struct/union type name to overlay (e.g. `MyStruct` or `MyStruct[4]`); omit to use debug info at address" }, "count": { "type": "integer", "description": "Number of consecutive struct elements to read (default 1, max 64)" } }), &["binary_id", "address"]) }),
         json!({ "name": "event_map", "description": "A Windows program's events, the way into \"what happens when I click X?\": each window class (its window procedure) and dialog (caption, dialog procedure) with the handler of each message (WM_COMMAND, WM_PAINT, ...) and command (with the menu item or control it is) and the calls each makes, and the other callbacks registered (timers with their id and period, threads, hooks, enumeration callbacks), with where each is registered. Read from the decompiled code (line numbers are its).",
                 "inputSchema": schema(json!({ "binary_id": id("Binary") }), &["binary_id"]) }),
         json!({ "name": "file_bytes", "description": "A binary's file as bytes, by file offset (not address): where its headers, sections, signature and overlay (what is past the image, not loaded: an installer's or dropper's payload) lie; with offset, the bytes there (and the section and address they are loaded at); with inflate (auto, zlib, gzip, deflate), what inflates from there and what it looks like (a PE DLL, an archive); with scan, what is embedded from offset, or in the overlay: executables, archives, zlib/gzip streams that inflate. carve takes a range out as a binary of its own.",
@@ -1089,6 +1091,47 @@ fn call(
                 get(&format!("binary/{b}/coverage"), vec![])?
             };
             Ok(super::coverage::text(&v))
+        }
+        "read_global" => {
+            let b = get_id(args, "binary_id")?;
+            let addr = opt(args, "address");
+            if addr.is_empty() {
+                return Err("address is required".into());
+            }
+            let ty = opt(args, "type");
+            let count = args["count"].as_u64().unwrap_or(1).max(1) as usize;
+            let v = super::data::global_overlay(
+                conn,
+                b,
+                &addr,
+                (!ty.is_empty()).then_some(ty.as_str()),
+                count,
+            )
+            .map_err(|(_, m)| m)?;
+            let mut out = format!(
+                "{} as {} at 0x{} ({} bytes{}):\n",
+                v["name"].as_str().unwrap_or(""),
+                v["type"].as_str().unwrap_or(""),
+                v["address"].as_str().unwrap_or(""),
+                v["size"],
+                if v["in_file"].as_bool() == Some(true) { "" } else { ", not in file" }
+            );
+            for f in v["fields"].as_array().into_iter().flatten() {
+                let off = match (f["offset"].as_i64(), f["bit_offset"].as_i64(), f["bit_size"].as_i64()) {
+                    (Some(o), Some(bo), Some(bs)) => format!("+{o:#x}:{bo}({bs}b)"),
+                    (Some(o), _, _) => format!("+{o:#x}"),
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "  {:<12} {:<28} {:<18} = {}  [{}]\n",
+                    off,
+                    f["name"].as_str().unwrap_or(""),
+                    f["type"].as_str().unwrap_or(""),
+                    f["value"].as_str().unwrap_or("?"),
+                    f["bytes"].as_str().unwrap_or(""),
+                ));
+            }
+            Ok(out)
         }
         "read_data" => {
             let rows = if opt(args, "rows").is_empty() {

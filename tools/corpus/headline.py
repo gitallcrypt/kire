@@ -57,6 +57,20 @@ def by_origin(r, rc):
              for a, d in [t[k]] if a + d]
     if parts:
         print(f"  {'':<12} by origin: {'; '.join(parts)}")
+    # Compiling by origin (change 854): with a PDB most of what doesn't
+    # compile is the C runtime's (its C++ types), which no first error
+    # names among the program's.
+    tc = {k: [0, 0] for k, _ in ORIGINS}
+    for b, v in rc.items():
+        ob = o.get(b) or {}
+        for addr, x in (v.get("compiled") or {}).items():
+            g = ob.get(addr)
+            if g in tc:
+                tc[g][x == "n"] += 1
+    parts = [f"{label} {a}/{a + d} ({100 * a / (a + d):.1f}%)" for k, label in ORIGINS
+             for a, d in [tc[k]] if a + d]
+    if parts:
+        print(f"  {'':<12} compile by origin: {'; '.join(parts)}")
     # By Kire's own origins (change 510; stripped copies), and how they
     # compare with the debug information's on all functions both have.
     tk = {k: [0, 0] for k, _ in ORIGINS}

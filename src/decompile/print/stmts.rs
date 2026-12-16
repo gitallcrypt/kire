@@ -1745,7 +1745,9 @@ impl Printer<'_> {
                 };
                 self.result_used
                     .set(ret.is_some() || (*tail && self.f.returns.is_some()));
+                self.call_pops.set(Some((hints.pops_at.zip(hints.callee_pops), hints.this_ecx)));
                 let call = self.call_text(callee, args);
+                self.call_pops.set(None);
                 self.result_used.set(false);
                 if let Some(dest) = into
                     && !*tail
@@ -1958,6 +1960,44 @@ impl Printer<'_> {
                         {
                             "throw;".to_string()
                         }
+                        (None, None)
+                            if matches!(
+                                self.callee(callee).as_str(),
+                                "_CxxThrowException" | "CxxThrowException"
+                            ) && args.len() >= 2
+                                && !self.ctx.compilable.get()
+                                && !crate::switches::on("KIRE_RETHROW_CALL") =>
+                        {
+                            let ti_addr = match &args[1] {
+                                Expr::Const(a, _) | Expr::Global(a) => Some(*a),
+                                _ => None,
+                            };
+                            if let Some(ty) = ti_addr.and_then(|a| self.msvc_throw_type(a)) {
+                                let obj_s = self.expr(&args[0], 15);
+                                let thrown = if let Some(inner) = obj_s.strip_prefix('&') {
+                                    inner.to_string()
+                                } else {
+                                    format!("*{obj_s}")
+                                };
+                                format!("throw {thrown}; /* {ty} */")
+                            } else {
+                                format!("{call};")
+                            }
+                        }
+                        (None, None)
+                            if self.ctx.rust
+                                && !self.ctx.compilable.get()
+                                && {
+                                    let cn = self.callee(callee);
+                                    cn.contains("panic_bounds_check")
+                                        || cn.contains("slice_end_index_len_fail")
+                                        || cn.contains("slice_start_index_len_fail")
+                                        || cn.contains("slice_index_order_fail")
+                                        || cn.contains("slice_error_fail")
+                                } =>
+                        {
+                            format!("{call}; /* bounds check */")
+                        }
                         (None, None) => format!("{call};"),
                     }
                 }
@@ -2077,7 +2117,10 @@ impl Printer<'_> {
                             Some(v) => format!("return {v};"),
                             None => match self.struct_ret_bits(e) {
                                 Some(t) => t,
-                                None => format!("return {};", self.expr(e, 0)),
+                                None => match self.int_result_widened(e) {
+                                    Some(cast) => format!("return {cast}{};", self.expr(e, 15)),
+                                    None => format!("return {};", self.expr(e, 0)),
+                                },
                             },
                         },
                     }
@@ -2322,6 +2365,7 @@ impl Printer<'_> {
         let r = self.try_regions[k].clone();
         self.indent = self.indent.saturating_sub(1);
         let mut finally: Vec<String> = Vec::new();
+        let mut fin_header: Option<usize> = None;
         for (i, (what, t)) in r.clauses.iter().enumerate() {
             // (With the variable the runtime puts what it catches in.)
             let what = match r.objs.get(i).cloned().flatten() {
@@ -2370,6 +2414,9 @@ impl Printer<'_> {
                 });
             *self.catch_obj.borrow_mut() = caught.clone();
             self.catch_used.set(false);
+            if what == "__finally" {
+                fin_header = Some(header);
+            }
             let mut body = self.handler_nodes.get(t).cloned().unwrap_or_default();
             while matches!(
                 body.last(),
@@ -2451,7 +2498,81 @@ impl Printer<'_> {
             self.remove_lines(body_end - n, body_end);
             finally.clear();
         }
+        // (x64 Windows: the `__finally` funclet runs only as an exception
+        // goes through, the normal path running a copy of its own. Where
+        // that copy isn't the very next lines (`line` takes them out), the
+        // block is for that alone: `if (_abnormal_termination())`, or the
+        // normal path ran both (MSVC x64's `__crt_seh_guarded_call`,
+        // `LeaveCriticalSection` twice). Change 840,
+        // `KIRE_FINALLY_ABNORMAL_OFF`.)
+        self.finally_open = None;
+        self.skipped.clear();
+        if !finally.is_empty()
+            && let Some(h) = fin_header
+            && self.f.conv == crate::decompile::Conv::Win64
+            && !crate::switches::on("KIRE_FINALLY_ABNORMAL_OFF")
+        {
+            self.finally_open = Some((h, self.lines.len() - 1));
+        }
         self.skip_lines = finally.into();
+    }
+
+    /// The `__finally` blocks whose normal-path copy wasn't the very next
+    /// lines (`finally_pending`): those followed, within a few lines, by
+    /// the calls they make, in order (the copy, differing in a variable's
+    /// name: `*arg_20` for `*a4`), run only for an exception. A block
+    /// making no call, or not followed by its calls (clang's normal path
+    /// calling the funclet), as before.
+    pub(super) fn guard_finallies(&mut self) {
+        let mut pending = std::mem::take(&mut self.finally_pending);
+        pending.sort_unstable();
+        while let Some((h, e)) = pending.pop() {
+            if e >= self.lines.len()
+                || !self.lines[h].trim_end().ends_with("__finally {")
+                || self.lines[e].trim() != "}"
+            {
+                continue;
+            }
+            let body = called(&self.lines[h + 1..e]);
+            if body.is_empty() {
+                continue;
+            }
+            let end = (e + 1 + 2 * (e - h) + 2).min(self.lines.len());
+            let after = called(&self.lines[e + 1..end]);
+            if after.len() >= body.len() && after[..body.len()] == body[..] {
+                self.guard_finally(h, e);
+                // (Two lines put in before the end of a block around it.)
+                for p in &mut pending {
+                    if p.1 > e {
+                        p.1 += 2;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `__finally` block from line `h` to its closing brace at `e`
+    /// (from 0): its code under `if (_abnormal_termination())`.
+    pub(super) fn guard_finally(&mut self, h: usize, e: usize) {
+        let pad: String = self.lines[e].chars().take_while(|c| *c == ' ').collect();
+        for l in &mut self.lines[h + 1..e] {
+            if !l.is_empty() {
+                l.insert_str(0, "    ");
+            }
+        }
+        self.insert_line(e, format!("{pad}    }}"));
+        self.insert_line(h + 1, format!("{pad}    if (_abnormal_termination()) {{"));
+    }
+
+    /// A line put in at `a` (from 0): what the map has on later lines
+    /// moves with them.
+    fn insert_line(&mut self, a: usize, text: String) {
+        self.lines.insert(a, text);
+        for m in &mut self.map {
+            if m.1 as usize > a {
+                m.1 += 1;
+            }
+        }
     }
 
     /// Lines `a..b` (from 0) taken out: what the map had on them goes to
@@ -3198,6 +3319,37 @@ impl Printer<'_> {
         }
     }
 
+    /// C that compiles, a 64-bit machine: a function giving a 64-bit value
+    /// returns what a library function giving an `int` left (no `movsxd`
+    /// between: the machine's 32-bit result, its upper half zeros): the
+    /// cast that keeps it so (`(char*)(uintptr_t)(uint32_t)`), where C would
+    /// widen the `int` with its sign. clang leaves a static function's
+    /// result no caller reads as the last call's (xz's `progress_sizes`
+    /// returning `snprintf`'s). Change 859, `KIRE_INT_RESULT_ZEXT_OFF`.
+    fn int_result_widened(&self, e: &Expr) -> Option<String> {
+        use crate::decompile::proto::TKind;
+        if !self.ctx.compilable.get() || self.f.full != 8 || crate::switches::on("KIRE_INT_RESULT_ZEXT_OFF") {
+            return None;
+        }
+        let Expr::Call(c, _) = e else { return None };
+        if !matches!(&**c, Callee::Named(_)) {
+            return None;
+        }
+        let ret = self.f.proto.as_ref().map(|p| p.ret.clone()).or_else(|| self.f.ret_decl.clone())?;
+        if ret.size != 8 || !matches!(ret.kind, TKind::Int | TKind::Uint | TKind::Pointer) {
+            return None;
+        }
+        let t = crate::decompile::typing::expr_type(self, e)?;
+        if t.size != 4 || t.kind != TKind::Int {
+            return None;
+        }
+        Some(if ret.kind == TKind::Pointer {
+            format!("({})(uintptr_t)(uint32_t)", ret.text)
+        } else {
+            format!("({})(uint32_t)", ret.text)
+        })
+    }
+
     /// The width of the float the function gives (4 or 8), if it gives one.
     fn ret_float_width(&self) -> Option<u8> {
         match self.ret_shape()? {
@@ -3227,4 +3379,88 @@ fn has_label(nodes: &[Node], named: &dyn Fn(usize) -> bool) -> bool {
         Node::Switch(_, cases, _) => cases.iter().any(|(_, b)| has_label(b, named)),
         _ => false,
     })
+}
+
+/// The functions the lines call, in order (a name right before `(`, not a
+/// keyword).
+fn called(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in lines {
+        let b = l.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                let w = &l[s..i];
+                let mut j = i;
+                while j < b.len() && b[j] == b' ' {
+                    j += 1;
+                }
+                // (Not a cast's type, `(int8_t)x`: preceded by `(`, followed by `)`.)
+                if j < b.len()
+                    && b[j] == b'('
+                    && !matches!(w, "if" | "while" | "for" | "switch" | "return" | "sizeof" | "_abnormal_termination")
+                {
+                    out.push(w.to_string());
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+impl Printer<'_> {
+    /// Decode MSVC `_CxxThrowException(&obj, &ThrowInfo)`'s `ThrowInfo` ->
+    /// `CatchableTypeArray` -> `CatchableType[0]` -> `TypeDescriptor.name`
+    /// so the thrown C++ type name can be shown directly.
+    fn msvc_throw_type(&self, ti_addr: u64) -> Option<String> {
+        if !self.ctx.pe || ti_addr == 0 {
+            return None;
+        }
+        let u32_le = |b: &[u8], o: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+        };
+        let to_va = |v: u32| -> Option<u64> {
+            if v == 0 {
+                return None;
+            }
+            Some(match self.ctx.image_base64 {
+                Some(base) => base.checked_add(v as u64)?,
+                None => v as u64,
+            })
+        };
+        let ti = (self.ctx.read)(ti_addr, 16)?;
+        let cta_va = to_va(u32_le(&ti, 12)?)?;
+        let cta = (self.ctx.read)(cta_va, 8)?;
+        if u32_le(&cta, 0)? == 0 {
+            return None;
+        }
+        let ct_va = to_va(u32_le(&cta, 4)?)?;
+        let ct = (self.ctx.read)(ct_va, 8)?;
+        let td_va = to_va(u32_le(&ct, 4)?)?;
+        let name_off = if self.ctx.image_base64.is_some() { 16 } else { 8 };
+        let mut raw_bytes = Vec::with_capacity(64);
+        for i in 0..256u64 {
+            let b = (self.ctx.read)(td_va + name_off + i, 1)?;
+            if b[0] == 0 {
+                break;
+            }
+            raw_bytes.push(b[0]);
+        }
+        let raw = std::str::from_utf8(&raw_bytes).ok()?;
+        if !raw.starts_with('.') || raw.len() < 2 {
+            return None;
+        }
+        let demangled = crate::eh::msvc_type_name(raw);
+        if demangled.is_empty() {
+            None
+        } else {
+            Some(demangled)
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! CMS SignedData (PKCS #7) and the X.509 certificates in it: who
 //! signed, what was signed, and whether the signer's signature holds.
 
-use super::crypto::{Alg, hex, rsa_verify};
+use super::crypto::{Alg, EcCurve, ecdsa_verify, hex, rsa_verify};
 use super::der::{self, Tlv, children};
 
 /// A certificate as embedded.
@@ -21,6 +21,7 @@ pub struct Cert {
     pub issued_by_next: Option<bool>,
     // For checking.
     pub(crate) rsa: Option<(Vec<u8>, Vec<u8>)>,
+    pub(crate) ec: Option<(EcCurve, Vec<u8>)>,
     pub(crate) issuer_raw: Vec<u8>,
     pub(crate) subject_raw: Vec<u8>,
     pub(crate) serial_raw: Vec<u8>,
@@ -78,6 +79,7 @@ pub fn cert(raw: &[u8]) -> Option<Cert> {
         .map(|o| der::oid(o.value))
         .unwrap_or_default();
     let mut rsa = None;
+    let mut ec = None;
     let key = match key_oid.as_str() {
         "1.2.840.113549.1.1.1" => {
             let bits = spki.get(1)?;
@@ -95,9 +97,20 @@ pub fn cert(raw: &[u8]) -> Option<Cert> {
                 .get(1)
                 .map(|o| der::oid(o.value))
                 .unwrap_or_default();
+            let pub_bytes = spki.get(1).and_then(|b| b.value.get(1..)).map(|b| b.to_vec());
             match curve.as_str() {
-                "1.2.840.10045.3.1.7" => "EC P-256".into(),
-                "1.3.132.0.34" => "EC P-384".into(),
+                "1.2.840.10045.3.1.7" => {
+                    if let Some(pb) = pub_bytes {
+                        ec = Some((EcCurve::P256, pb));
+                    }
+                    "EC P-256".into()
+                }
+                "1.3.132.0.34" => {
+                    if let Some(pb) = pub_bytes {
+                        ec = Some((EcCurve::P384, pb));
+                    }
+                    "EC P-384".into()
+                }
                 "1.3.132.0.35" => "EC P-521".into(),
                 c => format!("EC {c}"),
             }
@@ -115,6 +128,7 @@ pub fn cert(raw: &[u8]) -> Option<Cert> {
         key,
         issued_by_next: None,
         rsa,
+        ec,
         issuer_raw: issuer.raw.to_vec(),
         subject_raw: subject.raw.to_vec(),
         serial_raw: serial.value.to_vec(),
@@ -212,17 +226,20 @@ pub fn signed(raw: &[u8]) -> Option<Signed> {
     for si in children(f.get(rest_i)?) {
         out.signers.push(signer(&si, &out.certs));
     }
-    // The chain: each certificate checked with its issuer's key.
+    // The chain: each certificate checked with its issuer's key (RSA or ECDSA).
     let n = out.certs.len();
     for i in 0..n {
         let issuer =
             (0..n).find(|&j| j != i && out.certs[j].subject_raw == out.certs[i].issuer_raw);
         if let Some(j) = issuer
-            && let Some((m, e)) = out.certs[j].rsa.clone()
             && let Some(alg) = Alg::from_oid(&out.certs[i].sig_alg)
         {
             let d = alg.digest(&[&out.certs[i].tbs]);
-            out.certs[i].issued_by_next = rsa_verify(&m, &e, &out.certs[i].sig, &d);
+            if let Some((m, e)) = out.certs[j].rsa.clone() {
+                out.certs[i].issued_by_next = rsa_verify(&m, &e, &out.certs[i].sig, &d);
+            } else if let Some((curve, pb)) = out.certs[j].ec.clone() {
+                out.certs[i].issued_by_next = ecdsa_verify(curve, &pb, &out.certs[i].sig, &d);
+            }
         }
     }
     Some(out)
@@ -327,7 +344,7 @@ pub fn check(s: &mut Signer, certs: &[Cert], content_digest: Option<&[u8]>) {
     let (Some(ci), Some(alg)) = (s.cert, s.digest_alg) else {
         return;
     };
-    let Some((n, e)) = certs.get(ci).and_then(|c| c.rsa.clone()) else {
+    let Some(c) = certs.get(ci) else {
         return;
     };
     let digest = if s.has_signed_attrs {
@@ -338,5 +355,9 @@ pub fn check(s: &mut Signer, certs: &[Cert], content_digest: Option<&[u8]>) {
             None => return,
         }
     };
-    s.valid = rsa_verify(&n, &e, &s.signature, &digest);
+    if let Some((n, e)) = c.rsa.as_ref() {
+        s.valid = rsa_verify(n, e, &s.signature, &digest);
+    } else if let Some((curve, pb)) = c.ec.as_ref() {
+        s.valid = ecdsa_verify(*curve, pb, &s.signature, &digest);
+    }
 }

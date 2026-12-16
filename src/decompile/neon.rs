@@ -35,18 +35,29 @@ pub const BASE: &str = "\
 static __inline void __vcp(void *d, const void *s, int n) { unsigned char *p = (unsigned char *)d; const unsigned char *q = (const unsigned char *)s; while (n-- > 0) *p++ = *q++; }\n\
 static __inline __m128 __vmk(const void *s, int n) { __m128 o; unsigned char z[16] = {0}; __vcp(z, s, n); __vcp(&o, z, 16); return o; }\n\
 static __inline __m128 __nv_id(__m128 x) { return x; }\n\
+static __inline __m128 __nv_v256(__m256 x) { return __vmk(&x, 16); }\n\
 static __inline __m128 __nv_i(int64_t x) { return __vmk(&x, 8); }\n\
 static __inline __m128 __nv_d(double x) { return __vmk(&x, 8); }\n\
 static __inline __m128 __nv_f(float x) { return __vmk(&x, 4); }\n\
-#define __nv(x) _Generic((x), __m128: __nv_id, double: __nv_d, float: __nv_f, default: __nv_i)(x)\n";
+#define __nv(x) _Generic((x), __m128: __nv_id, __m256: __nv_v256, double: __nv_d, float: __nv_f, default: __nv_i)(x)\n\
+static __inline __m256 __vmk256(const void *s, int n) { __m256 o; unsigned char z[32] = {0}; __vcp(z, s, n); __vcp(&o, z, 32); return o; }\n\
+static __inline __m256 __nv256_id(__m256 x) { return x; }\n\
+static __inline __m256 __nv256_v128(__m128 x) { return __vmk256(&x, 16); }\n\
+static __inline __m256 __nv256_i(int64_t x) { return __vmk256(&x, 8); }\n\
+static __inline __m256 __nv256_d(double x) { return __vmk256(&x, 8); }\n\
+static __inline __m256 __nv256_f(float x) { return __vmk256(&x, 4); }\n\
+#define __nv256(x) _Generic((x), __m256: __nv256_id, __m128: __nv256_v128, double: __nv256_d, float: __nv256_f, default: __nv256_i)(x)\n";
 
-/// An SSE intrinsic that gives a number, not a vector (`pmovmskb`'s
+/// An SSE/AVX intrinsic that gives a number, not a vector (`pmovmskb`'s
 /// `_mm_movemask_epi8`, `pextrw`'s `_mm_extract_epi16`, `ptest`'s
-/// `_mm_testz_si128`): its result isn't a vector's low lane.
+/// `_mm_testz_si128`, `vptest`'s `_mm256_testz_si256`): its result isn't
+/// a vector's low lane.
 pub fn sse_scalar(name: &str) -> bool {
-    name.strip_prefix("_mm_").is_some_and(|s| {
-        s.starts_with("movemask_") || s.starts_with("extract_") || s.starts_with("test")
-    })
+    name.strip_prefix("_mm_")
+        .or_else(|| name.strip_prefix("_mm256_"))
+        .is_some_and(|s| {
+            s.starts_with("movemask_") || s.starts_with("extract_") || s.starts_with("test")
+        })
 }
 
 /// The operations, longest first where one is the start of another.
@@ -771,8 +782,31 @@ fn limits(ty: &str) -> (String, String) {
 /// `__m128i` and `__m128d`, not the code's `__m128`): `_mm_add_epi32`
 /// as `__s_mm_add_epi32`, lane by lane.
 pub fn sse(name: &str) -> Option<String> {
-    let s = name.strip_prefix("_mm_")?;
     let f = format!("__s{name}");
+    if let Some(s) = name.strip_prefix("_mm256_") {
+        return match s {
+            "setzero_si256" => Some(format!(
+                "static __inline __m256 {f}(void) {{ unsigned char z[32] = {{0}}; return __vmk256(z, 32); }}\n#define {name}() {f}()"
+            )),
+            "testz_si256" => Some(format!(
+                "static __inline int {f}(__m256 X, __m256 Y) {{ uint64_t x[4], y[4]; __vcp(x, &X, 32); __vcp(y, &Y, 32); for (int i = 0; i < 4; i++) if (x[i] & y[i]) return 0; return 1; }}\n#define {name}(a, b) {f}(__nv256(a), __nv256(b))"
+            )),
+            "cmpeq_epi8" => Some(format!(
+                "static __inline __m256 {f}(__m256 X, __m256 Y) {{ int8_t x[32], y[32], r[32]; __vcp(x, &X, 32); __vcp(y, &Y, 32); for (int i = 0; i < 32; i++) r[i] = x[i] == y[i] ? -1 : 0; return __vmk256(r, 32); }}\n#define {name}(a, b) {f}(__nv256(a), __nv256(b))"
+            )),
+            "movemask_epi8" => Some(format!(
+                "static __inline int {f}(__m256 X) {{ uint8_t x[32]; uint32_t m = 0; __vcp(x, &X, 32); for (int i = 0; i < 32; i++) m |= ((uint32_t)(x[i] >> 7)) << i; return (int)m; }}\n#define {name}(a) {f}(__nv256(a))"
+            )),
+            "movemask_ps" => Some(format!(
+                "static __inline int {f}(__m256 X) {{ uint32_t x[8]; int m = 0; __vcp(x, &X, 32); for (int i = 0; i < 8; i++) m |= (int)(x[i] >> 31) << i; return m; }}\n#define {name}(a) {f}(__nv256(a))"
+            )),
+            "movemask_pd" => Some(format!(
+                "static __inline int {f}(__m256 X) {{ uint64_t x[4]; int m = 0; __vcp(x, &X, 32); for (int i = 0; i < 4; i++) m |= (int)(x[i] >> 63) << i; return m; }}\n#define {name}(a) {f}(__nv256(a))"
+            )),
+            _ => None,
+        };
+    }
+    let s = name.strip_prefix("_mm_")?;
     if let Some(c) = x86_crypto(name, &f) {
         return Some(c);
     }
@@ -929,6 +963,36 @@ pub fn sse(name: &str) -> Option<String> {
             "a, b",
             "r[i] = (uint16_t)((x[i] + y[i] + 1) >> 1);",
             "uint16_t",
+        )),
+        "broadcastb_epi8" => Some(bytes("__m128 X", "a", "r[i] = x[0];", "int8_t")),
+        "broadcastw_epi16" => Some(bytes("__m128 X", "a", "r[i] = x[0];", "int16_t")),
+        "broadcastd_epi32" => Some(bytes("__m128 X", "a", "r[i] = x[0];", "int32_t")),
+        "broadcastq_epi64" => Some(bytes("__m128 X", "a", "r[i] = x[0];", "int64_t")),
+        "broadcast_ss" => Some(bytes("__m128 X", "a", "r[i] = x[0];", "float")),
+        "broadcast_sd" => Some(bytes("__m128 X", "a", "r[i] = x[0];", "double")),
+        "fmadd_ps" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = x[i] * y[i] + z[i];",
+            "float",
+        )),
+        "fmadd_pd" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = x[i] * y[i] + z[i];",
+            "double",
+        )),
+        "fmsub_ps" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = x[i] * y[i] - z[i];",
+            "float",
+        )),
+        "fmsub_pd" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = x[i] * y[i] - z[i];",
+            "double",
         )),
         _ => None,
     };

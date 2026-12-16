@@ -486,6 +486,7 @@ class PEImage:
         self.iat = {}        # import name -> its slot in the import address table
         self.dll = {}        # import name -> its DLL (lower case)
         self.pops = {}       # 32-bit x86: function address -> what its `ret N` takes (setup())
+        self.call_pops = {}  # 32-bit x86: a call's return address -> what its callee takes (847)
         self._d = d
         if len(dirs) > 1 and dirs[1][0]:
             self.link_imports(dirs[1][0])
@@ -624,6 +625,17 @@ class Placed:
                 if a in image.thumb:
                     return a | 1
                 return image.data_slots.get(a, a)
+            # A global Kire names by its address where the binary doesn't
+            # name it (`fp_312648`, a stripped FreeBSD SQLite's table of
+            # system calls): there, as for PE's objects. (Had been a stub:
+            # the call through it went to the stub's trap bytes,
+            # `0xcccccccccccccccc`.) Change 867,
+            # `DIFFTEST_ELF_ADDR_NAMES_OFF`.
+            mm = re.fullmatch(r"(?:g|fp)_([0-9a-f]+)", n)
+            if mm and not os.environ.get("DIFFTEST_ELF_ADDR_NAMES_OFF"):
+                a = image.base + int(mm.group(1), 16)
+                if image.seg_of(a):
+                    return image.data_slots.get(a, a)
             self.unknown.add(n)
             return image.stub(n)
 
@@ -2005,6 +2017,24 @@ class Machine:
             self.done = True
             uc.emu_stop()
             return
+        # (AArch64's `brk #imm` with a number of its own, not the stand-ins'
+        # `brk #0`: Windows' `__fastfail` (`brk #0xf003`) or
+        # `__debugbreak` (`#0xf000`), a trap on both sides, as x86's `int
+        # 0x29` is (which number not compared: the C writes
+        # `__breakpoint(0xf003)` as `__debugbreak()`), not a call to
+        # wherever it is. Before change 838 a
+        # call to that address, which differs between the binary and the
+        # recompiled code (MSVC ARM64's `__scrt_fastfail`, `_invoke_watson`).
+        # `DIFFTEST_BRK_AS_CALL`: as before.)
+        if self.arm and not os.environ.get("DIFFTEST_BRK_AS_CALL"):
+            try:
+                word = struct.unpack("<I", uc.mem_read(at, 4))[0]
+            except UcError:
+                word = 0
+            if word & 0xFFE0_001F == 0xD420_0000 and (word >> 5) & 0xFFFF:
+                self.result = ("trap", None)
+                uc.emu_stop()
+                return
         name = self.image.stub_names.get(at) or self.names.get(at - self.image.base) or hex(at)
         # A function that only jumps on (MSVC's CRT `free` to `_free_base`):
         # the call is the one it jumps to, which decompiled code may name
@@ -2091,6 +2121,21 @@ class Machine:
             uc.reg_write(UC_X86_REG_RSP, sp + 8)
             uc.reg_write(UC_X86_REG_RIP, ra)
             return
+        # (`TerminateProcess(GetCurrentProcess(), code)`: the process
+        # ends there, as Kire takes it (`ends_own_process`); the handle
+        # the stand-in for `GetCurrentProcess` gave, or the pseudo-handle
+        # -1. Before change 838 it returned, and the binary went on to
+        # `ExitProcess` where the C the decompiler wrote for MSVC's
+        # `exit_or_terminate_process` returned. `DIFFTEST_TERMINATE_SELF_RETURNS`:
+        # as before.)
+        if rec == "TerminateProcess" and not os.environ.get("DIFFTEST_TERMINATE_SELF_RETURNS"):
+            a = self.args(self.protos.get(name, (None, None))[1] or [], conv=self.conv.get(name))
+            h = self.first_word()
+            if h is not None and (h in self.own_process or h in (0xFFFF_FFFF, MASK)):
+                self.calls.append((rec, a))
+                self.result = ("noreturn", rec)
+                uc.emu_stop()
+                return
         if name in self.noreturn or rec in ("__stack_chk_fail", "abort", "exit", "_exit", "__assert_fail", "longjmp", "__longjmp_chk",
                     "siglongjmp", "__cxa_throw", "_Unwind_Resume", "__fortify_fail", "__chk_fail",
                     "ExitProcess", "_assert", "_wassert", "__report_gsfailure", "RaiseException",
@@ -2189,6 +2234,19 @@ class Machine:
                     fret = f
                 else:
                     self.uc.reg_write(self.REG_FRET, bits)
+        # (`GetProcAddress(module, "SHGetKnownFolderPath")`, `dlsym(h,
+        # "f")`, not null: the stand-in of the function of that name, which
+        # the binary then calls through the pointer and C that names the
+        # function calls by its name (Kire's `looked_up.rs`): the same
+        # stand-in on both sides. Before change 853 a buffer, and the
+        # binary's call met the stand-in for code that isn't there: SDL3's
+        # `SDL_SYS_GetUserFolder`. `DIFFTEST_PROC_STUBS_OFF`: as before.)
+        if rec in ("GetProcAddress", "dlsym") and v and not os.environ.get("DIFFTEST_PROC_STUBS_OFF"):
+            proc = self.second_string()
+            if proc is not None:
+                v = self.image.stub(proc)
+        if rec == "GetCurrentProcess":
+            self.own_process.add(v & (0xFFFF_FFFF if self.x32 else MASK))
         if self.x32:
             self.ret_to_caller(v, at in self.image.stub_names, self.pops_of(name, at, params, conv))
             if fret is not None:
@@ -2212,6 +2270,39 @@ class Machine:
             # header's, `struct timeval`, which the C doesn't define.)
             w = zlib.crc32(repr((name, self.order(), "second")).encode())
             self.uc.reg_write(A64.UC_ARM64_REG_X1 if self.arm else UC_X86_REG_RDX, w)
+
+    def first_word(self):
+        """At a callee's first instruction: its first integer argument
+        as passed (32-bit x86: the word after the return address)."""
+        try:
+            if self.x32:
+                sp = self.uc.reg_read(X86.UC_X86_REG_ESP)
+                return struct.unpack("<I", self.uc.mem_read(sp + 4, 4))[0]
+            return self.uc.reg_read(self.int_regs[0]) & MASK
+        except (UcError, IndexError, AttributeError):
+            return None
+
+    def second_string(self):
+        """At a callee's first instruction: the C identifier its second
+        argument points at (`GetProcAddress`'s name), or None (an
+        ordinal, a pointer to anything else)."""
+        try:
+            if self.x32:
+                sp = self.uc.reg_read(X86.UC_X86_REG_ESP)
+                p = struct.unpack("<I", self.uc.mem_read(sp + 8, 4))[0]
+            elif self.a32:
+                p = self.uc.reg_read(A32.UC_ARM_REG_R1)
+            else:
+                p = self.uc.reg_read(self.int_regs[1]) & MASK
+            if p < 0x1_0000:
+                return None
+            b = bytes(self.uc.mem_read(p, 128))
+        except (UcError, IndexError, AttributeError):
+            return None
+        t = b.split(b"\0", 1)[0]
+        if len(t) == len(b) or not re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*", t):
+            return None
+        return t.decode()
 
     def pops_of(self, name, at, params, conv):
         """32-bit x86: what a callee standing in takes off the stack as it
@@ -2344,6 +2435,7 @@ class Machine:
             uc.mem_write(a, w)
         self.heap = 0
         self.calls = []
+        self.own_process = set()
         # (What the last void callee left in the result register: change 725.)
         self.void_left = None
         self.freed = set()
@@ -2354,6 +2446,9 @@ class Machine:
         uc = self.uc
         self.reset()
         self.pops_unknown = False
+        self.missing_pops = []
+        if binary:
+            self.learned_pops = []
         self.running_binary = binary
         rsp = STACK_TOP - 0x8000
         if self.x32:
@@ -2458,12 +2553,37 @@ class Machine:
                 break
             name = "(code at %s)" % fmt(self.norm(self.fetched))
             self.calls.append((name, "?"))
+            # (32-bit x86: what the callee takes off, as the manifest's
+            # `call_pops` gives it for the binary's call by its return
+            # address (Kire reading the caller's code: no `add esp, N`
+            # after it), and the recompiled code's same call, the n-th to
+            # code that isn't there, as the binary's n-th was. Change 847,
+            # `DIFFTEST_CALL_POPS_OFF`.)
+            pops = 0
+            known = False
+            if self.x32 and not os.environ.get("DIFFTEST_CALL_POPS_OFF"):
+                k = len(self.missing_pops)
+                if binary:
+                    try:
+                        sp = uc.reg_read(X86.UC_X86_REG_ESP)
+                        back = struct.unpack("<I", uc.mem_read(sp, 4))[0]
+                    except UcError:
+                        back = None
+                    if back is not None and back in getattr(self.image, "call_pops", {}):
+                        pops = self.image.call_pops[back]
+                        known = True
+                    self.missing_pops.append(pops if known else None)
+                    self.learned_pops = list(self.missing_pops)
+                else:
+                    if k < len(self.learned_pops) and self.learned_pops[k] is not None:
+                        pops = self.learned_pops[k]
+                    self.missing_pops.append(pops)
             # (32-bit x86, the binary's call: the caller not taking the
             # arguments off after it (`add esp, N`), the callee does, as
             # many as it takes, which a stand-in for code that isn't
             # there can't know: a C++ virtual call through a garbage
             # vtable, thiscall. What follows isn't the binary's.)
-            if binary and self.x32 and not os.environ.get("DIFFTEST_UNKNOWN_POPS_TRUSTED"):
+            if binary and self.x32 and not known and not os.environ.get("DIFFTEST_UNKNOWN_POPS_TRUSTED"):
                 try:
                     sp = uc.reg_read(X86.UC_X86_REG_ESP)
                     back = struct.unpack("<I", uc.mem_read(sp, 4))[0]
@@ -2472,7 +2592,7 @@ class Machine:
                         self.pops_unknown = True
                 except UcError:
                     pass
-            self.ret_to_caller(zlib.crc32(repr((name, self.order())).encode()))
+            self.ret_to_caller(zlib.crc32(repr((name, self.order())).encode()), pops=pops)
             start = self.at_pc()
         if self.done:
             if ret.kind == "f" and self.x32:
@@ -3256,6 +3376,7 @@ def setup(man):
         image = PEImage(man["binary"])
         if image.x32:
             image.pops = {int(a): n for a, n in man.get("pops", {}).items()}
+            image.call_pops = {int(a): n for a, n in man.get("call_pops", {}).items()}
     else:
         image = Image(man["binary"])
         if image.a32:
@@ -3348,10 +3469,15 @@ def main():
     common = None
     if a.cache:
         h = hashlib.sha256()
-        h.update(b"difftest cache 1\0")
+        h.update(b"difftest cache 2\0")
         h.update(open(os.path.abspath(__file__), "rb").read())
         h.update(open(man["binary"], "rb").read())
-        h.update(json.dumps([symbols, man["starts"], a.trials, a.seed], sort_keys=True).encode())
+        # (All the manifest says besides its functions and the binary's
+        # path: what each callee takes off, `pops` and `import_pops`, the
+        # Thumb functions. Before change 844 only the symbols and starts,
+        # so a verdict made with other `pops` (843's) was reused.)
+        rest = {k: v for k, v in man.items() if k not in ("functions", "binary")}
+        h.update(json.dumps([symbols, man["starts"], a.trials, a.seed, rest], sort_keys=True).encode())
         common = h.digest()
     hits = 0
     funcs = sorted(funcs, key=lambda f: f["address"])

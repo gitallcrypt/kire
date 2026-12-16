@@ -63,6 +63,14 @@ impl Printer<'_> {
     }
 
     pub(super) fn call_text(&self, c: &Callee, args: &[Expr]) -> String {
+        // (32-bit x86 on Windows, C that compiles: through a pointer whose
+        // callee takes its arguments off, as one that does. Change 846.)
+        let pops = self.call_pops.take();
+        if self.ctx.compilable.get()
+            && let Some(t) = self.callee_pops_call(c, args, pops)
+        {
+            return t;
+        }
         // (C that compiles: through a function pointer whose type returns
         // a struct through memory (Win64's 16-byte `SDL_GUID`), the first
         // register holds the hidden pointer: the struct stored there and
@@ -954,6 +962,233 @@ impl Printer<'_> {
     }
 
 
+    /// A call through a slot of the vtable of the object passed first,
+    /// whose callee takes `n` bytes of arguments off the stack (32-bit x86
+    /// on Windows, C that compiles): through it cast to a `__stdcall`
+    /// function taking the arguments (a COM method, `this` pushed), or,
+    /// one more argument than those bytes hold, `this` in ecx (MSVC's
+    /// thiscall), to a `__fastcall` one taking it and a dummy for edx (as
+    /// the decompiler declares thiscall methods: cl has no `__thiscall` in
+    /// C).
+    /// `((int64_t (__fastcall *)(void*, int32_t, void*))(*(void***)visitor)[2])
+    /// (visitor, 0, this)` in tinyxml2's `XMLDocument::Accept`, which had
+    /// been a cdecl call passing `this` on the stack. None when the
+    /// pointer's type already says how (a declared `WNDPROC`), or the
+    /// arguments don't fill those bytes.
+    fn callee_pops_call(&self, c: &Callee, args: &[Expr], pops: super::CallPops) -> Option<String> {
+        if !self.ctx.compilable.get()
+            || self.f.conv != crate::decompile::Conv::Cdecl32
+            || !self.ctx.pe
+            || crate::switches::on("KIRE_PTR_CALL_CONV_OFF")
+        {
+            return None;
+        }
+        let Callee::Ptr(e) = c else { return None };
+        // (The statement's own, or, the call folded into what reads its
+        // result, its slot's, a slot and count called once: the call's
+        // address, which the header's note names, for the run side by
+        // side; change 848.)
+        let k = crate::decompile::vtable_slot_of_first(c, args)?;
+        let (own, this_ecx) = match pops {
+            Some(own) => own,
+            None => {
+                let v = self.f.vcall_pops.get(&(k, args.len()))?;
+                let first = *v.first()?;
+                if v.iter().any(|x| *x != first) {
+                    return None;
+                }
+                first
+            }
+        };
+        // (A method taking nothing off, its object in ecx: MSVC's thiscall
+        // with no stack arguments, `__fastcall` with the dummy for edx,
+        // not `this` on the stack, where the callee doesn't look: tinyxml2's
+        // `ToText()`. Change 852, `KIRE_THIS_ECX_OFF`.)
+        let no_stack = own.is_none() && this_ecx && args.len() == 1 && !crate::switches::on("KIRE_THIS_ECX_OFF");
+        let (at, n) = match own {
+            Some(p) => p,
+            None if no_stack => (0, 0),
+            None => return None,
+        };
+        if !no_stack && (n == 0 || n % 4 != 0) {
+            return None;
+        }
+        if let Some(t) = self.fn_ptr_text(e)
+            && ["__stdcall", "__fastcall", "__thiscall", "__cdecl", "WINAPI", "CALLBACK", "APIENTRY"]
+                .iter()
+                .any(|k| t.contains(k))
+        {
+            return None;
+        }
+        // (Only a method in an object's vtable: what the caller's code
+        // shows of a call through another pointer can be the caller's
+        // cleanup put off past a branch, bzip2's `bzalloc` with its last
+        // argument pushed before one.)
+        // (A vtable's slot as the decompiler writes one, with the method's
+        // name when it is known.)
+        let vslot = || -> Option<(String, Expr)> {
+            let full = self.f.full;
+            let Expr::Load(a, w, _) = e else { return None };
+            let (vptr, k) = match &**a {
+                Expr::Bin(BinOp::Add, v, k, _) => match **k {
+                    Expr::Const(k, kw) => (&**v, sign_extend(k, kw)),
+                    _ => return None,
+                },
+                v => (v, 0),
+            };
+            let Expr::Load(obj, vw, _) = vptr else { return None };
+            if *w != full || *vw != full || k < 0 || k % full as i64 != 0 {
+                return None;
+            }
+            Some((format!("(*(void***){})[{}]", self.expr(obj, 15), k / full as i64), (**obj).clone()))
+        };
+        let (ptr, obj) = vslot()?;
+        if args.first() != Some(&obj) {
+            return None;
+        }
+        // Each argument's type and its 4-byte slots (an address the
+        // typing doesn't know, `&var_18`, `(char*)&__image + 0x10`, as a
+        // pointer).
+        let mut text = self.go_strings(args);
+        let typed: Vec<(&str, u32)> = args
+            .iter()
+            .zip(&text)
+            .map(|(a, s)| {
+                use crate::decompile::proto::TKind;
+                let t = crate::decompile::typing::expr_type(self, a);
+                match t.as_ref().map(|t| (t.kind, t.size)) {
+                    Some((TKind::Float, 8)) => ("double", 2),
+                    Some((TKind::Float, _)) => ("float", 1),
+                    Some((TKind::Pointer, _)) => ("void*", 1),
+                    Some((TKind::Int | TKind::Uint, 8)) => ("int64_t", 2),
+                    _ if s.starts_with('&') || s.starts_with('"') || s.starts_with("(char*)") || s.starts_with("L\"") => {
+                        ("void*", 1)
+                    }
+                    _ => ("int32_t", 1),
+                }
+            })
+            .collect();
+        let slots = |v: &[(&str, u32)]| v.iter().map(|t| t.1).sum::<u32>();
+        let want = n / 4;
+        let (conv, params) = if no_stack {
+            text.insert(1, "0".to_string());
+            ("__fastcall", vec!["void*", "int32_t"])
+        } else if slots(&typed) == want {
+            ("__stdcall", typed.iter().map(|t| t.0).collect::<Vec<_>>())
+        } else if !typed.is_empty() && typed[0].1 == 1 && slots(&typed[1..]) == want {
+            text.insert(1, "0".to_string());
+            let mut p = vec!["void*", "int32_t"];
+            p.extend(typed[1..].iter().map(|t| t.0));
+            ("__fastcall", p)
+        } else {
+            return None;
+        };
+        let ret = "int64_t";
+        let name = self
+            .virtual_call(c, args)
+            .and_then(|t| t.rfind(" /* ").filter(|_| t.ends_with(" */")).map(|i| t[i..].to_string()))
+            .unwrap_or_default();
+        // (The call's address and the bytes in a mark the function's
+        // text takes out, the calls whose casts are in it named in a note:
+        // change 848. Text printed and not used names none.)
+        let mark = if no_stack { String::new() } else { format!("{POPS_MARK}{at:#x} {n}*/") };
+        // (Through the member of its class's vtable struct, when the
+        // object's type says the class: change 850.)
+        if let Some(t) = self.vtbl_call(&obj, k, conv, &params, &text, &mark) {
+            return Some(t);
+        }
+        Some(format!("(({ret} ({conv}{mark} *)({})){ptr})({}){name}", params.join(", "), text.join(", ")))
+    }
+
+    /// C that compiles: a call through slot `k` (bytes) of the vtable of
+    /// `obj`, whose type is a pointer to a class holding its vtable
+    /// pointer first, as a call of that slot's member of the class's
+    /// vtable struct: `visitor->vtbl->VisitEnter(visitor, 0, this)`, the
+    /// member's type the one the cast would have had (`conv`, `params`;
+    /// none: `int64_t (*)()`), so the code compiles as it did. The struct
+    /// (`struct tinyxml2__XMLVisitor__vtbl`) is the unit's: the call
+    /// carries a mark (`print::VSLOT_MARK`) from which `emit` declares its
+    /// members, each named by its method (`slot_2` where none is known),
+    /// and gives the class's `vptr` a second name, `vtbl`, of that type
+    /// (`((struct X__vtbl*)p->vptr)->...` where it can't). Change 850,
+    /// `KIRE_VTABLE_STRUCTS_OFF`.
+    pub(super) fn vtbl_call(
+        &self,
+        obj: &Expr,
+        k: i64,
+        conv: &str,
+        params: &[&str],
+        args: &[String],
+        mark: &str,
+    ) -> Option<String> {
+        if !self.ctx.compilable.get() || crate::switches::on("KIRE_VTABLE_STRUCTS_OFF") {
+            return None;
+        }
+        let full = self.f.full;
+        if k < 0 || k % full as i64 != 0 {
+            return None;
+        }
+        let slot = k / full as i64;
+        // The class: the record the object points at, or the base at its
+        // start that holds the vtable pointer.
+        let t = crate::decompile::typing::expr_type(self, obj)?;
+        let mut r = self.env.record_of(t.pointee.as_deref()?)?;
+        for _ in 0..8 {
+            if r.union {
+                return None;
+            }
+            if r.fields.iter().any(|f| f.offset == 0 && f.name == "vptr") {
+                break;
+            }
+            let base = r.fields.iter().find(|f| f.offset == 0 && f.name.starts_with("base_"))?;
+            r = self.env.record_of(&base.ty)?;
+        }
+        let vptr = r.fields.iter().find(|f| f.offset == 0 && f.name == "vptr")?;
+        if vptr.ty.size != u32::from(full) || r.name.contains(['|', '*', '/']) {
+            return None;
+        }
+        // (As the printer writes the vtable pointer: through the object's
+        // members, which its declared type has; not `*(void**)obj`.)
+        let vp = self.expr(&Expr::Load(Box::new(obj.clone()), full, false), 16);
+        if !(vp.ends_with("->vptr") || vp.ends_with(".vptr"))
+            || vp.contains(VSLOT_MARK)
+            || r.fields.iter().any(|f| f.name == "vtbl")
+        {
+            return None;
+        }
+        // (A const method's other name, for a class with both:
+        // `ToText_const`.)
+        let (method, alt) = match self.virtual_method_name(obj, k) {
+            Some((n, sig)) => {
+                let m = crate::decompile::emit::member_ident(&n);
+                let alt = if sig.trim_end().ends_with(" const") { format!("{m}_const") } else { String::new() };
+                (m, alt)
+            }
+            None => (format!("slot_{slot}"), String::new()),
+        };
+        Some(format!(
+            "{mark}{VSLOT_MARK}{}|{slot}|{conv}|{}|{alt}|{}*/{vp}->{method}({})",
+            r.name,
+            params.join(", "),
+            vp.len(),
+            args.join(", ")
+        ))
+    }
+
+    /// The method in slot `k` (bytes) of `obj`'s class's vtable, by the
+    /// object's type: its name (`VisitEnter`; `sub_40c1d0`, the function
+    /// there, for a class known from RTTI alone) and signature, when
+    /// known (`bool () const`).
+    fn virtual_method_name(&self, obj: &Expr, k: i64) -> Option<(String, String)> {
+        let full = self.f.full;
+        let t = crate::decompile::typing::expr_type(self, obj)?;
+        let r = self.env.record_of(t.pointee.as_deref()?)?;
+        match self.env.virtual_method(r, (k / full as i64) as u32) {
+            Some(m) => Some(m),
+            None => Some((self.slot_function(&r.name, k)?, String::new())),
+        }
+    }
+
     /// A call through slot `k` of an object's vtable (`(*(*o + 8))(o)`),
     /// when the object's class and the method in that slot are known:
     /// `o->area()`. The object passed first is the method's `this` (on
@@ -1008,6 +1243,9 @@ impl Printer<'_> {
             let o = self.expr(obj, 15);
             let mut all = vec![o.clone()];
             all.extend(rest);
+            if let Some(t) = self.vtbl_call(obj, k, "", &[], &all, "") {
+                return Some(t);
+            }
             return Some(format!(
                 "((int64_t (*)())(*(void***){o})[{}])({}) /* {name} */",
                 k / full as i64,
@@ -1169,7 +1407,14 @@ impl Printer<'_> {
             }
             Expr::Call(c, _) => {
                 let n = match &**c {
-                    Callee::Named(n) => n.clone(),
+                    Callee::Named(n)
+                if self.ctx.rust
+                    && !self.ctx.compilable.get()
+                    && (n.starts_with("_R") || n.starts_with("_ZN")) =>
+            {
+                rust_call_name(n)
+            }
+            Callee::Named(n) => n.clone(),
                     Callee::Addr(a) => (self.ctx.name_at)(*a)?,
                     Callee::Ptr(_) => (self.ctx.name_at)(self.ctx.via(c)?)?,
                 };
@@ -1223,7 +1468,14 @@ impl Printer<'_> {
                     ..
                 } if *r == l => {
                     let n = match callee {
-                        Callee::Named(n) => n.clone(),
+                        Callee::Named(n)
+                if self.ctx.rust
+                    && !self.ctx.compilable.get()
+                    && (n.starts_with("_R") || n.starts_with("_ZN")) =>
+            {
+                rust_call_name(n)
+            }
+            Callee::Named(n) => n.clone(),
                         Callee::Addr(a) => (self.ctx.name_at)(*a)?,
                         Callee::Ptr(_) => return None,
                     };
@@ -1250,7 +1502,14 @@ impl Printer<'_> {
             match e {
                 Expr::Call(c, _) => {
                     let n = match &**c {
-                        Callee::Named(n) => n.clone(),
+                        Callee::Named(n)
+                if self.ctx.rust
+                    && !self.ctx.compilable.get()
+                    && (n.starts_with("_R") || n.starts_with("_ZN")) =>
+            {
+                rust_call_name(n)
+            }
+            Callee::Named(n) => n.clone(),
                         Callee::Addr(a) => (self.ctx.name_at)(*a)?,
                         Callee::Ptr(_) => return None,
                     };
@@ -1368,9 +1627,19 @@ impl Printer<'_> {
             {
                 format!("((int64_t (*)())((char*){n} + {off:#x}))")
             }
-            Callee::Addr(a) => (self.ctx.name_at)(*a)
-                .or_else(|| (self.ctx.inside)(*a).map(|(n, off)| format!("{n}+{off:#x}")))
-                .unwrap_or_else(|| format!("sub_{a:x}")),
+            Callee::Addr(a) => {
+                let name = (self.ctx.name_at)(*a)
+                    .or_else(|| (self.ctx.inside)(*a).map(|(n, off)| format!("{n}+{off:#x}")))
+                    .unwrap_or_else(|| format!("sub_{a:x}"));
+                if self.ctx.rust
+                    && !self.ctx.compilable.get()
+                    && (name.starts_with("_R") || name.starts_with("_ZN"))
+                {
+                    rust_call_name(&name)
+                } else {
+                    name
+                }
+            }
             // An import by an MSVC C++ name (`??2@YAPAXI@Z`): as the
             // source wrote it (`operator new`), not in compilable C.
             Callee::Named(n) if n.starts_with('?') && !self.ctx.compilable.get() => {
@@ -1379,6 +1648,13 @@ impl Printer<'_> {
             // (C that compiles: a function looked up by name kept in a
             // variable the debug information names, through it. Change 650.)
             Callee::Named(n) if let Some(v) = self.ctx.looked_up_rename(n) => format!("(*{v})"),
+            Callee::Named(n)
+                if self.ctx.rust
+                    && !self.ctx.compilable.get()
+                    && (n.starts_with("_R") || n.starts_with("_ZN")) =>
+            {
+                rust_call_name(n)
+            }
             Callee::Named(n) => n.clone(),
             // C that compiles: through a pointer that stands for a function
             // (a slot set once, SDL's dynamic API table, MinGW's `fp_`
@@ -1467,6 +1743,22 @@ impl crate::decompile::print::Printer<'_> {
         };
         self.ctx.resources.get(&(kind, v)).cloned()
     }
+}
+
+/// Demangle a Rust v0 (`_R...`) or legacy (`_ZN...`) symbol name for
+/// readability mode, stripping any trailing `::h<16-hex>` disambiguator hash.
+fn rust_call_name(n: &str) -> String {
+    let d = crate::symbols::demangle(n);
+    if d == n {
+        return n.to_string();
+    }
+    if let Some((base, hash)) = d.rsplit_once("::h")
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return base.to_string();
+    }
+    d
 }
 
 /// An MSVC C++ name as a call writes it: the function's qualified name,

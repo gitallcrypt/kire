@@ -775,6 +775,20 @@ pub fn disassemble_with(
     intel: bool,
     data: &[(u64, u64)],
 ) -> Result<Listing, String> {
+    // JVM `.class` method: emit `javap -c`-style bytecode listing.
+    if let Some(cf) = obj.jvm()
+        && let Some(method) = cf
+            .methods
+            .iter()
+            .find(|m| m.code.as_ref().is_some_and(|c| c.code_offset == address))
+    {
+        return Ok(Listing {
+            text: crate::jvm::bytecode::format_method_listing(cf, method),
+            truncated: false,
+            map: Vec::new(),
+            sources: Vec::new(),
+        });
+    }
     // .NET managed method: emit `ildasm`-style CIL listing instead of x86 bytes.
     if let Some(asm) = obj.dotnet()
         && let Some(method) = asm.method_at_va(address)

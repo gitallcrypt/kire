@@ -192,6 +192,11 @@ pub fn disassemble(
     mut lines: Option<(&LineInfo, &mut LineState)>,
     out: &mut String,
 ) {
+    // JVM `.class` file: disassemble Java bytecode (`javap -c` style).
+    if let Some(cf) = obj.jvm() {
+        out.push_str(&crate::jvm::bytecode::format_class_disasm(cf));
+        return;
+    }
     // IL-only .NET assembly: disassemble managed CIL methods (`ildasm`-style).
     if let Some(asm) = obj.dotnet()
         && asm.is_il_only()

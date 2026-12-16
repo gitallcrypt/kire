@@ -1565,7 +1565,7 @@ impl<'s, 'a> Explorer<'s, 'a> {
                     }
                     let x = self.eval(&mut st, e)?;
                     let x = self.smt.resize(x, self.smt.abits);
-                    for t in targets {
+                    for t in targets.iter().filter(|t| **t != super::TABLE_HOLE) {
                         let mut one = st.clone();
                         one.pc.push(format!("(= {x} {})", bv(*t, self.smt.abits)));
                         goto(self, one, *t)?;
@@ -2349,7 +2349,7 @@ fn reg_name(conv: Conv, r: u8, w: u8) -> String {
     match conv {
         Conv::SysV | Conv::Win64 | Conv::GoAmd64 => super::x86::reg_name(r, 64, w.max(4)),
         Conv::Cdecl32 => super::x86::reg_name(r, 32, 4),
-        Conv::Aapcs64 => super::arm64::reg_name(r, w.max(4)),
+        Conv::Aapcs64 | Conv::GoArm64 => super::arm64::reg_name(r, w.max(4)),
         Conv::Aapcs32 => super::arm32::reg_name(r, 4),
         Conv::O32 => super::mips::reg_name(r, 4),
     }

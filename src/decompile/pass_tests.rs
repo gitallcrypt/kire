@@ -48,6 +48,7 @@ impl Func {
             escaped: Default::default(),
             slot_webs: Default::default(),
             shared_objects: Default::default(),
+            vcall_pops: Default::default(),
             float_slots: Default::default(),
             notes: Vec::new(),
             jump_tables: Vec::new(),

@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "kire"
-version = "2026.12.14"
+version = "2026.12.16"
 dependencies = [
  "addr2line",
  "cab",

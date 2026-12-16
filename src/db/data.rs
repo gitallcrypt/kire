@@ -540,78 +540,175 @@ fn field_value(obj: &crate::model::Obj, ty: &str, b: &[u8]) -> Option<String> {
 /// `/api/binary/ID/global?at=ADDR`: the global variable the debug
 /// information says starts there, its struct type laid over its bytes
 /// field by field (each one's offset, type and value).
-pub fn global_overlay(conn: &Connection, id: i64, at: &str) -> ApiResult {
+/// `/api/binary/ID/global?at=ADDR[&type=STRUCT][&count=N]`: a global of a
+/// struct/union type (from debug info, or a struct type chosen by hand) laid
+/// over its bytes, with nested fields, arrays of structs, and little/big-endian
+/// bit fields.
+pub fn global_overlay(
+    conn: &Connection,
+    id: i64,
+    at: &str,
+    type_override: Option<&str>,
+    count: usize,
+) -> ApiResult {
     use object::Object as _;
     let a = parse_addr(at)?;
-    let (name, ty): (String, String) = conn
-        .query_row(
+    let (name, raw_ty): (String, String) = if let Some(ov) = type_override.map(str::trim).filter(|s| !s.is_empty()) {
+        (format!("at_0x{a:x}"), ov.to_string())
+    } else {
+        conn.query_row(
             "SELECT name, type FROM debug_globals WHERE binary_id = ?1 AND address = ?2",
             rusqlite::params![id, a as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .map_err(|_| (404, format!("no global with a type at 0x{a:x}")))?;
-    // Its type, a struct or a union of the binary, by name (`struct cfg`,
-    // `const cfg`, a typedef followed once).
-    let mut t = ty
-        .trim()
-        .trim_start_matches("const ")
-        .trim_start_matches("volatile ")
-        .trim_start_matches("struct ")
-        .trim_start_matches("union ")
-        .trim_start_matches("class ")
-        .trim()
-        .to_string();
-    let find = |n: &str| -> Option<(i64, String, i64, Option<String>)> {
-        conn.query_row(
-            "SELECT id, kind, COALESCE(size, 0), underlying FROM types WHERE binary_id = ?1 AND name = ?2 ORDER BY (kind = 'typedef'), members DESC LIMIT 1",
-            rusqlite::params![id, n],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok()
+        .map_err(|_| (404, format!("no global with a type at 0x{a:x}")))?
     };
-    let mut found = find(&t);
-    if let Some((_, kind, _, Some(u))) = &found
-        && kind == "typedef"
+    // Handle array-of-struct syntax (`struct Foo[4]` or `Foo[4]`).
+    let (ty, array_len) = if let Some((base, rest)) = raw_ty.split_once('[')
+        && let Some(n_str) = rest.strip_suffix(']')
+        && let Ok(n) = n_str.trim().parse::<usize>()
+        && n > 0
     {
-        t = u.trim_start_matches("struct ").trim_start_matches("union ").trim().to_string();
-        found = find(&t);
-    }
-    let Some((type_id, kind, size, _)) = found.filter(|f| matches!(f.1.as_str(), "struct" | "class" | "union") && f.2 > 0) else {
+        (base.trim().to_string(), n.min(64))
+    } else {
+        (raw_ty.clone(), 1usize)
+    };
+    let elem_count = if count > 1 { count.min(64) } else { array_len };
+
+    let clean_type_name = |s: &str| -> String {
+        s.trim()
+            .trim_start_matches("const ")
+            .trim_start_matches("volatile ")
+            .trim_start_matches("struct ")
+            .trim_start_matches("union ")
+            .trim_start_matches("class ")
+            .trim()
+            .to_string()
+    };
+    let find_struct = |name: &str| -> Option<(i64, String, i64)> {
+        let mut t = clean_type_name(name);
+        for _ in 0..4 {
+            let row: Option<(i64, String, i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT id, kind, COALESCE(size, 0), underlying FROM types WHERE binary_id = ?1 AND name = ?2 ORDER BY (kind = 'typedef'), members DESC LIMIT 1",
+                    rusqlite::params![id, t],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok();
+            match row {
+                Some((_, kind, _, Some(u))) if kind == "typedef" => {
+                    t = clean_type_name(&u);
+                }
+                Some((tid, kind, sz, _)) if matches!(kind.as_str(), "struct" | "class" | "union") && sz > 0 => {
+                    return Some((tid, kind, sz));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let Some((type_id, kind, size)) = find_struct(&ty) else {
         return Err((404, format!("{name}'s type, {ty}, isn't a struct the binary's types describe")));
     };
+
     type Field = (String, String, i64, i64, Option<i64>, Option<i64>);
-    let fields: Vec<Field> = conn
-        .prepare("SELECT name, type, COALESCE(offset, 0), COALESCE(size, 0), bit_offset, bit_size FROM type_members WHERE type_id = ?1 AND kind = 'field' ORDER BY offset, COALESCE(bit_offset, 0), idx")
-        .map_err(db_err)?
-        .query_map([type_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
-        .map_err(db_err)?
-        .collect::<Result<_, _>>()
-        .map_err(db_err)?;
+    type StructLookup<'a> = dyn Fn(&str) -> Option<(i64, String, i64)> + 'a;
+    let load_fields = |tid: i64| -> Result<Vec<Field>, (u16, String)> {
+        conn.prepare("SELECT name, type, COALESCE(offset, 0), COALESCE(size, 0), bit_offset, bit_size FROM type_members WHERE type_id = ?1 AND kind = 'field' ORDER BY offset, COALESCE(bit_offset, 0), idx")
+            .map_err(db_err)?
+            .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)
+    };
+
+    // Recursively flatten nested struct/union fields up to depth 4.
+    fn collect_fields(
+        load: &dyn Fn(i64) -> Result<Vec<Field>, (u16, String)>,
+        find: &StructLookup<'_>,
+        tid: i64,
+        prefix: &str,
+        base_off: i64,
+        depth: usize,
+        out: &mut Vec<Field>,
+    ) -> Result<(), (u16, String)> {
+        for (n, fty, off, fsize, bit_off, bits) in load(tid)? {
+            let full_name = if prefix.is_empty() {
+                n.clone()
+            } else {
+                format!("{prefix}.{n}")
+            };
+            let abs_off = base_off + off;
+            if depth < 4
+                && bit_off.is_none()
+                && !fty.contains('*')
+                && !fty.contains('[')
+                && let Some((sub_tid, _, _)) = find(&fty)
+                && sub_tid != tid
+            {
+                collect_fields(load, find, sub_tid, &full_name, abs_off, depth + 1, out)?;
+            } else {
+                out.push((full_name, fty, abs_off, fsize, bit_off, bits));
+            }
+        }
+        Ok(())
+    }
+
+    let mut flat_fields = Vec::new();
+    collect_fields(&load_fields, &find_struct, type_id, "", 0, 0, &mut flat_fields)?;
+
+    let total_size = size * elem_count as i64;
     with_obj(conn, id, |obj, _| {
-        let whole = dataview::bytes_at(obj, a, size as u64);
-        let rows: Vec<Value> = fields
-            .iter()
-            .map(|(n, fty, off, fsize, bit_off, bits)| {
-                let b = whole.and_then(|w| w.get(*off as usize..(*off + *fsize) as usize));
-                // A bit field: its bits of the unit it is in (bit 0 the
-                // lowest, as DWARF 4's data_bit_offset counts on
-                // little-endian machines).
+        let is_le = obj.file.as_ref().is_none_or(|f| f.is_little_endian());
+        let whole = dataview::bytes_at(obj, a, total_size as u64);
+        let mut rows: Vec<Value> = Vec::new();
+        for elem in 0..elem_count {
+            let elem_off = (elem as i64) * size;
+            for (n, fty, off, fsize, bit_off, bits) in &flat_fields {
+                let total_off = elem_off + *off;
+                let b = whole.and_then(|w| w.get(total_off as usize..(total_off + *fsize) as usize));
                 let value = match (bit_off, bits) {
-                    // (Big-endian machines count them the other way: no value there yet.)
-                    (Some(o), Some(k)) => b.filter(|_| *k < 64 && obj.file.as_ref().is_none_or(|f| f.is_little_endian())).and_then(|b| {
-                        let u: u64 = dataview::value(obj, &format!("u{}", 8 * b.len()), b)?.parse().ok()?;
-                        Some(((u >> o) & ((1u64 << k) - 1)).to_string())
+                    (Some(o), Some(k)) if *k > 0 && *k < 64 => b.and_then(|b| {
+                        let unit_bits = (8 * b.len()) as i64;
+                        let u: u64 = dataview::value(obj, &format!("u{unit_bits}"), b)?.parse().ok()?;
+                        let shift = if is_le { *o } else { unit_bits - *o - *k };
+                        if !(0..64).contains(&shift) {
+                            return None;
+                        }
+                        Some(((u >> shift) & ((1u64 << k) - 1)).to_string())
                     }),
                     _ => b.and_then(|b| field_value(obj, fty, b)),
                 };
-                json!({ "name": n, "type": fty, "offset": off, "size": fsize,
-                        "bit_offset": bit_off, "bit_size": bits,
-                        "address": hex(a + *off as u64),
-                        "bytes": b.map(dataview::hex),
-                        "value": value })
-            })
-            .collect();
-        Ok(json!({ "name": name, "type": ty, "type_id": type_id, "kind": kind, "address": hex(a),
-                   "size": size, "in_file": whole.is_some(), "fields": rows }))
+                let field_name = if elem_count > 1 {
+                    format!("[{elem}].{n}")
+                } else {
+                    n.clone()
+                };
+                rows.push(json!({
+                    "name": field_name,
+                    "type": fty,
+                    "offset": total_off,
+                    "size": fsize,
+                    "bit_offset": bit_off,
+                    "bit_size": bits,
+                    "address": hex(a + total_off as u64),
+                    "bytes": b.map(dataview::hex),
+                    "value": value,
+                }));
+            }
+        }
+        Ok(json!({
+            "name": name,
+            "type": raw_ty,
+            "type_id": type_id,
+            "kind": kind,
+            "address": hex(a),
+            "size": total_size,
+            "element_size": size,
+            "count": elem_count,
+            "in_file": whole.is_some(),
+            "fields": rows,
+        }))
     })
 }

@@ -1243,7 +1243,7 @@ choosing between two stores to the same stack argument by it).
 
 `tools/corpus/corpus.py` does the same at scale with real programs: it
 fetches known versions of zlib, bzip2, Lua, SQLite, tinyxml2, BusyBox,
-curl, OpenSSL and ripgrep, builds them with debug information (gcc and
+curl, xz, OpenSSL and ripgrep, builds them with debug information (gcc and
 clang `-O2`, MinGW-w64's gcc `-O2` for Windows, cargo), takes a Windows
 program as its makers release it (SDL 3.2.24's own build with Visual
 Studio 2022, `/O2`, with its PDBs, for x64, x86 and arm64; `--no-windows`
