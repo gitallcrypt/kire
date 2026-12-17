@@ -2,7 +2,8 @@
 
 How the program's output is checked, from one function to the whole
 corpus. Every change to the decompiler is measured by at least one of
-these before it is kept.
+these before it is kept. What has to be installed for each:
+[test-setup.md](test-setup.md).
 
 ## Against the source: `db check-decompiler`
 
@@ -225,6 +226,40 @@ When a batch makes the hold-out worse, `--switch NAME` (again for more)
 runs it with a change's switch on (each change has one, in
 [switches.md](switches.md)): the run whose loss goes away names the
 change, without looking at the hold-out's code.
+
+## Lua bytecode and WebAssembly: `tools/corpus/bytecode.py`
+
+The Lua decompiler is measured on Lua's own test suite (`testes/` of
+Lua 5.4.7 and 5.3.6, from Lua's repository): each test file compiled
+with that version's `luac`, with its debug information and stripped
+(`-s`), and checked three ways:
+
+- **functions parse**: each function of the chunk decompiled on its own
+  (`kire --decompile=ADDRESS`) and given to `luac -p`;
+- **files parse**: the whole chunk decompiled, given to `luac -p`;
+- **run**: the decompiled file run with that version's `lua` in a copy
+  of `testes/`, against the original bytecode run the same way. The tests
+  check themselves with `assert`, so a run that ends without an error is
+  "the same"; a file whose original fails here (some need Lua's C test
+  library, or the debug information `-s` takes away) gives no verdict.
+
+A decompiler that drops a condition (`assert(true)`) passes more
+asserts, not fewer, so "the same" is the weakest of the three; the
+errors are listed by kind to show what to fix. It needs `lua5.3`,
+`lua5.4` and their `luac`s (docs/test-setup.md) and runs Lua's tests in
+Lua's own VM, on Linux.
+
+WebAssembly (`--what wasm`): zlib's `minigzip` and bzip2 built with
+clang for WASI (`--target=wasm32-wasi -O2 -g`, Ubuntu's `wasi-libc`),
+each function decompiled on its own and compiled as C for the same
+target (`clang -fsyntax-only`), after the module's own declarations as
+Kire writes them (its imports, globals, helpers and fixed addresses)
+and a prototype of each of its functions. Then the whole module's C is
+built again as a module (clang for WASI, its own memory placed above the
+original's, which gets the original's data before it starts) and run
+against the original (wasmtime for Python, with a fuel limit): each
+program compresses a file twice and decompresses the result, and the
+two must give the same exit code and the same bytes.
 
 ## Smaller tools
 

@@ -1302,10 +1302,40 @@ async function dataTab(body, id, params) {
   const tbody = h("tbody", {});
   for (const r of d.rows) tbody.append(...dataRow(id, r, target));
   const head = h("tr", {}, ["Address", "Bytes", "What", "Used by"].map((c) => h("th", { scope: "col" }, c)));
+  // Hexcopy export helpers: copy visible bytes as C array, Python bytes, Rust slice, or YARA hex.
+  const copyBar = h("span", { style: "margin-left:10px;display:inline-flex;gap:4px;align-items:center;" });
+  const collectBytes = () => {
+    const out = [];
+    for (const r of d.rows) {
+      if (!r.bytes) continue;
+      for (const tok of String(r.bytes).trim().split(/\s+/)) {
+        if (/^[0-9a-fA-F]{2}$/.test(tok)) out.push(tok.toLowerCase());
+      }
+      if (out.length >= 256) break;
+    }
+    return out;
+  };
+  const makeCopyBtn = (label, fmt) => {
+    const btn = h("button", { type: "button", class: "button", style: "padding:1px 6px;font-size:11px;" }, label);
+    btn.onclick = async () => {
+      const bs = collectBytes();
+      if (!bs.length) return;
+      const text = fmt(bs);
+      try { await navigator.clipboard.writeText(text); btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = label; }, 1200); } catch {}
+    };
+    return btn;
+  };
+  copyBar.append(
+    makeCopyBtn("Copy C", (bs) => `const uint8_t data[${bs.length}] = { ${bs.map((b) => "0x" + b).join(", ")} };`),
+    makeCopyBtn("Copy Py", (bs) => `data = b"${bs.map((b) => "\\x" + b).join("")}"`),
+    makeCopyBtn("Copy Rust", (bs) => `const DATA: &[u8] = &[${bs.map((b) => "0x" + b).join(", ")}];`),
+    makeCopyBtn("Copy YARA", (bs) => `{ ${bs.join(" ")} }`),
+  );
   body.append(h("p", { class: "note" },
       `Section ${d.section} (${d.section_address}, ${size(d.section_size)})`,
       d.code ? ": code; its functions are easier to read in their own view." : "",
-      " ", h("a", { href: `#/b/${id}/data?at=${d.section_address}` }, "Its start")),
+      " ", h("a", { href: `#/b/${id}/data?at=${d.section_address}` }, "Its start"),
+      copyBar),
     h("div", { class: "table-wrap" }, h("table", { class: "data" }, h("thead", {}, head), tbody)));
   let next = d.next;
   const more = h("button", { type: "button" }, "More");
@@ -1678,28 +1708,80 @@ async function renderFunction(page, fid, params, seq) {
   page.append(functionComment(d, fid));
   // YARA rule generator toggle
   {
-    const yaraBox = h("div", { style: "margin: 8px 0;" });
+    const toolBox = h("div", { style: "margin: 8px 0;" });
+    const btnRow = h("div", { style: "display:flex;gap:6px;flex-wrap:wrap;" });
     const yaraBtn = h("button", { type: "button", class: "button" }, "YARA rule");
-    const yaraOut = h("div");
+    const xrefBtn = h("button", { type: "button", class: "button" }, "Xref snippets");
+    const irBtn = h("button", { type: "button", class: "button" }, "Inspect IR");
+    const sliceBtn = h("button", { type: "button", class: "button" }, "Slice var");
+    const graphBtn = h("button", { type: "button", class: "button" }, "JSON graph");
+    const panelOut = h("div");
+    const preStyle = "overflow:auto;padding:10px;border:1px solid var(--rule);border-radius:8px;background:var(--surface);margin-top:6px;max-height:420px;";
     yaraBtn.onclick = async () => {
-      if (yaraOut.childNodes.length) {
-        yaraOut.hidden = !yaraOut.hidden;
-        yaraBtn.textContent = yaraOut.hidden ? "Show YARA rule" : "Hide YARA rule";
-        return;
-      }
       yaraBtn.disabled = true;
       try {
         const res = await api(`function/${fid}/yara`);
-        yaraOut.replaceChildren(h("pre", { class: "code", style: "overflow:auto;padding:10px;border:1px solid var(--rule);border-radius:8px;background:var(--surface);margin-top:6px;" }, res.rule));
-        yaraBtn.textContent = "Hide YARA rule";
+        panelOut.replaceChildren(h("pre", { class: "code", style: preStyle }, res.rule));
       } catch (err) {
-        yaraOut.replaceChildren(h("p", { class: "note" }, err.message));
-      } finally {
-        yaraBtn.disabled = false;
-      }
+        panelOut.replaceChildren(h("p", { class: "note" }, err.message));
+      } finally { yaraBtn.disabled = false; }
     };
-    yaraBox.append(yaraBtn, yaraOut);
-    page.append(yaraBox);
+    xrefBtn.onclick = async () => {
+      xrefBtn.disabled = true;
+      try {
+        const res = await api(`function/${fid}/xref-snippets`);
+        if (!res.snippets || !res.snippets.length) {
+          panelOut.replaceChildren(h("p", { class: "note" }, "No cached caller decompilation snippets found."));
+        } else {
+          const wrap = h("div", { style: "margin-top:6px;" });
+          for (const s of res.snippets) {
+            wrap.append(
+              h("div", { style: "margin:6px 0;" },
+                h("a", { href: `#/f/${s.caller_id}`, class: "code" }, `${s.caller} (${s.caller_address}:${s.line})`),
+                h("pre", { class: "code", style: preStyle }, s.snippet)),
+            );
+          }
+          panelOut.replaceChildren(wrap);
+        }
+      } catch (err) {
+        panelOut.replaceChildren(h("p", { class: "note" }, err.message));
+      } finally { xrefBtn.disabled = false; }
+    };
+    irBtn.onclick = async () => {
+      irBtn.disabled = true;
+      try {
+        const res = await api(`function/${fid}/ir`);
+        panelOut.replaceChildren(h("pre", { class: "code", style: preStyle }, res.ir));
+      } catch (err) {
+        panelOut.replaceChildren(h("p", { class: "note" }, err.message));
+      } finally { irBtn.disabled = false; }
+    };
+    sliceBtn.onclick = async () => {
+      const vname = window.prompt("Variable or parameter name to slice (e.g. a1, var_10):");
+      if (!vname) return;
+      const dir = window.confirm("OK = backward slice (where did it come from?)\nCancel = forward slice (where does it go?)") ? "backward" : "forward";
+      sliceBtn.disabled = true;
+      try {
+        const res = await api(`function/${fid}/slice?var=${encodeURIComponent(vname)}&dir=${dir}`);
+        const text = `// ${res.direction} slice of '${res.variable}' (vars: ${(res.dependent_vars || []).join(", ")})\n` +
+          (res.lines || []).map((l) => `${String(l.line).padStart(4)}: ${l.text}`).join("\n");
+        panelOut.replaceChildren(h("pre", { class: "code", style: preStyle }, text));
+      } catch (err) {
+        panelOut.replaceChildren(h("p", { class: "note" }, err.message));
+      } finally { sliceBtn.disabled = false; }
+    };
+    graphBtn.onclick = async () => {
+      graphBtn.disabled = true;
+      try {
+        const res = await api(`function/${fid}/decompile-graph?mode=thorough`);
+        panelOut.replaceChildren(h("pre", { class: "code", style: preStyle }, JSON.stringify(res, null, 2)));
+      } catch (err) {
+        panelOut.replaceChildren(h("p", { class: "note" }, err.message));
+      } finally { graphBtn.disabled = false; }
+    };
+    btnRow.append(yaraBtn, xrefBtn, irBtn, sliceBtn, graphBtn);
+    toolBox.append(btnRow, panelOut);
+    page.append(toolBox);
   }
   // The disassembly first, then calls and callers, then exception
   // handling (filled in when the tables have been read).

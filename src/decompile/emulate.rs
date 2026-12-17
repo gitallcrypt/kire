@@ -1238,6 +1238,82 @@ fn win_args(name: &str) -> Option<u32> {
     })
 }
 
+fn is_vm_sec_name(name: &str) -> bool {
+    name.starts_with(".vmp")
+        || matches!(
+            name,
+            ".vlizer" | ".rtcod" | ".themida" | ".winlice" | ".oreans"
+        )
+}
+
+/// Extract PE `IMAGE_TLS_DIRECTORY` callback VAs (`DataDirectory[9]`),
+/// returning `(image_base, callback_vas)`.
+pub(crate) fn pe_tls_callbacks(obj: &crate::model::Obj) -> (u64, Vec<u64>) {
+    use object::LittleEndian as LE;
+    use object::pe;
+    use object::read::pe::{ImageNtHeaders, PeFile};
+
+    fn read_va_bytes<'a>(obj: &'a crate::model::Obj<'a>, va: u64, len: usize) -> Option<&'a [u8]> {
+        let sec = obj
+            .sections
+            .iter()
+            .find(|s| s.contents && va >= s.vma && va.saturating_add(len as u64) <= s.vma + s.data.len() as u64)?;
+        let off = (va - sec.vma) as usize;
+        Some(&sec.data[off..off + len])
+    }
+
+    fn of<Pe: ImageNtHeaders>(obj: &crate::model::Obj, p: &PeFile<Pe>, is_64: bool) -> (u64, Vec<u64>) {
+        use object::Object;
+        let base = p.relative_address_base();
+        let Some(dir) = p.data_directories().get(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
+            return (base, Vec::new());
+        };
+        let rva = dir.virtual_address.get(LE) as u64;
+        if rva == 0 {
+            return (base, Vec::new());
+        }
+        let tls_va = base.wrapping_add(rva);
+        let ptr_w = if is_64 { 8usize } else { 4usize };
+        let cb_field_off = if is_64 { 24usize } else { 12usize };
+        let Some(tls_bytes) = read_va_bytes(obj, tls_va, cb_field_off + ptr_w) else {
+            return (base, Vec::new());
+        };
+        let cb_table_va = if is_64 {
+            u64::from_le_bytes(tls_bytes[cb_field_off..cb_field_off + 8].try_into().unwrap())
+        } else {
+            u32::from_le_bytes(tls_bytes[cb_field_off..cb_field_off + 4].try_into().unwrap()) as u64
+        };
+        if cb_table_va == 0 {
+            return (base, Vec::new());
+        }
+        let mut cbs = Vec::new();
+        for i in 0..32u64 {
+            let entry_va = cb_table_va.wrapping_add(i * ptr_w as u64);
+            let Some(eb) = read_va_bytes(obj, entry_va, ptr_w) else {
+                break;
+            };
+            let cb_va = if is_64 {
+                u64::from_le_bytes(eb.try_into().unwrap())
+            } else {
+                u32::from_le_bytes(eb.try_into().unwrap()) as u64
+            };
+            if cb_va == 0 {
+                break;
+            }
+            if obj.sections.iter().any(|s| s.code && s.contains(cb_va)) {
+                cbs.push(cb_va);
+            }
+        }
+        (base, cbs)
+    }
+
+    match obj.file.as_ref() {
+        Some(object::File::Pe32(p)) => of(obj, p, false),
+        Some(object::File::Pe64(p)) => of(obj, p, true),
+        _ => (0, Vec::new()),
+    }
+}
+
 impl<'a> Machine<'a> {
     /// Another module placed where its file says (an object laid out for
     /// that address, `objlink::link_with`), its functions named by its
@@ -12072,7 +12148,12 @@ impl Machine<'_> {
         if obj.sections.iter().any(|s| s.name == ".rsoheap") {
             return;
         }
-        let has_vmp_named = obj.sections.iter().any(|s| s.name.starts_with(".vmp"));
+        let has_vm_sec = obj.sections.iter().any(|s| is_vm_sec_name(&s.name));
+        let (pe_base, pe_tls_cbs) = if obj.format_name.starts_with("pe") {
+            pe_tls_callbacks(obj)
+        } else {
+            (0, Vec::new())
+        };
         let has_multi_load_elf = obj.is_elf()
             && obj
                 .sections
@@ -12080,7 +12161,7 @@ impl Machine<'_> {
                 .filter(|s| s.code && s.name.starts_with("load_"))
                 .count()
                 >= 2;
-        if !has_vmp_named && !has_multi_load_elf {
+        if !has_vm_sec && !has_multi_load_elf && pe_tls_cbs.is_empty() {
             return;
         }
         let ctx_ref = self.ctx;
@@ -12110,7 +12191,7 @@ impl Machine<'_> {
                 if let Some((tags, _)) = elf_dynamic_tags(obj.data)
                     && let Some(&init_va) = tags.get(&12)
                     && obj.sections.iter().any(|s| {
-                        (s.name.starts_with(".vmp")
+                        (is_vm_sec_name(&s.name)
                             || (has_multi_load_elf && Some(s.vma) != first_code_vma))
                             && s.contains(init_va)
                     })
@@ -12122,17 +12203,27 @@ impl Machine<'_> {
             } else if obj.format_name.starts_with("pe")
                 && let Some(file) = obj.file.as_ref()
             {
+                // Run PE TLS callbacks (`DLL_PROCESS_ATTACH = 1`) before the entry
+                // point, matching the Windows loader (used by Themida, WinLicense,
+                // Code Virtualizer, and VMProtect to initialize VM context pools).
+                for &cb in &pe_tls_cbs {
+                    let r = m.call(cb, &[Arg::Int(pe_base as i64), Arg::Int(1), Arg::Int(0)]);
+                    if r.reached.is_none() {
+                        m.restore_pre_error_if_any();
+                    }
+                    ran = true;
+                }
                 let entry = object::Object::entry(file);
                 let entry_in_vmp = obj
                     .sections
                     .iter()
-                    .any(|s| s.name.starts_with(".vmp") && s.contains(entry));
+                    .any(|s| is_vm_sec_name(&s.name) && s.contains(entry));
                 let non_vmp_code: Vec<(u64, u64)> = obj
                     .sections
                     .iter()
                     .filter(|s| {
                         s.code
-                            && !s.name.starts_with(".vmp")
+                            && !is_vm_sec_name(&s.name)
                             && s.data.iter().any(|&b| b != 0)
                     })
                     .map(|s| (s.vma, s.end()))
@@ -12860,5 +12951,75 @@ mod tests {
 
         let r = m.start(start_ip, &words);
         assert_eq!(r.exit, Some(42), "unexpected _start result: {r:?}");
+    }
+
+    #[test]
+    fn pe_tls_callback_runs_during_vm_ensure_init() {
+        // Minimal valid PE64 with DataDirectory[9] (TLS) pointing to a callback
+        // in .text that writes 0x1337cafe into .data+0x80 when Reason == 1.
+        let image_base: u64 = 0x1_4000_0000;
+        let mut pe = vec![0u8; 0x800];
+        // DOS header
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE signature + COFF header (20 bytes at 0x84)
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x86..0x88].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+        pe[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes()); // SizeOfOptionalHeader (240)
+        pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+        // Optional header PE32+ (at 0x98, 240 bytes -> ends 0x188)
+        pe[0x98..0x9a].copy_from_slice(&0x020bu16.to_le_bytes()); // Magic PE32+
+        pe[0xa8..0xac].copy_from_slice(&0x1020u32.to_le_bytes()); // AddressOfEntryPoint
+        pe[0xb0..0xb8].copy_from_slice(&image_base.to_le_bytes()); // ImageBase
+        pe[0xb8..0xbc].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[0xbc..0xc0].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        pe[0xd0..0xd4].copy_from_slice(&0x3000u32.to_le_bytes()); // SizeOfImage
+        pe[0xd4..0xd8].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        pe[0x104..0x108].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[9] (TLS) at 0x108 + 9*8 = 0x150
+        pe[0x150..0x154].copy_from_slice(&0x2000u32.to_le_bytes()); // TLS RVA -> .data+0
+        pe[0x154..0x158].copy_from_slice(&40u32.to_le_bytes()); // TLS Size
+        // Section 0: .text (at 0x188, 40 bytes) -> file 0x200..0x400, RVA 0x1000
+        pe[0x188..0x18e].copy_from_slice(b".text\0");
+        pe[0x190..0x194].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
+        pe[0x194..0x198].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe[0x198..0x19c].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        pe[0x19c..0x1a0].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        pe[0x1ac..0x1b0].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CODE | EXEC | READ
+        // Section 1: .data (at 0x1b0, 40 bytes) -> file 0x400..0x600, RVA 0x2000
+        pe[0x1b0..0x1b6].copy_from_slice(b".data\0");
+        pe[0x1b8..0x1bc].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[0x1bc..0x1c0].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[0x1c0..0x1c4].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[0x1c4..0x1c8].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[0x1d4..0x1d8].copy_from_slice(&0xc000_0040u32.to_le_bytes()); // INITIALIZED_DATA | READ | WRITE
+
+        // TLS callback at 0x140001000 (file 0x200):
+        //   cmp edx, 1; jne +10; mov dword ptr [rip + (0x140002080 - 0x14000100f)], 0x1337cafe; ret
+        let cb: [u8; 16] = [
+            0x83, 0xfa, 0x01, // cmp edx, 1
+            0x75, 0x0a, // jne ret
+            0xc7, 0x05, 0x71, 0x10, 0x00, 0x00, 0xfe, 0xca, 0x37, 0x13, // mov [rip+0x1071], 0x1337cafe
+            0xc3, // ret
+        ];
+        pe[0x200..0x200 + cb.len()].copy_from_slice(&cb);
+        pe[0x220] = 0xc3; // entry point ret
+
+        // IMAGE_TLS_DIRECTORY64 at .data+0 (file 0x400): AddressOfCallBacks (+24) = 0x140002040
+        pe[0x418..0x420].copy_from_slice(&(image_base + 0x2040).to_le_bytes());
+        // Callback table at .data+0x40 (file 0x440): [0x140001000, 0]
+        pe[0x440..0x448].copy_from_slice(&(image_base + 0x1000).to_le_bytes());
+
+        let obj = crate::model::Obj::parse("tls_test.exe", &pe).expect("parse PE64");
+        let (base, cbs) = pe_tls_callbacks(&obj);
+        assert_eq!(base, image_base);
+        assert_eq!(cbs, vec![image_base + 0x1000]);
+
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("create machine");
+        m.map_headers();
+        m.vm_ensure_vmp_init(&obj);
+        assert_eq!(m.vm_read_uint(image_base + 0x2080, 4).unwrap(), 0x1337_cafe);
     }
 }

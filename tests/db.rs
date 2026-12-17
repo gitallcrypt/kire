@@ -740,6 +740,60 @@ fn arm_computed_goto_labels_are_not_functions() {
 }
 
 #[test]
+fn a_thumb_functions_size_leaves_out_the_nop_before_the_next() {
+    // `sub_714` ends in `bx lr` at 0x76c, then `bf00`, a `nop` to the next
+    // function's 4-byte boundary: 0x5a bytes, as a symbol would say, not
+    // 0x5c (change 890); `frame_dummy`'s `b.n` 2, not 4.
+    let fns = objdump(&["--functions", &fx("arm/consts-thumb-stripped")]);
+    assert!(fns.lines().any(|l| l.starts_with("00000714      ~5a ")), "{fns}");
+    assert!(fns.lines().any(|l| l.starts_with("00000664       ~2 ")), "{fns}");
+    let off = objdump_env(&["--functions", &fx("arm/consts-thumb-stripped")], &[("KIRE_THUMB_PAD_OFF", "1")]);
+    assert!(off.lines().any(|l| l.starts_with("00000714      ~5c ")), "{off}");
+}
+
+#[test]
+fn an_x86_switch_table_at_the_end_leaves_out_the_int3s_after_it() {
+    // `sub_409b40` (MSVC x86) ends in a switch's table, its last entry's
+    // `00` read with the first `int3` after it as `add ah, cl`: 0x324
+    // bytes, the table's end, not 0x325 (change 891).
+    let fns = objdump(&["--functions", &fx("decompile/conv64.exe")]);
+    assert!(fns.lines().any(|l| l.starts_with("00409b40     ~324 ")), "{fns}");
+    let off = objdump_env(&["--functions", &fx("decompile/conv64.exe")], &[("KIRE_X86_TABLE_TAIL_OFF", "1")]);
+    assert!(off.lines().any(|l| l.starts_with("00409b40     ~325 ")), "{off}");
+}
+
+#[test]
+fn a_mips_call_after_a_return_that_reloads_gp_comes_back() {
+    // `getF` (0x400790): `jr ra` for its first return, then `lw t9,
+    // feof(gp); jalr t9`, gp loaded back from the stack after it: a call
+    // that comes back, not the stack protector's failure. 0xb0 bytes, as
+    // its symbol says, not 0x64 (change 893).
+    let fns = objdump(&["--functions", &fx("decompile/getf-mips")]);
+    assert!(fns.lines().any(|l| l.starts_with("00400790       b0 ")), "{fns}");
+    // (`feof` named by the GOT's global entries, a function that
+    // returns, with or without gp loaded back after it: change 895.)
+    let off = objdump_env(&["--functions", &fx("decompile/getf-mips")], &[("KIRE_MIPS_GP_RELOAD_GOES_ON_OFF", "1")]);
+    assert!(off.lines().any(|l| l.starts_with("00400790       b0 ")), "{off}");
+    let off = objdump_env(
+        &["--functions", &fx("decompile/getf-mips")],
+        &[("KIRE_MIPS_GP_RELOAD_GOES_ON_OFF", "1"), ("KIRE_MIPS_GOT_NAMES_IN_MEASURE_OFF", "1")],
+    );
+    assert!(off.lines().any(|l| l.starts_with("00400790       64 ")), "{off}");
+}
+
+#[test]
+fn an_x86_function_that_only_jumps_over_its_padding_is_a_thunk() {
+    // `sub_4133f0` (MSVC x86) is `jmp 0x413400` over 11 `int3`s: a tail
+    // call to the function after it, `__ftoi2`, found and named by its
+    // code (change 896), not taken into it.
+    let fns = objdump(&["--functions", &fx("decompile/pushes32.exe")]);
+    assert!(fns.lines().any(|l| l.starts_with("004133f0        5 ")), "{fns}");
+    assert!(fns.lines().any(|l| l.starts_with("00413400 ") && l.contains("__ftoi2")), "{fns}");
+    let off = objdump_env(&["--functions", &fx("decompile/pushes32.exe")], &[("KIRE_X86_PADDED_THUNK_OFF", "1")]);
+    assert!(off.lines().any(|l| l.starts_with("004133f0       8c ")), "{off}");
+}
+
+#[test]
 fn msvc_helpers_named_by_their_code() {
     // A 32-bit MSVC program without its PDB: the /GS cookie's check and
     // the stack probe named from their code (change 427); with
@@ -4164,6 +4218,10 @@ fn decompile_casts_c_needs() {
         &out,
         "static inline int __cc_be(uint32_t f) { return (f & 3) != 0; }",
     );
+    // (Without it, only those it uses: not `__cc_be`, nor `__hi_u64`,
+    // which MSVC's preamble has too; change 882.)
+    let out = objdump(&["--decompile=vla_sum", "--compilable", &fx("decompile/casts")]);
+    assert!(!out.contains("__cc_be(") && !out.contains("__hi_u64("), "{out}");
 }
 
 #[test]
@@ -7122,6 +7180,45 @@ fn functions_of_one_field_are_void_together() {
     let (ok, out, err) = old.try_run_env(&["export-c", "voidcb-stripped"], &[("KIRE_VOID_TOGETHER_OFF", "1")]);
     assert!(ok, "{err}");
     assert!(!out.contains("void sub_12c0("), "{out}");
+}
+
+#[test]
+fn functions_of_one_column_of_a_data_table_are_void_together() {
+    // Six functions in one field of a table of records, which a loop
+    // inlined in `main` steps through at its own address (no array passed
+    // with its length). Three leave the result register unset on a path;
+    // `f_sum` (0x12e0), `f_xor` (0x1300) and `f_log` (0x1350) end in a
+    // call that returns an int. All void (change 880).
+    let p = Project::new("rdatatab");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/datatab-stripped")]);
+    let out = p.run(&["export-c", "datatab-stripped"]);
+    for f in ["1250", "1260", "12e0", "1300", "1320", "1350"] {
+        assert_has(&out, &format!("void sub_{f}("));
+    }
+    assert_has(&out, "int32_t sub_12c0(");
+    // (The switch for the old way.)
+    let env = [("KIRE_DATA_TABLES_OFF", "1")];
+    let old = Project::new("rdatatab0");
+    let (ok, _, err) = old.try_run_env(&["add", "--no-deps", "--no-guess-names", &fx("decompile/datatab-stripped")], &env);
+    assert!(ok, "{err}");
+    let (ok, out, err) = old.try_run_env(&["export-c", "datatab-stripped"], &env);
+    assert!(ok, "{err}");
+    assert_has(&out, "int32_t sub_12e0(");
+}
+
+#[test]
+fn a_big_endian_table_passed_with_its_length_is_read_in_its_byte_order() {
+    // Big-endian MIPS: the table `insert_defs` is passed with its length
+    // read as big-endian words, its functions found and void together:
+    // `f_neg` (0x40078c), `f_sum` (0x400800), `f_xor` (0x40081c) and
+    // `f_log` (0x400890) too, which end in a call returning an int
+    // (change 887; read little-endian they had none).
+    let p = Project::new("rtabbe");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/tabbe-mips-be")]);
+    let out = p.run(&["export-c", "tabbe-mips-be"]);
+    for f in ["400770", "40078c", "400800", "40081c", "40083c", "400890"] {
+        assert_has(&out, &format!("void sub_{f}("));
+    }
 }
 
 #[test]

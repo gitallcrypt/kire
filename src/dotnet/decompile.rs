@@ -2143,6 +2143,31 @@ impl<'a> Structurer<'a> {
                             EhKind::Fault => fault_body = h_stmts,
                         }
                     }
+                    // After a `try`/`catch`/`finally`, execution continues at the `try`
+                    // block's `leave` target when it jumps past `region_end` (e.g. a
+                    // `using` inside an `if` arm whose `leave` skips the sibling arm at
+                    // `region_end`) and all catch handlers agree or terminate.
+                    let leave_target = self
+                        .blocks
+                        .range(cur..try_end)
+                        .next_back()
+                        .and_then(|(_, b)| match b.term {
+                            Term::Leave(t) if t >= region_end => Some(t),
+                            _ => None,
+                        });
+                    let catches_agree = group
+                        .iter()
+                        .filter(|eh| matches!(eh.kind, EhKind::Catch | EhKind::Filter))
+                        .all(|eh| {
+                            self.blocks
+                                .range(eh.handler_offset..eh.handler_offset + eh.handler_length)
+                                .next_back()
+                                .is_none_or(|(_, b)| match b.term {
+                                    Term::Leave(t) => Some(t) == leave_target || t >= stop,
+                                    Term::Return(..) | Term::Throw(..) => true,
+                                    _ => false,
+                                })
+                        });
                     out.push(Stmt::Try {
                         body: try_body,
                         catches,
@@ -2150,16 +2175,28 @@ impl<'a> Structurer<'a> {
                         fault_body,
                         offset: cur,
                     });
-                    cur = region_end;
+                    cur = if catches_agree {
+                        leave_target.unwrap_or(region_end)
+                    } else {
+                        region_end
+                    };
                     continue;
                 }
             }
 
             if !self.emitted.insert(cur) {
-                out.push(Stmt::Goto {
-                    target: cur,
-                    offset: cur,
-                });
+                if Some(cur) == loop_break {
+                    out.push(Stmt::Break { offset: cur });
+                } else if Some(cur) == loop_continue {
+                    out.push(Stmt::Continue { offset: cur });
+                } else if let Some(inlined) = self.inline_terminal(cur) {
+                    out.extend(inlined);
+                } else {
+                    out.push(Stmt::Goto {
+                        target: cur,
+                        offset: cur,
+                    });
+                }
                 break;
             }
 
@@ -2262,6 +2299,9 @@ impl<'a> Structurer<'a> {
                         break;
                     } else if *t > bb.start && *t < stop && !self.emitted.contains(t) {
                         cur = *t;
+                    } else if let Some(inlined) = self.inline_terminal(*t) {
+                        out.extend(inlined);
+                        break;
                     } else {
                         out.push(Stmt::Goto {
                             target: *t,
@@ -2392,7 +2432,20 @@ impl<'a> Structurer<'a> {
                         let body = self.structure_range(t, bound, Some(exit), loop_continue);
                         cases.push((labels.clone(), body));
                     }
-                    let default = if *default_target < exit {
+                    let default = if let Some(dbb) = self.blocks.get(default_target)
+                        && dbb.stmts.is_empty()
+                        && let Term::Goto(real_def) = dbb.term
+                    {
+                        self.emitted.insert(*default_target);
+                        if real_def == exit || real_def == stop {
+                            Vec::new()
+                        } else if real_def < exit && !self.emitted.contains(&real_def) {
+                            let bound = next_bound(real_def);
+                            self.structure_range(real_def, bound, Some(exit), loop_continue)
+                        } else {
+                            self.inline_terminal(real_def).unwrap_or_default()
+                        }
+                    } else if *default_target < exit {
                         let bound = next_bound(*default_target);
                         self.structure_range(*default_target, bound, Some(exit), loop_continue)
                     } else {
@@ -2441,6 +2494,35 @@ impl<'a> Structurer<'a> {
             }
         }
         (catch_ty, cond_expr)
+    }
+
+    fn inline_terminal(&self, target: u32) -> Option<Vec<Stmt>> {
+        let bb = self.blocks.get(&target)?;
+        if bb.stmts.len() > 1 {
+            return None;
+        }
+        match &bb.term {
+            Term::Return(val, off) => {
+                let mut v = bb.stmts.clone();
+                v.push(Stmt::Return {
+                    val: val.clone(),
+                    offset: *off,
+                });
+                Some(v)
+            }
+            Term::Throw(val, off) => {
+                let mut v = bb.stmts.clone();
+                v.push(Stmt::Throw {
+                    val: val.clone(),
+                    offset: *off,
+                });
+                Some(v)
+            }
+            Term::EndFinally | Term::EndFilter(_) | Term::None if bb.stmts.is_empty() => {
+                Some(Vec::new())
+            }
+            _ => None,
+        }
     }
 
     fn has_back_edge_to(&self, header: u32, from: u32, stop: u32) -> bool {

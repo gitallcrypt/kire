@@ -392,6 +392,38 @@ pub fn extract(
             }
         }
         f.functions = Some(fx);
+    } else if functions && let Some(chunk) = obj.lua() {
+        let _s = crate::progress::step(format!("{name}: Lua functions found"));
+        let fx = crate::functions::find_with(obj, true, None, hints);
+        crate::progress::say(&format!("{name}: {} Lua functions", fx.list.len()));
+        for (va, text) in crate::lua::decompile::collect_strings(chunk) {
+            f.strings.push(StringRow {
+                address: Some(va),
+                file_offset: None,
+                encoding: "utf8",
+                origin: "lua-const".into(),
+                section: ".luac".into(),
+                text,
+                xrefs: String::new(),
+            });
+        }
+        f.functions = Some(fx);
+    } else if functions && let Some(wm) = obj.wasm() {
+        let _s = crate::progress::step(format!("{name}: WebAssembly functions found"));
+        let fx = crate::functions::find_with(obj, true, None, hints);
+        crate::progress::say(&format!("{name}: {} WebAssembly functions", fx.list.len()));
+        for (va, text) in crate::wasm::decompile::collect_strings(wm) {
+            f.strings.push(StringRow {
+                address: Some(va),
+                file_offset: None,
+                encoding: "utf8",
+                origin: "wasm-data".into(),
+                section: ".wasm".into(),
+                text,
+                xrefs: String::new(),
+            });
+        }
+        f.functions = Some(fx);
     } else if functions && obj.is_16bit() {
         let _s = crate::progress::step(format!("{name}: 16-bit functions found"));
         let fx = crate::functions::find_with(obj, true, None, hints);

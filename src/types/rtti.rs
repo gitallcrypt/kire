@@ -33,7 +33,7 @@ pub fn types(obj: &Obj) -> Vec<TypeDef> {
 }
 
 /// Memory of the binary, by virtual address.
-pub(crate) struct Mem<'o, 'a> {
+pub struct Mem<'o, 'a> {
     pub(crate) obj: &'o Obj<'a>,
 }
 

@@ -1322,7 +1322,7 @@ mod tests {
             return;
         }
         let mut c = String::from(
-            "#include <stdint.h>\n#include <stdio.h>\n#include <wmmintrin.h>\ntypedef union { float f32[4]; double f64[2]; int64_t i64[2]; int32_t i32[4]; } __m128x;\n#define __m128 __m128x\n",
+            "#include <stdint.h>\n#include <stdio.h>\n#include <wmmintrin.h>\ntypedef union { float f32[4]; double f64[2]; int64_t i64[2]; int32_t i32[4]; } __m128x;\n#define __m128 __m128x\ntypedef union { float f32[8]; double f64[4]; int64_t i64[4]; int32_t i32[8]; } __m256x;\n#define __m256 __m256x\n",
         );
         c.push_str(BASE);
         for n in [
@@ -1510,7 +1510,8 @@ int main(void) {
     #[test]
     fn helpers_compile() {
         let mut c = String::from(
-            "#include <stdint.h>\ntypedef union { float f32[4]; double f64[2]; int64_t i64[2]; int32_t i32[4]; } __m128;\n",
+            "#include <stdint.h>\ntypedef union { float f32[4]; double f64[2]; int64_t i64[2]; int32_t i32[4]; } __m128;\n\
+             typedef union { float f32[8]; double f64[4]; int64_t i64[4]; int32_t i32[8]; } __m256;\n",
         );
         // (The preamble's, which the rounding conversions use.)
         c.push_str("double __rnd_mode(double x, int m);\n");

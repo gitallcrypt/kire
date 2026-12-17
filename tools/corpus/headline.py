@@ -184,7 +184,9 @@ def found_line(r):
     if k:
         line += (f": {k.get('stubs', 0)} import stubs and start-up, {k.get('inside', 0)} starting inside a function, "
                  f"{k.get('between', 0)} in no named function, {k.get('not code', 0)} outside the code; "
-                 f"of those found, {k.get('shorter', 0)} shorter and {k.get('longer', 0)} longer than the symbol says")
+                 f"of those found, {k.get('shorter', 0)} shorter and {k.get('longer', 0)} longer than the symbol says"
+                 + (f" ({k['shorter, data']} more shorter by a literal pool or table after the code)"
+                    if k.get("shorter, data") else ""))
     print(line)
 
 

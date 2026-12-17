@@ -1289,11 +1289,10 @@ impl Printer<'_> {
         };
         let full = self.f.full as usize;
         let b = (self.ctx.read)(g, full)?;
-        let vt = if full == 8 {
-            u64::from_le_bytes(b.get(..8)?.try_into().ok()?)
-        } else {
-            u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as u64
-        };
+        if b.len() < full {
+            return None;
+        }
+        let vt = super::super::read_ptr_endian(&b, full as u64, self.ctx.is_big_endian());
         let (class, _) = self.env.vtables.get(&vt)?.clone();
         self.slot_function(&class, k)
     }

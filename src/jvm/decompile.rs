@@ -336,6 +336,8 @@ fn decompile_body(
                 {
                     let mut c_blk = blocks.pop().unwrap();
                     let mut b_blk = blocks.pop().unwrap();
+                    let b_start = b_blk.start;
+                    let c_start = c_blk.start;
                     let a_blk = blocks.last_mut().unwrap();
                     a_blk.stmts.pop(); // remove IfBranch
                     let mut st = std::mem::take(&mut a_blk.out_stack);
@@ -344,7 +346,41 @@ fn decompile_body(
                     }
                     let then_v = strip_outer_parens(&b_blk.out_stack.pop().unwrap_or_default());
                     let else_v = strip_outer_parens(&c_blk.out_stack.pop().unwrap_or_default());
-                    st.push(format!("({} ? {then_v} : {else_v})", negate_cond(&cond)));
+                    let mut expr_cond = simplify_bool_cond(&negate_cond(&cond));
+                    // Absorb preceding short-circuit `if (p_cond) goto b_start|c_start` blocks
+                    // into the same boolean condition (`A || B || C`, `A && B`, etc.).
+                    if !kotlin_ok {
+                        while blocks.len() >= 2 && blocks.last().unwrap().stmts.is_empty() {
+                            let prev_idx = blocks.len() - 2;
+                            let prev_match = match blocks[prev_idx].stmts.last() {
+                                Some(Stmt::IfBranch { cond: p_cond, target })
+                                    if (*target == b_start || *target == c_start)
+                                        && blocks[prev_idx].out_stack.len() == a_depth =>
+                                {
+                                    Some((p_cond.clone(), *target == b_start))
+                                }
+                                _ => None,
+                            };
+                            let Some((p_cond, to_then)) = prev_match else {
+                                break;
+                            };
+                            blocks.pop(); // drop empty intermediate block
+                            let prev = blocks.last_mut().unwrap();
+                            prev.stmts.pop(); // remove absorbed IfBranch
+                            let rhs = if expr_cond.contains(" || ") || expr_cond.contains(" && ") {
+                                format!("({expr_cond})")
+                            } else {
+                                expr_cond
+                            };
+                            expr_cond = if to_then {
+                                format!("{} || {rhs}", simplify_bool_cond(&p_cond))
+                            } else {
+                                format!("{} && {rhs}", simplify_bool_cond(&negate_cond(&p_cond)))
+                            };
+                        }
+                    }
+                    let a_blk = blocks.last_mut().unwrap();
+                    st.push(format!("({expr_cond} ? {then_v} : {else_v})"));
                     a_blk.fallthrough = Some(start);
                     Some(st)
                 } else {
@@ -1320,15 +1356,34 @@ fn emit_region(
             && handler_idx < end_idx
             && !emitted[handler_idx]
         {
-            let mut max_h_idx = handler_idx;
+            // Collect distinct handler start indices in ascending order.
+            let mut h_entries: Vec<(usize, &super::ExceptionEntry)> = Vec::new();
+            let mut seen_h = std::collections::HashSet::new();
             for h in tries {
                 if let Some(&h_idx) = pc_to_idx.get(&(h.handler_pc as u32))
+                    && h_idx >= handler_idx
                     && h_idx < end_idx
+                    && !emitted[h_idx]
+                    && seen_h.insert(h_idx)
                 {
-                    max_h_idx = max_h_idx.max(h_idx);
+                    h_entries.push((h_idx, h));
                 }
             }
-            let after_try_pc = blocks.get(max_h_idx + 1).map(|nb| nb.start);
+            h_entries.sort_by_key(|(idx, _)| *idx);
+            let max_h_idx = h_entries.last().map(|(idx, _)| *idx).unwrap_or(handler_idx);
+            // Determine the real PC after the try/catch/finally chain: javac emits
+            // `goto after_try` at the end of the try body (block `handler_idx - 1`).
+            let try_exit_pc = match blocks[handler_idx - 1].stmts.last() {
+                Some(Stmt::Goto(t)) if *t >= blocks[max_h_idx].start => Some(*t),
+                _ => None,
+            };
+            let after_try_idx = try_exit_pc
+                .and_then(|pc| pc_to_idx.get(&pc).copied())
+                .filter(|&idx| idx > max_h_idx && idx <= end_idx);
+            let after_try_pc = try_exit_pc
+                .or_else(|| blocks.get(max_h_idx + 1).map(|nb| nb.start));
+            let inner_skip = after_try_pc.or(skip_goto);
+
             out.push(format!("{indent}try {{"));
             emit_region(
                 blocks,
@@ -1337,64 +1392,178 @@ fn emit_region(
                 i,
                 handler_idx,
                 &format!("{indent}    "),
-                after_try_pc.or(skip_goto),
+                inner_skip,
                 Some(b.start),
                 loop_ctx,
                 try_starts,
                 handler_starts,
                 out,
             );
-            for h in tries {
-                if let Some(&h_idx) = pc_to_idx.get(&(h.handler_pc as u32))
-                    && h_idx < end_idx
-                    && !emitted[h_idx]
+            for (pos, &(h_idx, h)) in h_entries.iter().enumerate() {
+                if emitted[h_idx] {
+                    continue;
+                }
+                let h_end = h_entries
+                    .get(pos + 1)
+                    .map(|(next_idx, _)| *next_idx)
+                    .or(after_try_idx)
+                    .unwrap_or(h_idx + 1)
+                    .min(end_idx);
+                // Check if the handler's first statement stores `ex` into a named local (`Type e = ex;`)
+                let mut ex_name = "ex".to_string();
+                let mut skip_first = false;
+                if let Some(Stmt::Line(l)) = blocks[h_idx].stmts.first()
+                    && let Some(lhs) = l.strip_suffix(" = ex;")
+                    && let Some(vname) = lhs.split_whitespace().last()
                 {
-                    max_h_idx = max_h_idx.max(h_idx);
-                    // Check if the handler's first statement stores `ex` into a named local (`Type e = ex;`)
-                    let mut ex_name = "ex".to_string();
-                    let mut skip_first = false;
-                    if let Some(Stmt::Line(l)) = blocks[h_idx].stmts.first()
-                        && let Some(lhs) = l.strip_suffix(" = ex;")
-                        && let Some(vname) = lhs.split_whitespace().last()
-                    {
-                        ex_name = vname.to_string();
-                        skip_first = true;
+                    ex_name = vname.to_string();
+                    skip_first = true;
+                }
+                if let Some(ct) = h.catch_type.as_deref() {
+                    out.push(format!("{indent}}} catch ({} {ex_name}) {{", short_class_name(ct)));
+                } else {
+                    out.push(format!("{indent}}} finally {{"));
+                }
+                emitted[h_idx] = true;
+                let hb = &blocks[h_idx];
+                let start_st = usize::from(skip_first);
+                let h_last = hb.stmts.last();
+                let h_prefix = if matches!(
+                    h_last,
+                    Some(Stmt::IfBranch { .. } | Stmt::Goto(_) | Stmt::Return(_) | Stmt::Throw(_) | Stmt::Switch { .. })
+                ) {
+                    hb.stmts.len().saturating_sub(1)
+                } else {
+                    hb.stmts.len()
+                };
+                for st in &hb.stmts[start_st..h_prefix.max(start_st)] {
+                    if let Stmt::Line(l) = st {
+                        out.push(format!("{indent}    {l}"));
                     }
-                    if let Some(ct) = h.catch_type.as_deref() {
-                        out.push(format!("{indent}}} catch ({} {ex_name}) {{", short_class_name(ct)));
-                    } else {
-                        out.push(format!("{indent}}} finally {{"));
+                }
+                match h_last {
+                    Some(Stmt::Return(Some(v))) => out.push(format!("{indent}    return {v};")),
+                    Some(Stmt::Return(None)) => out.push(format!("{indent}    return;")),
+                    Some(Stmt::Throw(ex)) if h.catch_type.is_some() => {
+                        out.push(format!("{indent}    throw {ex};"));
                     }
-                    emitted[h_idx] = true;
-                    let hb = &blocks[h_idx];
-                    let start_st = usize::from(skip_first);
-                    let h_last = hb.stmts.last();
-                    let h_prefix = if matches!(
-                        h_last,
-                        Some(Stmt::IfBranch { .. } | Stmt::Goto(_) | Stmt::Return(_) | Stmt::Throw(_) | Stmt::Switch { .. })
-                    ) {
-                        hb.stmts.len().saturating_sub(1)
-                    } else {
-                        hb.stmts.len()
-                    };
-                    for st in &hb.stmts[start_st..h_prefix.max(start_st)] {
-                        if let Stmt::Line(l) = st {
-                            out.push(format!("{indent}    {l}"));
+                    Some(Stmt::Goto(t)) if inner_skip != Some(*t) && hb.fallthrough != Some(*t) && pc_to_idx.get(t).copied() != Some(h_idx + 1) => {
+                        if let Some((hdr_pc, exit_pc)) = loop_ctx {
+                            if *t == exit_pc {
+                                out.push(format!("{indent}    break;"));
+                            } else if *t == hdr_pc {
+                                out.push(format!("{indent}    continue;"));
+                            } else {
+                                out.push(format!("{indent}    goto L_{t};"));
+                            }
+                        } else {
+                            out.push(format!("{indent}    goto L_{t};"));
                         }
                     }
-                    match h_last {
-                        Some(Stmt::Return(Some(v))) => out.push(format!("{indent}    return {v};")),
-                        Some(Stmt::Return(None)) => out.push(format!("{indent}    return;")),
-                        Some(Stmt::Throw(ex)) if h.catch_type.is_some() => {
-                            out.push(format!("{indent}    throw {ex};"));
-                        }
-                        _ => {}
-                    }
+                    _ => {}
+                }
+                if h_idx + 1 < h_end {
+                    emit_region(
+                        blocks,
+                        pc_to_idx,
+                        emitted,
+                        h_idx + 1,
+                        h_end,
+                        &format!("{indent}    "),
+                        inner_skip,
+                        None,
+                        loop_ctx,
+                        try_starts,
+                        handler_starts,
+                        out,
+                    );
                 }
             }
             out.push(format!("{indent}}}"));
-            i = max_h_idx + 1;
+            i = after_try_idx.unwrap_or(max_h_idx + 1);
             continue;
+        }
+
+        // General `do { ... } while (cond);` / `while (true) { ... }` loop detection
+        // when a later block in this region jumps back to `b.start` (and `b` is not
+        // already a `while (cond)` header).
+        if loop_ctx.map(|(h, _)| h) != Some(b.start) {
+            let is_top_while = matches!(
+                b.stmts.last(),
+                Some(Stmt::IfBranch { target, .. })
+                    if pc_to_idx.get(target).copied().is_some_and(|ti| {
+                        ti > i + 1
+                            && ti <= end_idx
+                            && matches!(blocks[ti - 1].stmts.last(), Some(Stmt::Goto(g)) if *g == b.start)
+                    })
+            );
+            if !is_top_while {
+                let back_idx = (i..end_idx).rev().find(|&k| {
+                    !emitted[k]
+                        && match blocks[k].stmts.last() {
+                            Some(Stmt::Goto(t)) => *t == b.start,
+                            Some(Stmt::IfBranch { target, .. }) => *target == b.start && k > i,
+                            _ => false,
+                        }
+                });
+                if let Some(bk) = back_idx {
+                    let exit_pc = if bk + 1 == end_idx {
+                        skip_goto
+                            .or_else(|| blocks.get(bk + 1).map(|nb| nb.start))
+                            .unwrap_or(u32::MAX)
+                    } else {
+                        blocks.get(bk + 1).map(|nb| nb.start).unwrap_or(u32::MAX)
+                    };
+                    if let Some(Stmt::IfBranch { cond, .. }) = blocks[bk].stmts.last() {
+                        let cond = simplify_bool_cond(cond);
+                        out.push(format!("{indent}do {{"));
+                        emit_region(
+                            blocks,
+                            pc_to_idx,
+                            emitted,
+                            i,
+                            bk,
+                            &format!("{indent}    "),
+                            None,
+                            skip_try_pc,
+                            Some((b.start, exit_pc)),
+                            try_starts,
+                            handler_starts,
+                            out,
+                        );
+                        if !emitted[bk] {
+                            emitted[bk] = true;
+                            for st in &blocks[bk].stmts[..blocks[bk].stmts.len().saturating_sub(1)] {
+                                if let Stmt::Line(l) = st {
+                                    out.push(format!("{indent}    {l}"));
+                                }
+                            }
+                        }
+                        out.push(format!("{indent}}} while ({cond});"));
+                        i = bk + 1;
+                        continue;
+                    } else if matches!(blocks[bk].stmts.last(), Some(Stmt::Goto(_))) {
+                        out.push(format!("{indent}while (true) {{"));
+                        emit_region(
+                            blocks,
+                            pc_to_idx,
+                            emitted,
+                            i,
+                            bk + 1,
+                            &format!("{indent}    "),
+                            Some(b.start),
+                            skip_try_pc,
+                            Some((b.start, exit_pc)),
+                            try_starts,
+                            handler_starts,
+                            out,
+                        );
+                        out.push(format!("{indent}}}"));
+                        i = bk + 1;
+                        continue;
+                    }
+                }
+            }
         }
 
         emitted[i] = true;
@@ -1442,27 +1611,37 @@ fn emit_region(
                     }
                 }
 
-                // Short-circuit `||`: block `i` jumps to `then_idx = i + 2`, block `i + 1`
-                // has only `IfBranch { cond: c2, target: skip_pc }` where `skip_idx > then_idx`.
+                // Multi-way short-circuit `||`: blocks `i .. t_idx - 1` all jump to `t_idx`,
+                // and block `t_idx - 1` has only `IfBranch { cond: c_last, target: skip_pc }`
+                // where `skip_idx > t_idx`.
                 if let Some(&t_idx) = pc_to_idx.get(target)
-                    && t_idx == i + 2
-                    && i + 1 < end_idx
-                    && !emitted[i + 1]
-                    && blocks[i + 1].stmts.len() == 1
+                    && t_idx >= i + 2
+                    && t_idx < end_idx
+                    && (i + 1..t_idx - 1).all(|k| {
+                        !emitted[k]
+                            && blocks[k].stmts.len() == 1
+                            && matches!(blocks[k].stmts.first(), Some(Stmt::IfBranch { target: t2, .. }) if *t2 == *target)
+                    })
+                    && !emitted[t_idx - 1]
+                    && blocks[t_idx - 1].stmts.len() == 1
                     && let Some(Stmt::IfBranch {
-                        cond: c2,
+                        cond: c_last,
                         target: skip_pc,
-                    }) = blocks[i + 1].stmts.first()
+                    }) = blocks[t_idx - 1].stmts.first()
                     && let Some(&skip_idx) = pc_to_idx.get(skip_pc)
                     && skip_idx > t_idx
                     && skip_idx <= end_idx
                 {
-                    emitted[i + 1] = true;
-                    let or_cond = format!(
-                        "{} || {}",
-                        simplify_bool_cond(cond),
-                        simplify_bool_cond(&negate_cond(c2))
-                    );
+                    let mut or_parts = vec![simplify_bool_cond(cond)];
+                    for k in i + 1..t_idx - 1 {
+                        emitted[k] = true;
+                        if let Some(Stmt::IfBranch { cond: ck, .. }) = blocks[k].stmts.first() {
+                            or_parts.push(simplify_bool_cond(ck));
+                        }
+                    }
+                    emitted[t_idx - 1] = true;
+                    or_parts.push(simplify_bool_cond(&negate_cond(c_last)));
+                    let or_cond = or_parts.join(" || ");
                     out.push(format!("{indent}if ({or_cond}) {{"));
                     emit_region(
                         blocks,
@@ -1600,6 +1779,54 @@ fn emit_region(
                     out.push(format!("{indent}}}"));
                     i = t_idx;
                     continue;
+                } else if skip_goto == Some(*target) && i + 1 < end_idx {
+                    // Branch skips the remainder of this region to the enclosing
+                    // `if`/`else`/`try`/`switch` exit (`skip_goto`).
+                    let mut cond_parts = vec![simplify_bool_cond(&negate_cond(cond))];
+                    let mut body_start = i + 1;
+                    while body_start < end_idx
+                        && !emitted[body_start]
+                        && blocks[body_start].stmts.len() == 1
+                        && let Some(Stmt::IfBranch {
+                            cond: c2,
+                            target: t2,
+                        }) = blocks[body_start].stmts.first()
+                        && *t2 == *target
+                    {
+                        emitted[body_start] = true;
+                        cond_parts.push(simplify_bool_cond(&negate_cond(c2)));
+                        body_start += 1;
+                    }
+                    if body_start < end_idx {
+                        out.push(format!("{indent}if ({}) {{", cond_parts.join(" && ")));
+                        emit_region(
+                            blocks,
+                            pc_to_idx,
+                            emitted,
+                            body_start,
+                            end_idx,
+                            &format!("{indent}    "),
+                            skip_goto,
+                            None,
+                            loop_ctx,
+                            try_starts,
+                            handler_starts,
+                            out,
+                        );
+                        out.push(format!("{indent}}}"));
+                    }
+                    i = end_idx;
+                    continue;
+                } else if let Some(&t_idx) = pc_to_idx.get(target)
+                    && blocks[t_idx].stmts.len() == 1
+                {
+                    let c = simplify_bool_cond(cond);
+                    match blocks[t_idx].stmts.first() {
+                        Some(Stmt::Return(Some(v))) => out.push(format!("{indent}if ({c}) return {v};")),
+                        Some(Stmt::Return(None)) => out.push(format!("{indent}if ({c}) return;")),
+                        Some(Stmt::Throw(ex)) => out.push(format!("{indent}if ({c}) throw {ex};")),
+                        _ => out.push(format!("{indent}if ({c}) goto L_{target};")),
+                    }
                 } else {
                     out.push(format!("{indent}if ({}) goto L_{target};", simplify_bool_cond(cond)));
                 }
@@ -1617,12 +1844,23 @@ fn emit_region(
                         continue;
                     }
                 }
-                // Suppress redundant fallthrough goto or structured loop/else exit goto
+                // Suppress redundant fallthrough goto or structured loop/else/try/switch exit goto
                 if skip_goto != Some(*target)
                     && b.fallthrough != Some(*target)
                     && pc_to_idx.get(target).copied() != Some(i + 1)
                 {
-                    out.push(format!("{indent}goto L_{target};"));
+                    if let Some(&t_idx) = pc_to_idx.get(target)
+                        && blocks[t_idx].stmts.len() == 1
+                    {
+                        match blocks[t_idx].stmts.first() {
+                            Some(Stmt::Return(Some(v))) => out.push(format!("{indent}return {v};")),
+                            Some(Stmt::Return(None)) => out.push(format!("{indent}return;")),
+                            Some(Stmt::Throw(ex)) => out.push(format!("{indent}throw {ex};")),
+                            _ => out.push(format!("{indent}goto L_{target};")),
+                        }
+                    } else {
+                        out.push(format!("{indent}goto L_{target};"));
+                    }
                 }
             }
             Some(Stmt::Return(Some(v))) => {
@@ -1644,6 +1882,45 @@ fn emit_region(
                 for &(val, t) in cases {
                     by_target.entry(t).or_default().push(val);
                 }
+                // Sorted case target block indices (within `i+1..end_idx`) to compute
+                // each case's block span and detect the switch's shared exit PC.
+                let mut target_idxs: Vec<usize> = by_target
+                    .keys()
+                    .filter_map(|t| pc_to_idx.get(t).copied())
+                    .filter(|&ti| ti > i && ti < end_idx)
+                    .collect();
+                if let Some(&di) = pc_to_idx.get(default_pc)
+                    && di > i
+                    && di < end_idx
+                {
+                    target_idxs.push(di);
+                }
+                target_idxs.sort_unstable();
+                target_idxs.dedup();
+                let max_case_pc = by_target.keys().copied().max().unwrap_or(b.start);
+                // The switch exit PC is the most common forward `Goto(t)` target
+                // from case blocks that lands at or past all case starts (or `default_pc`
+                // if `default_pc` is past all case starts and no case jumps further).
+                let mut exit_counts: HashMap<u32, usize> = HashMap::new();
+                for (pos, &ti) in target_idxs.iter().enumerate() {
+                    let c_end = target_idxs.get(pos + 1).copied().unwrap_or(ti + 1).min(end_idx);
+                    if c_end > ti
+                        && let Some(Stmt::Goto(g)) = blocks[c_end - 1].stmts.last()
+                        && *g > max_case_pc
+                    {
+                        *exit_counts.entry(*g).or_default() += 1;
+                    }
+                }
+                let switch_exit_pc = exit_counts
+                    .into_iter()
+                    .max_by_key(|&(_, cnt)| cnt)
+                    .map(|(pc, _)| pc)
+                    .or_else(|| (*default_pc > max_case_pc).then_some(*default_pc));
+                let switch_exit_idx = switch_exit_pc
+                    .and_then(|pc| pc_to_idx.get(&pc).copied())
+                    .filter(|&ei| ei > i && ei <= end_idx);
+                let case_skip = switch_exit_pc.or(skip_goto);
+
                 for (t, vals) in &by_target {
                     for v in vals {
                         out.push(format!("{indent}    case {v}:"));
@@ -1652,14 +1929,23 @@ fn emit_region(
                     if let Some(&ti) = pc_to_idx.get(t)
                         && !emitted[ti]
                     {
+                        let next_t = target_idxs
+                            .iter()
+                            .copied()
+                            .find(|&x| x > ti)
+                            .unwrap_or_else(|| switch_exit_idx.unwrap_or(ti + 1));
+                        let c_end = next_t
+                            .min(switch_exit_idx.unwrap_or(end_idx))
+                            .min(end_idx)
+                            .max(ti + 1);
                         emit_region(
                             blocks,
                             pc_to_idx,
                             emitted,
                             ti,
-                            ti + 1,
+                            c_end,
                             &format!("{indent}        "),
-                            skip_goto,
+                            case_skip,
                             None,
                             loop_ctx,
                             try_starts,
@@ -1670,32 +1956,51 @@ fn emit_region(
                     let ends_term = out.len() > before_len
                         && out.last().is_some_and(|l| {
                             let tr = l.trim();
-                            tr.starts_with("return ") || tr == "return;" || tr.starts_with("throw ")
+                            tr.starts_with("return ")
+                                || tr == "return;"
+                                || tr.starts_with("throw ")
+                                || tr == "break;"
+                                || tr == "continue;"
                         });
                     if !ends_term {
                         out.push(format!("{indent}        break;"));
                     }
                 }
-                out.push(format!("{indent}    default:"));
-                if let Some(&di) = pc_to_idx.get(default_pc)
-                    && !emitted[di]
-                {
-                    emit_region(
-                        blocks,
-                        pc_to_idx,
-                        emitted,
-                        di,
-                        di + 1,
-                        &format!("{indent}        "),
-                        skip_goto,
-                        None,
-                        loop_ctx,
-                        try_starts,
-                        handler_starts,
-                        out,
-                    );
+                if switch_exit_pc != Some(*default_pc) {
+                    out.push(format!("{indent}    default:"));
+                    if let Some(&di) = pc_to_idx.get(default_pc)
+                        && !emitted[di]
+                    {
+                        let next_t = target_idxs
+                            .iter()
+                            .copied()
+                            .find(|&x| x > di)
+                            .unwrap_or_else(|| switch_exit_idx.unwrap_or(di + 1));
+                        let d_end = next_t
+                            .min(switch_exit_idx.unwrap_or(end_idx))
+                            .min(end_idx)
+                            .max(di + 1);
+                        emit_region(
+                            blocks,
+                            pc_to_idx,
+                            emitted,
+                            di,
+                            d_end,
+                            &format!("{indent}        "),
+                            case_skip,
+                            None,
+                            loop_ctx,
+                            try_starts,
+                            handler_starts,
+                            out,
+                        );
+                    }
                 }
                 out.push(format!("{indent}}}"));
+                if let Some(ei) = switch_exit_idx {
+                    i = ei;
+                    continue;
+                }
             }
             _ => {}
         }

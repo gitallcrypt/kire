@@ -1,68 +1,6 @@
-//! kire: a Rust implementation of GNU objdump.
+//! kire CLI: a Rust implementation of GNU objdump, decompiler, and project database.
 
-/// The analysis version (`db::analysis::ANALYSIS_VERSION`, what it means
-/// is there): a macro, so that `VERSION` can name it.
-macro_rules! analysis_version {
-    () => {
-        "222"
-    };
-}
-
-/// The version (the date of the release, `2026.12.12`, `.2` for a second
-/// one that day), the commit built, and the analysis version (a project
-/// analysed under another is analysed again).
-pub const VERSION: &str = concat!(
-    env!("KIRE_VERSION"),
-    " (",
-    env!("KIRE_BUILD"),
-    "), analysis ",
-    analysis_version!()
-);
-
-mod asm;
-mod build;
-mod cheaders;
-mod codesign;
-mod consts;
-mod dataview;
-mod db;
-mod debuginfo;
-mod dumps;
-mod decompile;
-mod disasm;
-mod dotnet;
-mod eh;
-mod firmware;
-mod functions;
-mod headers;
-mod hmap;
-mod isa_asm;
-mod jvm;
-mod langmeta;
-mod lines;
-mod link;
-mod lx;
-mod lx_ordinals;
-mod model;
-mod mz;
-mod ne;
-mod objlink;
-mod packing;
-mod pointers;
-mod progress;
-mod private;
-mod rar;
-mod relocs;
-mod runcode;
-mod sfx;
-mod sigs;
-mod strings;
-mod switches;
-mod symbols;
-mod symsrv;
-mod types;
-mod unpack;
-mod util;
+use kire::*;
 
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -74,7 +12,6 @@ use object::Object;
 use object::read::archive::ArchiveFile;
 
 use model::{Arch, Obj};
-use symbols::SymMap;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -204,6 +141,10 @@ struct Cli {
     /// wildcards). -j, --start-address, --stop-address and -C apply
     #[arg(long = "decompile", value_name = "NAME", num_args = 0..=1, require_equals = true, default_missing_value = "")]
     decompile: Option<String>,
+
+    /// Dump Kire's lifted IR basic blocks for functions matching NAME (or all)
+    #[arg(long = "ir", value_name = "NAME", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    ir: Option<String>,
 
     /// With --decompile: C declarations to use (structs, unions, enums,
     /// typedefs, and prototypes of functions by name)
@@ -383,6 +324,7 @@ struct Opts {
     types_all: bool,
     types_cpp: bool,
     decompile: Option<String>,
+    ir: Option<String>,
     declarations: Option<String>,
     run: Option<String>,
     run_json: bool,
@@ -450,6 +392,7 @@ impl Opts {
             types_all: cli.types_all,
             types_cpp: cli.types_cpp,
             decompile: cli.decompile.clone(),
+            ir: cli.ir.clone(),
             run: cli.run.clone(),
             run_json: cli.run_json,
             declarations: cli.declarations.as_ref().map(|p| {
@@ -512,6 +455,7 @@ impl Opts {
             || self.functions
             || self.types.is_some()
             || self.decompile.is_some()
+            || self.ir.is_some()
             || self.exceptions
             || self.lang
             || self.build
@@ -725,11 +669,39 @@ fn dump_object(
             out,
         );
     }
+    if let Some(pattern) = &opts.ir {
+        let fx = functions::find(obj, true, debug.as_ref().and_then(|d| d.1.as_ref()));
+        let ctx = decompile::context_with(obj, Box::new(|_| None), Vec::new());
+        for f in &fx.list {
+            if f.import.is_some() {
+                continue;
+            }
+            let fname = f.name.as_deref().unwrap_or("");
+            if !pattern.is_empty()
+                && !fname.contains(pattern.as_str())
+                && !format!("{:#x}", f.address).contains(pattern.as_str())
+            {
+                continue;
+            }
+            if let Ok(ir) = decompile::dump_ir(obj, &ctx, f.address, f.size) {
+                out.push_str(&ir);
+                out.push('\n');
+            }
+        }
+    }
     if let Some(pattern) = &opts.decompile {
         if let Some(cf) = obj.jvm()
             && pattern.is_empty()
         {
             out.push_str(&jvm::decompile::decompile_class(cf));
+        } else if let Some(chunk) = obj.lua()
+            && pattern.is_empty()
+        {
+            out.push_str(&lua::decompile::decompile_chunk(chunk));
+        } else if let Some(wm) = obj.wasm()
+            && pattern.is_empty()
+        {
+            out.push_str(&wasm::decompile::decompile_module(wm));
         } else if opts.compilable
             && let Some(asm) = obj.dotnet()
         {
@@ -775,49 +747,6 @@ fn dump_object(
 }
 
 /// The address -> symbol map used for disassembly and string references.
-fn build_symmap(obj: &Obj, demangle: bool) -> SymMap {
-    build_symmap_with(obj, demangle, None)
-}
-
-/// `build_symmap`, plus the functions named by a PDB: Windows binaries
-/// rarely have symbols of their own, and objdump can't read PDBs.
-fn build_symmap_with(obj: &Obj, demangle: bool, debug: Option<&debuginfo::DebugInfo>) -> SymMap {
-    let got = symbols::got_info(obj);
-    let extra = match obj.arch {
-        Arch::X86 | Arch::X86_64 => disasm::x86::plt_symbols(obj, &got.plt_names),
-        Arch::Aarch64 => disasm::arm64::plt_symbols(obj, &got.plt_names),
-        Arch::Arm => disasm::arm32::plt_symbols(obj, &got.plt_names),
-        Arch::Mips | Arch::Other => Vec::new(),
-    };
-    let mut extra = extra;
-    if let Some(d) = debug.filter(|d| d.kind == debuginfo::Kind::Pdb) {
-        for f in &d.functions {
-            let Some(sec) = obj
-                .sections
-                .iter()
-                .find(|s| s.code && s.contains(f.address))
-            else {
-                continue;
-            };
-            extra.push(symbols::DSym {
-                addr: f.address,
-                name: f.name.clone(),
-                key: f.name.clone(),
-                index: usize::MAX,
-                section: sec.index,
-                func: true,
-                object: false,
-                local: false,
-                global: true,
-                synthetic: false,
-                inside: true,
-                size: 0,
-            });
-        }
-    }
-    SymMap::build(obj, extra, got.slots, demangle)
-}
-
 fn dump_strings(obj: &Obj, opts: &Opts, out: &mut String) {
     let big = obj
         .file
@@ -1075,7 +1004,7 @@ fn main() -> ExitCode {
     if !opts.any_action() {
         eprintln!("Usage: kire <option(s)> <file(s)>");
         eprintln!(
-            " At least one of -a -d -D -f -h -p -r -R -s -S -t -T -x --functions --types --decompile --exceptions --lang --build --code-signature --strings --run must be given."
+            " At least one of -a -d -D -f -h -p -r -R -s -S -t -T -x --functions --types --decompile --ir --exceptions --lang --build --code-signature --strings --run must be given."
         );
         eprintln!(" Run 'kire --help' for the full list of options.");
         return ExitCode::from(1);

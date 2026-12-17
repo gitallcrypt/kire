@@ -29,6 +29,7 @@ mod filebytes;
 mod funcs;
 mod goto;
 mod grep;
+pub mod inspect;
 mod guess;
 mod headers;
 mod jobs;
@@ -2298,7 +2299,10 @@ fn inputs<'d>(path: &Path, data: &'d [u8], want_arch: Option<(&str, &str)>) -> V
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path_s.clone());
-    if crate::jvm::is_class_file(data) {
+    if crate::jvm::is_class_file(data)
+        || crate::lua::is_luac_file(data)
+        || crate::wasm::is_wasm_file(data)
+    {
         return vec![Input {
             path: path_s,
             name,

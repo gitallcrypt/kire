@@ -293,6 +293,27 @@ fn coerce_width(e: VmExpr, want: u8) -> VmExpr {
 }
 
 /// Algebraic, boolean (NAND/De Morgan), and x86 flag-word simplification on `VmExpr`.
+/// Decompose `x + c` / `x - c` / `x` into `(base, additive_offset_mod_w)`.
+fn split_add_const(e: &VmExpr, w: u8) -> (&VmExpr, u64) {
+    match e {
+        VmExpr::Bin(BinOp::Add, x, c, _) => {
+            if let VmExpr::Const(cv, _) = **c {
+                (x, mask(cv, w))
+            } else {
+                (e, 0)
+            }
+        }
+        VmExpr::Bin(BinOp::Sub, x, c, _) => {
+            if let VmExpr::Const(cv, _) = **c {
+                (x, mask(cv.wrapping_neg(), w))
+            } else {
+                (e, 0)
+            }
+        }
+        _ => (e, 0),
+    }
+}
+
 pub fn simplify_expr(e: VmExpr) -> VmExpr {
     match e {
         VmExpr::Const(v, w) => VmExpr::Const(mask(v, w), w),
@@ -746,7 +767,7 @@ pub fn simplify_expr(e: VmExpr) -> VmExpr {
                             *sw,
                         ));
                     }
-                    // (x + c1) + c2 -> x + (c1 + c2)
+                    // (x + c1) + c2 -> x + (c1 + c2), (x - c1) + c2 -> x + (c2 - c1)
                     if let (VmExpr::Bin(BinOp::Add, x, c1, _), VmExpr::Const(c2, _)) = (&a, &b)
                         && let VmExpr::Const(c1v, _) = **c1
                     {
@@ -757,6 +778,16 @@ pub fn simplify_expr(e: VmExpr) -> VmExpr {
                             w,
                         ));
                     }
+                    if let (VmExpr::Bin(BinOp::Sub, x, c1, _), VmExpr::Const(c2, _)) = (&a, &b)
+                        && let VmExpr::Const(c1v, _) = **c1
+                    {
+                        return simplify_expr(VmExpr::Bin(
+                            BinOp::Add,
+                            x.clone(),
+                            Box::new(VmExpr::Const(mask(c2.wrapping_sub(c1v), w), w)),
+                            w,
+                        ));
+                    }
                 }
                 BinOp::Sub => {
                     if matches!(b, VmExpr::Const(0, _)) {
@@ -764,6 +795,33 @@ pub fn simplify_expr(e: VmExpr) -> VmExpr {
                     }
                     if a == b {
                         return VmExpr::Const(0, w);
+                    }
+                    // (x + c1) - c2 -> x + (c1 - c2), (x - c1) - c2 -> x - (c1 + c2)
+                    if let (VmExpr::Bin(BinOp::Add, x, c1, _), VmExpr::Const(c2, _)) = (&a, &b)
+                        && let VmExpr::Const(c1v, _) = **c1
+                    {
+                        return simplify_expr(VmExpr::Bin(
+                            BinOp::Add,
+                            x.clone(),
+                            Box::new(VmExpr::Const(mask(c1v.wrapping_sub(*c2), w), w)),
+                            w,
+                        ));
+                    }
+                    if let (VmExpr::Bin(BinOp::Sub, x, c1, _), VmExpr::Const(c2, _)) = (&a, &b)
+                        && let VmExpr::Const(c1v, _) = **c1
+                    {
+                        return simplify_expr(VmExpr::Bin(
+                            BinOp::Sub,
+                            x.clone(),
+                            Box::new(VmExpr::Const(mask(c1v.wrapping_add(*c2), w), w)),
+                            w,
+                        ));
+                    }
+                    // (x + c1) - (x + c2) -> c1 - c2
+                    let (ba, ca) = split_add_const(&a, w);
+                    let (bb, cb) = split_add_const(&b, w);
+                    if ba == bb {
+                        return VmExpr::Const(mask(ca.wrapping_sub(cb), w), w);
                     }
                 }
                 BinOp::Mul => {
@@ -786,6 +844,34 @@ pub fn simplify_expr(e: VmExpr) -> VmExpr {
                     }
                     if a == b {
                         return VmExpr::Const(0, w);
+                    }
+                    // a ^ (a ^ b) -> b, (a ^ b) ^ a -> b (Oreans XOR-swap / mutation)
+                    if let VmExpr::Bin(BinOp::Xor, x, y, _) = &b {
+                        if **x == a {
+                            return (**y).clone();
+                        }
+                        if **y == a {
+                            return (**x).clone();
+                        }
+                    }
+                    if let VmExpr::Bin(BinOp::Xor, x, y, _) = &a {
+                        if **x == b {
+                            return (**y).clone();
+                        }
+                        if **y == b {
+                            return (**x).clone();
+                        }
+                    }
+                    // (x ^ c1) ^ c2 -> x ^ (c1 ^ c2)
+                    if let (VmExpr::Bin(BinOp::Xor, x, c1, _), VmExpr::Const(c2, _)) = (&a, &b)
+                        && let VmExpr::Const(c1v, _) = **c1
+                    {
+                        return simplify_expr(VmExpr::Bin(
+                            BinOp::Xor,
+                            x.clone(),
+                            Box::new(VmExpr::Const(mask(c1v ^ *c2, w), w)),
+                            w,
+                        ));
                     }
                     if let VmExpr::Const(m, _) = b
                         && m == mask(u64::MAX, w)
@@ -941,6 +1027,39 @@ pub fn simplify_expr(e: VmExpr) -> VmExpr {
                 && let Some(r) = eval_const_cmp(op, *ca, *cb, w)
             {
                 return VmExpr::Const(r as u64, 1);
+            }
+            if a == b {
+                match op {
+                    CmpOp::Eq | CmpOp::Le | CmpOp::Ge | CmpOp::Ule | CmpOp::Uge => {
+                        return VmExpr::Const(1, 1);
+                    }
+                    CmpOp::Ne | CmpOp::Lt | CmpOp::Gt | CmpOp::Ult | CmpOp::Ugt => {
+                        return VmExpr::Const(0, 1);
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                let (ba, ca) = split_add_const(&a, w);
+                let (bb, cb) = split_add_const(&b, w);
+                if ba == bb {
+                    let eq = ca == cb;
+                    return VmExpr::Const(if op == CmpOp::Eq { eq } else { !eq } as u64, 1);
+                }
+                // `(x & m) == c` is always false (and `!= c` always true) when `c` has bits outside `m`
+                if let (VmExpr::Bin(BinOp::And, _, mask_e, _), VmExpr::Const(cv, _)) = (&a, &b)
+                    && let VmExpr::Const(mv, _) = **mask_e
+                    && (mask(*cv, w) & !mask(mv, w)) != 0
+                {
+                    return VmExpr::Const((op == CmpOp::Ne) as u64, 1);
+                }
+                // Canonicalize `(x & 1) == 1` -> `(x & 1) != 0`, `(x & 1) != 1` -> `(x & 1) == 0`
+                if let (VmExpr::Bin(BinOp::And, _, mask_e, _), VmExpr::Const(1, _)) = (&a, &b)
+                    && matches!(**mask_e, VmExpr::Const(1, _))
+                {
+                    let new_op = if op == CmpOp::Eq { CmpOp::Ne } else { CmpOp::Eq };
+                    return VmExpr::Cmp(new_op, Box::new(a), Box::new(VmExpr::Const(0, w)), w);
+                }
             }
             // Fold x86 RFLAGS bit tests (`(flags & MASK) == 0` / `!= 0`) back to comparisons.
             if matches!(op, CmpOp::Eq | CmpOp::Ne) && matches!(b, VmExpr::Const(0, _)) {
@@ -1193,9 +1312,35 @@ struct SymShadow {
     escaped_stack: Vec<(u64, u64)>,
     /// Most recent 1-byte VM bytecode fetch address from `"binary"`, preserved across forks/rewinds.
     last_bc_read: u64,
+    /// Path constraints already assumed true/false on the current branch arm, so
+    /// repeated tests of the same condition (e.g. Oreans CV 4.x dual-path encoding)
+    /// do not re-fork into infeasible paths.
+    path_true: Vec<VmExpr>,
+    path_false: Vec<VmExpr>,
 }
 
 impl SymShadow {
+    fn known_cond(&self, cond: &VmExpr) -> Option<bool> {
+        let neg = simplify_expr(VmExpr::LNot(Box::new(cond.clone())));
+        if self.path_true.contains(cond) || self.path_false.contains(&neg) {
+            return Some(true);
+        }
+        if self.path_false.contains(cond) || self.path_true.contains(&neg) {
+            return Some(false);
+        }
+        None
+    }
+
+    fn record_cond(&mut self, cond: &VmExpr, truth: bool) {
+        let list = if truth {
+            &mut self.path_true
+        } else {
+            &mut self.path_false
+        };
+        if list.len() < 64 && !list.contains(cond) {
+            list.push(cond.clone());
+        }
+    }
     fn is_escaped_stack(&self, addr: u64, w: u8) -> bool {
         let end = addr.saturating_add(w as u64);
         self.escaped_stack
@@ -1332,6 +1477,16 @@ pub(crate) fn unpacked_vmp_vmas(obj: &Obj) -> Vec<u64> {
     unpacked_vmp_sec_vmas(obj)
 }
 
+/// Section names used by commercial VM protectors (VMProtect, Themida,
+/// WinLicense, Code Virtualizer).
+fn is_vm_section_name(name: &str) -> bool {
+    name.starts_with(".vmp")
+        || matches!(
+            name,
+            ".vlizer" | ".rtcod" | ".themida" | ".winlice" | ".oreans"
+        )
+}
+
 fn unpacked_vmp_sec_vmas(obj: &Obj) -> Vec<u64> {
     let multi_load_elf = obj.is_elf()
         && obj
@@ -1346,7 +1501,7 @@ fn unpacked_vmp_sec_vmas(obj: &Obj) -> Vec<u64> {
     let code_secs: Vec<u64> = obj
         .sections
         .iter()
-        .filter(|s| s.code && s.size > 0 && !s.name.starts_with(".vmp"))
+        .filter(|s| s.code && s.size > 0 && !is_vm_section_name(&s.name))
         .map(|s| s.vma)
         .collect();
     if code_secs.len() < 2 {
@@ -1355,10 +1510,778 @@ fn unpacked_vmp_sec_vmas(obj: &Obj) -> Vec<u64> {
     code_secs[1..].to_vec()
 }
 
+/// True when a short conditional branch inside a VM section (`t_pc` / `f_pc`
+/// within 512 bytes) is a semantically equivalent diamond: both arms reconverge
+/// at the same PC within 48 instructions with identical GPRs and no non-stack
+/// memory writes (e.g. Oreans Code Virtualizer 4.x mutated handler diamonds).
+fn is_equivalent_vm_diamond(
+    m: &mut Machine<'_>,
+    lifter: &mut x86::Lifter<'_>,
+    bits: u32,
+    pc: u64,
+    t_pc: u64,
+    f_pc: u64,
+) -> bool {
+    if t_pc.abs_diff(pc) > 512 || f_pc.abs_diff(pc) > 512 {
+        return false;
+    }
+    let snap = m.vm_snapshot();
+    let step_arm = |m: &mut Machine<'_>,
+                    lifter: &mut x86::Lifter<'_>,
+                    start_pc: u64|
+     -> Vec<(u64, [u64; 16])> {
+        let mut trace = Vec::with_capacity(48);
+        let mut cur = start_pc;
+        for _ in 0..48 {
+            let mut regs = [0u64; 16];
+            for (r, slot) in regs.iter_mut().enumerate() {
+                *slot = m.vm_reg_u(r as u8);
+            }
+            trace.push((cur, regs));
+            let mut ibytes = [0u8; 15];
+            let mut n = 0usize;
+            for (i, slot) in ibytes.iter_mut().enumerate() {
+                match m.vm_read_uint(cur + i as u64, 1) {
+                    Ok(b) => {
+                        *slot = b as u8;
+                        n += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            let mut dec = Decoder::with_ip(bits, &ibytes[..n], cur, DecoderOptions::NONE);
+            let ins = dec.decode();
+            if ins.is_invalid()
+                || matches!(
+                    ins.mnemonic(),
+                    Mnemonic::Call | Mnemonic::Ret | Mnemonic::Syscall | Mnemonic::Int3
+                )
+            {
+                break;
+            }
+            let next = ins.next_ip();
+            let stmts = lifter.lift(&ins);
+            let mut next_pc = next;
+            let mut ok = true;
+            for s in &stmts {
+                if let StmtKind::Store(addr_e, _, _) = &s.kind
+                    && let Ok(ca) = m.vm_eval_u(addr_e)
+                    && m.vm_region(ca) != Some("stack")
+                {
+                    ok = false;
+                    break;
+                }
+                if matches!(s.kind, StmtKind::IndirectJump(..) | StmtKind::Return(_)) {
+                    ok = false;
+                    break;
+                }
+                match m.vm_exec_stmt(s, cur, next, 0) {
+                    Ok(np) => next_pc = np,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            cur = next_pc;
+        }
+        trace
+    };
+
+    let trace_t = step_arm(m, lifter, t_pc);
+    m.vm_restore(&snap);
+    let trace_f = step_arm(m, lifter, f_pc);
+    m.vm_restore(&snap);
+
+    for (f_p, f_regs) in &trace_f {
+        if let Some((_, t_regs)) = trace_t.iter().find(|(t_p, _)| t_p == f_p) {
+            if t_regs == f_regs {
+                return true;
+            }
+            // Same stack pointer: if every differing GPR is overwritten before
+            // being read after `merge_pc`, the diamond is dead junk.
+            if t_regs[x86::RSP as usize] == f_regs[x86::RSP as usize] {
+                let mut diff_mask: u16 = 0;
+                for r in 0..16usize {
+                    if t_regs[r] != f_regs[r] {
+                        diff_mask |= 1u16 << r;
+                    }
+                }
+                if regs_dead_after(m, lifter, bits, *f_p, diff_mask) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True if every GPR in `diff_mask` is overwritten before being read along the
+/// straight-line (following unconditional jumps) path starting at `start_pc`.
+fn regs_dead_after(
+    m: &mut Machine<'_>,
+    lifter: &mut x86::Lifter<'_>,
+    bits: u32,
+    start_pc: u64,
+    mut diff_mask: u16,
+) -> bool {
+    let mut cur = start_pc;
+    for _ in 0..160 {
+        if diff_mask == 0 {
+            return true;
+        }
+        let mut ibytes = [0u8; 15];
+        let mut n = 0usize;
+        for (i, slot) in ibytes.iter_mut().enumerate() {
+            match m.vm_read_uint(cur + i as u64, 1) {
+                Ok(b) => {
+                    *slot = b as u8;
+                    n += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if n == 0 {
+            return false;
+        }
+        let mut dec = Decoder::with_ip(bits, &ibytes[..n], cur, DecoderOptions::NONE);
+        let ins = dec.decode();
+        if ins.is_invalid()
+            || matches!(
+                ins.mnemonic(),
+                Mnemonic::Call | Mnemonic::Ret | Mnemonic::Syscall | Mnemonic::Int3
+            )
+            || ins.is_jcc_short_or_near()
+        {
+            return false;
+        }
+        if ins.mnemonic() == Mnemonic::Jmp {
+            if ins.is_jmp_short_or_near() {
+                cur = ins.near_branch_target();
+                continue;
+            }
+            return false;
+        }
+        let stmts = lifter.lift(&ins);
+        for s in &stmts {
+            let mut reads_diff = false;
+            for e in s.exprs() {
+                e.walk(&mut |sub| {
+                    if let Expr::Loc(Loc::Reg(r) | Loc::Web(r, _)) = sub
+                        && (*r as usize) < 16
+                        && (diff_mask & (1u16 << *r)) != 0
+                    {
+                        reads_diff = true;
+                    }
+                });
+            }
+            if reads_diff {
+                return false;
+            }
+            if let StmtKind::Assign(Loc::Reg(r) | Loc::Web(r, _), _) = &s.kind
+                && (*r as usize) < 16
+            {
+                diff_mask &= !(1u16 << *r);
+            }
+        }
+        cur = ins.next_ip();
+    }
+    diff_mask == 0
+}
+
+struct HandlerMergeCtx<'a, 'b> {
+    obj: &'a Obj<'a>,
+    ctx: &'a Ctx<'a>,
+    extra_vmp: &'a [u64],
+    scratch_range: &'a std::ops::Range<u64>,
+    entry_sp: u64,
+    bits: u32,
+    ptr_w: u8,
+    pe: bool,
+    lifter: &'b mut x86::Lifter<'a>,
+}
+
+struct HandlerArmResult {
+    dispatch_pc: u64,
+    snap: VmSnapshot,
+    sym: SymShadow,
+    written: BTreeMap<u64, u8>,
+    steps: u64,
+}
+
+/// Step one arm of a symbolic branch inside a VM section, stopping either at
+/// `stop_at_pc` (if `Some`), or at the first PC in `stop_set` (if non-empty),
+/// or at the next VM handler dispatch (`IndirectJump` / non-call `Return`).
+/// When `record_pcs` is `Some`, records every visited PC (for fast first-merge
+/// discovery without cloning snapshots).
+fn step_vm_handler_arm(
+    hc: &mut HandlerMergeCtx<'_, '_>,
+    m: &mut Machine<'_>,
+    mut sym: SymShadow,
+    start_pc: u64,
+    stop_set: Option<&HashSet<u64>>,
+    mut record_pcs: Option<&mut Vec<u64>>,
+    depth: u8,
+) -> Option<HandlerArmResult> {
+    const MAX_MERGE_STEPS: usize = 48;
+    let mut pc = start_pc;
+    let mut written: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut dummy_stmts: Vec<VmStmt> = Vec::new();
+    let mut dummy_var: u32 = 0x7000_0000;
+    let mut dummy_alloc = |_: u8| -> u32 {
+        let v = dummy_var;
+        dummy_var += 1;
+        v
+    };
+    let mut dummy_bc = sym.last_bc_read;
+    let mut dummy_float = false;
+    let mut dummy_strs: Vec<String> = Vec::new();
+    let mut steps = 0u64;
+
+    for _ in 0..MAX_MERGE_STEPS {
+        if let Some(pcs) = record_pcs.as_deref_mut() {
+            pcs.push(pc);
+        }
+        if let Some(ss) = stop_set
+            && ss.contains(&pc)
+        {
+            sym.last_bc_read = dummy_bc;
+            return Some(HandlerArmResult {
+                dispatch_pc: pc,
+                snap: m.vm_snapshot(),
+                sym,
+                written,
+                steps,
+            });
+        }
+        if !addr_in_vmp_sec(hc.obj, hc.extra_vmp, pc) || m.vm_thunk_name(pc).is_some() {
+            return None;
+        }
+        let mut ibytes = [0u8; 15];
+        let mut n = 0usize;
+        for (i, slot) in ibytes.iter_mut().enumerate() {
+            match m.vm_read_uint(pc + i as u64, 1) {
+                Ok(b) => {
+                    *slot = b as u8;
+                    n += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        let mut dec = Decoder::with_ip(hc.bits, &ibytes[..n], pc, DecoderOptions::NONE);
+        let ins = dec.decode();
+        if ins.is_invalid()
+            || matches!(ins.mnemonic(), Mnemonic::Syscall | Mnemonic::Int3)
+        {
+            return None;
+        }
+        let next = ins.next_ip();
+        let ret_imm = if ins.mnemonic() == Mnemonic::Ret
+            && ins.op_count() == 1
+            && ins.op0_kind() == OpKind::Immediate16
+        {
+            ins.immediate16() as u64
+        } else {
+            0
+        };
+        let stmts = hc.lifter.lift(&ins);
+        steps += 1;
+        let mut next_pc = next;
+
+        for s in &stmts {
+            match &s.kind {
+                StmtKind::Assign(loc, expr) => {
+                    let prev_len = dummy_stmts.len();
+                    let se = {
+                        let mut env = EvalEnv {
+                            ctx: hc.ctx,
+                            scratch_range: hc.scratch_range,
+                            entry_sp: hc.entry_sp,
+                            ptr_w: hc.ptr_w,
+                            pe: hc.pe,
+                            last_bc_read: &mut dummy_bc,
+                            saw_float_op: &mut dummy_float,
+                            decrypted_strings: &mut dummy_strs,
+                        };
+                        eval_sym_expr(expr, m, &sym, &mut env, &mut dummy_stmts, &mut dummy_alloc)
+                    };
+                    if dummy_stmts.len() != prev_len {
+                        return None;
+                    }
+                    if matches!(loc, Loc::Flags) {
+                        let mut env = EvalEnv {
+                            ctx: hc.ctx,
+                            scratch_range: hc.scratch_range,
+                            entry_sp: hc.entry_sp,
+                            ptr_w: hc.ptr_w,
+                            pe: hc.pe,
+                            last_bc_read: &mut dummy_bc,
+                            saw_float_op: &mut dummy_float,
+                            decrypted_strings: &mut dummy_strs,
+                        };
+                        sym.flags = eval_sym_flags(
+                            expr,
+                            m,
+                            &sym,
+                            &mut env,
+                            &mut dummy_stmts,
+                            &mut dummy_alloc,
+                        );
+                        if dummy_stmts.len() != prev_len {
+                            return None;
+                        }
+                    } else if let Some((nonzero_shift, sw)) = shift_call_info(expr, m)
+                        && nonzero_shift
+                    {
+                        sym.flags = se.as_ref().map(|e| {
+                            let ce = simplify_expr(coerce_width(e.clone(), sw));
+                            (FlagOp::ResultOnly, ce, VmExpr::Const(0, sw), sw)
+                        });
+                    }
+                    m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                    match loc {
+                        Loc::Flags => {}
+                        Loc::Reg(r) | Loc::Web(r, _) => {
+                            if let Some(e) = se {
+                                sym.regs.insert(*r, e);
+                            } else {
+                                sym.regs.remove(r);
+                            }
+                        }
+                        Loc::Temp(t) => {
+                            if let Some(e) = se {
+                                sym.temps.insert(*t, e);
+                            } else {
+                                sym.temps.remove(t);
+                            }
+                        }
+                        Loc::Stack(..) => {}
+                    }
+                }
+                StmtKind::Store(addr_e, val_e, w) => {
+                    let conc_addr = m.vm_eval_u(addr_e).ok()?;
+                    let conc_addr = if hc.bits == 32 {
+                        mask(conc_addr, 4)
+                    } else {
+                        conc_addr
+                    };
+                    let prev_len = dummy_stmts.len();
+                    let sym_addr = {
+                        let mut env = EvalEnv {
+                            ctx: hc.ctx,
+                            scratch_range: hc.scratch_range,
+                            entry_sp: hc.entry_sp,
+                            ptr_w: hc.ptr_w,
+                            pe: hc.pe,
+                            last_bc_read: &mut dummy_bc,
+                            saw_float_op: &mut dummy_float,
+                            decrypted_strings: &mut dummy_strs,
+                        };
+                        eval_sym_expr(
+                            addr_e,
+                            m,
+                            &sym,
+                            &mut env,
+                            &mut dummy_stmts,
+                            &mut dummy_alloc,
+                        )
+                    };
+                    let sym_val = {
+                        let mut env = EvalEnv {
+                            ctx: hc.ctx,
+                            scratch_range: hc.scratch_range,
+                            entry_sp: hc.entry_sp,
+                            ptr_w: hc.ptr_w,
+                            pe: hc.pe,
+                            last_bc_read: &mut dummy_bc,
+                            saw_float_op: &mut dummy_float,
+                            decrypted_strings: &mut dummy_strs,
+                        };
+                        eval_sym_expr(
+                            val_e,
+                            m,
+                            &sym,
+                            &mut env,
+                            &mut dummy_stmts,
+                            &mut dummy_alloc,
+                        )
+                    };
+                    if dummy_stmts.len() != prev_len {
+                        return None;
+                    }
+                    let is_prog_ptr = sym_addr.is_some()
+                        && (hc.scratch_range.contains(&conc_addr)
+                            || !matches!(m.vm_region(conc_addr), Some("stack") | Some("binary")));
+                    if is_prog_ptr || sym.is_escaped_stack(conc_addr, *w) {
+                        return None;
+                    }
+                    if m.vm_region(conc_addr).is_some() {
+                        m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                    }
+                    if m.vm_region(conc_addr) != Some("stack") {
+                        written
+                            .entry(conc_addr)
+                            .and_modify(|ew| *ew = (*ew).max(*w))
+                            .or_insert(*w);
+                    }
+                    sym.store_mem(conc_addr, sym_val, *w);
+                }
+                StmtKind::Call {
+                    callee: Callee::Named(n),
+                    ..
+                } if n == "__writeeflags" => {
+                    let sp = m.vm_sp();
+                    let popped_sym = sym.load_mem(sp, hc.ptr_w);
+                    m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                    sym.flags = popped_sym.and_then(unwrap_flags_word);
+                }
+                StmtKind::Call {
+                    callee: Callee::Named(n),
+                    ret,
+                    args,
+                    ..
+                } if matches!(
+                    n.as_str(),
+                    "__atomic_exchange_n" | "__atomic_fetch_add" | "__sync_val_compare_and_swap"
+                ) && args.len() == 3 =>
+                {
+                    let conc_a = m.vm_eval_u(&args[0]).ok()?;
+                    let w = args[1].width().clamp(1, hc.ptr_w);
+                    let old_sym = sym.load_mem(conc_a, w);
+                    m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                    if m.vm_region(conc_a) != Some("stack") {
+                        written
+                            .entry(conc_a)
+                            .and_modify(|ew| *ew = (*ew).max(w))
+                            .or_insert(w);
+                    }
+                    sym.store_mem(conc_a, None, w);
+                    if let Some(Loc::Reg(r) | Loc::Web(r, _)) = ret {
+                        if let Some(e) = old_sym {
+                            sym.regs.insert(*r, coerce_width(e, hc.ptr_w));
+                        } else {
+                            sym.regs.remove(r);
+                        }
+                    }
+                }
+                StmtKind::Branch(cond_e, t_pc, f_pc) => {
+                    let prev_len = dummy_stmts.len();
+                    let sym_cond = {
+                        let mut env = EvalEnv {
+                            ctx: hc.ctx,
+                            scratch_range: hc.scratch_range,
+                            entry_sp: hc.entry_sp,
+                            ptr_w: hc.ptr_w,
+                            pe: hc.pe,
+                            last_bc_read: &mut dummy_bc,
+                            saw_float_op: &mut dummy_float,
+                            decrypted_strings: &mut dummy_strs,
+                        };
+                        eval_sym_expr(
+                            cond_e,
+                            m,
+                            &sym,
+                            &mut env,
+                            &mut dummy_stmts,
+                            &mut dummy_alloc,
+                        )
+                    }
+                    .map(simplify_expr);
+                    if dummy_stmts.len() != prev_len {
+                        return None;
+                    }
+                    if let Some(ref sc) = sym_cond {
+                        if let Some(known) = sym.known_cond(sc) {
+                            next_pc = if known { *t_pc } else { *f_pc };
+                        } else if matches!(sc, VmExpr::Const(..))
+                            || is_vm_internal_addr_cmp(hc.obj, hc.extra_vmp, sc)
+                            || is_equivalent_vm_diamond(m, hc.lifter, hc.bits, pc, *t_pc, *f_pc)
+                        {
+                            next_pc = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                        } else if depth < 1 {
+                            let conc_next = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                            let (merged_pc, merged_sym, extra_steps) = try_merge_vm_handler_branch(
+                                hc,
+                                m,
+                                &sym,
+                                sc,
+                                *t_pc,
+                                *f_pc,
+                                conc_next,
+                                depth + 1,
+                            )?;
+                            sym = merged_sym;
+                            dummy_bc = sym.last_bc_read;
+                            steps += extra_steps;
+                            next_pc = merged_pc;
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        next_pc = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                    }
+                }
+                StmtKind::IndirectJump(..) => {
+                    next_pc = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                    if addr_in_vmp_sec(hc.obj, hc.extra_vmp, next_pc) {
+                        if let Some(pcs) = record_pcs.as_deref_mut() {
+                            pcs.push(next_pc);
+                        }
+                        sym.last_bc_read = dummy_bc;
+                        return Some(HandlerArmResult {
+                            dispatch_pc: next_pc,
+                            snap: m.vm_snapshot(),
+                            sym,
+                            written,
+                            steps,
+                        });
+                    }
+                    return None;
+                }
+                StmtKind::Return(_) => {
+                    next_pc = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                    if let Some(pos) = sym.call_rets.iter().rposition(|&ra| ra == next_pc) {
+                        sym.call_rets.truncate(pos);
+                    } else if addr_in_vmp_sec(hc.obj, hc.extra_vmp, next_pc) {
+                        if let Some(pcs) = record_pcs.as_deref_mut() {
+                            pcs.push(next_pc);
+                        }
+                        sym.last_bc_read = dummy_bc;
+                        return Some(HandlerArmResult {
+                            dispatch_pc: next_pc,
+                            snap: m.vm_snapshot(),
+                            sym,
+                            written,
+                            steps,
+                        });
+                    } else {
+                        return None;
+                    }
+                }
+                _ => {
+                    next_pc = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                }
+            }
+        }
+        if ins.mnemonic() == Mnemonic::Call {
+            sym.store_mem(m.vm_sp(), None, hc.ptr_w);
+            sym.call_rets.push(next);
+            if sym.call_rets.len() > 64 {
+                sym.call_rets.remove(0);
+            }
+        }
+        pc = next_pc;
+    }
+    None
+}
+
+/// Try to merge both arms of a symbolic branch inside a VM section at the next
+/// VM handler dispatch boundary. Returns `Some((dispatch_pc, merged_sym, steps))`
+/// with `m` updated to the concrete arm's post-handler state if both arms reach
+/// the same next handler with matching `RSP` and VM control pointers (`VIP`).
+#[allow(clippy::too_many_arguments)]
+fn try_merge_vm_handler_branch(
+    hc: &mut HandlerMergeCtx<'_, '_>,
+    m: &mut Machine<'_>,
+    sym: &SymShadow,
+    sc: &VmExpr,
+    t_pc: u64,
+    f_pc: u64,
+    conc_next_pc: u64,
+    depth: u8,
+) -> Option<(u64, SymShadow, u64)> {
+    if t_pc.abs_diff(f_pc) > 512 {
+        return None;
+    }
+    let snap0 = m.vm_snapshot();
+
+    // Pass 1: discover PCs reached by arm T within 48 instructions (no intermediate snapshots).
+    let mut t_pcs: Vec<u64> = Vec::with_capacity(48);
+    let mut sym_t_in = sym.clone();
+    sym_t_in.record_cond(sc, true);
+    let _ = step_vm_handler_arm(hc, m, sym_t_in, t_pc, None, Some(&mut t_pcs), depth);
+    if t_pcs.is_empty() {
+        m.vm_restore(&snap0);
+        return None;
+    }
+    let t_set: HashSet<u64> = t_pcs.into_iter().collect();
+
+    // Pass 2: step arm F until it hits the first PC also visited by arm T (`merge_pc`).
+    m.vm_restore(&snap0);
+    let mut sym_f_in = sym.clone();
+    sym_f_in.record_cond(sc, false);
+    let Some(arm_f) = step_vm_handler_arm(hc, m, sym_f_in, f_pc, Some(&t_set), None, depth) else {
+        m.vm_restore(&snap0);
+        return None;
+    };
+    let merge_pc = arm_f.dispatch_pc;
+    if !t_set.contains(&merge_pc) {
+        m.vm_restore(&snap0);
+        return None;
+    }
+
+    // Pass 3: step arm T up to `merge_pc`.
+    m.vm_restore(&snap0);
+    let mut merge_set = HashSet::new();
+    merge_set.insert(merge_pc);
+    let mut sym_t_in2 = sym.clone();
+    sym_t_in2.record_cond(sc, true);
+    let Some(arm_t) = step_vm_handler_arm(hc, m, sym_t_in2, t_pc, Some(&merge_set), None, depth)
+    else {
+        m.vm_restore(&snap0);
+        return None;
+    };
+
+    if arm_t.dispatch_pc != arm_f.dispatch_pc {
+        m.vm_restore(&snap0);
+        return None;
+    }
+
+    // Collect concrete GPRs and non-stack written values from both arms.
+    let mut all_written: BTreeMap<u64, u8> = arm_t.written.clone();
+    for (&addr, &w) in &arm_f.written {
+        all_written
+            .entry(addr)
+            .and_modify(|ew| *ew = (*ew).max(w))
+            .or_insert(w);
+    }
+
+    m.vm_restore(&arm_t.snap);
+    let sp_t = m.vm_sp();
+    let mut regs_t = [0u64; 16];
+    for (r, slot) in regs_t.iter_mut().enumerate() {
+        *slot = mask(m.vm_reg_u(r as u8), hc.ptr_w);
+    }
+    let mut mem_t: Vec<(u64, u8, u64)> = Vec::with_capacity(all_written.len());
+    for (&addr, &w) in &all_written {
+        mem_t.push((addr, w, mask(m.vm_read_uint(addr, w).unwrap_or(0), w)));
+    }
+
+    m.vm_restore(&arm_f.snap);
+    let sp_f = m.vm_sp();
+    if sp_t != sp_f {
+        m.vm_restore(&snap0);
+        return None;
+    }
+    let mut regs_f = [0u64; 16];
+    for (r, slot) in regs_f.iter_mut().enumerate() {
+        *slot = mask(m.vm_reg_u(r as u8), hc.ptr_w);
+    }
+    let mut mem_f: Vec<(u64, u8, u64)> = Vec::with_capacity(all_written.len());
+    for (&addr, &w) in &all_written {
+        mem_f.push((addr, w, mask(m.vm_read_uint(addr, w).unwrap_or(0), w)));
+    }
+
+    // Abort if any differing GPR or VM_CONTEXT slot holds a VM-section address
+    // (such as `VIP` — meaning the two arms took different user bytecode paths).
+    for r in 0..16usize {
+        if regs_t[r] != regs_f[r]
+            && (addr_in_vmp_sec(hc.obj, hc.extra_vmp, regs_t[r])
+                || addr_in_vmp_sec(hc.obj, hc.extra_vmp, regs_f[r]))
+        {
+            m.vm_restore(&snap0);
+            return None;
+        }
+    }
+    for (i, &(_, w, ct)) in mem_t.iter().enumerate() {
+        let cf = mem_f[i].2;
+        if w == hc.ptr_w
+            && ct != cf
+            && (addr_in_vmp_sec(hc.obj, hc.extra_vmp, ct)
+                || addr_in_vmp_sec(hc.obj, hc.extra_vmp, cf))
+        {
+            m.vm_restore(&snap0);
+            return None;
+        }
+    }
+
+    // Restore the concrete arm that matches `conc_next_pc` and merge symbolic state.
+    let take_t = conc_next_pc == t_pc;
+    m.vm_restore(if take_t { &arm_t.snap } else { &arm_f.snap });
+    let mut merged = if take_t {
+        arm_t.sym.clone()
+    } else {
+        arm_f.sym.clone()
+    };
+    // After the reconverging diamond, neither `sc` nor `!sc` is assumed anymore.
+    merged.path_true = sym.path_true.clone();
+    merged.path_false = sym.path_false.clone();
+
+    for r in 0..16usize {
+        let rb = r as u8;
+        let st = arm_t.sym.regs.get(&rb);
+        let sf = arm_f.sym.regs.get(&rb);
+        if st != sf || regs_t[r] != regs_f[r] {
+            let et = st
+                .cloned()
+                .unwrap_or_else(|| VmExpr::Const(regs_t[r], hc.ptr_w));
+            let ef = sf
+                .cloned()
+                .unwrap_or_else(|| VmExpr::Const(regs_f[r], hc.ptr_w));
+            let sel = simplify_expr(VmExpr::Select(
+                Box::new(sc.clone()),
+                Box::new(coerce_width(et, hc.ptr_w)),
+                Box::new(coerce_width(ef, hc.ptr_w)),
+                hc.ptr_w,
+            ));
+            if matches!(sel, VmExpr::Const(..)) {
+                merged.regs.remove(&rb);
+            } else {
+                merged.regs.insert(rb, sel);
+            }
+        }
+    }
+    for (i, &(addr, w, ct)) in mem_t.iter().enumerate() {
+        let cf = mem_f[i].2;
+        let st = arm_t.sym.load_mem(addr, w);
+        let sf = arm_f.sym.load_mem(addr, w);
+        if st != sf || ct != cf {
+            let et = st.unwrap_or(VmExpr::Const(ct, w));
+            let ef = sf.unwrap_or(VmExpr::Const(cf, w));
+            let sel = simplify_expr(VmExpr::Select(
+                Box::new(sc.clone()),
+                Box::new(coerce_width(et, w)),
+                Box::new(coerce_width(ef, w)),
+                w,
+            ));
+            if matches!(sel, VmExpr::Const(..)) {
+                merged.store_mem(addr, None, w);
+            } else {
+                merged.store_mem(addr, Some(sel), w);
+            }
+        }
+    }
+
+    Some((arm_t.dispatch_pc, merged, arm_t.steps + arm_f.steps))
+}
+
 fn addr_in_vmp_sec(obj: &Obj, extra_vmp_vmas: &[u64], a: u64) -> bool {
     obj.sections.iter().any(|s| {
-        (s.name.starts_with(".vmp") || extra_vmp_vmas.contains(&s.vma)) && s.contains(a)
+        (is_vm_section_name(&s.name) || extra_vmp_vmas.contains(&s.vma)) && s.contains(a)
     })
+}
+
+/// True when a branch condition inside a VM section compares against a constant
+/// address inside the VM section itself (e.g. Oreans `VM_CONTEXT` sentinel /
+/// lock-owner checks). Those are interpreter-internal checks, not user branches.
+fn is_vm_internal_addr_cmp(obj: &Obj, extra_vmp: &[u64], e: &VmExpr) -> bool {
+    match e {
+        VmExpr::Cmp(CmpOp::Eq | CmpOp::Ne, a, b, _) => {
+            matches!(&**a, VmExpr::Const(c, _) if addr_in_vmp_sec(obj, extra_vmp, *c))
+                || matches!(&**b, VmExpr::Const(c, _) if addr_in_vmp_sec(obj, extra_vmp, *c))
+        }
+        VmExpr::LNot(inner) => is_vm_internal_addr_cmp(obj, extra_vmp, inner),
+        _ => false,
+    }
 }
 
 fn read_obj_ptr(obj: &Obj, slot: u64) -> Option<u64> {
@@ -1409,12 +2332,12 @@ pub(crate) fn starts_with_vmp_entry(obj: &Obj, start: u64) -> bool {
             return false;
         };
         let off = (cur - sec.vma) as usize;
-        let slice = &sec.data[off..sec.data.len().min(off + 64)];
+        let slice = &sec.data[off..sec.data.len().min(off + 128)];
         let mut dec = Decoder::with_ip(bits, slice, cur, DecoderOptions::NONE);
         let mut hopped = false;
         let mut saw_arg_setup = false;
         let mut saw_non_vmenter_setup = false;
-        for _ in 0..8 {
+        for _ in 0..16 {
             if !dec.can_decode() {
                 break;
             }
@@ -1547,7 +2470,7 @@ pub(crate) fn is_vm_candidate(
         return true;
     }
     let has_vmp_secs =
-        !extra_vmp.is_empty() || obj.sections.iter().any(|s| s.name.starts_with(".vmp"));
+        !extra_vmp.is_empty() || obj.sections.iter().any(|s| is_vm_section_name(&s.name));
     let total_stmts: usize = blocks.iter().map(|b| b.stmts.len()).sum();
     if blocks.len() > 16 || total_stmts > 256 {
         return false;
@@ -1835,7 +2758,7 @@ fn trace_vm_func(
     let mut vm_sec_vma: Option<u64> = extra_vmp.first().copied().or_else(|| {
         obj.sections
             .iter()
-            .find(|s| s.name.starts_with(".vmp") && s.contains(start))
+            .find(|s| is_vm_section_name(&s.name) && s.contains(start))
             .map(|s| s.vma)
     });
 
@@ -1872,7 +2795,7 @@ fn trace_vm_func(
     let mut entered_vm = obj
         .sections
         .iter()
-        .any(|s| s.name.starts_with(".vmp") && s.contains(start));
+        .any(|s| is_vm_section_name(&s.name) && s.contains(start));
 
     while let Some(mut item) = work.pop() {
         if blocks.len() > MAX_VM_BLOCKS {
@@ -2054,7 +2977,7 @@ fn trace_vm_func(
             }
 
             if let Some(sec) = obj.sections.iter().find(|s| {
-                (s.name.starts_with(".vmp") || extra_vmp.contains(&s.vma)) && s.contains(pc)
+                (is_vm_section_name(&s.name) || extra_vmp.contains(&s.vma)) && s.contains(pc)
             }) {
                 entered_vm = true;
                 vm_sec_vma.get_or_insert(sec.vma);
@@ -2393,35 +3316,78 @@ fn trace_vm_func(
                                 &mut alloc_var,
                             )
                         };
-                        if let Some(sc) = sym_cond {
-                            sym.last_bc_read = last_bc_read;
-                            let sc = simplify_expr(sc);
-                            let (tp, fp) = (*t_pc, *f_pc);
-                            let bkey = (pc, last_bc_read, tp.min(fp), tp.max(fp));
-                            if handle_loop_or_fork(
-                                obj,
-                                bkey,
-                                tp,
-                                &mut pc,
-                                &sc,
-                                &mut cur_blk,
-                                &mut blocks,
-                                &mut m,
-                                &mut sym,
-                                &mut item.ancestors,
-                                &mut work,
-                                &mut alloc_var,
-                                entry_sp,
-                                ptr_w,
-                                |_, take_true, _| if take_true { tp } else { fp },
-                            ) {
-                                break 'path;
-                            }
-                            last_bc_read = sym.last_bc_read;
-                            prev_was_call = false;
-                            continue 'path;
+                        let sym_cond = sym_cond.map(simplify_expr);
+                        if let Some(ref sc) = sym_cond
+                            && let Some(known) = sym.known_cond(sc)
+                        {
+                            next_pc = if known { *t_pc } else { *f_pc };
                         } else {
-                            next_pc = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                            let sym_cond = sym_cond.filter(|e| {
+                                !matches!(e, VmExpr::Const(..))
+                                    && !(cur_in_vmp && is_vm_internal_addr_cmp(obj, &extra_vmp, e))
+                                    && !(cur_in_vmp
+                                        && is_equivalent_vm_diamond(
+                                            &mut m, &mut lifter, bits, pc, *t_pc, *f_pc,
+                                        ))
+                            });
+                            if let Some(sc) = sym_cond {
+                                if cur_in_vmp
+                                    && let Ok(conc_next) = m.vm_exec_stmt(s, pc, next, ret_imm)
+                                {
+                                    let mut hc = HandlerMergeCtx {
+                                        obj,
+                                        ctx,
+                                        extra_vmp: &extra_vmp,
+                                        scratch_range: &scratch_range,
+                                        entry_sp,
+                                        bits,
+                                        ptr_w,
+                                        pe,
+                                        lifter: &mut lifter,
+                                    };
+                                    if let Some((merged_pc, merged_sym, extra_steps)) =
+                                        try_merge_vm_handler_branch(
+                                            &mut hc, &mut m, &sym, &sc, *t_pc, *f_pc, conc_next, 0,
+                                        )
+                                    {
+                                        sym = merged_sym;
+                                        last_bc_read = sym.last_bc_read;
+                                        total_steps += extra_steps;
+                                        indirect_jumps_seen += 1;
+                                        prev_was_call = false;
+                                        prev_was_cf = true;
+                                        pc = merged_pc;
+                                        continue 'path;
+                                    }
+                                }
+                                sym.last_bc_read = last_bc_read;
+                                let (tp, fp) = (*t_pc, *f_pc);
+                                let bkey = (pc, last_bc_read, tp.min(fp), tp.max(fp));
+                                if handle_loop_or_fork(
+                                    obj,
+                                    bkey,
+                                    tp,
+                                    &mut pc,
+                                    &sc,
+                                    &mut cur_blk,
+                                    &mut blocks,
+                                    &mut m,
+                                    &mut sym,
+                                    &mut item.ancestors,
+                                    &mut work,
+                                    &mut alloc_var,
+                                    entry_sp,
+                                    ptr_w,
+                                    |_, take_true, _| if take_true { tp } else { fp },
+                                ) {
+                                    break 'path;
+                                }
+                                last_bc_read = sym.last_bc_read;
+                                prev_was_call = false;
+                                continue 'path;
+                            } else {
+                                next_pc = m.vm_exec_stmt(s, pc, next, ret_imm).ok()?;
+                            }
                         }
                     }
                     StmtKind::IndirectJump(jt, _) => {
@@ -2616,6 +3582,9 @@ fn trace_vm_func(
                 }
             }
             if ins.mnemonic() == Mnemonic::Call {
+                // `call` pushed a concrete return address at the new top of stack;
+                // clear any stale symbolic taint that previously lived in that slot.
+                sym.store_mem(m.vm_sp(), None, ptr_w);
                 sym.call_rets.push(next);
                 if sym.call_rets.len() > 64 {
                     sym.call_rets.remove(0);
@@ -2854,6 +3823,7 @@ where
     // Prepare false arm in `work`
     m.vm_restore(&snap_here);
     let mut sym_false = sym_here.clone();
+    sym_false.record_cond(cond, false);
     let pc_false = arm_setup((m, &mut sym_false), false, cur_pc);
     let snap_false = m.vm_snapshot();
     work.push(WorkItem {
@@ -2867,6 +3837,7 @@ where
     // Continue along true arm
     m.vm_restore(&snap_here);
     *sym = sym_here;
+    sym.record_cond(cond, true);
     let pc_true = arm_setup((m, sym), true, cur_pc);
     *cur_blk = t_blk;
     *pc = pc_true;
@@ -3578,7 +4549,7 @@ fn is_external_native_func(
     pc: u64,
 ) -> bool {
     if obj.sections.iter().any(|s| {
-        (s.name.starts_with(".vmp")
+        (is_vm_section_name(&s.name)
             || Some(s.vma) == vm_sec_vma
             || extra_vmp_vmas.contains(&s.vma))
             && s.contains(pc)
@@ -3999,10 +4970,10 @@ fn emit_vmexit_call<A: FnMut(u8) -> u32>(
     let mut stack_ptrs = Vec::new();
     for i in 0..nargs {
         let (ae, stack_ptr) = read_abi_arg(
+            ctx,
             m,
             sym,
-            arg_regs,
-            i,
+            (arg_regs, i),
             (sp_now, entry_sp, ptr_w, win64, pe),
             scratch_range,
             decrypted_strings,
@@ -4093,10 +5064,10 @@ fn infer_native_arity(
 }
 
 fn read_abi_arg(
+    ctx: &Ctx,
     m: &mut Machine<'_>,
     sym: &SymShadow,
-    arg_regs: &[u8],
-    idx: usize,
+    (arg_regs, idx): (&[u8], usize),
     (sp_now, entry_sp, ptr_w, win64, pe): (u64, u64, u8, bool, bool),
     scratch_range: &std::ops::Range<u64>,
     decrypted_strings: &mut Vec<String>,
@@ -4127,6 +5098,16 @@ fn read_abi_arg(
         if !decrypted_strings.contains(&raw) {
             decrypted_strings.push(raw);
         }
+        return (VmExpr::Literal(lit, ptr_w), None);
+    }
+    if (ctx.in_image)(conc_v)
+        && let Some((s, wide)) = (ctx.string_at)(conc_v)
+    {
+        let lit = if wide {
+            format!("L\"{}\"", escape_c_str(&s))
+        } else {
+            format!("\"{}\"", escape_c_str(&s))
+        };
         return (VmExpr::Literal(lit, ptr_w), None);
     }
     (VmExpr::Const(conc_v, ptr_w), None)
@@ -4522,7 +5503,7 @@ fn eval_sym_expr_inner<A: FnMut(u8) -> u32>(
                     return None;
                 }
             }
-            if *op == BinOp::Xor && sa.is_some() && sa == sb {
+            if matches!(op, BinOp::Xor | BinOp::Sub) && sa.is_some() && sa == sb {
                 return None;
             }
             let ca = m.vm_eval_u(a).unwrap_or(0);
@@ -4539,12 +5520,16 @@ fn eval_sym_expr_inner<A: FnMut(u8) -> u32>(
             }
             let ea = sa.unwrap_or_else(|| VmExpr::Const(mask(ca, *w), *w));
             let eb = sb.unwrap_or_else(|| VmExpr::Const(mask(cb, *w), *w));
-            Some(simplify_expr(VmExpr::Bin(
+            let res = simplify_expr(VmExpr::Bin(
                 *op,
                 Box::new(coerce_width(ea, *w)),
                 Box::new(coerce_width(eb, *w)),
                 *w,
-            )))
+            ));
+            if matches!(res, VmExpr::Const(..)) {
+                return None;
+            }
+            Some(res)
         }
         Expr::Neg(a, w) => {
             let sa = eval_sym_expr(a, m, sym, env, stmts_out, alloc_var)?;
@@ -5799,5 +6784,118 @@ mod tests {
                 .any(|s| matches!(&s.kind, StmtKind::Assign(Loc::Reg(x86::XMM0), _)))
         });
         assert!(has_xmm_ret);
+    }
+
+    #[test]
+    fn oreans_mutation_and_opaque_predicate_simplification() {
+        assert!(is_vm_section_name(".vlizer"));
+        assert!(is_vm_section_name(".themida"));
+        assert!(is_vm_section_name(".winlice"));
+        assert!(is_vm_section_name(".oreans"));
+        assert!(is_vm_section_name(".vmp0"));
+        assert!(!is_vm_section_name(".text"));
+
+        let x = VmExpr::Var(14, 8);
+        let c1 = VmExpr::Const(393688323, 8);
+        let c2 = VmExpr::Const(261054576, 8);
+        // (x - c1) != ((x - c1) - c2 + c2) -> 0 (false)
+        let x_minus_c1 = VmExpr::Bin(BinOp::Sub, Box::new(x.clone()), Box::new(c1.clone()), 8);
+        let mutated = VmExpr::Bin(
+            BinOp::Add,
+            Box::new(VmExpr::Bin(
+                BinOp::Sub,
+                Box::new(x_minus_c1.clone()),
+                Box::new(c2.clone()),
+                8,
+            )),
+            Box::new(c2),
+            8,
+        );
+        let opq_ne = VmExpr::Cmp(CmpOp::Ne, Box::new(x_minus_c1), Box::new(mutated), 8);
+        assert_eq!(simplify_expr(opq_ne), VmExpr::Const(0, 1));
+
+        // (x + 123) == (x + 265) -> 0 (false)
+        let opq_eq = VmExpr::Cmp(
+            CmpOp::Eq,
+            Box::new(VmExpr::Bin(
+                BinOp::Add,
+                Box::new(x.clone()),
+                Box::new(VmExpr::Const(123, 8)),
+                8,
+            )),
+            Box::new(VmExpr::Bin(
+                BinOp::Add,
+                Box::new(x.clone()),
+                Box::new(VmExpr::Const(265, 8)),
+                8,
+            )),
+            8,
+        );
+        assert_eq!(simplify_expr(opq_eq), VmExpr::Const(0, 1));
+
+        // x ^ (x ^ C) -> C
+        let xor_cancel = VmExpr::Bin(
+            BinOp::Xor,
+            Box::new(x.clone()),
+            Box::new(VmExpr::Bin(
+                BinOp::Xor,
+                Box::new(x),
+                Box::new(VmExpr::Const(0x7ffffffdfb28, 8)),
+                8,
+            )),
+            8,
+        );
+        assert_eq!(simplify_expr(xor_cancel), VmExpr::Const(0x7ffffffdfb28, 8));
+
+        // (x & 1) != 255 -> 1 (always true); (x & 1) == 255 -> 0 (always false)
+        let bit0 = VmExpr::Bin(
+            BinOp::And,
+            Box::new(VmExpr::Var(1, 1)),
+            Box::new(VmExpr::Const(1, 1)),
+            1,
+        );
+        assert_eq!(
+            simplify_expr(VmExpr::Cmp(
+                CmpOp::Ne,
+                Box::new(bit0.clone()),
+                Box::new(VmExpr::Const(255, 1)),
+                1
+            )),
+            VmExpr::Const(1, 1)
+        );
+        assert_eq!(
+            simplify_expr(VmExpr::Cmp(
+                CmpOp::Eq,
+                Box::new(bit0.clone()),
+                Box::new(VmExpr::Const(255, 1)),
+                1
+            )),
+            VmExpr::Const(0, 1)
+        );
+
+        // Path-condition tracking: recording `(x & 1) != 0` as true resolves both
+        // `(x & 1) == 1` (true) and `(x & 1) != 1` (false) without re-forking.
+        let mut sym = SymShadow::default();
+        let cond_nz = simplify_expr(VmExpr::Cmp(
+            CmpOp::Ne,
+            Box::new(bit0.clone()),
+            Box::new(VmExpr::Const(0, 1)),
+            1,
+        ));
+        let cond_eq1 = simplify_expr(VmExpr::Cmp(
+            CmpOp::Eq,
+            Box::new(bit0.clone()),
+            Box::new(VmExpr::Const(1, 1)),
+            1,
+        ));
+        let cond_ne1 = simplify_expr(VmExpr::Cmp(
+            CmpOp::Ne,
+            Box::new(bit0),
+            Box::new(VmExpr::Const(1, 1)),
+            1,
+        ));
+        sym.record_cond(&cond_nz, true);
+        assert_eq!(sym.known_cond(&cond_eq1), Some(true));
+        assert_eq!(sym.known_cond(&cond_ne1), Some(false));
     }
 }

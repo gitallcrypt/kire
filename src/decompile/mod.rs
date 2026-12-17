@@ -3447,15 +3447,13 @@ fn table_entry(ctx: &Ctx, a: &ir::Expr) -> Option<u64> {
         return None;
     }
     let b = (ctx.read)(at, ctx.ptr as usize)?;
-    let mut v = [0u8; 8];
-    v[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
-    let v = u64::from_le_bytes(v);
+    let v = read_ptr_endian(&b, ctx.ptr as u64, ctx.is_big_endian());
     (v != 0 && (ctx.read)(v, 1).is_some()).then_some(v)
 }
 
 /// What an argument says about the parameter it is passed for.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ArgHint {
+pub enum ArgHint {
     /// A string literal (wide or not).
     String(bool),
     /// A value of this (pointer) type.
@@ -4740,10 +4738,29 @@ pub fn context_with<'a>(
             .filter(|(_, e)| e.data)
             .map(|(a, _)| *a)
             .collect();
+        // (REL, not RELA, for 32-bit ARM, i386 and MIPS: a RELATIVE
+        // relocation's addend is the word at the place, `*ABS*+0x0` in
+        // the table. Taken for the target, every pointer a 32-bit ARM
+        // PIE's data holds was read as null: no table of records found
+        // there, change 880. Change 885, `KIRE_REL_ADDEND_OFF`.)
+        let rel = !obj.bits64
+            && matches!(obj.arch, Arch::Arm | Arch::X86 | Arch::Mips)
+            && !crate::switches::on("KIRE_REL_ADDEND_OFF");
+        let big = mips_info.as_ref().is_some_and(|m| m.big);
+        let place = |a: u64| -> Option<u64> {
+            let s = obj
+                .sections
+                .iter()
+                .find(|s| s.alloc && s.contents && a >= s.vma && a + 4 <= s.vma + s.data.len() as u64)?;
+            let o = (a - s.vma) as usize;
+            let b: [u8; 4] = s.data.get(o..o + 4)?.try_into().ok()?;
+            Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) } as u64)
+        };
         for (a, n) in got.plt_names {
             let target = n
                 .strip_prefix("*ABS*+0x")
-                .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .map(|t| if rel { t.wrapping_add(place(a).unwrap_or(0)) & 0xffff_ffff } else { t });
             if let Some(t) = target {
                 relocated.insert(a, t);
             }
@@ -5525,6 +5542,38 @@ fn decompile_with_reroot(
             decoded: Vec::new(),
         });
     }
+    // Lua `.luac` function prototype: decompile bytecode to Lua directly.
+    if let Some(chunk) = obj.lua()
+        && let Some(proto) = chunk.proto_by_va(start)
+    {
+        return Ok(Output {
+            text: crate::lua::decompile::decompile_proto(proto, chunk.version),
+            map: Vec::new(),
+            vars: Vec::new(),
+            data: Vec::new(),
+            tables: Vec::new(),
+            cfg_loops: 0,
+            low_sp: None,
+            dispatch: Vec::new(),
+            decoded: Vec::new(),
+        });
+    }
+    // WebAssembly `.wasm` function: decompile structured WASM to C-like code.
+    if let Some(wm) = obj.wasm()
+        && let Some(func) = wm.func_by_va(start)
+    {
+        return Ok(Output {
+            text: crate::wasm::decompile::decompile_func(wm, func),
+            map: Vec::new(),
+            vars: Vec::new(),
+            data: Vec::new(),
+            tables: Vec::new(),
+            cfg_loops: 0,
+            low_sp: None,
+            dispatch: Vec::new(),
+            decoded: Vec::new(),
+        });
+    }
     // .NET managed method: decompile CIL to C# directly.
     if let Some(asm) = obj.dotnet()
         && let Some(method) = asm.method_at_va(start)
@@ -5790,6 +5839,58 @@ pub fn graph(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Result<Vec<GraphBlo
     match r {
         Ok(r) => r,
         Err(_) => Err("the decompiler failed on this function".into()),
+    }
+}
+
+/// Dump the lifted IR basic blocks and statements of the function at `start`
+/// (IDA 9 Microcode Viewer / Lucid-style pass inspector).
+pub fn dump_ir(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Result<String, String> {
+    if let Some(cf) = obj.jvm()
+        && let Some(m) = cf
+            .methods
+            .iter()
+            .find(|m| m.code.as_ref().is_some_and(|c| c.code_offset == start))
+    {
+        return Ok(crate::jvm::bytecode::format_method_listing(cf, m));
+    }
+    if let Some(chunk) = obj.lua()
+        && let Some(p) = chunk.proto_by_va(start)
+    {
+        return Ok(crate::lua::bytecode::disassemble_proto(p, chunk.version));
+    }
+    if let Some(wm) = obj.wasm()
+        && let Some(f) = wm.func_by_va(start)
+    {
+        return Ok(crate::wasm::bytecode::disassemble_func(wm, f));
+    }
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use std::fmt::Write;
+        let (f, _) = prepare_with(obj, ctx, start, size, true)?;
+        let reached: crate::hmap::HashSet<usize> = f.rpo().into_iter().collect();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "; Kire IR for function at {start:#x} ({} blocks, {} reachable)",
+            f.blocks.len(),
+            reached.len()
+        );
+        for (i, b) in f.blocks.iter().enumerate() {
+            let tag = if reached.contains(&i) { "" } else { " [unreachable]" };
+            let _ = writeln!(out, "\nbb_{i} ({:#x}){tag}:", b.start);
+            for s in &b.stmts {
+                let addr = s
+                    .addrs
+                    .first()
+                    .map(|a| format!("{a:#x}"))
+                    .unwrap_or_else(|| "?".into());
+                let _ = writeln!(out, "  {addr:>12}: {:?}", s.kind);
+            }
+        }
+        Ok(out)
+    }));
+    match r {
+        Ok(r) => r,
+        Err(_) => Err("the decompiler failed while lifting IR for this function".into()),
     }
 }
 
@@ -11113,6 +11214,27 @@ pub fn dump(
     out: &mut String,
 ) {
     use std::fmt::Write as _;
+    // Lua and WebAssembly: the functions whose name or address matches,
+    // each by its own decompiler (the whole file goes to the chunk's or
+    // module's decompiler in main.rs).
+    if let Some(chunk) = obj.lua() {
+        for p in chunk.all_protos() {
+            if matches(&p.name, p.code_offset, pattern) {
+                out.push_str(&crate::lua::decompile::decompile_proto(p, chunk.version));
+                out.push('\n');
+            }
+        }
+        return;
+    }
+    if let Some(wm) = obj.wasm() {
+        for f in &wm.funcs {
+            if matches(&f.name, f.code_offset, pattern) {
+                out.push_str(&crate::wasm::decompile::decompile_func(wm, f));
+                out.push('\n');
+            }
+        }
+        return;
+    }
     if obj.file.is_none() {
         return;
     }
@@ -12044,6 +12166,27 @@ mod chunk_entry_tests {
             buf.push(nop);
         }
         buf
+    }
+
+    #[test]
+    fn a_rel_tables_pointers_are_read_with_the_word_at_the_place() {
+        // (32-bit ARM's RELATIVE relocations keep their addend at the
+        // place: `defs[]`'s strings and functions, not null; change 885.)
+        let bytes = std::fs::read("tests/fixtures/decompile/datatab-arm32").expect("read datatab-arm32");
+        let obj = crate::model::Obj::parse("datatab-arm32", &bytes).expect("parse");
+        let ctx = super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let raw = |a: u64| {
+            let s = obj.sections.iter().find(|s| s.contents && s.vma <= a && a < s.vma + s.data.len() as u64).unwrap();
+            let o = (a - s.vma) as usize;
+            u32::from_le_bytes(s.data[o..o + 4].try_into().unwrap())
+        };
+        let mut n = 0;
+        for &a in ctx.relocated.keys() {
+            let read = u32::from_le_bytes((ctx.read)(a, 4).unwrap().try_into().unwrap());
+            assert_eq!(read, raw(a), "{a:x}");
+            n += usize::from(read != 0);
+        }
+        assert!(n >= 12, "{n}");
     }
 
     #[test]

@@ -1982,14 +1982,14 @@ static inline int64_t __mulh(int64_t a, int64_t b) { uint64_t h = __umulh((uint6
 #endif\n\
 static inline int64_t __bsr(uint64_t x) { return 63 - __builtin_clzll(x); }\n\
 static inline void __stos1(void* d, uint8_t v, uint64_t n) { __builtin_memset(d, v, n); }\n\
-static inline void __stos2(void* d, uint16_t v, uint64_t n) { uint16_t* p = d; while (n--) *p++ = v; }\n\
-static inline void __stos4(void* d, uint32_t v, uint64_t n) { uint32_t* p = d; while (n--) *p++ = v; }\n\
-static inline void __stos8(void* d, uint64_t v, uint64_t n) { uint64_t* p = d; while (n--) *p++ = v; }\n\
+static inline void __stos2(void* d, uint16_t v, uint64_t n) { uint16_t* p = (uint16_t*)d; while (n--) *p++ = v; }\n\
+static inline void __stos4(void* d, uint32_t v, uint64_t n) { uint32_t* p = (uint32_t*)d; while (n--) *p++ = v; }\n\
+static inline void __stos8(void* d, uint64_t v, uint64_t n) { uint64_t* p = (uint64_t*)d; while (n--) *p++ = v; }\n\
 static inline void __movs1(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, n); }\n\
 /* repne scas / repe scas: how many elements it compared (to the one equal, */\n\
 /* or not, to v, or all n). */\n\
-static inline uint64_t __repne_scas1(const void* d, uint8_t v, uint64_t n) { const uint8_t* p = d; uint64_t k = 0; while (k < n) { if (p[k++] == v) break; } return k; }\n\
-static inline uint64_t __repe_scas1(const void* d, uint8_t v, uint64_t n) { const uint8_t* p = d; uint64_t k = 0; while (k < n) { if (p[k++] != v) break; } return k; }\n\
+static inline uint64_t __repne_scas1(const void* d, uint8_t v, uint64_t n) { const uint8_t* p = (const uint8_t*)d; uint64_t k = 0; while (k < n) { if (p[k++] == v) break; } return k; }\n\
+static inline uint64_t __repe_scas1(const void* d, uint8_t v, uint64_t n) { const uint8_t* p = (const uint8_t*)d; uint64_t k = 0; while (k < n) { if (p[k++] != v) break; } return k; }\n\
 static inline void __movs2(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, 2 * n); }\n\
 static inline void __movs4(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, 4 * n); }\n\
 static inline void __movs8(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, 8 * n); }\n\
@@ -3252,10 +3252,14 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     // the preamble changes only the units that call it, so the compile
     // cache keeps the others (change 496, `KIRE_ALL_HELPERS`: all of them,
     // as before; every preamble change had made every unit new).
+    // (The preamble's own text, as written above: both vector types
+    // unaligned since your `__m256` of 2026-12-16; found with the first
+    // only, the block wasn't, and every unit had all the helpers, MSVC's
+    // `__hi_u64` twice, none compiling. Change 882.)
     let helpers = if crate::switches::on("KIRE_VECTOR_UNALIGNED_OFF") {
         HELPERS.to_string()
     } else {
-        HELPERS.replacen("may_alias)", "may_alias, aligned(1))", 1)
+        HELPERS.replace("may_alias)", "may_alias, aligned(1))")
     };
     if !crate::switches::on("KIRE_ALL_HELPERS")
         && let Some(i) = out.find(&helpers)

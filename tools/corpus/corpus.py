@@ -756,6 +756,24 @@ def listed_sizes(text):
     return out
 
 
+def machine_of(path):
+    """A binary's architecture from its header: "x86", "aarch64", "arm",
+    "mips" or "" (change 892)."""
+    try:
+        with open(path, "rb") as fh:
+            d = fh.read(4096)
+    except OSError:
+        return ""
+    if d[:4] == b"\x7fELF":
+        m = int.from_bytes(d[18:20], "little" if d[5] == 1 else "big")
+        return {3: "x86", 62: "x86", 40: "arm", 183: "aarch64", 8: "mips"}.get(m, "")
+    if d[:2] == b"MZ" and len(d) >= 0x40:
+        pe = int.from_bytes(d[0x3C:0x40], "little")
+        m = int.from_bytes(d[pe + 4:pe + 6], "little") if pe + 6 <= len(d) else 0
+        return {0x14C: "x86", 0x8664: "x86", 0xAA64: "aarch64", 0x1C4: "arm", 0x1C2: "arm"}.get(m, "")
+    return ""
+
+
 def exec_ranges(path, with_bytes=False):
     """A binary's executable sections: [(start, end, name)] at their load
     addresses (ELF and PE, read from the headers); with `with_bytes`,
@@ -834,7 +852,8 @@ def extra_kinds(exe, cfg, truth, found, sizes):
     start, the size Kire gives against the symbol's (change 617), not
     counting a difference of padding only (`int3`s and `nop`s: MSVC's
     `int3` after a call that doesn't return, which the PDB counts; change
-    619)."""
+    619), and 'shorter, data' apart: shorter by data its code reads
+    after it, a literal pool or a table (change 894)."""
     starts = sorted(truth)
     ssz = symbol_sizes(exe, cfg)
     ends = {}
@@ -846,12 +865,27 @@ def extra_kinds(exe, cfg, truth, found, sizes):
         ends[a] = a + z
     ex = exec_ranges(exe, with_bytes=True)
     import bisect
+    machine = machine_of(exe)
 
     def padding(lo, hi):
+        # (Each architecture's padding: x86's `int3` and `nop` bytes;
+        # AArch64's `nop` and zero words, which MSVC's PDB counts in a
+        # function, arm64 bzip2's `free` 0xc for its `b _free_base`; Thumb's
+        # `nop` halfwords, ARM's `nop` words, MIPS's zero words. Change 892.)
         for a, b, _, data in ex:
             if a <= lo and hi <= b:
                 chunk = data[lo - a:hi - a]
-                return len(chunk) == hi - lo and all(x in (0xCC, 0x90) for x in chunk)
+                if len(chunk) != hi - lo:
+                    return False
+                if machine == "aarch64":
+                    return len(chunk) % 4 == 0 and all(
+                        chunk[i:i + 4] in (b"\x1f\x20\x03\xd5", b"\0\0\0\0") for i in range(0, len(chunk), 4))
+                if machine == "arm":
+                    return len(chunk) % 2 == 0 and all(
+                        chunk[i:i + 2] in (b"\x00\xbf", b"\xc0\x46", b"\0\0") for i in range(0, len(chunk), 2))
+                if machine == "mips":
+                    return all(x == 0 for x in chunk)
+                return all(x in (0xCC, 0x90) for x in chunk)
         return False
 
     kinds = Counter()
@@ -871,11 +905,45 @@ def extra_kinds(exe, cfg, truth, found, sizes):
         else:
             kinds["between"] += 1
             between[sec] += 1
+    def word(at, n=4):
+        for lo, hi, _, data in ex:
+            if lo <= at and at + n <= hi:
+                return int.from_bytes(data[at - lo:at - lo + n], "little")
+        return None
+
+    def data_after(a, k, z):
+        # (Data the function's own code reads after it, which the symbol
+        # counts and Kire leaves out: AArch64's literal pools and tables
+        # (an `ldr` literal or `adr` from the code to them, MSVC arm64
+        # Lua's 73 shorter all such); an x86 switch's table of addresses
+        # into the function. Change 894.)
+        lo, hi = a + k, a + z
+        if machine == "aarch64":
+            for pc in range(a, a + k, 4):
+                w = word(pc)
+                if w is None:
+                    continue
+                if (w >> 24) & 0x3B == 0x18:
+                    imm = (w >> 5) & 0x7FFFF
+                    t = pc + 4 * (imm - 0x80000 if imm & 0x40000 else imm)
+                elif w & 0x9F000000 == 0x10000000:
+                    imm = ((w >> 5) & 0x7FFFF) << 2 | (w >> 29) & 3
+                    t = pc + (imm - 0x200000 if imm & 0x100000 else imm)
+                else:
+                    continue
+                if lo <= t < hi:
+                    return True
+            return False
+        if machine == "x86":
+            dws = [word(x) for x in range(lo, hi - 3, 4)]
+            return bool(dws) and sum(1 for x in dws if x is not None and a <= x < hi) * 2 >= len(dws)
+        return False
+
     for a in found & set(truth):
         z, k = ssz.get(a), sizes.get(a)
         if z and k:
             if k < z and not padding(a + k, a + z):
-                kinds["shorter"] += 1
+                kinds["shorter, data" if data_after(a, k, z) else "shorter"] += 1
             elif k > z:
                 kinds["longer"] += 1
     return dict(kinds), dict(between.most_common(6))

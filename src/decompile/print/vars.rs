@@ -3795,11 +3795,10 @@ impl Printer<'_> {
             .iter()
             .find(|(_, (c, o))| c == class && *o == 0)?;
         let b = (self.ctx.read)(vt + k as u64, full as usize)?;
-        let a = if full == 8 {
-            u64::from_le_bytes(b[..8].try_into().ok()?)
-        } else {
-            u32::from_le_bytes(b[..4].try_into().ok()?) as u64
-        };
+        if b.len() < full as usize {
+            return None;
+        }
+        let a = super::super::read_ptr_endian(&b, full, self.ctx.is_big_endian());
         if !(self.ctx.is_code)(a) {
             return None;
         }

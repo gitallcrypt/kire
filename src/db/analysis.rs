@@ -565,6 +565,12 @@ pub struct Matcher {
     prefixes: Vec<(String, &'static str)>,
 }
 
+impl Default for Matcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Matcher {
     pub fn new() -> Matcher {
         let mut exact: HashMap<String, Vec<&'static str>> = HashMap::default();
@@ -922,7 +928,7 @@ pub struct Outcome {
 /// under another is analysed again in full when it is opened to write
 /// (`refresh_old_analysis`), and never worked out incrementally from.
 /// Raised by hand, apart from the version (a date since change 802; until
-/// then its third number): the number is in main.rs's `analysis_version!`.
+/// then its third number): the number is in lib.rs's `analysis_version!`.
 pub const ANALYSIS_VERSION: &str = analysis_version!();
 
 /// The analysis version a project's stored analysis has (none: from

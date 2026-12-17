@@ -426,6 +426,16 @@ fn tools(read_only: bool) -> Vec<Value> {
                 "inputSchema": schema(json!({ "a": id("The first binary (older, or with names)"), "b": id("The second binary"), "ignore_names": { "type": "boolean", "description": "Match without names (default false)" }, "all": { "type": "boolean", "description": "List identical pairs too (default false)" } }), &["a", "b"]) }),
         json!({ "name": "exceptions", "description": "A function's exception handling: handler or personality routine, protected ranges and what happens there (catch types, cleanups, __except, __finally), funclets.",
                 "inputSchema": schema(json!({ "function_id": func("The function") }), &["function_id"]) }),
+        json!({ "name": "function_ir", "description": "Inspect Kire's lifted IR basic blocks and statements for a function (Microcode Viewer / Lucid-style pass inspector).",
+                "inputSchema": schema(json!({ "function_id": func("The function") }), &["function_id"]) }),
+        json!({ "name": "vuln_audit", "description": "Scan a binary's decompiled functions for dangerous sinks (strcpy, memcpy, sprintf, system, non-literal format strings, etc.) with source-taint hints, ranked by severity.",
+                "inputSchema": schema(json!({ "binary_id": id("The binary") }), &["binary_id"]) }),
+        json!({ "name": "dataflow_slice", "description": "Compute a backward or forward data-flow slice of a variable through a function's decompiled code, returning dependent variables and relevant lines.",
+                "inputSchema": schema(json!({ "function_id": func("The function"), "var": text("Variable or parameter name to slice"), "dir": json!({ "type": "string", "enum": ["backward", "forward"], "description": "Slice direction (default: backward)" }) }), &["function_id", "var"]) }),
+        json!({ "name": "decompile_graph", "description": "Export a function's structured JSON AST/CFG (signature, locals, calls, CFG blocks/edges, and numbered lines) with mode fast or thorough.",
+                "inputSchema": schema(json!({ "function_id": func("The function"), "mode": json!({ "type": "string", "enum": ["fast", "thorough"], "description": "fast skips binary CFG block lifting; thorough includes CFG blocks (default: thorough)" }) }), &["function_id"]) }),
+        json!({ "name": "xref_snippets", "description": "Show decompiled call-site snippets from every caller referencing a function (IDA 9 inline xref decompilations).",
+                "inputSchema": schema(json!({ "function_id": func("The target function") }), &["function_id"]) }),
         json!({ "name": "import_callers", "description": "Where the project's binaries call an imported function (`VirtualProtect`, `CreateFile*`): each calling function with its call sites, also calls through a register loaded from the import slot. Works for imports of system libraries added with their exports only, which call_graph can't start from. Without wildcards, the name and its A and W forms.",
                 "inputSchema": schema(json!({ "name": text("The import's name (`*` and `?` wildcards)"), "binary_id": id("Only this binary's calls") }), &["name"]) }),
         json!({ "name": "decompile_status", "description": "How things stand: of each binary's functions, how many have their decompiled code kept and current, kept but out of date (worked out again when next asked for) and not made yet; the calls the server is working on (how far each has got: a search_code decompiling, an add_binaries) and those it finished lately. A call the client stopped waiting for (its time limit) goes on to the end: with job, its answer.",
@@ -1555,6 +1565,37 @@ fn call(
             Ok(pretty(
                 &json!({ "functions": v["functions"], "funclets": v["funclets"] }),
             ))
+        }
+        "function_ir" => {
+            let v = get(
+                &format!("function/{}/ir", fn_id(conn, args, "function_id")?),
+                vec![],
+            )?;
+            Ok(v["ir"].as_str().unwrap_or("").to_string())
+        }
+        "vuln_audit" => {
+            let v = get(&format!("binary/{}/audit", get_id(args, "binary_id")?), vec![])?;
+            Ok(pretty(&v))
+        }
+        "dataflow_slice" => {
+            let fid = fn_id(conn, args, "function_id")?;
+            let q = query_string(&[
+                ("var", opt(args, "var")),
+                ("dir", opt(args, "dir")),
+            ]);
+            let v = get(&format!("function/{fid}/slice"), q)?;
+            Ok(pretty(&v))
+        }
+        "decompile_graph" => {
+            let fid = fn_id(conn, args, "function_id")?;
+            let q = query_string(&[("mode", opt(args, "mode"))]);
+            let v = get(&format!("function/{fid}/decompile-graph"), q)?;
+            Ok(pretty(&v))
+        }
+        "xref_snippets" => {
+            let fid = fn_id(conn, args, "function_id")?;
+            let v = get(&format!("function/{fid}/xref-snippets"), vec![])?;
+            Ok(pretty(&v))
         }
         "decompile_status" => {
             let mut q = vec![

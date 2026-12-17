@@ -237,6 +237,12 @@ pub fn find_with(
     if let Some(cf) = obj.jvm() {
         return jvm_functions(cf);
     }
+    if let Some(chunk) = obj.lua() {
+        return lua_functions(chunk);
+    }
+    if let Some(wm) = obj.wasm() {
+        return wasm_functions(wm);
+    }
     let Some(file) = obj.file.as_ref() else {
         if obj.is_16bit() {
             return find_16bit(obj, hints);
@@ -366,6 +372,130 @@ pub fn find_with(
         }
     }
     out
+}
+
+/// Build Kire's `Functions` list and call graph for a WebAssembly `.wasm` module.
+fn wasm_functions(m: &crate::wasm::WasmModule) -> Functions {
+    let mut list: Vec<Function> = Vec::new();
+    let mut idx_by_off: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for f in &m.funcs {
+        let va = f.code_offset;
+        if idx_by_off.contains_key(&va) {
+            continue;
+        }
+        let idx = list.len();
+        idx_by_off.insert(va, idx);
+        let mut sources = FROM_META;
+        if m.start_func == Some(f.func_idx)
+            || f.name == "_start"
+            || f.name == "main"
+        {
+            sources |= FROM_ENTRY;
+        }
+        list.push(Function {
+            section: Some(object::SectionIndex(0)),
+            section_name: ".wasm".into(),
+            address: va,
+            size: f.body.len().max(1) as u64,
+            size_known: true,
+            size_measured: false,
+            name: Some(f.name.clone()),
+            name_rank: 3,
+            sources,
+            exported: f.exported,
+            import: None,
+            sig: None,
+            thumb: false,
+        });
+    }
+    let mut calls: Vec<Call> = Vec::new();
+    for f in &m.funcs {
+        let Some(&caller) = idx_by_off.get(&f.code_offset) else {
+            continue;
+        };
+        for c in crate::wasm::bytecode::func_calls(m, f) {
+            let callee = c.target.and_then(|t| idx_by_off.get(&t).copied());
+            let import = c.import_name.map(|name| Import {
+                library: c.import_lib,
+                name,
+            });
+            calls.push(Call {
+                caller,
+                site: c.site,
+                callee,
+                target: c.target,
+                import,
+                tail: false,
+            });
+        }
+    }
+    Functions {
+        list,
+        calls,
+        data: Vec::new(),
+        refs: Vec::new(),
+    }
+}
+
+/// Build Kire's `Functions` list and call graph for a Lua 5.1–5.4 `.luac` chunk.
+fn lua_functions(chunk: &crate::lua::LuaChunk) -> Functions {
+    let protos = chunk.all_protos();
+    let mut list: Vec<Function> = Vec::new();
+    let mut idx_by_off: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for p in &protos {
+        let va = p.code_offset;
+        if idx_by_off.contains_key(&va) {
+            continue;
+        }
+        let idx = list.len();
+        idx_by_off.insert(va, idx);
+        let mut sources = FROM_META;
+        if p.name == "<main>" {
+            sources |= FROM_ENTRY;
+        }
+        list.push(Function {
+            section: Some(object::SectionIndex(0)),
+            section_name: ".luac".into(),
+            address: va,
+            size: ((p.code.len() * 4).max(1)) as u64,
+            size_known: true,
+            size_measured: false,
+            name: Some(p.name.clone()),
+            name_rank: 3,
+            sources,
+            exported: true,
+            import: None,
+            sig: None,
+            thumb: false,
+        });
+    }
+    let mut calls: Vec<Call> = Vec::new();
+    for p in &protos {
+        let Some(&caller) = idx_by_off.get(&p.code_offset) else {
+            continue;
+        };
+        for c in crate::lua::bytecode::proto_calls(p, chunk.version) {
+            let callee = c.target.and_then(|t| idx_by_off.get(&t).copied());
+            let import = c.import_name.map(|name| Import {
+                library: None,
+                name,
+            });
+            calls.push(Call {
+                caller,
+                site: c.site,
+                callee,
+                target: c.target,
+                import,
+                tail: false,
+            });
+        }
+    }
+    Functions {
+        list,
+        calls,
+        data: Vec::new(),
+        refs: Vec::new(),
+    }
 }
 
 /// Build Kire's `Functions` list and call graph for an IL-only `.NET` assembly
@@ -1816,8 +1946,15 @@ impl<'o, 'a> Finder<'o, 'a> {
                             && sec.data.get((t - 1 - sec.vma) as usize) == Some(&0xcc)
                             // (Not a jump over the padding alone: hand-written
                             // code aligning a label, `jmp $+5` over three
-                            // `int3`s, the C library's `memcpy`.)
+                            // `int3`s, the C library's `memcpy`. But a
+                            // function that is that jump alone, from its
+                            // start, jumps on to the next: SDL3 x86's
+                            // `SDL_SYS_QuitAsyncIO_Generic`, `jmp
+                            // ShutdownThreadpool` over 11 `int3`s, had
+                            // taken it in. Change 896,
+                            // `KIRE_X86_PADDED_THUNK_OFF`.)
                             && !(t >= next
+                                && (site != k.1 || crate::switches::on("KIRE_X86_PADDED_THUNK_OFF"))
                                 && sec
                                     .data
                                     .get((next - sec.vma) as usize..(t - sec.vma) as usize)
@@ -3283,6 +3420,31 @@ impl<'o, 'a> Finder<'o, 'a> {
                         measured = true;
                     }
                     None => size = trim_padding(body, f.address, self.obj.arch) as u64,
+                }
+                // (Thumb: the `nop`s, `bf00` or `46c0`, before the next
+                // function on its 4-byte boundary: the symbol's size
+                // leaves them out. 356 of the 367 functions of a stripped
+                // Thumb SQLite longer than the symbol says were by a
+                // `bf00`. Change 890, `KIRE_THUMB_PAD_OFF`.)
+                if !measured
+                    && f.thumb
+                    && self.obj.arch == Arch::Arm
+                    && !crate::switches::on("KIRE_THUMB_PAD_OFF")
+                {
+                    // (Not after a call (`bl`, `blx`): the code runs on
+                    // into them where the callee returns, as far as
+                    // anything knows, and the decompiler says where it
+                    // falls through to.)
+                    let body = &sec.data[off..off + size as usize];
+                    let hw = |i: usize| u16::from_le_bytes([body[i], body[i + 1]]);
+                    let mut n = body.len();
+                    while n >= 4 && matches!(hw(n - 2), 0xbf00 | 0x46c0) {
+                        n -= 2;
+                    }
+                    let call = n >= 4 && hw(n - 4) & 0xf800 == 0xf000 && hw(n - 2) & 0xc000 == 0xc000;
+                    if !call {
+                        size = n as u64;
+                    }
                 }
             }
             let f = self.map.get_mut(k).unwrap();
@@ -5914,15 +6076,32 @@ fn measure_obj(obj: &Obj, body: &[u8], start: u64) -> Option<usize> {
             let b: [u8; 4] = s.data[o..o + 4].try_into().ok()?;
             Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
         };
-        return measure_mips_with(body, start, big, Some(&read));
+        return measure_mips_with(body, start, big, Some(&read), Some(mips_got_calls(obj)));
     }
     measure(body, start, obj.arch)
+}
+
+/// 32-bit MIPS: the GOT's global entries by their offset from gp, each
+/// with whether its function never returns, read once (change 895).
+fn mips_got_calls<'a>(obj: &'a Obj) -> &'a HashMap<i64, bool> {
+    obj.mips_got_calls.get_or_init(|| {
+        if crate::switches::on("KIRE_MIPS_GOT_NAMES_IN_MEASURE_OFF") {
+            return HashMap::new();
+        }
+        let Some(gp) = crate::decompile::mips::info(obj).and_then(|i| i.gp) else {
+            return HashMap::new();
+        };
+        crate::decompile::mips::got_globals(obj)
+            .into_iter()
+            .map(|(a, n, _)| (a as i64 - gp as i64, crate::decompile::is_noreturn(&n)))
+            .collect()
+    })
 }
 
 /// 32-bit MIPS: the bytes a function takes from `start`, following its
 /// branches (each with its delay slot) to its last `jr` or jump.
 fn measure_mips(body: &[u8], start: u64, big: bool) -> Option<usize> {
-    measure_mips_with(body, start, big, None)
+    measure_mips_with(body, start, big, None, None)
 }
 
 /// A switch's absolute table before `jr rs` at word `i` (`lui rX, hi;
@@ -6045,6 +6224,7 @@ fn measure_mips_with(
     start: u64,
     big: bool,
     read: Option<&dyn Fn(u64) -> Option<u32>>,
+    got: Option<&HashMap<i64, bool>>,
 ) -> Option<usize> {
     let words: Vec<u32> = body
         .as_chunks::<4>()
@@ -6137,7 +6317,22 @@ fn measure_mips_with(
             // doesn't come back; what follows is the next function, zlib's
             // `compressBound_z` after `compress` in a stripped minigzip.
             // Change 564, `KIRE_MIPS_FAIL_CALL_GOES_ON`.)
-            if w == 0x0320_f809
+            // (The GOT entry it calls through named, by gp: a call to a
+            // function that never returns ends it, one that does goes on,
+            // whatever the code around says. MIPS Lua's `luaB_next`,
+            // `lua_next` after its first return, with no gp loaded back
+            // (`li v0, 1; lw ra, ...` and its own return after it), had
+            // still ended there. Change 895,
+            // `KIRE_MIPS_GOT_NAMES_IN_MEASURE_OFF`.)
+            let named = (w == 0x0320_f809 && i >= 1 && words[i - 1] >> 16 == 0x8f99)
+                .then(|| got.and_then(|g| g.get(&((words[i - 1] & 0xffff) as i16 as i64)).copied()))
+                .flatten();
+            if named == Some(true) {
+                with_slot(&mut last, &mut seen);
+                break;
+            }
+            if named.is_none()
+                && w == 0x0320_f809
                 && i >= 3
                 && (words[i - 3] == 0x03e0_0008
                     || (words[i - 3] >> 16 == 0x1000
@@ -6145,6 +6340,21 @@ fn measure_mips_with(
                         && !crate::switches::on("KIRE_MIPS_FAIL_AFTER_B_OFF")))
                 && words[i - 1] >> 16 == 0x8f99
                 && !crate::switches::on("KIRE_MIPS_FAIL_CALL_GOES_ON")
+                // (Unless gp is loaded back from the stack right after
+                // it, as after a call that comes back: MIPS Lua's `getF`,
+                // `if (lf->n > 0) { ...; return; } if (feof(lf->f))`,
+                // the `feof` call taken for the failure's, the function
+                // 0x64 bytes of 0xb0. Change 893,
+                // `KIRE_MIPS_GP_RELOAD_GOES_ON_OFF`.)
+                && (crate::switches::on("KIRE_MIPS_GP_RELOAD_GOES_ON_OFF")
+                    || !words.get(i + 2..(i + 4).min(words.len())).is_some_and(|w| w.iter().any(|w| w >> 16 == 0x8fbc)))
+                // (Nor when ra is loaded back for a return in the three
+                // words after it: `lua_next` called through a local GOT
+                // entry in `luaB_next`, then `li v0, 1; lw ra, 28(sp)`;
+                // no function starts so. Change 895,
+                // `KIRE_MIPS_EPILOGUE_GOES_ON_OFF`.)
+                && (crate::switches::on("KIRE_MIPS_EPILOGUE_GOES_ON_OFF")
+                    || !words.get(i + 2..(i + 5).min(words.len())).is_some_and(|w| w.iter().any(|w| w >> 16 == 0x8fbf)))
             {
                 with_slot(&mut last, &mut seen);
                 break;
@@ -6271,6 +6481,24 @@ fn trim_padding(body: &[u8], start: u64, arch: Arch) -> usize {
                     || bytes.iter().all(|&b| b == 0);
                 if !padding {
                     n = off + ins.len();
+                    // (A switch's table at the end read as an instruction
+                    // running into the `int3`s after it, `00 cc` an `add
+                    // ah, cl`: the table ends before them. MSVC x86 Lua's
+                    // `lua_gc` a byte longer than its symbol, 45 like it.
+                    // Not a jump's or call's own bytes. Change 891,
+                    // `KIRE_X86_TABLE_TAIL_OFF`.)
+                    if ins.flow_control() == iced_x86::FlowControl::Next
+                        && off + ins.len() < body.len()
+                        && body[off + ins.len()] == 0xcc
+                        && bytes.len() > 1
+                        && bytes[bytes.len() - 1] == 0xcc
+                        && !crate::switches::on("KIRE_X86_TABLE_TAIL_OFF")
+                    {
+                        let cc = bytes.iter().rev().take_while(|&&b| b == 0xcc).count();
+                        if cc < bytes.len() {
+                            n = off + bytes.len() - cc;
+                        }
+                    }
                 }
             }
         }
@@ -6328,7 +6556,9 @@ pub fn dump(
     out: &mut String,
 ) {
     use std::fmt::Write as _;
-    if obj.file.is_none() {
+    // (Lua chunks, WebAssembly modules and Java classes have no `file`:
+    // `find` lists their functions from their own formats.)
+    if obj.file.is_none() && obj.lua().is_none() && obj.wasm().is_none() && obj.jvm().is_none() {
         crate::util::warn(
             out,
             &if obj.format_name == "msdos" {
@@ -6493,5 +6723,25 @@ mod arm_gap_tests {
         assert_eq!(arm_end(&ui2d, 0x8ebcc, true), Some((0x8ebcc + 18, 0x8ebcc + 20)));
         // Data, a pool's words, doesn't end as a function's code does.
         assert_eq!(arm_end(&[0, 0, 0, 0, 0xa4, 0, 0, 0], 0x1000, true), None);
+    }
+}
+
+#[cfg(test)]
+mod mips_measure_tests {
+    #[test]
+    fn a_call_after_a_return_with_ra_loaded_back_after_it_comes_back() {
+        // MIPS Lua's `luaB_next` (big-endian, gcc -O2): its first return,
+        // then `lw t9, x(gp); jalr t9` (`lua_next`, a local GOT entry, not
+        // named), then `li v0, 1; lw ra, 28(sp)` and its own return: 0x90
+        // bytes, not 0x7c (change 895).
+        let words: [u32; 36] = [
+            0x3c1c0047, 0x27bdffe0, 0x279c8020, 0x24060005, 0x24050001, 0xafbf001c, 0xafb00018, 0xafbc0010,
+            0x8f99815c, 0x0411f520, 0x00808025, 0x24050002, 0x8fbc0010, 0x8f998040, 0x0320f809, 0x02002025,
+            0x24050001, 0x8fbc0010, 0x8f9980d4, 0x0320f809, 0x02002025, 0x10400006, 0x8fbc0010, 0x8fbf001c,
+            0x24020002, 0x8fb00018, 0x03e00008, 0x27bd0020, 0x8f9980d0, 0x0320f809, 0x02002025, 0x24020001,
+            0x8fbf001c, 0x8fb00018, 0x03e00008, 0x27bd0020,
+        ];
+        let body: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        assert_eq!(super::measure_mips(&body, 0x42ab54, true), Some(0x90));
     }
 }

@@ -789,6 +789,28 @@ pub fn disassemble_with(
             sources: Vec::new(),
         });
     }
+    // Lua `.luac` prototype: emit `luac -l`-style bytecode listing.
+    if let Some(chunk) = obj.lua()
+        && let Some(proto) = chunk.proto_by_va(address)
+    {
+        return Ok(Listing {
+            text: crate::lua::bytecode::disassemble_proto(proto, chunk.version),
+            truncated: false,
+            map: Vec::new(),
+            sources: Vec::new(),
+        });
+    }
+    // WebAssembly `.wasm` function: emit WAT listing.
+    if let Some(wm) = obj.wasm()
+        && let Some(func) = wm.func_by_va(address)
+    {
+        return Ok(Listing {
+            text: crate::wasm::bytecode::disassemble_func(wm, func),
+            truncated: false,
+            map: Vec::new(),
+            sources: Vec::new(),
+        });
+    }
     // .NET managed method: emit `ildasm`-style CIL listing instead of x86 bytes.
     if let Some(asm) = obj.dotnet()
         && let Some(method) = asm.method_at_va(address)

@@ -14,6 +14,7 @@ guide.
 | [Architecture](architecture.md) | developers | The flow from a file to output: the objdump side, the project database, the decompiler's pipeline, the viewer, API and MCP; every source module placed |
 | [Data](data.md) | developers | The main data structures (the loaded binary, functions, the IR, summaries, pointer facts, recovered structs) and the project database's tables |
 | [Propagation](propagation.md) | developers | How information moves: the whole-program analysis, prototypes and types, structs, names, behaviour tags, and what happens when a user changes something |
+| [Setting up the tests and measures](test-setup.md) | developers | What to install for the tests, the corpus, the hold-out, MSVC, FreeBSD, Lua and WebAssembly, and how each is run |
 | [Measuring](measuring.md) | developers | The tools that say how good the output is: check-decompiler, recompile, side by side (difftest), the corpus and the hold-out set |
 | [Switches](switches.md) | developers | Every `KIRE_*` environment variable: settings, the switches that turn one feature off for A/B measuring, and debug output |
 | [HTTP API](api.md) | users, developers | Every `/api/...` endpoint served by `kire db PROJECT serve` |

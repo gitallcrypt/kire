@@ -197,6 +197,16 @@ pub fn disassemble(
         out.push_str(&crate::jvm::bytecode::format_class_disasm(cf));
         return;
     }
+    // Lua `.luac` chunk: disassemble Lua VM bytecode (`luac -l` style).
+    if let Some(chunk) = obj.lua() {
+        out.push_str(&crate::lua::bytecode::disassemble_chunk(chunk));
+        return;
+    }
+    // WebAssembly `.wasm` module: disassemble to WAT.
+    if let Some(wm) = obj.wasm() {
+        out.push_str(&crate::wasm::bytecode::disassemble_module(wm));
+        return;
+    }
     // IL-only .NET assembly: disassemble managed CIL methods (`ildasm`-style).
     if let Some(asm) = obj.dotnet()
         && asm.is_il_only()

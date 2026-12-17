@@ -13,6 +13,12 @@ pub struct Arm64Decoder {
     dec: InstDecoder,
 }
 
+impl Default for Arm64Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Arm64Decoder {
     pub fn new() -> Arm64Decoder {
         Arm64Decoder {

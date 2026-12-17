@@ -373,11 +373,10 @@ impl Printer<'_> {
                 let Some(b) = (self.ctx.read)(t + k * full, full as usize) else {
                     break;
                 };
-                let v = if full == 8 {
-                    u64::from_le_bytes(b[..8].try_into().ok()?)
-                } else {
-                    u32::from_le_bytes(b[..4].try_into().ok()?) as u64
-                };
+                if b.len() < full as usize {
+                    return None;
+                }
+                let v = super::super::read_ptr_endian(&b, full, self.ctx.is_big_endian());
                 match (self.ctx.name_at)(v) {
                     Some(n) if (self.ctx.is_code)(v) => {
                         if !names.contains(&n) {

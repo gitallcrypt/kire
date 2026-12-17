@@ -811,6 +811,7 @@ pub(crate) fn change(
     use super::notes;
     let bad = |m: String| (400, m);
     match (method, parts) {
+        (Method::Post, ["diff-carry-apply"]) => super::inspect::diff_carry_apply(conn, body),
         (Method::Post, ["binaries"]) => {
             let paths: Vec<std::path::PathBuf> = body["paths"]
                 .as_array()
@@ -2123,7 +2124,26 @@ pub(crate) fn api(
         )
         .map_err(|e| (500, e)),
         ["binary", id, "exceptions"] => binary_exceptions(conn, parse_id(id)?),
+        ["binary", id, "audit"] => super::inspect::vuln_audit(conn, parse_id(id)?),
         ["function", id, "exceptions"] => exceptions(conn, fn_id(conn, id)?),
+        ["function", id, "ir"] => super::inspect::function_ir(conn, fn_id(conn, id)?),
+        ["function", id, "slice"] => super::inspect::dataflow_slice(
+            conn,
+            fn_id(conn, id)?,
+            p.get("var").unwrap_or(""),
+            p.get("dir").unwrap_or("backward"),
+        ),
+        ["function", id, "decompile-graph"] => super::inspect::decompile_graph(
+            conn,
+            fn_id(conn, id)?,
+            p.get("mode").unwrap_or("thorough"),
+        ),
+        ["function", id, "xref-snippets"] => super::inspect::xref_snippets(conn, fn_id(conn, id)?),
+        ["diff-carry-preview"] => super::inspect::diff_carry_preview(
+            conn,
+            parse_id(p.get("a").unwrap_or(""))?,
+            parse_id(p.get("b").unwrap_or(""))?,
+        ),
         ["function", id, "yara"] => {
             let max_bytes = p.int("max_bytes", 256).clamp(16, 1024) as usize;
             super::yara::generate_for_function(conn, fn_id(conn, id)?, max_bytes)

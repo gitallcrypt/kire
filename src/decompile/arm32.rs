@@ -2504,6 +2504,19 @@ pub fn guess_thumb(code: &[u8], start: u64) -> bool {
     }
     let (arm_ok, arm_bad) = score(false);
     let (thumb_ok, thumb_bad) = score(true);
+    // (An ARM `push {..., lr}` or `bx lr` in the first four words, and
+    // the ARM reading without a word it can't take: ARM, though its 64
+    // instructions reach no return and the Thumb reading of them comes to
+    // a `b` (ARM's `mov r0, r0` is `movs r0, r0; b`): stripped ARM-mode
+    // SQLite's `ptrmapPut` and 100 more had been read as Thumb, `lr()`
+    // called. Change 883, `KIRE_GUESS_ARM_PUSH_OFF`.)
+    let push_lr = code.as_chunks::<4>().0.iter().take(4).any(|b| {
+        let w = u32::from_le_bytes(*b);
+        w & 0xffff_4000 == 0xe92d_4000 || w == 0xe52d_e004 || w & 0x0fff_ffff == 0x012f_ff1e && w >> 28 != 0xf
+    });
+    if push_lr && arm_bad == 0 && !crate::switches::on("KIRE_GUESS_ARM_PUSH_OFF") {
+        return false;
+    }
     match (arm_ok, thumb_ok) {
         (true, false) => false,
         (false, true) => true,
@@ -2710,4 +2723,31 @@ fn jump_table(
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_arm_push_of_lr_first_is_arm_code() {
+        // `push {r4-r8, lr}` and 70 `mov r0, r0`: no return in the first
+        // 64 ARM instructions, while the Thumb reading of `mov r0, r0`
+        // (`movs r0, r0; b ...`) ends at once. ARM (change 883); and with
+        // a `ldr r3, [r0, #8]` before the `push`.
+        let mut code = 0xe92d_41f0u32.to_le_bytes().to_vec();
+        for _ in 0..70 {
+            code.extend_from_slice(&0xe1a0_0000u32.to_le_bytes());
+        }
+        assert!(!super::guess_thumb(&code, 0x7d08));
+        let mut later = 0xe590_3008u32.to_le_bytes().to_vec();
+        later.extend_from_slice(&code);
+        assert!(!super::guess_thumb(&later, 0x28bec));
+        // (A Thumb `push {r4, lr}` stays Thumb.)
+        let mut t = vec![0x10, 0xb5];
+        for _ in 0..8 {
+            t.extend_from_slice(&[0x00, 0xbf]);
+        }
+        t.extend_from_slice(&[0x10, 0xbd]);
+        t.extend_from_slice(&[0x00, 0xbf]);
+        assert!(super::guess_thumb(&t, 0x7d08));
+    }
 }

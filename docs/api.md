@@ -70,7 +70,14 @@ or names). Query parameters are listed in parentheses.
 | `GET` | `/api/binary/{id}/callgraph` | Whole-binary call graph from entry points and exports (`down`, `limit`) |
 | `GET` | `/api/function/{id}/callgraph` | Local call graph around a function (`depth`, `direction`) |
 | `GET` | `/api/binary/{id}/exceptions` | Readable outline of exception handling tables across a binary |
+| `GET` | `/api/binary/{id}/audit` | Vulnerability sink/source audit across decompiled functions (`high`/`medium`/`info`) |
 | `GET` | `/api/function/{id}/exceptions` | Exception handling scopes/handlers for a function |
+| `GET` | `/api/function/{id}/ir` | Lifted IR basic blocks and statements for a function (pass inspector) |
+| `GET` | `/api/function/{id}/slice` | Backward or forward data-flow slice for a variable (`var`, `dir=backward\|forward`) |
+| `GET` | `/api/function/{id}/decompile-graph` | Structured JSON AST/CFG export (`mode=fast\|thorough`) |
+| `GET` | `/api/function/{id}/xref-snippets` | Inline decompiled call-site snippets from every caller of a function |
+| `GET` | `/api/diff-carry-preview` | Preview candidate name carry-overs between two binaries (`a`, `b`) with confidence scores |
+| `POST` | `/api/diff-carry-apply` | Apply selected carry-over renames to a target binary (`{ "target_binary_id", "items": [...] }`) |
 | `GET` | `/api/function/{id}/coverage` | Instruction/line coverage for a function |
 | `GET` | `/api/function/{id}/arg_source` | Trace where a call's argument value came from (`site`, `arg`) |
 | `GET` | `/api/function/{id}/yara` | Generate a YARA rule from the function's masked bytes |

@@ -125,6 +125,17 @@
 # from voidcb.c (functions of one field of a table of structs, all void,
 # called through what a hash lookup returns; change 704):
 #   voidcb-stripped     x86-64 ELF (gcc -O2), stripped
+# from datatab.c (functions of one field of a table of records in the data,
+# all void, the table stepped through by a loop inlined in main; change 880):
+#   datatab-stripped    x86-64 ELF (gcc -O2), stripped
+#   datatab-arm32       32-bit ARM PIE (arm-linux-gnueabihf-gcc -O2), stripped:
+#                       its data's pointers RELATIVE relocations of a REL
+#                       table, the addend at the place (change 885)
+# from tabbe.c (the same table passed with its length; change 887):
+#   tabbe-mips-be       big-endian MIPS (mips-linux-gnu-gcc -O2), stripped
+# from getf.c (a call through the GOT after a return that comes back;
+# change 893):
+#   getf-mips           big-endian MIPS (mips-linux-gnu-gcc -O2 -no-pie), stripped
 # from mtables.c (functions only stored in method tables: a table registered
 # by its address and kept in a global list, an array of structs passed with
 # its length):
@@ -347,6 +358,10 @@ gcc -O0 -g -fno-stack-protector structs.c -o "$out/structs-O0g"
 gcc -O2 -fno-stack-protector allocs.c -o "$out/allocs"
 gcc -O2 -fno-stack-protector -s mtables.c -o "$out/mtables-stripped"
 gcc -O2 -fno-stack-protector -s voidcb.c -o "$out/voidcb-stripped"
+gcc -O2 -fno-stack-protector -s datatab.c -o "$out/datatab-stripped"
+arm-linux-gnueabihf-gcc -O2 -fno-stack-protector -pie -fPIE -s datatab.c -o "$out/datatab-arm32"
+mips-linux-gnu-gcc -O2 -fno-stack-protector -s tabbe.c -o "$out/tabbe-mips-be"
+mips-linux-gnu-gcc -O2 -fno-stack-protector -no-pie -s getf.c -o "$out/getf-mips"
 gcc -O2 -fno-stack-protector -s tailvoid.c -o "$out/tailvoid-stripped"
 gcc -nostdlib -static-pie -s baseleft.s -o "$out/baseleft-stripped"
 gcc -O2 -fno-stack-protector -s passdrop.c -o "$out/passdrop-stripped"

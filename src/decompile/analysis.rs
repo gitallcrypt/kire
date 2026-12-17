@@ -104,6 +104,8 @@ pub struct Analysis {
     /// functions as the analysis lifted them, and the functions looked at
     /// (`built_from_lifted`); taken by the strings list. Since change 446.
     pub built: Option<(HashSet<u64>, Vec<super::BuiltString>)>,
+    /// The columns of tables of records in the data (`table_columns`).
+    pub tables: Vec<Vec<u64>>,
 }
 
 /// A function's code outside its own range (see `Analysis::outside`).
@@ -139,9 +141,7 @@ pub fn stand_ins(ctx: &Ctx, ptr: usize, facts: &SlotFacts) -> HashMap<u64, u64> 
         let mut ts = given.remove(&slot).unwrap_or_default();
         // What the binary's data holds there to begin with.
         if let Some(b) = (ctx.read)(slot, ptr) {
-            let mut v = [0u8; 8];
-            v[..ptr].copy_from_slice(&b[..ptr]);
-            let t = u64::from_le_bytes(v);
+            let t = super::read_ptr_endian(&b, ptr as u64, ctx.is_big_endian());
             if t != 0 {
                 ts.insert(t);
             }
@@ -1581,6 +1581,7 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
     let mut a = Analysis {
         stand_ins: stand,
         outside: pieces_found.into_inner().unwrap_or_else(|e| e.into_inner()),
+        tables: table_columns(obj, ctx, funcs),
         ..Default::default()
     };
     {
@@ -1690,7 +1691,7 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
         a.summaries = sums;
     }
     this_globals(&mut a);
-    a.structs = recover_structs(ctx, &a.summaries, &a.facts, keep);
+    a.structs = recover_structs(ctx, &a.summaries, &a.facts, keep, &a.tables);
     if timing {
         eprintln!(
             "analysis: {} structs recovered, {:.2}s",
@@ -1943,6 +1944,153 @@ fn methods_this(
     }
 }
 
+/// Columns of tables of records in the binary's data: arrays whose
+/// elements are bigger than a pointer, the same field of each holding a
+/// function or nothing (SQLite's `FuncDef` tables, `xSFunc` and the
+/// others, which clang had stepped through inlined, at a fixed address,
+/// so no array was passed with its length, change 688). Each column's
+/// functions, four elements at least. The stride taken is the one giving
+/// the column the most functions; a plain array of pointers (the most
+/// one pointer apart: `sqlite3Apis`, a vtable) gives none. Change 880,
+/// `KIRE_DATA_TABLES_OFF`.
+pub fn table_columns(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)]) -> Vec<Vec<u64>> {
+    if crate::switches::on("KIRE_DATA_TABLES_OFF") {
+        return Vec::new();
+    }
+    let full = ctx.ptr as u64;
+    let starts: HashSet<u64> = funcs.iter().map(|f| f.0).collect();
+    // (Each aligned word of the data that is a function's address, by
+    // address, and the words that are zero.)
+    let mut fp: std::collections::BTreeMap<u64, u64> = Default::default();
+    let mut zero: HashSet<u64> = HashSet::default();
+    for s in &obj.sections {
+        // (Not the loader's tables: a RELATIVE relocation's addend, a
+        // symbol's value, every 24 bytes, are functions too.)
+        const LOADERS: [&str; 22] = [
+            ".got", ".rel", ".dyn", ".gnu", ".hash", ".eh_frame", ".note", ".init_array", ".fini_array",
+            ".preinit_array", ".ctors", ".dtors", ".gcc_except_table", ".interp", ".symtab", ".strtab",
+            ".reloc", ".pdata", ".xdata", ".idata", ".edata", ".ARM.",
+        ];
+        if !s.alloc
+            || !s.contents
+            || s.code
+            || s.data.is_empty()
+            || LOADERS.iter().any(|l| s.name.starts_with(l))
+            || s.name.starts_with("__la_symbol_ptr")
+            || s.name.starts_with("__nl_symbol_ptr")
+            || s.name.starts_with("__got")
+        {
+            continue;
+        }
+        let Some(b) = (ctx.read)(s.vma, s.data.len()) else { continue };
+        let first = s.vma.next_multiple_of(full);
+        let mut a = first;
+        while a + full <= s.vma + b.len() as u64 {
+            let o = (a - s.vma) as usize;
+            let mut v = super::read_ptr_endian(&b[o..o + full as usize], full, ctx.is_big_endian());
+            if ctx.arm32 {
+                v &= !1;
+            }
+            if v == 0 {
+                zero.insert(a);
+            } else if starts.contains(&v) {
+                fp.insert(a, v);
+            }
+            a += full;
+        }
+    }
+    let at = |a: u64| -> Option<Option<u64>> {
+        match fp.get(&a) {
+            Some(&v) => Some(Some(v)),
+            None if zero.contains(&a) => Some(None),
+            None => None,
+        }
+    };
+    // (A column: from `a`, both ways, while each element's field holds a
+    // function or nothing, and the element's other fields agree with the
+    // ones before, a field holding a function in one holding no other
+    // number in another: a table next to another of another type ends
+    // there. Its first and last hold a function.)
+    let column = |a: u64, s: u64| -> Vec<u64> {
+        const MOST: u64 = 0x4000;
+        let words = (s / full) as usize;
+        // (What each field has held: a function, another number.)
+        let mut seen = vec![(false, false); words];
+        let agrees = |e: u64, seen: &mut Vec<(bool, bool)>| -> bool {
+            let kinds: Vec<(bool, bool)> = (0..words)
+                .map(|k| {
+                    let x = e + k as u64 * full;
+                    (fp.contains_key(&x), !fp.contains_key(&x) && !zero.contains(&x))
+                })
+                .collect();
+            if kinds.iter().zip(seen.iter()).any(|(k, s)| (k.0 && s.1) || (k.1 && s.0)) {
+                return false;
+            }
+            for (s, k) in seen.iter_mut().zip(kinds) {
+                s.0 |= k.0;
+                s.1 |= k.1;
+            }
+            true
+        };
+        agrees(a, &mut seen);
+        let mut lo = a;
+        let mut k = 0;
+        while k < MOST && lo >= s && at(lo - s).is_some() && agrees(lo - s, &mut seen) {
+            lo -= s;
+            k += 1;
+        }
+        let mut hi = a;
+        k = 0;
+        while k < MOST && at(hi + s).is_some() && agrees(hi + s, &mut seen) {
+            hi += s;
+            k += 1;
+        }
+        while lo < a && !fp.contains_key(&lo) {
+            lo += s;
+        }
+        while hi > a && !fp.contains_key(&hi) {
+            hi -= s;
+        }
+        (0..=(hi - lo) / s).map(|i| lo + i * s).collect()
+    };
+    let mut used: HashSet<u64> = HashSet::default();
+    let mut out = Vec::new();
+    for &a in fp.keys() {
+        if used.contains(&a) {
+            continue;
+        }
+        // (The most functions, then the fewest empty fields: `{ 0, f }`
+        // records are 16 bytes apart, not a pointer array with holes.)
+        let mut best: Option<((usize, usize), u64, Vec<u64>)> = None;
+        let mut s = full;
+        while s <= 0x200 {
+            let c = column(a, s);
+            let n = c.iter().filter(|x| fp.contains_key(x)).count();
+            let score = (n, usize::MAX - (c.len() - n));
+            if best.as_ref().is_none_or(|(b, ..)| score > *b) {
+                best = Some((score, s, c));
+            }
+            s += full;
+        }
+        let Some((_, s, c)) = best else { continue };
+        for &x in &c {
+            if s == full || fp.contains_key(&x) {
+                used.insert(x);
+            }
+        }
+        if s == full || c.len() < 4 {
+            continue;
+        }
+        let mut g: Vec<u64> = c.iter().filter_map(|x| fp.get(x).copied()).collect();
+        g.sort_unstable();
+        g.dedup();
+        if g.len() >= 3 {
+            out.push(g);
+        }
+    }
+    out
+}
+
 /// Join the pointers of the whole program into structs (see `structs`),
 /// from the facts of each function. The types prototypes and summaries
 /// give pointers win. (None with `KIRE_NO_STRUCTS` set.)
@@ -1951,6 +2099,7 @@ pub fn recover_structs(
     summaries: &HashMap<u64, Summary>,
     facts: &HashMap<u64, Facts>,
     keep: &HashSet<u64>,
+    tables: &[Vec<u64>],
 ) -> super::structs::Recovered {
     use super::structs::Node;
     if crate::switches::on("KIRE_NO_STRUCTS") {
@@ -1995,9 +2144,10 @@ pub fn recover_structs(
                     for w in 0..s as u64 / full {
                         let a = tab + e * s as u64 + w * full;
                         let Some(b) = (ctx.read)(a, full as usize) else { continue };
-                        let mut v = [0u8; 8];
-                        v[..b.len().min(8)].copy_from_slice(&b[..b.len().min(8)]);
-                        let v = u64::from_le_bytes(v);
+                        // (In the file's byte order: big-endian MIPS
+                        // SQLite's `FuncDef` tables had read as no
+                        // functions, change 887.)
+                        let v = super::read_ptr_endian(&b, full, ctx.is_big_endian());
                         if v != 0 && (ctx.is_code)(v) {
                             add.push((*f, (p.clone(), (w * full) as i64, v)));
                         }
@@ -2210,11 +2360,7 @@ pub fn recover_structs(
                 let Some(b) = (ctx.read)(vt_addr + k * ptr_sz, ptr_sz as usize) else {
                     break;
                 };
-                let a = if ptr_sz == 8 {
-                    u64::from_le_bytes(b[..8].try_into().unwrap_or_default())
-                } else {
-                    u32::from_le_bytes(b[..4].try_into().unwrap_or_default()) as u64
-                };
+                let a = super::read_ptr_endian(&b, ptr_sz, ctx.is_big_endian());
                 if !(ctx.is_code)(a) {
                     break;
                 }
@@ -2323,7 +2469,8 @@ pub fn recover_structs(
     // reads the result of, nor one with a prototype. Change 704,
     // `KIRE_VOID_TOGETHER_OFF`.
     if !crate::switches::on("KIRE_VOID_TOGETHER_OFF") {
-        for group in &together {
+        let n = together.len();
+        for (i, group) in together.iter().chain(tables).enumerate() {
             if group.len() < 3 {
                 continue;
             }
@@ -2340,6 +2487,29 @@ pub fn recover_structs(
             // by the function it jumps on to.)
             if voids < 2 || voids * 20 < group.len() {
                 continue;
+            }
+            // (A column of a table in the data, one in six and three at
+            // least: Lua's `luaL_Reg` tables, the `io` library's next to
+            // the file methods', had two of twenty made void by what they
+            // jump on to; SQLite's `FuncDef` columns one in six at least.)
+            if i >= n && (voids < 3 || voids * 6 < group.len()) {
+                continue;
+            }
+            // (And most of them reading as many arguments: one field's
+            // functions are of one type, where OpenSSL's `OSSL_DISPATCH`
+            // tables keep functions of every type as `void (*)(void)`, a
+            // number beside each saying which.)
+            if i >= n {
+                let mut by: HashMap<usize, usize> = HashMap::default();
+                for g in group {
+                    if let Some(s) = summaries.get(g) {
+                        *by.entry(s.args).or_default() += 1;
+                    }
+                }
+                let most = by.values().copied().max().unwrap_or(0);
+                if most * 2 <= group.len() {
+                    continue;
+                }
             }
             for g in group {
                 let g = g & !FWD;
@@ -3094,10 +3264,19 @@ fn worklist<'a>(
 }
 
 /// Do `drops` direct calls dropping a result outweigh `passers` callers
-/// that pass it on and that no call reaches (stored as pointers): ten to
-/// one. Change 707, not if `KIRE_PASS_ON_DROPS_OFF`.
+/// that pass it on and that no call reaches (stored as pointers): two to
+/// one, three drops at least (ten to one before change 879). Change 707,
+/// not if `KIRE_PASS_ON_DROPS_OFF`.
 fn drops_outweigh(drops: usize, passers: usize) -> bool {
-    !crate::switches::on("KIRE_PASS_ON_DROPS_OFF") && drops >= 10 * passers.max(1)
+    // (Twice the passers, and three drops at least: it had been ten times,
+    // and the direct calls that drop a result decide too few: the C
+    // library's callbacks with no caller of their own, passing on
+    // `sqlite3_result_int64`'s, kept it read, and themselves (FreeBSD's
+    // SQLite stripped: 161 void functions given a result, 149 since;
+    // Lua 33, 12; gcc Lua 23, 13). Change 879,
+    // `KIRE_PASS_ON_DROPS_TEN`.)
+    let k = if crate::switches::on("KIRE_PASS_ON_DROPS_TEN") { 10 } else { 2 };
+    !crate::switches::on("KIRE_PASS_ON_DROPS_OFF") && drops >= 3 && drops >= k * passers.max(1)
 }
 
 /// Work one function out again (in the worklist): with the types its
@@ -3260,7 +3439,7 @@ pub fn reanalyze(
     this_globals(&mut a);
     match n {
         Some(n) => {
-            a.structs = recover_structs(ctx, &a.summaries, &a.facts, keep);
+            a.structs = recover_structs(ctx, &a.summaries, &a.facts, keep, &a.tables);
             Ok((a, n))
         }
         None => Err(format!("the change reaches more than {limit} functions")),

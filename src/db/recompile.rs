@@ -728,6 +728,7 @@ pub fn to_msvc(unit: &str) -> String {
             || (t.starts_with("static inline")
                 && (t.contains("__vec_")
                     || t.contains("__lo_")
+                    || t.contains("__hi_u64")
                     || t.contains("__umulh")
                     || t.contains("__stos")
                     || t.contains("__movs")
@@ -3056,6 +3057,9 @@ mod tests {
         // MSVC for ARM64 has `__rbit` of its own (382's MSVC run: every
         // ARM64 unit lost to "intrinsic function, cannot be defined").
         let m = to_msvc(&crate::decompile::emit::helpers_text());
+        // (`__hi_u64` once, MSVC's: the GNU one, on a vector type MSVC
+        // hasn't, left out; change 882.)
+        assert_eq!(m.matches(" __hi_u64(__m128 x)").count(), 1, "{m}");
         assert!(
             m.contains("#if defined(_M_ARM64)\nunsigned int __rbit(unsigned int);\n#else\nstatic inline uint32_t __rbit("),
             "{m}"

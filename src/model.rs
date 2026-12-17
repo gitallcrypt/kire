@@ -98,6 +98,14 @@ pub struct Obj<'a> {
     pub dotnet: std::sync::OnceLock<Option<crate::dotnet::Assembly>>,
     /// Java / JVM `.class` metadata, parsed once on load.
     pub jvm: std::sync::OnceLock<Option<crate::jvm::ClassFile>>,
+    /// Lua 5.1–5.4 `.luac` bytecode chunk, parsed once on load.
+    pub lua: std::sync::OnceLock<Option<crate::lua::LuaChunk>>,
+    /// WebAssembly (`.wasm`) binary module, parsed once on load.
+    pub wasm: std::sync::OnceLock<Option<crate::wasm::WasmModule>>,
+    /// 32-bit MIPS: the GOT's global entries by their offset from gp, and
+    /// whether the function each is for never returns (`__stack_chk_fail`,
+    /// `exit`), read once for measuring functions (change 895).
+    pub mips_got_calls: std::sync::OnceLock<std::collections::HashMap<i64, bool>>,
     /// 32-bit ARM: the functions' code once they are found (start, end,
     /// Thumb), for what reads the code without them (`strings::xrefs`: the
     /// addresses it makes). Since change 700.
@@ -128,6 +136,20 @@ impl<'a> Obj<'a> {
         // A Java / JVM `.class` file (`0xCAFEBABE`, major version >= 45).
         if !lx && let Some(cf) = crate::jvm::parse(data) {
             return Ok(Obj::from_jvm(path, data, cf));
+        }
+        // A Lua 5.1–5.4 `.luac` binary chunk (`\x1bLua`).
+        if !lx
+            && crate::lua::is_luac_file(data)
+            && let Ok(chunk) = crate::lua::parse(data)
+        {
+            return Ok(Obj::from_lua(path, data, chunk));
+        }
+        // A WebAssembly v1 binary module (`\0asm\x01\x00\x00\x00`).
+        if !lx
+            && crate::wasm::is_wasm_file(data)
+            && let Ok(wm) = crate::wasm::parse(data)
+        {
+            return Ok(Obj::from_wasm(path, data, wm));
         }
         // A 16-bit New Executable (Windows 3.x / OS/2 1.x): segments mapped
         // at `seg_idx * 0x10000`, disassembled as 16-bit x86 (`i8086`).
@@ -200,6 +222,9 @@ impl<'a> Obj<'a> {
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
             jvm: std::sync::OnceLock::new(),
+            lua: std::sync::OnceLock::new(),
+            wasm: std::sync::OnceLock::new(),
+            mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             relocatable: file.kind() == ObjectKind::Relocatable,
@@ -265,6 +290,9 @@ impl<'a> Obj<'a> {
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
             jvm: std::sync::OnceLock::new(),
+            lua: std::sync::OnceLock::new(),
+            wasm: std::sync::OnceLock::new(),
+            mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             format_name: "ne-i8086".into(),
@@ -307,6 +335,9 @@ impl<'a> Obj<'a> {
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
             jvm: std::sync::OnceLock::new(),
+            lua: std::sync::OnceLock::new(),
+            wasm: std::sync::OnceLock::new(),
+            mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             format_name: "msdos".into(),
@@ -355,6 +386,9 @@ impl<'a> Obj<'a> {
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
             jvm: std::sync::OnceLock::new(),
+            lua: std::sync::OnceLock::new(),
+            wasm: std::sync::OnceLock::new(),
+            mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: Some((arch_name.to_string(), bits64)),
             format_name: if arch_name.to_ascii_lowercase().ends_with("be")
@@ -432,6 +466,9 @@ impl<'a> Obj<'a> {
             pdata: std::sync::OnceLock::new(),
             dotnet: std::sync::OnceLock::new(),
             jvm: jvm_cell,
+            lua: std::sync::OnceLock::new(),
+            wasm: std::sync::OnceLock::new(),
+            mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
             format_name: "jvm-class".into(),
@@ -451,6 +488,108 @@ impl<'a> Obj<'a> {
     /// Parsed JVM `.class` metadata, when the binary is a Java class file.
     pub fn jvm(&self) -> Option<&crate::jvm::ClassFile> {
         self.jvm.get().and_then(|o| o.as_ref())
+    }
+
+    /// Construct an `Obj` for a parsed Lua 5.1–5.4 `.luac` binary chunk.
+    pub fn from_lua(path: &str, data: &'a [u8], chunk: crate::lua::LuaChunk) -> Obj<'a> {
+        let section = Section {
+            index: Some(object::SectionIndex(0)),
+            name: ".luac".into(),
+            size: data.len() as u64,
+            header_size: data.len() as u64,
+            vma: 0,
+            lma: 0,
+            file_off: 0,
+            align_pow: 0,
+            flags: ["CONTENTS", "ALLOC", "LOAD", "CODE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            contents: true,
+            alloc: true,
+            code: true,
+            data: Cow::Borrowed(data),
+        };
+        let lua_cell = std::sync::OnceLock::new();
+        let _ = lua_cell.set(Some(chunk));
+        Obj {
+            path: path.to_string(),
+            data,
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections: vec![section],
+            bits64: false,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(false),
+            pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
+            lua: lua_cell,
+            wasm: std::sync::OnceLock::new(),
+            mips_got_calls: std::sync::OnceLock::new(),
+            arm_code: std::sync::Mutex::new(None),
+            machine: None,
+            format_name: "lua-chunk".into(),
+            arch_name: "lua".into(),
+            arch: Arch::Other,
+            relocatable: false,
+        }
+    }
+
+    /// Parsed Lua 5.1–5.4 `.luac` chunk, when the binary is a compiled Lua chunk.
+    pub fn lua(&self) -> Option<&crate::lua::LuaChunk> {
+        self.lua.get().and_then(|o| o.as_ref())
+    }
+
+    /// Construct an `Obj` for a parsed WebAssembly (`.wasm`) module.
+    pub fn from_wasm(path: &str, data: &'a [u8], wm: crate::wasm::WasmModule) -> Obj<'a> {
+        let section = Section {
+            index: Some(object::SectionIndex(0)),
+            name: ".wasm".into(),
+            size: data.len() as u64,
+            header_size: data.len() as u64,
+            vma: 0,
+            lma: 0,
+            file_off: 0,
+            align_pow: 0,
+            flags: ["CONTENTS", "ALLOC", "LOAD", "CODE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            contents: true,
+            alloc: true,
+            code: true,
+            data: Cow::Borrowed(data),
+        };
+        let wasm_cell = std::sync::OnceLock::new();
+        let _ = wasm_cell.set(Some(wm));
+        Obj {
+            path: path.to_string(),
+            data,
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections: vec![section],
+            bits64: false,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(false),
+            pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
+            lua: std::sync::OnceLock::new(),
+            wasm: wasm_cell,
+            mips_got_calls: std::sync::OnceLock::new(),
+            arm_code: std::sync::Mutex::new(None),
+            machine: None,
+            format_name: "wasm".into(),
+            arch_name: "wasm32".into(),
+            arch: Arch::Other,
+            relocatable: false,
+        }
+    }
+
+    /// Parsed WebAssembly module, when the binary is a `.wasm` file.
+    pub fn wasm(&self) -> Option<&crate::wasm::WasmModule> {
+        self.wasm.get().and_then(|o| o.as_ref())
     }
 }
 
