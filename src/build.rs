@@ -48,6 +48,56 @@ fn fact(
 /// its functions, for guessing the optimization level (none: no guess).
 pub fn detect(obj: &Obj, debug: Option<(&Path, bool)>, functions: &[u64]) -> Vec<Fact> {
     let mut out = Vec::new();
+    if let Some(pyc) = obj.pyc() {
+        out.push(fact(
+            "compiler",
+            format!("CPython {} (magic {})", pyc.version, pyc.magic),
+            true,
+            ".pyc header",
+        ));
+        out.push(fact("language", "Python", true, ".pyc header"));
+        if !pyc.root.filename.is_empty() {
+            out.push(fact(
+                "debug information",
+                format!("source file {}", pyc.root.filename),
+                true,
+                "co_filename",
+            ));
+        }
+        if let Some(h) = pyc.source_hash {
+            out.push(fact(
+                "build settings",
+                format!(
+                    "PEP 552 hash-based (hash 0x{h:016x}, check_source={})",
+                    pyc.check_source()
+                ),
+                true,
+                ".pyc header",
+            ));
+        } else {
+            let ts = if pyc.timestamp != 0 {
+                crate::util::ctime_utc(pyc.timestamp as i64)
+            } else {
+                "0".into()
+            };
+            out.push(fact(
+                "build settings",
+                format!(
+                    "PEP 552 timestamp-based (mtime {}, source {} bytes)",
+                    ts, pyc.source_size
+                ),
+                true,
+                ".pyc header",
+            ));
+        }
+        out.push(fact(
+            "symbols",
+            format!("{} code objects", pyc.funcs.len()),
+            true,
+            "marshal",
+        ));
+        return out;
+    }
     let Some(file) = obj.file.as_ref() else {
         return out;
     };
@@ -229,7 +279,16 @@ fn compiler_name(t: &str) -> Option<String> {
     if let Some(rest) = t.strip_prefix("rustc version ") {
         return Some(format!("rustc {}", rest.trim()));
     }
-    if t.starts_with("Go ") || t.contains("Intel(R)") || t.contains("icx") {
+    if t.starts_with("Go ")
+        || t.contains("Intel(R)")
+        || t.contains("icx")
+        || t.contains("Tiny C")
+        || t.contains("tcc")
+        || t.contains("Watcom")
+        || t.contains("Borland")
+        || t.contains("Embarcadero")
+        || t.contains("Swift")
+    {
         return Some(t.to_string());
     }
     None
@@ -513,6 +572,137 @@ fn elf(obj: &Obj, out: &mut Vec<Fact>) {
             ".gnu_debuglink",
         ));
     }
+    elf_annobin(obj, endian, out);
+}
+
+/// Parse GCC / Clang annobin notes in `.gnu.build.attributes*` sections
+/// (Fedora / RHEL / CentOS / Rocky Linux builds).
+fn elf_annobin(obj: &Obj, endian: object::Endianness, out: &mut Vec<Fact>) {
+    let mut annobin_notes = Vec::new();
+    for s in obj
+        .sections
+        .iter()
+        .filter(|s| s.name.starts_with(".gnu.build.attributes") && !s.data.is_empty())
+    {
+        for (name, ty, _desc) in notes(&s.data, endian) {
+            if ty == 0x100 || ty == 0x101 {
+                annobin_notes.push(name);
+            }
+        }
+    }
+    if annobin_notes.is_empty() {
+        return;
+    }
+    let parsed = parse_annobin_notes(&annobin_notes);
+    for (what, val) in parsed {
+        out.push(fact(what, val, true, ".gnu.build.attributes"));
+    }
+}
+
+fn parse_annobin_notes(names: &[Vec<u8>]) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    let mut push_unique = |what: &'static str, val: String| {
+        if !out.iter().any(|(w, v)| *w == what && v == &val) {
+            out.push((what, val));
+        }
+    };
+    for raw in names {
+        // Annobin note names start with `GA` followed by type char (`*` numeric, `$` string, `+` bool, `!` bool-false).
+        if raw.len() < 4 || &raw[..2] != b"GA" {
+            continue;
+        }
+        let kind = raw[2];
+        let body = &raw[3..];
+        let body_str = String::from_utf8_lossy(body);
+        if kind == b'$' {
+            // Version/tool note, e.g. `3p1gcc 13.2.1 20231011` or `3p1clang 17.0.6`.
+            if let Some(rest) = body_str
+                .strip_prefix("3p1")
+                .or_else(|| body_str.strip_prefix("3a1"))
+                .or_else(|| body_str.strip_prefix("3c1"))
+            {
+                let rest = rest.trim_matches('\0').trim();
+                if !rest.is_empty() && (rest.starts_with("gcc") || rest.starts_with("clang") || rest.starts_with("llvm")) {
+                    push_unique("compiler", format!("{rest} (annobin)"));
+                }
+            }
+        } else if kind == b'+' {
+            let attr = body_str.trim_matches('\0');
+            if attr.starts_with("stack_clash") {
+                push_unique("hardening", "-fstack-clash-protection".into());
+            } else if attr.starts_with("glibcxx_assertions") {
+                push_unique("hardening", "-D_GLIBCXX_ASSERTIONS".into());
+            }
+        } else if kind == b'*' {
+            // Numeric attributes: `GOW\0<le-u32>`, `FORTIFY\0<byte>`, `stack_prot\0<byte>`, `cf_protection\0<byte>`, `PIC\0<byte>`
+            if let Some(nul) = body.iter().position(|&b| b == 0) {
+                let key = &body[..nul];
+                let val_bytes = &body[nul + 1..];
+                let val: u32 = match val_bytes.len() {
+                    1 => val_bytes[0] as u32,
+                    2 => u16::from_le_bytes([val_bytes[0], val_bytes[1]]) as u32,
+                    4.. => u32::from_le_bytes([
+                        val_bytes[0],
+                        val_bytes[1],
+                        val_bytes[2],
+                        val_bytes[3],
+                    ]),
+                    _ => continue,
+                };
+                match key {
+                    b"GOW" => {
+                        let opt = (val >> 9) & 0x7;
+                        let flag = match opt {
+                            0 => "-O0",
+                            1 => "-O1",
+                            2 => "-O2",
+                            3 => "-O3",
+                            4 => "-Os",
+                            5 => "-Ofast",
+                            6 => "-Og",
+                            _ => "",
+                        };
+                        if !flag.is_empty() {
+                            push_unique("optimization", flag.into());
+                        }
+                    }
+                    b"stack_prot" if val > 0 => {
+                        let mode = match val {
+                            1 => "-fstack-protector",
+                            2 => "-fstack-protector-all",
+                            3 => "-fstack-protector-strong",
+                            4 => "-fstack-protector-explicit",
+                            _ => "-fstack-protector",
+                        };
+                        push_unique("hardening", mode.into());
+                    }
+                    b"FORTIFY" if val > 0 => {
+                        push_unique("hardening", format!("-D_FORTIFY_SOURCE={val}"));
+                    }
+                    b"cf_protection" if val > 0 => {
+                        let mode = match val {
+                            1 => "-fcf-protection=none",
+                            4 => "-fcf-protection=branch",
+                            5 => "-fcf-protection=return",
+                            8 => "-fcf-protection=full",
+                            _ => "-fcf-protection",
+                        };
+                        push_unique("hardening", mode.into());
+                    }
+                    b"PIC" if val > 0 => {
+                        let mode = match val {
+                            1 | 2 => "-fPIC",
+                            3 | 4 => "-fPIE",
+                            _ => "-fPIC",
+                        };
+                        push_unique("options", mode.into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The operating system an ELF file is for: (name, certain, where from):
@@ -1614,6 +1804,27 @@ fn pe(obj: &Obj, out: &mut Vec<Fact>) {
             out.push(fact("compiler", c, true, "GCC identification string"));
         }
     }
+    // PE VS_VERSIONINFO version resource fields.
+    const WANT_VER: &[&str] = &[
+        "ProductName",
+        "ProductVersion",
+        "FileDescription",
+        "FileVersion",
+        "CompanyName",
+        "OriginalFilename",
+        "InternalName",
+        "LegalCopyright",
+    ];
+    for (k, v) in crate::strings::pe_version_info(obj) {
+        if WANT_VER.iter().any(|w| w.eq_ignore_ascii_case(&k)) {
+            out.push(fact(
+                "version",
+                format!("{k}: {v}"),
+                true,
+                "PE version resource",
+            ));
+        }
+    }
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -1937,6 +2148,17 @@ fn compiler_guess(obj: &Obj, out: &mut Vec<Fact>) {
             ));
         } else if rdata_has(b"Go build ID") || rdata_has(b"runtime.main") {
             out.push(fact("compiler", "Go", false, "Go runtime strings"));
+        } else if rdata_has(b"Borland") || rdata_has(b"Embarcadero") || rdata_has(b"System.TObject") {
+            out.push(fact(
+                "compiler",
+                "Delphi / Borland C++Builder",
+                false,
+                "Borland/Delphi runtime strings",
+            ));
+        } else if rdata_has(b"WATCOM") || rdata_has(b"Open Watcom") {
+            out.push(fact("compiler", "Open Watcom", false, "Watcom runtime strings"));
+        } else if rdata_has(b"__intel_security_cookie") || rdata_has(b"__intel_new_feature_proc_init") {
+            out.push(fact("compiler", "Intel C/C++ (icc/icx)", false, "Intel runtime symbols"));
         }
         return;
     }
@@ -1950,6 +2172,14 @@ fn compiler_guess(obj: &Obj, out: &mut Vec<Fact>) {
     }
     if rdata_has(b"rust_panic") || rdata_has(b"/rustc/") {
         out.push(fact("compiler", "rustc", false, "Rust runtime strings"));
+    }
+    if has("swift_allocObject")
+        || obj.sections.iter().any(|s| s.name.starts_with("__swift5_") || s.name.starts_with("swift5_"))
+    {
+        out.push(fact("compiler", "Swift", false, "Swift runtime/metadata"));
+    }
+    if rdata_has(b"__intel_security_cookie") || rdata_has(b"__intel_new_feature_proc_init") {
+        out.push(fact("compiler", "Intel C/C++ (icc/icx)", false, "Intel runtime symbols"));
     }
 }
 
@@ -1992,5 +2222,25 @@ mod tests {
             "-c -Zi -nologo -W3 -O2 -MD -DNDEBUG"
         );
         assert_eq!(visual_studio(33523), Some("Visual Studio 2022 17.9"));
+    }
+
+    #[test]
+    fn annobin_notes_parsed() {
+        let gow_o2: u32 = 2 << 9;
+        let mut gow = b"GA*GOW\0".to_vec();
+        gow.extend_from_slice(&gow_o2.to_le_bytes());
+        let names = vec![
+            b"GA$3p1gcc 13.2.1 20231011\0".to_vec(),
+            gow,
+            b"GA*stack_prot\0\x03".to_vec(),
+            b"GA*FORTIFY\0\x02".to_vec(),
+            b"GA+stack_clash\0".to_vec(),
+        ];
+        let parsed = parse_annobin_notes(&names);
+        assert!(parsed.contains(&("compiler", "gcc 13.2.1 20231011 (annobin)".into())));
+        assert!(parsed.contains(&("optimization", "-O2".into())));
+        assert!(parsed.contains(&("hardening", "-fstack-protector-strong".into())));
+        assert!(parsed.contains(&("hardening", "-D_FORTIFY_SOURCE=2".into())));
+        assert!(parsed.contains(&("hardening", "-fstack-clash-protection".into())));
     }
 }

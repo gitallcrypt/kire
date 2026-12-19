@@ -529,8 +529,10 @@ pub fn with_binary<T>(
     f: impl FnOnce(&crate::model::Obj, &str, &str) -> Result<T, String>,
 ) -> Result<T, String> {
     let b = load_binary(path, sha256)?;
-    // (An AROS program laid out as its loader does: `link`.)
+    // (An AROS program laid out as its loader does: `link`; a C++ `.o` with
+    // COMDAT / multiple `.text.*` sections laid out so functions don't collide at 0.)
     let bytes = crate::link::linked(&b.data);
+    let bytes = crate::objlink::linked_comdat(&bytes);
     let obj = crate::model::Obj::parse(&b.name, &bytes).map_err(|err| format!("{path}: {err}"))?;
     f(&obj, &b.full, &b.file)
 }
@@ -806,6 +808,17 @@ pub fn disassemble_with(
     {
         return Ok(Listing {
             text: crate::wasm::bytecode::disassemble_func(wm, func),
+            truncated: false,
+            map: Vec::new(),
+            sources: Vec::new(),
+        });
+    }
+    // Python `.pyc` code object: emit CPython bytecode listing.
+    if let Some(pyc) = obj.pyc()
+        && let Some(func) = pyc.func_by_vma(address)
+    {
+        return Ok(Listing {
+            text: crate::pyc::bytecode::disassemble_func(pyc, func),
             truncated: false,
             map: Vec::new(),
             sources: Vec::new(),

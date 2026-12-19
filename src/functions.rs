@@ -243,6 +243,9 @@ pub fn find_with(
     if let Some(wm) = obj.wasm() {
         return wasm_functions(wm);
     }
+    if let Some(pyc) = obj.pyc() {
+        return pyc_functions(pyc);
+    }
     let Some(file) = obj.file.as_ref() else {
         if obj.is_16bit() {
             return find_16bit(obj, hints);
@@ -372,6 +375,70 @@ pub fn find_with(
         }
     }
     out
+}
+
+/// Build Kire's `Functions` list and call graph for a Python `.pyc` file.
+fn pyc_functions(pyc: &crate::pyc::PycFile) -> Functions {
+    let mut list: Vec<Function> = Vec::new();
+    let mut idx_by_vma: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut idx_by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for f in &pyc.funcs {
+        let idx = list.len();
+        idx_by_vma.insert(f.vma, idx);
+        idx_by_name.entry(f.code.name.clone()).or_insert(idx);
+        idx_by_name.entry(f.display_name.clone()).or_insert(idx);
+        let mut sources = FROM_META;
+        if f.index == 0 {
+            sources |= FROM_ENTRY;
+        }
+        list.push(Function {
+            section: Some(object::SectionIndex(0)),
+            section_name: ".pyc".into(),
+            address: f.vma,
+            size: f.code.code.len().max(1) as u64,
+            size_known: true,
+            size_measured: false,
+            name: Some(f.display_name.clone()),
+            name_rank: 3,
+            sources,
+            exported: f.index == 0 || !f.code.name.starts_with('_'),
+            import: None,
+            sig: None,
+            thumb: false,
+        });
+    }
+    let mut calls: Vec<Call> = Vec::new();
+    for f in &pyc.funcs {
+        let Some(&caller) = idx_by_vma.get(&f.vma) else {
+            continue;
+        };
+        for callee_name in crate::pyc::bytecode::func_calls(pyc, &f.code) {
+            let callee = idx_by_name.get(&callee_name).copied();
+            let target = callee.map(|ci| list[ci].address);
+            let import = if callee.is_none() {
+                Some(Import {
+                    library: Some("python".into()),
+                    name: callee_name,
+                })
+            } else {
+                None
+            };
+            calls.push(Call {
+                caller,
+                site: f.vma,
+                callee,
+                target,
+                import,
+                tail: false,
+            });
+        }
+    }
+    Functions {
+        list,
+        calls,
+        refs: Vec::new(),
+        data: Vec::new(),
+    }
 }
 
 /// Build Kire's `Functions` list and call graph for a WebAssembly `.wasm` module.
@@ -6556,9 +6623,14 @@ pub fn dump(
     out: &mut String,
 ) {
     use std::fmt::Write as _;
-    // (Lua chunks, WebAssembly modules and Java classes have no `file`:
+    // (Lua chunks, WebAssembly modules, Python .pyc files, and Java classes have no `file`:
     // `find` lists their functions from their own formats.)
-    if obj.file.is_none() && obj.lua().is_none() && obj.wasm().is_none() && obj.jvm().is_none() {
+    if obj.file.is_none()
+        && obj.lua().is_none()
+        && obj.wasm().is_none()
+        && obj.pyc().is_none()
+        && obj.jvm().is_none()
+    {
         crate::util::warn(
             out,
             &if obj.format_name == "msdos" {

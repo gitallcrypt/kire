@@ -1,6 +1,6 @@
 # What works and what doesn't yet
 
-An honest map for a first-time user (as of 2026.12.14; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
+An honest map for a first-time user (as of 2026.12.19; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
 
 ## Latest measures
 
@@ -8,11 +8,11 @@ How the measures are made: [Measuring](measuring.md). "Behave the same" counts t
 
 | Measure | Value |
 |---|---|
-| The corpus (zlib, bzip2, Lua, SQLite, tinyxml2, BusyBox, curl, OpenSSL; gcc, clang, MinGW, 32-bit ARM, MIPS), c616 | decompiled C compiles for 97.7% of functions with debug information, 99.0% with symbols only, 99.1% stripped; of those run, 99.1% (21,509), 99.1% (21,566) and 98.8% (21,262) behave the same (32-bit ARM's float code runs since c610); stripped copies find 99.7% of the named functions (85,774 of 86,064) and 2,764 more; the readable view 45.9 marks per 100 lines symbols-only, 44.3 stripped, and of the agreeing functions 2 differ when their readable view is compiled instead; the solver proves 82 (symbols only) and 90 (stripped) of the functions difftest can't settle the same |
-| The hold-out set (jq, zstd, nginx, fd; never tuned on), c614 | stripped: 97.3% compile, 97.7% behave the same (5,213 of 5,334); 100% of the named functions found |
-| MSVC builds without their PDB (the corpus's programs with cl 14.50 for x86, x64 and ARM64, and SDL3 as released), c614 | 99.3% compile, 97.2% behave the same (18,661 of 19,193); 99.2% of the PDB's functions found; the readable view 59.5 marks per 100 lines; at c513: the programs' own functions 97.3% (32-bit x86 95.0% at c504), the statically linked C library's 96.7%, the compiler's funclets 99.6% |
+| The corpus (zlib, bzip2, xz, Lua, SQLite, tinyxml2, BusyBox, curl, OpenSSL, ripgrep; gcc, clang, MinGW, FreeBSD, 32-bit ARM, AArch64, MIPS), c933 (symbols only c874) | decompiled C compiles for 99.5% of functions with debug information (57,692 of 57,969), 99.4% with symbols only, 99.7% stripped (57,335 of 57,508); of those run, 99.5% (25,128 of 25,265), 99.1% (21,639 of 21,832) and 99.2% (25,047 of 25,240) behave the same; stripped copies find 99.7% of the named functions (89,336 of 89,610) and 3,013 more; the readable view 46.3 marks per 100 lines stripped |
+| The hold-out set (jq, zstd, nginx, fd; never tuned on), c934 | stripped: 98.3% compile (5,562 of 5,656), 98.0% behave the same (5,291 of 5,399); 100% of the named functions found (9,828) |
+| MSVC builds without their PDB (the corpus's programs with cl 14.50 for x86, x64 and ARM64, and SDL3 as released), c934 | 99.7% compile (41,441 of 41,566), 98.7% behave the same (19,105 of 19,351); 99.2% of the PDB's functions found; the readable view 58.9 marks per 100 lines; at c513: the programs' own functions 97.3% (32-bit x86 95.0% at c504), the statically linked C library's 96.7%, the compiler's funclets 99.6% |
 | Library code told from the program's own without the PDB (MSVC builds of tinyxml2 and Lua x86, SDL3 x86 and x64, against their PDBs), c509 | 98.6-99.5% of the library functions found (by signature sets and where they lie), 0.04-0.9% of the program's functions taken for library code (most of them compiler-made destructors or UCRT code the PDB's folders count as the program's) |
-| MSVC builds with their PDB, c572 | 90.5% compile, 95.0% behave the same (94.0% at c513; 544's MSVC bitfield padding) |
+| MSVC builds with their PDB, c934 | 99.4% compile (41,757 of 42,005; 90.5% at c572): the programs' own functions 99.7%, the statically linked C runtime's 98.8% (36.2% at c855), the compiler's 100%; 95.3% behave the same (17,754 of 18,624) |
 | Against IDA 9.3 and Ghidra 12.2 (2026-11-06; five programs kept apart from tuning, gcc, clang and MSVC, 19,803 functions) | on the symbols-only copies Kire's C compiles for 81.6% of functions (IDA 60.4%, Ghidra 40.4%) and has the right parameter types for 58% (36%, 40%); IDA finds more functions in stripped MSVC binaries (86% against 54%) and writes control flow closer to the source |
 
 ## File formats
@@ -26,6 +26,10 @@ How the measures are made: [Measuring](measuring.md). "Behave the same" counts t
 | LE (VxDs, DOS extenders) | Not read: recognized and named in the error. |
 | Embedded firmware images | Raw ARM/MIPS blobs (`--find-base`), U-Boot uImage & FIT/FDT, TRX, vendor headers (Netgear/SEAMA/TP-Link/CFE), SquashFS (gzip/xz/lzma/zstd), CPIO `newc`, JFFS2, UBI, VxWorks symbol tables and U-Boot command tables (`src/firmware/`). |
 | .NET assemblies | Full static ECMA-335 metadata, `ildasm`-style CIL disassembly, structured C# decompilation with compiler-lowering recovery (`using`, `lock`, `foreach`, string `switch`, `??`/`?.`, interpolation, `async`/`await`, iterators, lambdas, records, Portable PDB locals), static deobfuscation, Single-File bundle unpacking, and compilable whole-assembly C# export (`--decompile --compilable`). |
+| Java / JVM (`.class`, `.jar`) | Full `.class` constant pool & attribute parser (`src/jvm/`), `.jar` ZIP unpacking, `javap -c`-style bytecode disassembly, structured Java decompiler (generics, `try`/`catch`/`finally`, `try`-with-resources, `switch`, `invokedynamic` lambdas & string concatenation, inner classes), clickable cross-class links, and whole-project `.zip` Java source export (`/api/export-java`). |
+| Lua 5.1–5.4 (`.luac`) | Binary chunk parser (`src/lua/`), `luac -l`-style bytecode disassembly, and structured Lua decompiler (closures/upvalues, table constructors, numeric & generic `for`, `while`/`repeat`, `if`/`elseif`/`else`, short-circuit `and`/`or`), verified against Lua 5.3/5.4's own test suite (`tools/corpus/bytecode.py`). |
+| WebAssembly (`.wasm`) | Binary module parser (`src/wasm/`), WAT disassembler, and structured C-like decompiler (direct `block`/`loop`/`if`/`else`/`br_table` lowering, linear memory & global recovery, indirect calls), verified against WASI builds of zlib and bzip2 (`tools/corpus/bytecode.py`). |
+| Python 3.8–3.13 (`.pyc`) | PEP 552 header (timestamp & hash-based) and `marshal` deserializer (`src/pyc/`), version-aware `dis`-style disassembly, and structured Python decompiler (classes, defaults/`kwdefaults`, decorators, f-strings, `for`/`while`, `if`/`else`, `try`/`except`/`finally`, `with`, `*args`/`**kwargs`, PEP 709 comprehensions, `and`/`or`/ternary) with clickable method & cross-module links in the viewer. |
 
 ## Architectures
 

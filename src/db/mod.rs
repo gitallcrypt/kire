@@ -284,8 +284,10 @@ pub enum DbAction {
     /// at once: how much is current, by binary (a change to names,
     /// comments, prototypes, declarations, structs or the analysis drops
     /// the code it touches; headers make all of it out of date; code an
-    /// older build made stays current); --fill works out what isn't (for
-    /// BINARY, or all), --refresh makes again what older builds made (to
+    /// older build made stays current, and so does the analysis another
+    /// build made, under the same analysis version); --fill works out what
+    /// isn't (for BINARY, or all), --refresh analyses again the binaries
+    /// another build analysed and makes again what older builds made (to
     /// have what the decompiler does now), --clear drops it
     Cache {
         binaries: Vec<String>,
@@ -1013,43 +1015,7 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
                 }
                 wrapped
             } else {
-                let mut expanded = Vec::with_capacity(files.len());
-                for f in files {
-                    if let Ok(bytes) = std::fs::read(f)
-                        && let Some(jar) = crate::jvm::jar::extract_jar(&bytes)
-                    {
-                        let stem = f
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("archive");
-                        let dir = args
-                            .project
-                            .with_extension("carved")
-                            .join(format!("{stem}.jar.extracted"));
-                        for entry in &jar.classes {
-                            let safe = entry.path.replace('\\', "/");
-                            if safe.starts_with('/') || safe.contains("..") {
-                                continue;
-                            }
-                            let dst = dir.join(&safe);
-                            if let Some(parent) = dst.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            std::fs::write(&dst, &entry.data)
-                                .map_err(|e| format!("{}: {e}", dst.display()))?;
-                            expanded.push(dst);
-                        }
-                        out.push_str(&format!(
-                            "extracted {} class{} from {}\n",
-                            jar.classes.len(),
-                            if jar.classes.len() == 1 { "" } else { "es" },
-                            f.display()
-                        ));
-                    } else {
-                        expanded.push(f.clone());
-                    }
-                }
-                expanded
+                expand_jar_inputs(&args.project, files, &mut out)?
             };
             let files = &effective_files;
             let no_deps = *no_deps || *raw;
@@ -1168,13 +1134,13 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
             refresh,
             decompiled,
         } => {
-            let conn = open(&args.project, false)?;
+            let mut conn = open(&args.project, false)?;
             if *fill && *decompiled {
                 let ids: Vec<i64> = binaries.iter().map(|b| query::one(&conn, b).map(|r| r.id)).collect::<Result<_, _>>()?;
                 let ids = if binaries.is_empty() { query::select_many(&conn, &[])?.into_iter().map(|r| r.id).collect() } else { ids };
                 store::fill_decompiled(&args.project, &conn, &ids, &mut out)?;
             } else {
-                store::cache(&args.project, &conn, binaries, *fill, *clear, *refresh, &mut out)?;
+                store::cache(&args.project, &mut conn, binaries, *fill, *clear, *refresh, &mut out)?;
             }
         }
         DbAction::Serve {
@@ -2302,6 +2268,7 @@ fn inputs<'d>(path: &Path, data: &'d [u8], want_arch: Option<(&str, &str)>) -> V
     if crate::jvm::is_class_file(data)
         || crate::lua::is_luac_file(data)
         || crate::wasm::is_wasm_file(data)
+        || crate::pyc::is_pyc_file(data)
     {
         return vec![Input {
             path: path_s,
@@ -3210,8 +3177,10 @@ fn analyse(job: &Pending, ctx: &Ctx) -> Analysed {
     }
     let mut res = Vec::new();
     for item in items {
-        // (An AROS program laid out as its loader does: `link`.)
+        // (An AROS program laid out as its loader does: `link`; a C++ `.o` with
+        // COMDAT / multiple `.text.*` sections laid out so functions don't collide at 0.)
         let bytes = crate::link::linked(item.data);
+        let bytes = crate::objlink::linked_comdat(&bytes);
         let obj = match Obj::parse(&item.name, &bytes) {
             Ok(o) => o,
             Err(err) => {
@@ -3422,6 +3391,13 @@ pub(crate) fn add_paths_with(
         only: Vec::new(),
     };
     let mut out = String::new();
+    let project = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+    let expanded = if let Some(ref project) = project {
+        expand_jar_inputs(project, files, &mut out)?
+    } else {
+        files.to_vec()
+    };
+    let files = &expanded;
     add(
         conn,
         files,
@@ -3457,11 +3433,57 @@ pub(crate) fn add_paths_with(
         }
     }
     if !skip_decompile
-        && let Some(project) = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
+        && let Some(ref project) = project
     {
-        keep_code(conn, &project, files, &mut out)?;
+        keep_code(conn, project, files, &mut out)?;
     }
     Ok(out)
+}
+
+/// Expand any `.jar` archives in `files` into `<project>.carved/<stem>.jar.extracted/`
+/// so each contained `.class` file is added to the project. Non-JAR paths pass through
+/// unchanged.
+pub(crate) fn expand_jar_inputs(
+    project: &Path,
+    files: &[PathBuf],
+    out: &mut String,
+) -> Result<Vec<PathBuf>, String> {
+    let mut expanded = Vec::with_capacity(files.len());
+    for f in files {
+        if let Ok(bytes) = std::fs::read(f)
+            && let Some(jar) = crate::jvm::jar::extract_jar(&bytes)
+        {
+            let stem = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive");
+            let dir = project
+                .with_extension("carved")
+                .join(format!("{stem}.jar.extracted"));
+            for entry in &jar.classes {
+                let safe = entry.path.replace('\\', "/");
+                if safe.starts_with('/') || safe.contains("..") {
+                    continue;
+                }
+                let dst = dir.join(&safe);
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&dst, &entry.data)
+                    .map_err(|e| format!("{}: {e}", dst.display()))?;
+                expanded.push(dst);
+            }
+            out.push_str(&format!(
+                "extracted {} class{} from {}\n",
+                jar.classes.len(),
+                if jar.classes.len() == 1 { "" } else { "es" },
+                f.display()
+            ));
+        } else {
+            expanded.push(f.clone());
+        }
+    }
+    Ok(expanded)
 }
 
 /// Which binaries' bytes an `add` keeps in the project.
@@ -3953,7 +3975,7 @@ pub(crate) fn export_java_entries(
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
 
-    let mut entries = Vec::new();
+    let mut parsed: Vec<(String, crate::jvm::ClassFile)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = Default::default();
     for (path, sha) in rows {
         if let Some(jf) = jar_filter {
@@ -3973,8 +3995,19 @@ pub(crate) fn export_java_entries(
         if !seen.insert(rel.clone()) {
             continue;
         }
-        let java = crate::jvm::decompile::decompile_class(&cf);
-        entries.push((rel, java.into_bytes()));
+        parsed.push((rel, cf));
+    }
+    let pool: std::collections::HashMap<String, &crate::jvm::ClassFile> = parsed
+        .iter()
+        .map(|(_, cf)| (cf.this_class.clone(), cf))
+        .collect();
+    let mut entries = Vec::with_capacity(parsed.len());
+    for (rel, cf) in &parsed {
+        if crate::jvm::decompile::is_nested_or_synthetic_inner(cf, &pool) {
+            continue;
+        }
+        let java = crate::jvm::decompile::decompile_class_with_pool(cf, Some(&pool));
+        entries.push((rel.clone(), java.into_bytes()));
     }
     Ok(entries)
 }

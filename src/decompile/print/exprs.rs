@@ -550,6 +550,17 @@ impl Printer<'_> {
             Expr::IntToFloat(a, f, t) if quick(a) => Expr::IntToFloat(one(a)?, *f, *t),
             Expr::Bits(a, w, fl) if matches!(**a, Expr::Call(..)) => Expr::Bits(one(a)?, *w, *fl),
             Expr::Select(c, a, b) if quick(c) => Expr::Select(one(c)?, a.clone(), b.clone()),
+            // (Read through: a struct of one pointer the code reads and
+            // writes through, MSVC's C runtime's `__crt_stdio_stream
+            // stream` as `*(int64_t*)stream`, which C refuses: through its
+            // bits, `*(int64_t*)*(uint64_t*)&stream`. Change 925,
+            // `KIRE_STRUCT_ADDRESS_BITS_OFF`.)
+            Expr::Load(a, w, fl)
+                if matches!(**a, Expr::Param(..) | Expr::Loc(_))
+                    && !crate::switches::on("KIRE_STRUCT_ADDRESS_BITS_OFF") =>
+            {
+                Expr::Load(one(a)?, *w, *fl)
+            }
             _ => return None,
         };
         (!crate::switches::on("KIRE_STRUCT_RESULT_OPERAND_OFF")).then_some(out)
@@ -997,12 +1008,12 @@ impl Printer<'_> {
             Expr::Bin(op @ (BinOp::And | BinOp::Or | BinOp::Xor), a, b, _)
                 if [a, b]
                     .iter()
-                    .any(|x| matches!(***x, Expr::Global(_)) || self.is_pointer(x)) =>
+                    .any(|x| matches!(***x, Expr::Global(_)) || self.pointer_bits(x)) =>
             {
                 let p = op.precedence();
                 let side = |x: &Expr, q: u8| match x {
                     Expr::Global(g) => format!("{g:#x}"),
-                    x if self.is_pointer(x) => format!("(intptr_t){}", self.expr(x, 15)),
+                    x if self.pointer_bits(x) => format!("(intptr_t){}", self.expr(x, 15)),
                     x => self.expr(x, q),
                 };
                 (

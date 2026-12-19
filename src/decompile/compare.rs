@@ -87,6 +87,10 @@ pub struct Scores {
     pub cfg_distance: Option<(usize, usize, usize)>,
     /// Parameters named as the prototype names them (of those it names).
     pub param_names: Option<(usize, usize)>,
+    /// Parameters given a name of their own at all, not the made-up `aN`
+    /// (of all the prototype's): names that tell something without being
+    /// the source's (`path` for `filename`). Change 931.
+    pub param_names_any: Option<(usize, usize)>,
     /// The return type: 3 the same, 2 the same kind and size, 1 the same
     /// kind only, 0 not (see `type_distance`).
     pub ret_type: Option<u8>,
@@ -101,6 +105,9 @@ pub struct Scores {
     /// same kind and size, named as the source names it). Locals kept in
     /// registers have no slot and aren't counted. Not in the overall score.
     pub locals: Option<(usize, usize, usize, usize, usize)>,
+    /// The locals at a variable's slot given a name of their own, not the
+    /// made-up `var_18` (of those at a slot). Change 931.
+    pub locals_named_any: Option<(usize, usize)>,
     /// Accesses through pointers: (by member name, `p->f` or `s.f`; by
     /// offset, `*(int32_t*)(p + 16)`). Not in the overall score.
     pub fields: (usize, usize),
@@ -156,9 +163,11 @@ impl Scores {
         // (Apart: one `json!` that big passes the macro recursion limit.)
         v["param_types"] = serde_json::json!(self.param_types);
         v["param_names"] = serde_json::json!(self.param_names);
+        v["param_names_any"] = serde_json::json!(self.param_names_any);
         v["ret_type"] = serde_json::json!(self.ret_type);
         v["ret_dropped"] = serde_json::json!(self.ret_dropped);
         v["locals"] = serde_json::json!(self.locals);
+        v["locals_named_any"] = serde_json::json!(self.locals_named_any);
         v["cfg_distance"] = serde_json::json!(self.cfg_distance);
         if !self.wrong_calls.is_empty() {
             v["wrong_calls"] = serde_json::json!(self.wrong_calls);
@@ -211,6 +220,7 @@ impl Scores {
             return self;
         }
         let (mut at, mut same, mut close, mut named) = (0, 0, 0, 0);
+        let mut own = 0;
         for (o, l) in &want {
             let Some((_, ty, name)) = slots.iter().find(|s| s.0 == *o) else {
                 continue;
@@ -231,8 +241,17 @@ impl Scores {
             if *name == l.name {
                 named += 1;
             }
+            if !made_up_name(name) {
+                own += 1;
+            }
+            if crate::switches::on("KIRE_PARAM_DUMP") {
+                // (Each stack local: the source's type and name, ours;
+                // change 931.)
+                eprintln!("KIRE_LOCAL\t{}\t{}\t{}\t{}\t{o}", l.ty.text, l.name, ty, name);
+            }
         }
         self.locals = Some((want.len(), at, same, same + close, named));
+        self.locals_named_any = Some((own, at));
         self
     }
 
@@ -377,6 +396,7 @@ impl Scores {
         // Each parameter's type and name against the prototype's.
         let (mut same, mut close, mut kind, mut both) = (0, 0, 0, 0);
         let (mut named, mut names) = (0, 0);
+        let mut own = 0;
         for (i, q) in p.params.iter().take(declared).enumerate() {
             let Some(d) = decl.get(i + hidden) else { break };
             let (ty, name) = split_decl(d);
@@ -389,10 +409,13 @@ impl Scores {
                     .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
                     .next()
                     .unwrap_or("");
+                // (And the names: the source's, ours; change 931.)
                 eprintln!(
-                    "KIRE_PARAM\t{}\t{}\t{distance}\t{fname}\t{i}",
+                    "KIRE_PARAM\t{}\t{}\t{distance}\t{fname}\t{i}\t{}\t{}",
                     q.ty.text,
-                    ty.trim()
+                    ty.trim(),
+                    q.name.as_deref().unwrap_or(""),
+                    name
                 );
             }
             match distance {
@@ -407,7 +430,11 @@ impl Scores {
                     named += 1;
                 }
             }
+            if !made_up_name(&name) {
+                own += 1;
+            }
         }
+        self.param_names_any = Some((own, both));
         self.param_types = Some((same, close, kind, both));
         self.param_names = Some((named, names));
         if hidden == 0 {
@@ -458,6 +485,54 @@ impl Scores {
         self.score = parts.iter().sum::<f64>() / parts.len() as f64;
         self
     }
+}
+
+/// A name the decompiler makes up when it knows nothing better: a
+/// parameter's `a2`, a stack slot's `var_18` (`var_18_2`), a register's
+/// own name (`rax`, `x19`, `ecx_3`), `v5`; none at all. Change 931.
+pub fn made_up_name(n: &str) -> bool {
+    let n = n.trim();
+    if n.is_empty() {
+        return true;
+    }
+    let made_up = |x: &str| {
+        let digits_after = |p: &str| x.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()));
+        digits_after("a")
+            || digits_after("v")
+            || digits_after("arg")
+            || digits_after("param")
+            || x.strip_prefix("var_").is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_hexdigit()))
+            || register_names().contains(x)
+    };
+    // (Or with the `_2` the splitting of a variable adds: `ecx_3`,
+    // `var_18_2`.)
+    made_up(n)
+        || n.rsplit_once('_').is_some_and(|(b, k)| !b.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) && made_up(b))
+}
+
+/// Every register's name the decompiler gives a variable, on each
+/// architecture at each width (`rax`, `r8d`, `xmm3`, `x19`, `w0`, `d8`,
+/// `r4`, `lr`, `t0`, `ra`).
+fn register_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut out = std::collections::HashSet::new();
+        for r in 0..=255u8 {
+            for w in [1u8, 2, 4, 8, 16, 32] {
+                for bits in [32u32, 64] {
+                    out.insert(super::x86::reg_name(r, bits, w));
+                }
+                out.insert(super::arm64::reg_name(r, w));
+                out.insert(super::arm32::reg_name(r, w));
+                out.insert(super::mips::reg_name(r, w));
+            }
+        }
+        out.retain(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+        // (Not `fp`, ARM's and MIPS's frame pointer: the name the
+        // decompiler gives a `FILE*`. Change 932.)
+        out.remove("fp");
+        out
+    })
 }
 
 /// A declaration (`const char* name`, `int32_t a2`, `void (*cb)(int)`)
@@ -1888,6 +1963,17 @@ mod tests {
         // same type (`buf`; `int64_t` for an `int` is the kind only), one
         // named as the source names it.
         assert_eq!(sc.locals, Some((3, 2, 1, 1, 1)));
+    }
+
+    #[test]
+    fn made_up_names_told_from_names_of_their_own() {
+        // (Change 931: what "named at all" doesn't count.)
+        for n in ["a2", "a12", "var_18", "var_468_2", "rax", "ecx_3", "x19", "w0", "d8", "r4", "v5", "lr", ""] {
+            assert!(super::made_up_name(n), "{n}");
+        }
+        for n in ["path", "buf", "src_2", "argc", "fmt", "count", "L", "var", "avail", "fp"] {
+            assert!(!super::made_up_name(n), "{n}");
+        }
     }
 
     #[test]

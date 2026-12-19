@@ -10,10 +10,14 @@ browse in a web browser or hand to an AI assistant over MCP.
 
 It reads Windows (PE), Linux and BSD (ELF) and macOS (Mach-O) programs,
 OS/2 LX, 16-bit NE and DOS MZ executables, `.NET` assemblies (decompiled
-to C#), embedded ARM/MIPS firmware images, object files and archives, and
-decompiles x86-64, 32-bit x86, AArch64, 32-bit ARM, MIPS and basic 16-bit
-x86 (`i8086`) code. Native C++ binaries decompile to compilable C (with
-demangled names, `this`, and `try`/`catch` blocks in the readable view).
+to C#), Java `.class` and `.jar` archives (decompiled to Java), Lua
+5.1–5.4 `.luac` chunks (decompiled to Lua), WebAssembly `.wasm` modules
+(disassembled to WAT and decompiled to C-like code), Python 3.8–3.13
+`.pyc` bytecode (decompiled to Python), embedded ARM/MIPS firmware images,
+object files and archives, and decompiles x86-64, 32-bit x86, AArch64,
+32-bit ARM, MIPS and basic 16-bit x86 (`i8086`) code. Native C++ binaries
+decompile to compilable C (with demangled names, `this`, and `try`/`catch`
+blocks in the readable view).
 
 **Kire doesn't run the programs it analyses.** Where running is needed
 (unpacking, arbitrary assembly snippets via the built-in multi-architecture

@@ -102,6 +102,8 @@ pub struct Obj<'a> {
     pub lua: std::sync::OnceLock<Option<crate::lua::LuaChunk>>,
     /// WebAssembly (`.wasm`) binary module, parsed once on load.
     pub wasm: std::sync::OnceLock<Option<crate::wasm::WasmModule>>,
+    /// Python (`.pyc`) compiled bytecode file, parsed once on load.
+    pub pyc: std::sync::OnceLock<Option<crate::pyc::PycFile>>,
     /// 32-bit MIPS: the GOT's global entries by their offset from gp, and
     /// whether the function each is for never returns (`__stack_chk_fail`,
     /// `exit`), read once for measuring functions (change 895).
@@ -150,6 +152,13 @@ impl<'a> Obj<'a> {
             && let Ok(wm) = crate::wasm::parse(data)
         {
             return Ok(Obj::from_wasm(path, data, wm));
+        }
+        // A CPython 3.8–3.13 `.pyc` bytecode file.
+        if !lx
+            && crate::pyc::is_pyc_file(data)
+            && let Ok(pyc) = crate::pyc::parse(data)
+        {
+            return Ok(Obj::from_pyc(path, data, pyc));
         }
         // A 16-bit New Executable (Windows 3.x / OS/2 1.x): segments mapped
         // at `seg_idx * 0x10000`, disassembled as 16-bit x86 (`i8086`).
@@ -224,6 +233,7 @@ impl<'a> Obj<'a> {
             jvm: std::sync::OnceLock::new(),
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
+            pyc: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
@@ -292,6 +302,7 @@ impl<'a> Obj<'a> {
             jvm: std::sync::OnceLock::new(),
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
+            pyc: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
@@ -337,6 +348,7 @@ impl<'a> Obj<'a> {
             jvm: std::sync::OnceLock::new(),
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
+            pyc: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
@@ -388,6 +400,7 @@ impl<'a> Obj<'a> {
             jvm: std::sync::OnceLock::new(),
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
+            pyc: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: Some((arch_name.to_string(), bits64)),
@@ -468,6 +481,7 @@ impl<'a> Obj<'a> {
             jvm: jvm_cell,
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
+            pyc: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
@@ -526,6 +540,7 @@ impl<'a> Obj<'a> {
             jvm: std::sync::OnceLock::new(),
             lua: lua_cell,
             wasm: std::sync::OnceLock::new(),
+            pyc: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
@@ -577,6 +592,7 @@ impl<'a> Obj<'a> {
             jvm: std::sync::OnceLock::new(),
             lua: std::sync::OnceLock::new(),
             wasm: wasm_cell,
+            pyc: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
             machine: None,
@@ -590,6 +606,59 @@ impl<'a> Obj<'a> {
     /// Parsed WebAssembly module, when the binary is a `.wasm` file.
     pub fn wasm(&self) -> Option<&crate::wasm::WasmModule> {
         self.wasm.get().and_then(|o| o.as_ref())
+    }
+
+    /// Construct an `Obj` for a parsed Python `.pyc` bytecode file.
+    pub fn from_pyc(path: &str, data: &'a [u8], pyc: crate::pyc::PycFile) -> Obj<'a> {
+        let format_name = pyc.format_name();
+        let section = Section {
+            index: Some(object::SectionIndex(0)),
+            name: ".pyc".into(),
+            size: data.len() as u64,
+            header_size: data.len() as u64,
+            vma: 0,
+            lma: 0,
+            file_off: 0,
+            align_pow: 0,
+            flags: ["CONTENTS", "ALLOC", "LOAD", "CODE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            contents: true,
+            alloc: true,
+            code: true,
+            data: Cow::Borrowed(data),
+        };
+        let pyc_cell = std::sync::OnceLock::new();
+        let _ = pyc_cell.set(Some(pyc));
+        Obj {
+            path: path.to_string(),
+            data,
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections: vec![section],
+            bits64: false,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(false),
+            pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
+            lua: std::sync::OnceLock::new(),
+            wasm: std::sync::OnceLock::new(),
+            pyc: pyc_cell,
+            mips_got_calls: std::sync::OnceLock::new(),
+            arm_code: std::sync::Mutex::new(None),
+            machine: None,
+            format_name,
+            arch_name: "python".into(),
+            arch: Arch::Other,
+            relocatable: false,
+        }
+    }
+
+    /// Parsed Python `.pyc` file, when the binary is a compiled Python bytecode file.
+    pub fn pyc(&self) -> Option<&crate::pyc::PycFile> {
+        self.pyc.get().and_then(|o| o.as_ref())
     }
 }
 

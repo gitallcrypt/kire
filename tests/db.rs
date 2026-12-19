@@ -2002,6 +2002,19 @@ fn objdump_env(args: &[&str], env: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn a_lambdas_closure_from_the_pdb_is_a_struct() {
+    // lambda.cpp (change 929): the PDB's closure type of a lambda that
+    // captures, `scaled::<lambda_0>`, kept: C that compiles defines it
+    // with its member and passes it by its C name (before, the parameter
+    // was `scaled::<lambda_0> f` and nothing defined it).
+    let p = Project::new("lambda");
+    p.run(&["add", "--no-deps", &fx("types/lambda.exe")]);
+    let c = p.run(&["export-c", "--all", "lambda.exe"]);
+    assert_has(&c, "struct scaled__lambda_0 {\n    int* base;\n}");
+    assert!(!c.contains("::<lambda_0>"), "{c}");
+}
+
+#[test]
 fn pdb_files() {
     let exe = fx("dbg/win/shapes.exe");
     // Without the PDB: three unnamed functions.
@@ -2721,7 +2734,7 @@ fn decompile_guarded_loops() {
     // (`if (n != 0) { i = 0; do { ... } while (n != i); }`): the loop that
     // tests first, as written.
     let d = decompiled("decompile/loops32.exe", "sub_401000");
-    assert_has(&d, "esi_2 = 0;\n    while (ecx != esi_2) {");
+    assert_has(&d, "i = 0;\n    while (ecx != i) {");
     // With its step: `for (rbx = key_dtor_list; rbx != 0; rbx =
     // rbx->next)` (its start once `EnterCriticalSection`, called through
     // a register, is known not to change rbx).
@@ -3252,10 +3265,10 @@ fn flattened_control_flow_put_back() {
     let gcc = fx("flatten/flatten");
     let clang = fx("flatten/flatten-clang");
     let out = objdump(&["--decompile=flat_checksum", &gcc]);
-    assert_has(&out, "int32_t flat_checksum(char* a1, int32_t a2)");
+    assert_has(&out, "int32_t flat_checksum(char* a1, int32_t n)");
     assert_has(
         &out,
-        "    for (; ecx < a2; ecx++) {\n        if ((int8_t)a1[ecx] >= 0) {",
+        "    for (; i < n; i++) {\n        if ((int8_t)a1[i] >= 0) {",
     );
     assert_has(&out, "            result = result + result ^ 0x1021;");
     for (exe, f) in [
@@ -3530,7 +3543,7 @@ fn decompile_32bit_register_arguments() {
     let out = decompiled("decompile/virt32.exe", "sub_401000");
     assert_has(
         &out,
-        "int32_t sub_401000(int32_t* a1, int32_t a2, int32_t a3)",
+        "int32_t sub_401000(int32_t* a1, int32_t n, int32_t a3)",
     );
     assert_has(&out, "+ 8))(ecx, a3);");
 }
@@ -3573,7 +3586,7 @@ fn decompile_class_bases() {
     assert_has(&out, "int8_t sub_12b0(Visitor* this, int32_t a2)");
     assert_has(
         &out,
-        "void sub_1240(struct Visitor* a1, int64_t* a2, int32_t a3)",
+        "void sub_1240(struct Visitor* a1, int64_t* a2, int32_t n)",
     );
     assert_has(&out, "int32_t sub_12f0(Counter* this, int32_t a2)");
 }
@@ -3861,7 +3874,7 @@ fn decompile_classes_without_rtti() {
         &out,
         "// class class_3d70, derived from class_3cf8, 24 bytes (operator new)",
     );
-    assert_has(&out, "(struct class_3cf8* a1, int64_t* a2, int32_t a3)");
+    assert_has(&out, "(struct class_3cf8* a1, int64_t* a2, int32_t n)");
     // (What a vtable points to is its slots, not a struct.)
     assert!(!out.contains("struct class_3d30_f0"), "{out}");
 }
@@ -4176,7 +4189,7 @@ fn decompile_casts_c_needs() {
     let out = decompiled("decompile/casts", "sort_items");
     assert_has(&out, "struct item* a[32];             // [sp-0x108]");
     assert!(!out.contains("__m128 var_f8;"), "{out}");
-    assert_has(&out, "rsi = a[rdx];");
+    assert_has(&out, "rsi = a[i];");
     // A vector register compared with itself: all ones, whatever it held
     // (not a comparison of a variable never set).
     let out = decompiled("decompile/casts", "reset_four");
@@ -5774,6 +5787,45 @@ fn functions_run_system_calls() {
 }
 
 #[test]
+fn parameters_named_without_debug_information() {
+    // names.c (changes 932-934): `remember`'s first parameter, which its
+    // own code only stores, named as both callers name what they pass
+    // there (the FILE* from fopen); `main`'s `argc` passed on names
+    // nothing (it is `main`'s, not `grid`'s or `apply`'s).
+    let p = Project::new("names");
+    p.run(&["add", "--no-deps", &fx("decompile/names")]);
+    let c = p.run(&["export-c", "--all", "names"]);
+    assert_has(&c, "int32_t remember(void* fp, int32_t a2)\n");
+    assert!(!c.contains("argc)\n{"), "{c}");
+    // By use (933): the loops' counters `i` and `j`, the bounds they are
+    // compared with `n` and `m`, the function called through `fn`. By type
+    // only with the switch (934): the string `s`, the double `x`.
+    assert_has(&c, "int32_t grid(void* a1, int32_t n, int32_t m)\n");
+    assert_has(&c, "} while ((i++, edx += n, m != i));");
+    assert_has(&c, "j++;");
+    assert_has(&c, "int32_t apply(int64_t (*fn)(), int32_t a2)\n");
+    assert_has(&c, "int32_t count_char(char* a1, int32_t a2)\n");
+    assert_has(&c, "double half(double a1)\n");
+    let (ok, c, err) = p.try_run_env(&["export-c", "--all", "names"], &[("KIRE_NAMES_BY_TYPE_ON", "1")]);
+    assert!(ok, "{err}");
+    assert_has(&c, "int32_t count_char(char* s, int32_t a2)\n");
+    assert_has(&c, "double half(double x)\n");
+    // Without (the analysis's): not named.
+    let off = [("KIRE_CALLER_NAMES_OFF", "1")];
+    let p = Project::new("names-off");
+    let (ok, _, err) = p.try_run_env(&["add", "--no-deps", &fx("decompile/names")], &off);
+    assert!(ok, "{err}");
+    let (ok, c, err) = p.try_run_env(&["export-c", "--all", "names"], &off);
+    assert!(ok, "{err}");
+    assert_has(&c, "int32_t remember(void* a1, int32_t a2)\n");
+    let off = [("KIRE_NAMES_BY_USE_OFF", "1")];
+    let (ok, c, err) = p.try_run_env(&["export-c", "--all", "names"], &off);
+    assert!(ok, "{err}");
+    assert_has(&c, "int32_t grid(void* a1, int32_t a2, int32_t a3)\n");
+    assert_has(&c, "double half(double a1)\n");
+}
+
+#[test]
 fn argument_source_through_variables_and_callers() {
     // `sink(eax)`: eax set from rdi, rdi from the parameter a1; with
     // depth 3, what level2 passes for it, level3 for that, main for that.
@@ -6120,7 +6172,9 @@ fn decompile_with_declared_types() {
         &fx("decompile/structs-O2"),
     ]);
     assert_has(&out, "int report(struct list* l)");
-    assert_has(&out, "int32_t sum_list(struct list* a1)");
+    // (Its parameter named as `report`, its only caller, calls what it
+    // passes: change 932.)
+    assert_has(&out, "int32_t sum_list(struct list* l)");
     assert_has(&out, "edx = node->pos.y + node->value;");
     assert_has(&out, "int32_t count_pos(struct node* a1)");
 
@@ -7995,7 +8049,7 @@ fn objects_without_debug_information() {
     // xmm0 zeroed for a 16-byte store isn't the result: the pointer is
     // (to a struct: its caller reads through it), and the parameter it
     // calls through a pointer to a function.
-    assert_has(&out, "struct sub_12a0_ret* sub_12a0(int64_t (*a1)())");
+    assert_has(&out, "struct sub_12a0_ret* sub_12a0(int64_t (*fn)())");
     // An arithmetic shift of a sum C takes for unsigned: signed first.
     assert_has(&out, "(int64_t)(");
     assert_has(&out, " + 16) >> 4;");
@@ -8206,7 +8260,7 @@ fn for_loop_takes_its_first_value() {
     // `esi = 3; for (; esi != n; esi++)`: the first value set just before
     // is the loop's own.
     let out = objdump(&["--decompile=sub_407a48", &fx("decompile/pushes32.exe")]);
-    assert_has(&out, "for (esi = 3; esi != ");
+    assert_has(&out, "for (i = 3; i != ");
     assert!(!out.contains("for (;"), "{out}");
 }
 
@@ -10131,6 +10185,31 @@ fn a_struct_used_as_a_number_is_its_bits() {
 }
 
 #[test]
+fn a_struct_of_one_pointer_used_as_the_pointer() {
+    // structptr.c (change 925): a struct of one pointer passed by value
+    // and written, read and passed on as the pointer (C++'s wrapper
+    // classes, MSVC's `__crt_stdio_stream` and iterators): through its
+    // bits. tname.cpp: a local named as its type, `Frame Frame;`, which in
+    // C hides the type (MSVC's `FrameInfo FrameInfo;`): `Frame_2`.
+    let p = Project::new("structptr");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/structptr")]);
+    let c = p.run(&["export-c", "structptr"]);
+    assert_has(&c, "*(int8_t*)*(uint64_t*)&h = 7;");
+    assert_has(&c, "eax = peek(*(char**)&h);");
+    let env = [("KIRE_STRUCT_INTO_POINTER_OFF", "1"), ("KIRE_STRUCT_ADDRESS_BITS_OFF", "1")];
+    let (ok, out, err) = p.try_run_env(&["export-c", "structptr"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("*(int8_t*)h = 7;") && out.contains("eax = peek(h);"), "{out}");
+    let p = Project::new("tname");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/tname")]);
+    let c = p.run(&["export-c", "tname"]);
+    assert_has(&c, "struct Frame Frame_2;");
+    let (ok, out, err) = p.try_run_env(&["export-c", "tname"], &[("KIRE_TYPE_NAMED_LOCAL_KEPT", "1")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("struct Frame Frame;"), "{out}");
+}
+
+#[test]
 fn a_register_named_as_a_parameter_at_any_width_is_renamed() {
     // regparam.c (change 747): a variadic function's prologue tests `al`
     // (how many vector registers hold arguments) and a parameter is named
@@ -10994,6 +11073,35 @@ fn kept_code_of_older_builds_current() {
     c.execute_batch(&format!("UPDATE code_cache SET stamp = 'code2/{generation}/x'")).unwrap();
     let (cur, _) = status(&p, &[]);
     assert_eq!(cur, 0);
+}
+
+#[test]
+fn analysis_of_another_build_current_until_refresh() {
+    // A binary another build analysed (its last full run's version line)
+    // stays current under the same analysis version: opening the project
+    // doesn't analyse it again; `db cache` names it, `--refresh` analyses
+    // it again first (you, 2026-12-17: libcef.dll analysed again on every
+    // build); KIRE_CACHE_REFRESH_KEEPS_ANALYSIS keeps it. Change 921.
+    let p = Project::new("otherbuild");
+    p.run(&["add", "--no-deps", &fx("decompile/structval")]);
+    let runs = |p: &Project| scalar(p, "SELECT COUNT(*) FROM analysis_runs");
+    let before = runs(&p);
+    assert!(!p.run(&["cache"]).contains("analysed by another build"));
+    let c = rusqlite::Connection::open(&p.db).unwrap();
+    c.execute_batch("UPDATE analysis_runs SET rsobjdump = 'kire 2026.01.01 (0123abc, 2026-01-01 10:00), analysis 223'")
+        .unwrap();
+    // Named, not analysed again by being opened.
+    assert_has(&p.run(&["cache"]), "analysis: 1 binary analysed by another build (structval)");
+    assert_eq!(runs(&p), before);
+    // Kept with the switch.
+    p.try_run_env(&["cache", "--refresh"], &[("KIRE_CACHE_REFRESH_KEEPS_ANALYSIS", "1")]);
+    assert_eq!(runs(&p), before);
+    // Analysed again by --refresh, and current after.
+    assert_has(&p.run(&["cache", "--refresh"]), "structval: analysed again");
+    assert_eq!(runs(&p), format!("{}", before.parse::<i64>().unwrap() + 1));
+    let why = scalar(&p, "SELECT why FROM analysis_runs ORDER BY id DESC LIMIT 1");
+    assert!(why.starts_with("db cache --refresh: analysed by another build (kire 2026.01.01"), "{why}");
+    assert!(!p.run(&["cache"]).contains("analysed by another build"));
 }
 
 #[test]

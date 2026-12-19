@@ -8,3 +8,4 @@ luac5.4 -o "$out/exprs54.luac" exprs.lua
 luac5.4 -o "$out/conds54.luac" conds.lua
 luac5.3 -o "$out/conds53.luac" conds.lua
 luac5.4 -o "$out/values54.luac" values.lua
+luac5.4 -s -o "$out/values54s.luac" values.lua

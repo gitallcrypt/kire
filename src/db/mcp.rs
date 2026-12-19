@@ -573,7 +573,7 @@ fn tools(read_only: bool) -> Vec<Value> {
                     "note": text("Optional note describing the recorded fact"),
                     "id": id("Fact ID to delete (for action=delete)")
                 }), &[]) }),
-            json!({ "name": "sync_annotations", "description": "Export or import git-mergeable annotations (names, comments, prototypes, variables, bookmarks, struct names, debugger facts) as `kire-annotations-v1` JSONL for sharing across projects.",
+            json!({ "name": "sync_annotations", "description": "Export or import git-mergeable annotations (names, comments, prototypes, variables, bookmarks, struct names, debugger facts) as `kire-annotations-v1` JSONL for sharing across projects (and with IDA/Ghidra via `tools/sync/kire_ida.py` and `tools/sync/kire_ghidra.py`).",
                 "inputSchema": schema(json!({
                     "action": { "type": "string", "enum": ["export", "import"], "description": "export or import" },
                     "binary_id": id("Optional binary ID (for export)"),
@@ -584,6 +584,13 @@ fn tools(read_only: bool) -> Vec<Value> {
                     "function_id": id("Function ID"),
                     "max_bytes": { "type": "integer", "description": "Maximum bytes to include (16..1024, default 256)" }
                 }), &["function_id"]) }),
+            json!({ "name": "resolve_hash", "description": "Resolve 32-bit hashed API imports (HashDB-style: ROR13, Metasploit ror13_add_dll, ROR7, CRC-32, DJB2, FNV-1a, FNV-1, SDBM). Give `hash` (one or comma-separated hex/dec values) to look up directly, or `binary_id` / `function_id` to scan a binary or function for hashed imports.",
+                "inputSchema": schema(json!({
+                    "hash": text("One or comma-separated 32-bit hashes (e.g. '0xec0e4e8e,0x91afca54')"),
+                    "binary_id": id("Binary ID to scan for hashed API imports"),
+                    "function_id": id("Function ID to scan for hashed API imports"),
+                    "algo": text("Optional algorithm filter: ror13, ror13_add_dll, ror7, crc32, djb2, djb2_xor, fnv1a_32, fnv1_32, sdbm")
+                }), &[]) }),
             json!({ "name": "new_project", "description": "Make a new, empty project (database) in the projects folder and work on it from now on (the whole server switches to it, as with open_project); then add_binaries. add_binaries' new_project does both in one call.",
                 "inputSchema": schema(json!({ "name": text("The new project's file name (`.db` is added when it has no extension); no folders") }), &["name"]) }),
             json!({ "name": "carry_names", "description": "Match two binaries' functions (as diff_binaries does) and give the second binary's unnamed functions the names, and function comments, of the ones they matched in the first (a stripped build named after one with symbols, a new version after the old one you annotated).",
@@ -2311,6 +2318,23 @@ fn call(
                 vec![("max_bytes".into(), max_bytes.to_string())],
             )?;
             Ok(v["rule"].as_str().unwrap_or("").to_string())
+        }
+        "resolve_hash" => {
+            let mut q: Vec<(String, String)> = Vec::new();
+            if let Some(h) = args["hash"].as_str().filter(|s| !s.is_empty()) {
+                q.push(("hash".into(), h.to_string()));
+            }
+            if let Some(b) = args["binary_id"].as_i64() {
+                q.push(("binary".into(), b.to_string()));
+            }
+            if let Some(f) = args["function_id"].as_i64() {
+                q.push(("function".into(), f.to_string()));
+            }
+            if let Some(a) = args["algo"].as_str().filter(|s| !s.is_empty()) {
+                q.push(("algo".into(), a.to_string()));
+            }
+            let v = get("hashdb", q)?;
+            Ok(serde_json::to_string_pretty(&v).unwrap_or_default())
         }
         "debug_facts" => {
             let action = args["action"].as_str().unwrap_or("list");

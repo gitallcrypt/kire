@@ -376,22 +376,86 @@ function jarNameFromPath(path) {
   return null;
 }
 
+function jarPackageFromPath(path) {
+  if (!path) return [];
+  const segs = path.replace(/\\/g, "/").split("/");
+  const idx = segs.findIndex((s) => s.endsWith(".jar.extracted"));
+  if (idx < 0 || idx + 2 >= segs.length) return [];
+  return segs.slice(idx + 1, segs.length - 1).filter(Boolean);
+}
+
+const sideOpen = new Map();
+
+function buildPackageTree(items) {
+  const root = { name: "", dirs: new Map(), files: [], count: 0 };
+  for (const b of items) {
+    let node = root;
+    for (const seg of jarPackageFromPath(b.path)) {
+      if (!node.dirs.has(seg)) node.dirs.set(seg, { name: seg, dirs: new Map(), files: [], count: 0 });
+      node = node.dirs.get(seg);
+    }
+    node.files.push(b);
+  }
+  const compact = (node, isRoot) => {
+    const compacted = new Map();
+    for (const [, child] of node.dirs) {
+      let cur = child;
+      let label = cur.name;
+      while (cur.files.length === 0 && cur.dirs.size === 1) {
+        const [next] = cur.dirs.values();
+        label += "/" + next.name;
+        cur = next;
+      }
+      cur.name = label;
+      compact(cur, false);
+      compacted.set(label, cur);
+    }
+    node.dirs = new Map([...compacted.entries()].sort((a, b) => a[0].localeCompare(b[0])));
+    node.files.sort((a, b) => a.name.localeCompare(b.name));
+    let total = node.files.length;
+    for (const child of node.dirs.values()) total += child.count;
+    node.count = total;
+    if (isRoot) return node;
+  };
+  compact(root, true);
+  return root;
+}
+
 function renderSidebar() {
   const q = document.getElementById("filter").value.trim().toLowerCase();
   const list = document.getElementById("bin-list");
   const match = (b) => !q || b.name.toLowerCase().includes(q) || (b.path || "").toLowerCase().includes(q);
+  const binItem = (b) => {
+    const missing = b.deps - b.deps_linked;
+    const note = missing > 0
+      ? h("span", { class: "bin-note missing", title: `${missing} of its libraries are not in the project` }, `${missing} missing`)
+      : h("span", { class: "bin-note" }, b.format === "jvm-class" ? "class" : kindName(b.kind));
+    return h("li", {}, h("a", { href: `#/b/${b.id}`, "data-id": b.id, title: b.path },
+      h("span", { class: "bin-name" }, b.name), note));
+  };
   const group = (label, items, extraHeading = null) => {
     if (!items.length) return null;
     const h2 = h("h2", {}, `${label} (${items.length})`);
     if (extraHeading) h2.append(" ", extraHeading);
-    return [h2, h("ul", {}, items.map((b) => {
-      const missing = b.deps - b.deps_linked;
-      const note = missing > 0
-        ? h("span", { class: "bin-note missing", title: `${missing} of its libraries are not in the project` }, `${missing} missing`)
-        : h("span", { class: "bin-note" }, b.format === "jvm-class" ? "class" : kindName(b.kind));
-      return h("li", {}, h("a", { href: `#/b/${b.id}`, "data-id": b.id, title: b.path },
-        h("span", { class: "bin-name" }, b.name), note));
-    }))];
+    return [h2, h("ul", {}, items.map(binItem))];
+  };
+  const renderPkgNode = (node, keyPrefix, defaultOpen) => {
+    const out = [];
+    for (const [dirName, child] of node.dirs) {
+      const key = `${keyPrefix}/${dirName}`;
+      const open = q ? true : (sideOpen.has(key) ? sideOpen.get(key) : defaultOpen);
+      const det = h("details", { class: "pkg-group", "data-key": key, open: open ? "" : null },
+        h("summary", { title: dirName },
+          h("span", { class: "pkg-name" }, dirName),
+          h("span", { class: "bin-note" }, String(child.count))),
+        ...renderPkgNode(child, key, defaultOpen));
+      det.addEventListener("toggle", () => { if (!q) sideOpen.set(key, det.open); });
+      out.push(det);
+    }
+    if (node.files.length) {
+      out.push(h("ul", {}, node.files.map(binItem)));
+    }
+    return out;
   };
   const shown = state.binaries.filter(match);
   const added = shown.filter((b) => b.explicit);
@@ -414,7 +478,18 @@ function renderSidebar() {
       class: "bin-note",
       title: `Download all decompiled Java sources from ${jar} as a .zip`,
     }, "↓ .zip");
-    jarGroups.push(group(jar, items, dl));
+    dl.addEventListener("click", (e) => e.stopPropagation());
+    const key = `jar:${jar}`;
+    const small = items.length <= 15;
+    const open = q ? true : (sideOpen.has(key) ? sideOpen.get(key) : small);
+    const tree = buildPackageTree(items);
+    const det = h("details", { class: "jar-group", "data-key": key, open: open ? "" : null },
+      h("summary", { title: jar },
+        h("span", { class: "jar-label" }, `${jar} (${items.length})`),
+        dl),
+      ...renderPkgNode(tree, key, small));
+    det.addEventListener("toggle", () => { if (!q) sideOpen.set(key, det.open); });
+    jarGroups.push(det);
   }
   list.replaceChildren(...[
     writable() ? h("p", { class: "side-add" }, h("a", { href: "#/add", class: "button" }, "Add binaries…")) : null,
@@ -433,7 +508,19 @@ function currentBinary() {
 
 function markSidebar(id) {
   for (const a of document.querySelectorAll("#bin-list a")) {
-    if (Number(a.dataset.id) === id) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    if (Number(a.dataset.id) === id) {
+      a.setAttribute("aria-current", "page");
+      let p = a.parentElement;
+      while (p && p.id !== "bin-list") {
+        if (p.tagName === "DETAILS") {
+          p.open = true;
+          if (p.dataset.key) sideOpen.set(p.dataset.key, true);
+        }
+        p = p.parentElement;
+      }
+    } else {
+      a.removeAttribute("aria-current");
+    }
   }
 }
 
@@ -634,11 +721,18 @@ async function renderBinary(page, id, tab, params, seq) {
   const d = await binaryDetail(id);
   const b = d.binary, c = d.counts;
   title(b.name);
-  const facts = [
+  const facts = [];
+  if (b.format === "jvm-class") {
+    const jar = jarNameFromPath(b.path);
+    const pkg = jarPackageFromPath(b.path).join(".");
+    if (jar) facts.push(["JAR", jar]);
+    if (pkg) facts.push(["Package", pkg]);
+  }
+  facts.push(
     ["Kind", kindName(b.kind)], ["Format", b.format], ["Architecture", `${b.arch}, ${b.bits}-bit, ${b.endian}-endian`],
     ["Size", size(b.size)], ["Added", b.explicit ? "By you" : "As a dependency"],
     ["Bytes", b.bytes_kept ? `Kept in project (${size(b.bytes_kept_size)} compressed)` : "On disk only"],
-  ];
+  );
   if (b.soname && b.soname !== b.name) facts.push([b.format.startsWith("pe") ? "Export name" : "Soname", b.soname]);
   const head = h("div", { class: "title-row" }, h("h1", {}, b.name));
   if (writable() && b.explicit) {
@@ -1641,7 +1735,13 @@ async function renderFunction(page, fid, params, seq) {
   markSidebar(f.binary_id);
   const h1 = h("h1", { class: "fn-name" }, f.demangled || f.label);
   const titleRow = h("div", { class: "title-row" }, h1);
-  page.append(h("p", { class: "crumbs" }, binLink(f.binary_id, f.binary), " › ", h("a", { href: `#/b/${f.binary_id}/functions` }, "Functions")), titleRow);
+  const fnJar = jarNameFromPath(f.path);
+  const fnPkg = jarPackageFromPath(f.path).join(".");
+  const crumbParts = [];
+  if (fnJar) crumbParts.push(fnJar, " › ");
+  if (fnPkg) crumbParts.push(fnPkg, " › ");
+  crumbParts.push(binLink(f.binary_id, f.binary), " › ", h("a", { href: `#/b/${f.binary_id}/functions` }, "Functions"));
+  page.append(h("p", { class: "crumbs" }, ...crumbParts), titleRow);
   if (f.demangled) page.append(h("p", { class: "path" }, f.label));
   if (f.user_name) {
     const sym = f.symbol_demangled || f.name;
@@ -1656,11 +1756,14 @@ async function renderFunction(page, fid, params, seq) {
       : h("p", { class: "path" }, "No symbol: named after library code with the same code (the signature sets that come with Kire)."));
   }
   const imp = importText(f.import_library, f.import_name);
-  const facts = [
+  const facts = [];
+  if (fnJar) facts.push(["JAR", fnJar]);
+  if (fnPkg) facts.push(["Package", fnPkg]);
+  facts.push(
     ["Address", "0x" + f.address], ["Size", f.size_known ? `${num(f.size)} bytes` : `About ${num(f.size)} bytes`],
     ["Section", f.section], ["Found by", sourceText(f.sources)],
     ["Calls", num(d.calls_total)], ["Called by", num(d.callers_total)],
-  ];
+  );
   if (f.source_file) facts.splice(3, 0, ["Source", h("span", { title: f.source_file }, `${baseName(f.source_file)}:${f.source_line}`)]);
   // (What ran of it, from the coverage kept: `db coverage`.)
   if (d.coverage && d.coverage.size > 0) {
@@ -2930,9 +3033,9 @@ function ehSection(x, here) {
 // Types
 // ---------------------------------------------------------------------------
 
-const TYPE_SOURCES = { dwarf: "DWARF", pdb: "PDB", rtti: "RTTI" };
+const TYPE_SOURCES = { dwarf: "DWARF", pdb: "PDB", rtti: "RTTI", dotnet: ".NET", jvm: "JVM" };
 const typeSources = (s) => String(s || "").split(",").filter(Boolean).map((x) => TYPE_SOURCES[x] || x).join(", ");
-const TYPE_SOURCE_HELP = "DWARF and PDB are debug information; RTTI is the run-time type information C++ compilers put in the binary for classes with virtual functions";
+const TYPE_SOURCE_HELP = "DWARF and PDB are debug information; RTTI is C++ run-time type information; .NET and JVM come from managed class metadata";
 
 function typeLink(id, text) {
   return id == null ? h("span", {}, text) : h("a", { href: `#/t/${id}` }, text);
@@ -3209,9 +3312,10 @@ async function renderType(page, id, given = null) {
   }
   if (t.system) page.append(h("p", { class: "note" }, "A type of the standard library or the compiler's run time."));
 
-  if ((t.sources || "").includes("dotnet")) {
+  if ((t.sources || "").includes("dotnet") || (t.sources || "").includes("jvm")) {
+    const langLabel = (t.sources || "").includes("jvm") ? "Java" : "C#";
     const csBox = h("div", { style: "margin: 12px 0;" });
-    const csBtn = h("button", { type: "button", class: "button" }, "Decompile class (C#)");
+    const csBtn = h("button", { type: "button", class: "button" }, `Decompile class (${langLabel})`);
     const csOut = h("div");
     csBtn.onclick = async () => {
       csBtn.disabled = true;
@@ -3227,7 +3331,7 @@ async function renderType(page, id, given = null) {
         };
       } catch (err) {
         csOut.replaceChildren(h("p", { class: "note" }, err.message));
-        csBtn.textContent = "Decompile class (C#)";
+        csBtn.textContent = `Decompile class (${langLabel})`;
         csBtn.disabled = false;
       }
     };
@@ -3319,7 +3423,8 @@ async function renderType(page, id, given = null) {
 
   usedBy(page, d.used_by, t.binary_id);
 
-  page.append(h("details", { class: "as-text" }, h("summary", {}, "As C++"), h("pre", {}, d.text)));
+  const asLabel = (t.sources || "").includes("jvm") ? "As Java" : (t.sources || "").includes("dotnet") ? "As C#" : "As C++";
+  page.append(h("details", { class: "as-text" }, h("summary", {}, asLabel), h("pre", {}, d.text)));
 }
 
 // Where a type is used in its binary: the types with a member of it,

@@ -516,17 +516,45 @@ pub fn method_calls(cf: &ClassFile, m: &MethodInfo) -> Vec<JvmCall> {
         };
         let site = code.code_offset + insn.pc as u64;
         if owner == cf.this_class {
+            let owner_simple = owner.rsplit('/').next().unwrap_or(&owner);
             if let Some(target_m) = cf
                 .methods
                 .iter()
                 .find(|tm| tm.name == name && tm.descriptor == desc)
-                && let Some(tc) = &target_m.code
             {
+                if let Some(tc) = &target_m.code {
+                    calls.push(JvmCall {
+                        site,
+                        target: Some(tc.code_offset),
+                        import_lib: None,
+                        import_name: None,
+                    });
+                } else {
+                    // Abstract or native method declared on this class.
+                    calls.push(JvmCall {
+                        site,
+                        target: None,
+                        import_lib: None,
+                        import_name: Some(format!("{owner_simple}.{name}")),
+                    });
+                }
+            } else if let Some(sup) = cf.super_class.as_deref()
+                && sup != "java/lang/Object"
+            {
+                // Inherited method invoked via `this` — attribute to superclass so `db link` can resolve it.
+                let sup_simple = sup.rsplit('/').next().unwrap_or(sup);
                 calls.push(JvmCall {
                     site,
-                    target: Some(tc.code_offset),
+                    target: None,
+                    import_lib: Some(format!("{sup_simple}.class")),
+                    import_name: Some(format!("{sup_simple}.{name}")),
+                });
+            } else {
+                calls.push(JvmCall {
+                    site,
+                    target: None,
                     import_lib: None,
-                    import_name: None,
+                    import_name: Some(format!("{owner_simple}.{name}")),
                 });
             }
         } else if !(owner == "java/lang/Object" && name == "<init>") {

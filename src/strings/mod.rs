@@ -13,6 +13,28 @@ mod pe;
 pub mod scan;
 pub mod xrefs;
 
+/// Extract `(field_name, value)` pairs from a PE binary's `RT_VERSION`
+/// (`VS_VERSIONINFO`) resource, if present.
+pub(crate) fn pe_version_info(obj: &Obj) -> Vec<(String, String)> {
+    use object::read::pe::ImageNtHeaders;
+    fn read<Pe: ImageNtHeaders>(f: &object::read::pe::PeFile<'_, Pe>) -> Vec<(String, String)> {
+        let Some(dir) = f.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_RESOURCE) else {
+            return Vec::new();
+        };
+        let (rva, size) = dir.address_range();
+        if rva == 0 || size == 0 {
+            return Vec::new();
+        }
+        let img = pe::PeImage::new(f);
+        pe::version_fields(&img, rva, size)
+    }
+    match obj.file.as_ref() {
+        Some(object::File::Pe32(f)) => read(f),
+        Some(object::File::Pe64(f)) => read(f),
+        _ => Vec::new(),
+    }
+}
+
 use std::fmt::Write as _;
 
 use object::{BinaryFormat, Object, ObjectSection, ObjectSegment, SectionFlags, SectionIndex};
@@ -64,6 +86,8 @@ pub struct ScanConfig {
     /// Also text hidden by XOR with one byte (`xor`; not in `all`: a
     /// heuristic, for a first look at obfuscated data).
     pub xor: bool,
+    /// Also text hidden by a single-byte additive shift (`add`; not in `all`).
+    pub add: bool,
 }
 
 impl ScanConfig {
@@ -79,6 +103,7 @@ impl ScanConfig {
             utf32le: false,
             utf32be: false,
             xor: false,
+            add: false,
         };
         for item in list.split(',').map(|s| s.trim().to_ascii_lowercase()) {
             match item.as_str() {
@@ -108,6 +133,11 @@ impl ScanConfig {
                 "utf32" | "utf-32" | "utf32le" | "utf-32le" => c.utf32le = true,
                 "utf32be" | "utf-32be" => c.utf32be = true,
                 "xor" => c.xor = true,
+                "add" => c.add = true,
+                "obf" => {
+                    c.xor = true;
+                    c.add = true;
+                }
                 "" => {}
                 other => return Err(format!("unknown string encoding '{other}'")),
             }
@@ -124,6 +154,8 @@ impl ScanConfig {
             (self.utf16be, "utf-16be"),
             (self.utf32le, "utf-32le"),
             (self.utf32be, "utf-32be"),
+            (self.xor, "xor"),
+            (self.add, "add"),
         ] {
             if on {
                 v.push(n);
@@ -308,6 +340,38 @@ pub fn collect(obj: &Obj, data: &[u8], opts: &Options, syms: &SymMap) -> Vec<Fou
                     xrefs: Vec::new(),
                 });
             }
+            if opts.scan.xor {
+                for (h, key) in scan::xored(&sec.data, opts.scan.min_len) {
+                    let rel = h.start as u64;
+                    found.push(Found {
+                        file_off: Some(sec.file_off + rel),
+                        vma: Some(sec.vma + rel),
+                        section: sec.index,
+                        region: sec.name.clone(),
+                        byte_len: h.end - h.start,
+                        enc: h.enc,
+                        origin: format!("{} XOR {key:#04x}", sec.name),
+                        text: h.text,
+                        xrefs: Vec::new(),
+                    });
+                }
+            }
+            if opts.scan.add {
+                for (h, key) in scan::added(&sec.data, opts.scan.min_len) {
+                    let rel = h.start as u64;
+                    found.push(Found {
+                        file_off: Some(sec.file_off + rel),
+                        vma: Some(sec.vma + rel),
+                        section: sec.index,
+                        region: sec.name.clone(),
+                        byte_len: h.end - h.start,
+                        enc: h.enc,
+                        origin: format!("{} ADD {key:#04x}", sec.name),
+                        text: h.text,
+                        xrefs: Vec::new(),
+                    });
+                }
+            }
             return found;
         }
     };
@@ -396,6 +460,28 @@ pub fn collect(obj: &Obj, data: &[u8], opts: &Options, syms: &SymMap) -> Vec<Fou
                     byte_len: h.end - h.start,
                     enc: h.enc,
                     origin: format!("{} XOR {key:#04x}", r.name),
+                    text: h.text,
+                    xrefs: Vec::new(),
+                });
+            }
+        }
+        if opts.scan.add && !code_region {
+            for (h, key) in scan::added(bytes, opts.scan.min_len) {
+                let rel = h.start as u64;
+                let start = r.start + rel;
+                let vma = match r.vma {
+                    Some(v) if rel < r.mapped_len => Some(v + rel),
+                    Some(_) => None,
+                    None => gap_vma(obj, pe_headers, start),
+                };
+                found.push(Found {
+                    file_off: Some(start),
+                    vma,
+                    section: r.index,
+                    region: r.name.clone(),
+                    byte_len: h.end - h.start,
+                    enc: h.enc,
+                    origin: format!("{} ADD {key:#04x}", r.name),
                     text: h.text,
                     xrefs: Vec::new(),
                 });

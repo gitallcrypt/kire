@@ -15,8 +15,9 @@ decompiled Lua is checked three ways:
 - run: the file as decompiled run in a copy of `testes/` with that
   version's `lua`, against the original bytecode run the same way. The
   tests check themselves (`assert`), so a run that ends without an error
-  is the verdict "the same"; a file whose original doesn't pass here is
-  left out ("no verdict").
+  is the verdict "the same" (three runs, `--runs`, each must: some tests
+  draw random numbers); a file whose original doesn't pass here is left
+  out ("no verdict").
 
 WebAssembly, on C programs built with clang for WASI (`wasm32-wasi`):
 each function decompiled (`kire --decompile=ADDRESS`) and compiled as C
@@ -138,7 +139,7 @@ def as_chunk(text):
     return "\n".join(lines) + "\n"
 
 
-def measure_file(kire, version, tests, name, strip, work_root):
+def measure_file(kire, version, tests, name, strip, work_root, runs=3):
     luac, lua = f"luac{version}", f"lua{version}"
     work = tempfile.mkdtemp(prefix=f"{name}-", dir=work_root)
     res = {"file": name, "version": version, "stripped": strip}
@@ -194,10 +195,17 @@ def measure_file(kire, version, tests, name, strip, work_root):
     else:
         whole = os.path.join(work, f"{name}.dec.lua")
         shutil.move(os.path.join(work, "whole.lua"), whole)
-        d = run_in_copy(whole, "dec")
+        # (Several times: some tests draw random numbers, and a mistake
+        # can show only with some of them.)
+        for k in range(max(1, runs)):
+            d = run_in_copy(whole, f"dec{k}")
+            if d.returncode != 0:
+                break
         res["verdict"] = "same" if d.returncode == 0 else "differs"
         if d.returncode != 0:
             res["run_error"] = first_error(d.stderr)
+            if k:
+                res["run_error_after"] = k
     shutil.rmtree(work, ignore_errors=True)
     return res
 
@@ -227,7 +235,28 @@ WASM_PROGRAMS = [
      ["bzip2.c", "blocksort.c", "huffman.c", "crctable.c", "randtable.c", "compress.c", "decompress.c", "bzlib.c"],
      ["-D_FILE_OFFSET_BITS=64", "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS",
       "-Dfchmod(f,m)=0", "-Dfchown(f,u,g)=0", "-lwasi-emulated-signal", "-lwasi-emulated-process-clocks"]),
+    ("lz4", "https://github.com/lz4/lz4.git", "v1.9.4",
+     ["programs/lz4cli.c", "programs/lz4io.c", "programs/bench.c", "programs/datagen.c",
+      "lib/lz4.c", "lib/lz4hc.c", "lib/lz4frame.c", "lib/xxhash.c"],
+     ["-I", "lib", "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS",
+      "-Dchmod(f,m)=0", "-Dchown(f,u,g)=0", "-lwasi-emulated-signal", "-lwasi-emulated-process-clocks"]),
+    # (Lua: floats, a large `switch`, calls through pointers. WASI has no
+    # `setjmp`: a stand-in that aborts on `longjmp`, so a Lua error or a
+    # coroutine's yield ends the run; no `system`, `tmpnam`, `tmpfile`.)
+    ("lua", "https://github.com/lua/lua.git", "v5.4.7",
+     ["onelua.c", "kire-wasi/tmpfile.c"],
+     ["-Ikire-wasi", "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-Dl_system(c)=(-1)",
+      "-Dlua_tmpnam(b,e)={e=1;}", "-DLUA_TMPNAMBUFSIZE=32", "-lm", "-lwasi-emulated-signal",
+      "-lwasi-emulated-process-clocks"]),
 ]
+# Files written into a checkout before it is built.
+WASM_EXTRA = {
+    "lua": {
+        "kire-wasi/setjmp.h": "#ifndef KIRE_WASI_SETJMP\n#define KIRE_WASI_SETJMP\n#include <stdlib.h>\n"
+                              "typedef int jmp_buf[1];\n#define setjmp(b) 0\n#define longjmp(b, v) abort()\n#endif\n",
+        "kire-wasi/tmpfile.c": "#include <stdio.h>\nFILE *tmpfile(void) { return 0; }\n",
+    },
+}
 WASM_CFLAGS = ["--target=wasm32-wasi", "-O2", "-g"]
 
 # A function definition's first line as Kire writes it (`int32_t f(int32_t
@@ -242,6 +271,10 @@ def wasm_build(name, url, tag, sources, flags, root):
         r = run(["git", "clone", "-q", "--depth", "1", "--branch", tag, url, src], timeout=600)
         if r.returncode != 0:
             return None, f"git clone: {r.stderr.strip()[:200]}"
+    for rel, text in WASM_EXTRA.get(name, {}).items():
+        os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)
+        with open(os.path.join(src, rel), "w") as f:
+            f.write(text)
     out = os.path.join(root, "wasm", f"{name}.wasm")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if not os.path.exists(out):
@@ -325,11 +358,13 @@ def measure_wasm(kire, root, jobs):
 
 
 # What each WebAssembly program is run with: arguments, and stdin: the
-# input file, or (False) what the original's first run wrote: compressed
-# and back.
+# input file, (False) what the original's first run wrote: compressed and
+# back, or a file of this folder by name (Lua's script).
 WASM_RUNS = {
     "zlib": [(["minigzip"], True), (["minigzip", "-9"], True), (["minigzip", "-d"], False)],
     "bzip2": [(["bzip2", "-c"], True), (["bzip2", "-c", "-1"], True), (["bzip2", "-dc"], False)],
+    "lz4": [(["lz4", "-c"], True), (["lz4", "-c", "-9"], True), (["lz4", "-dc"], False)],
+    "lua": [(["lua", "-"], "wasm-input.lua")],
 }
 
 
@@ -459,7 +494,11 @@ def measure_wasm_runs(kire, root, results):
         runs = []
         first = None
         for args, from_input in WASM_RUNS.get(name, []):
-            stdin = inp if from_input else (first or b"")
+            # (The sample, the first run's output, or a file of this folder.)
+            if isinstance(from_input, str):
+                stdin = open(os.path.join(HERE, from_input), "rb").read()
+            else:
+                stdin = inp if from_input else (first or b"")
             a = wasm_run(wasm, args, stdin, None)
             b = wasm_run(rec, args, stdin, segs)
             if first is None:
@@ -505,6 +544,8 @@ def main():
     ap.add_argument("--json", help="write every file's results here")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     ap.add_argument("--debug-only", action="store_true", help="not the stripped (-s) builds")
+    ap.add_argument("--runs", type=int, default=3,
+                    help="run each decompiled Lua file this many times (default 3): \"the same\" only if every run is")
     a = ap.parse_args()
     kire = os.environ.get("KIRE") or os.path.join(ROOT, "target", "release", "kire")
     if not os.path.exists(kire):
@@ -550,14 +591,14 @@ def main():
     t0 = time.time()
     results = []
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-        futs = [ex.submit(measure_file, kire, v, tests, n, strip, work_root) for v, tests, n, strip in jobs]
+        futs = [ex.submit(measure_file, kire, v, tests, n, strip, work_root, a.runs) for v, tests, n, strip in jobs]
         for f in futs:
             results.append(f.result())
     shutil.rmtree(work_root, ignore_errors=True)
     print(f"Lua: {len(results)} test files in {time.time() - t0:.0f} s")
-    print(f"  {'version':10} {'functions parse':>20} {'files parse':>12} {'same':>5} {'differ':>6} {'no verdict':>10}")
+    print(f"  {'version':12} {'functions parse':>18} {'files parse':>12} {'same':>5} {'differ':>6} {'no verdict':>10}")
     for (v, kind), s in summary(results).items():
-        print(f"  {v + ' ' + kind:10} {s['functions_parse']:>9} of {s['functions']:<7} {s['files_parse']:>5} of {s['files']:<4}"
+        print(f"  {v + ' ' + kind:12} {s['functions_parse']:>7} of {s['functions']:<7} {s['files_parse']:>5} of {s['files']:<4}"
               f" {s['same']:>5} {s['differs']:>6} {s['no verdict']:>10}")
     errs = collections.Counter()
     for r in results:

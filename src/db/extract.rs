@@ -309,6 +309,10 @@ pub fn extract(
         let _s = crate::progress::step(format!("{name}: JVM methods found"));
         let fx = crate::functions::find_with(obj, true, None, hints);
         crate::progress::say(&format!("{name}: {} methods", fx.list.len()));
+        if types {
+            let _s = crate::progress::step(format!("{name}: types"));
+            f.types = Some(crate::types::find(obj, None));
+        }
         // Export each method as a symbol so cross-class calls in the same JAR/project link cleanly.
         let (_, simple) = cf.package_and_simple_name();
         for m in &cf.methods {
@@ -419,6 +423,43 @@ pub fn extract(
                 encoding: "utf8",
                 origin: "wasm-data".into(),
                 section: ".wasm".into(),
+                text,
+                xrefs: String::new(),
+            });
+        }
+        f.functions = Some(fx);
+    } else if functions && let Some(pyc) = obj.pyc() {
+        let _s = crate::progress::step(format!("{name}: Python bytecode functions found"));
+        let fx = crate::functions::find_with(obj, true, None, hints);
+        crate::progress::say(&format!("{name}: {} Python code objects", fx.list.len()));
+        for pf in &pyc.funcs {
+            if pf.index == 0 {
+                continue;
+            }
+            f.symbols.push(SymRow {
+                name: pf.display_name.clone(),
+                version: None,
+                address: pf.vma,
+                size: pf.code.code.len().max(1) as u64,
+                kind: "func",
+                binding: if pf.code.name.starts_with('_') {
+                    "local"
+                } else {
+                    "global"
+                },
+                section: Some(".pyc".into()),
+                exported: !pf.code.name.starts_with('_'),
+                ordinal: None,
+                forwarder: None,
+            });
+        }
+        for (va, text) in crate::pyc::decompile::collect_strings(pyc) {
+            f.strings.push(StringRow {
+                address: Some(va),
+                file_offset: None,
+                encoding: "utf8",
+                origin: "pyc-const".into(),
+                section: ".pyc".into(),
                 text,
                 xrefs: String::new(),
             });

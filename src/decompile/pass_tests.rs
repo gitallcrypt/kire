@@ -70,6 +70,7 @@ impl Func {
             param_decls: Vec::new(),
             this_param: false,
             named_params: Vec::new(),
+            caller_names: Vec::new(),
             ret_decl: None,
             vars: Default::default(),
             big_endian: false,

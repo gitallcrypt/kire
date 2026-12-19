@@ -702,6 +702,10 @@ fn dump_object(
             && pattern.is_empty()
         {
             out.push_str(&wasm::decompile::decompile_module(wm));
+        } else if let Some(pyc) = obj.pyc()
+            && pattern.is_empty()
+        {
+            out.push_str(&pyc::decompile::decompile_file(pyc));
         } else if opts.compilable
             && let Some(asm) = obj.dotnet()
         {
@@ -869,6 +873,35 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
     if let Some(jar) = jvm::jar::extract_jar(data) {
         if !opts.strings_only_machine() {
             out.push_str(&format!("In JAR {path} ({} classes):\n", jar.classes.len()));
+        }
+        // When decompiling the whole JAR (`--decompile`), parse all classes up front so
+        // cross-class static string decoders (e.g. `Decryptor.d(...)`) can be resolved.
+        if opts.decompile.as_deref() == Some("")
+            && !opts.disassemble
+            && !opts.functions
+            && !opts.strings
+            && !opts.file_headers
+            && !opts.section_headers
+            && !opts.syms
+        {
+            let parsed: Vec<(String, jvm::ClassFile)> = jar
+                .classes
+                .iter()
+                .filter_map(|e| jvm::parse(&e.data).map(|cf| (e.path.clone(), cf)))
+                .collect();
+            let pool: std::collections::HashMap<String, &jvm::ClassFile> = parsed
+                .iter()
+                .map(|(_, cf)| (cf.this_class.clone(), cf))
+                .collect();
+            for (epath, cf) in &parsed {
+                if jvm::decompile::is_nested_or_synthetic_inner(cf, &pool) {
+                    continue;
+                }
+                out.push_str(&format!("\n{epath}:     file format jvm-class\n\n"));
+                out.push_str(&jvm::decompile::decompile_class_with_pool(cf, Some(&pool)));
+                emit(&mut out).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
         }
         for entry in jar.classes {
             let entry_bytes: &'static [u8] = Box::leak(entry.data.into_boxed_slice());

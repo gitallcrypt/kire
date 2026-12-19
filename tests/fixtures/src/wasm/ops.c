@@ -24,3 +24,6 @@ __attribute__((export_name("sw"))) int sw(int k, int a) {
   switch (k) { case 0: a += 1; break; case 1: a *= 3; break; case 2: a -= 7; break; case 3: a ^= 5; break; default: a = 0; }
   return a;
 }
+// A 32-bit value widened and shifted as 64 bits (musl's strtod):
+// `(uint64_t)x[0] << sh`, not a 32-bit shift.
+__attribute__((export_name("wide"))) i64 wide(const u32 *x, int sh) { return ((unsigned long long)x[0] << sh) + x[1]; }

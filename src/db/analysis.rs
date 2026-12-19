@@ -929,7 +929,44 @@ pub struct Outcome {
 /// (`refresh_old_analysis`), and never worked out incrementally from.
 /// Raised by hand, apart from the version (a date since change 802; until
 /// then its third number): the number is in lib.rs's `analysis_version!`.
+/// Raised only when the stored analysis means something else: its format,
+/// or old results that make C that doesn't compile (callers given
+/// arguments a function no longer takes). A build whose results are only
+/// better leaves it: binaries another build analysed stay current, and
+/// `db cache` names them for `--refresh` (`analysed_by_other_build`;
+/// opening a large project, libcef.dll, doesn't analyse it all again).
+/// Since change 921.
 pub const ANALYSIS_VERSION: &str = analysis_version!();
+
+/// A project's binaries whose stored analysis another build made (their
+/// last full run's version line, `analysis_runs.rsobjdump`; none recorded
+/// counts as another): id, name, and that build (`None`: not recorded).
+/// Current still, while the analysis version is the same; `db cache
+/// --refresh` analyses them again (as kept code an older build made is
+/// made again: change 461). Since change 921.
+pub fn analysed_by_other_build(conn: &rusqlite::Connection) -> Result<Vec<(i64, String, Option<String>)>, String> {
+    let mut st = conn
+        .prepare(
+            "SELECT b.id, b.name,
+                    (SELECT r.rsobjdump FROM analysis_runs r WHERE r.binary_id = b.id AND r.kind = 'full'
+                     ORDER BY r.id DESC LIMIT 1) AS by
+             FROM binaries b
+             WHERE EXISTS (SELECT 1 FROM functions f WHERE f.binary_id = b.id AND f.analysis IS NOT NULL)
+             ORDER BY b.id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+        .map_err(|e| e.to_string())?;
+    let mut v = Vec::new();
+    for row in rows {
+        let (id, name, by) = row.map_err(|e| e.to_string())?;
+        if by.as_deref() != Some(crate::VERSION) {
+            v.push((id, name, by));
+        }
+    }
+    Ok(v)
+}
 
 /// The analysis version a project's stored analysis has (none: from
 /// before versions were kept).

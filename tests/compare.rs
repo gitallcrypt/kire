@@ -261,7 +261,7 @@ fn arm_functions_decompile() {
     // value worked with (clang's `OPENSSL_sk_pop_free`): one argument, and
     // the function two; with the switches, four and three (change 401).
     let out = run(&["--decompile", "decompile/ptrcall-nodebug"]);
-    assert!(out.contains("(*a2)(rdi);"), "{out}");
+    assert!(out.contains("(*fn)(rdi);"), "{out}");
     assert!(out.contains("sk_pop_free(p->f_8, attr_free);"), "{out}");
     let off = Command::new(env!("CARGO_BIN_EXE_kire"))
         .args(["--decompile", "decompile/ptrcall-nodebug"])
@@ -270,7 +270,7 @@ fn arm_functions_decompile() {
         .current_dir(fixtures())
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&off.stdout).contains("(*a2)(rdi, a2, a3, rcx);"));
+    assert!(String::from_utf8_lossy(&off.stdout).contains("(*fn)(rdi, fn, a3, rcx);"));
     // A call through a pointer, not last, only rdi set before it
     // (`c->m->freectx(c->data); free(c);`): rsi and rdx no parameters,
     // the function taking one, as its calls pass, and the call passing

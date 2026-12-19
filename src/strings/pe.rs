@@ -205,6 +205,58 @@ pub fn leaves(pe: &PeImage, rva: u32, size: u32) -> Vec<(String, String, u16, u3
         .collect()
 }
 
+/// Extract `(field_name, value)` pairs from PE `RT_VERSION` (`VS_VERSIONINFO`)
+/// string tables (e.g. `ProductName`, `FileDescription`, `CompanyName`).
+pub fn version_fields(pe: &PeImage, rva: u32, size: u32) -> Vec<(String, String)> {
+    let Some(dir) = pe.bytes(rva, size as usize) else {
+        return Vec::new();
+    };
+    let mut leaves = Vec::new();
+    let (mut found, mut covered) = (Vec::new(), Vec::new());
+    let mut c = Collector {
+        found: &mut found,
+        covered: &mut covered,
+    };
+    walk(pe, dir, rva, 0, 0, &mut Vec::new(), &mut leaves, &mut c);
+    let mut out = Vec::new();
+    for leaf in &leaves {
+        if !matches!(leaf.typ, Key::Id(16)) {
+            continue;
+        }
+        let Some(data) = pe.bytes(leaf.rva, leaf.size as usize) else {
+            continue;
+        };
+        let mut lf = Vec::new();
+        let mut lc = Vec::new();
+        let mut col = Collector {
+            found: &mut lf,
+            covered: &mut lc,
+        };
+        let mut ctx = Res {
+            pe,
+            rva: leaf.rva,
+            data,
+            origin: String::new(),
+            c: &mut col,
+        };
+        ctx.version();
+        for f in lf {
+            let key = f
+                .origin
+                .rsplit('/')
+                .next()
+                .unwrap_or(&f.origin)
+                .trim()
+                .to_string();
+            let val = f.text.trim().to_string();
+            if !key.is_empty() && !val.is_empty() && !out.iter().any(|(k, _)| k == &key) {
+                out.push((key, val));
+            }
+        }
+    }
+    out
+}
+
 pub fn resources(pe: &PeImage, rva: u32, size: u32, cfg: &ScanConfig, c: &mut Collector) -> bool {
     let Some(dir) = pe.bytes(rva, size as usize) else {
         return false;

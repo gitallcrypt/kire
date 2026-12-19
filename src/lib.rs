@@ -37,6 +37,7 @@ pub mod dumps;
 pub mod eh;
 pub mod firmware;
 pub mod functions;
+pub mod hashdb;
 pub mod headers;
 pub mod hmap;
 pub mod isa_asm;
@@ -57,6 +58,7 @@ pub mod progress;
 pub mod private;
 pub mod rar;
 pub mod relocs;
+pub mod pyc;
 pub mod runcode;
 pub mod sfx;
 pub mod sigs;
@@ -159,6 +161,9 @@ pub fn decompile_bytes(path: &str, data: &[u8]) -> Result<String, String> {
     }
     if let Some(wm) = obj.wasm() {
         return Ok(wasm::decompile::decompile_module(wm));
+    }
+    if let Some(pyc) = obj.pyc() {
+        return Ok(pyc::decompile::decompile_file(pyc));
     }
     if let Some(asm) = obj.dotnet() {
         return Ok(dotnet::decompile::decompile_assembly(&obj, asm));

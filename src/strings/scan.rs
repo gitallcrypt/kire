@@ -385,6 +385,55 @@ pub fn xored(data: &[u8], min: usize) -> Vec<(Hit, u8)> {
     out
 }
 
+/// Text hidden by a single-byte additive shift (`b.wrapping_add(key)`): runs
+/// that read as English-like text once decoded, where the raw bytes themselves
+/// aren't text. Returns `(Hit, add_key)` where `decoded = raw.wrapping_add(key)`.
+pub fn added(data: &[u8], min: usize) -> Vec<(Hit, u8)> {
+    let min = min.max(16);
+    let mut out = Vec::new();
+    if crate::switches::on("KIRE_XOR_STRINGS_OFF") || data.len() < min {
+        return out;
+    }
+    let text = |c: u8| matches!(c, 0x20..=0x7e | b'\t' | b'\n' | b'\r');
+    for key in 1..=255u8 {
+        // Skip ±0x20 (pure case shift on ASCII letters).
+        if key == 0x20 || key == 0xe0 {
+            continue;
+        }
+        let nul_enc = 0u8.wrapping_sub(key);
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] == nul_enc || !text(data[i].wrapping_add(key)) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < data.len() && data[i] != nul_enc && text(data[i].wrapping_add(key)) {
+                i += 1;
+            }
+            let run = &data[start..i];
+            if run.len() < min {
+                continue;
+            }
+            let dec: Vec<u8> = run.iter().map(|b| b.wrapping_add(key)).collect();
+            if !wordy(&dec) || wordy(run) {
+                continue;
+            }
+            out.push((
+                Hit {
+                    start,
+                    end: i,
+                    enc: Enc::Ascii,
+                    text: String::from_utf8_lossy(&dec).into_owned(),
+                },
+                key,
+            ));
+        }
+    }
+    out.sort_by_key(|(h, _)| h.start);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +451,25 @@ mod tests {
         let texts: Vec<&str> = out.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(texts, ["hello world", "four"]);
         assert_eq!(out[0].start, 2);
+    }
+
+    #[test]
+    fn xor_and_add_encoded_runs() {
+        let plain = b"Connection established to remote server";
+        let xored_bytes: Vec<u8> = plain.iter().map(|b| b ^ 0x45).collect();
+        let xhits = xored(&xored_bytes, 16);
+        assert!(
+            xhits.iter().any(|(h, k)| *k == 0x45 && h.text.contains("Connection established")),
+            "expected XOR 0x45 hit, got: {xhits:?}"
+        );
+
+        let shift: u8 = 0x17;
+        let enc_add: Vec<u8> = plain.iter().map(|b| b.wrapping_sub(shift)).collect();
+        let ahits = added(&enc_add, 16);
+        assert!(
+            ahits.iter().any(|(h, k)| *k == shift && h.text.contains("Connection established")),
+            "expected ADD {shift:#x} hit, got: {ahits:?}"
+        );
     }
 
     #[test]

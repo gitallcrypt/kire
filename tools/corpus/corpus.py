@@ -1150,6 +1150,15 @@ def survey(res):
             if nm:
                 a["pn_named"] += nm[0]
                 a["pn_all"] += nm[1]
+            # (Named at all, not `a2` or `var_18`: change 931.)
+            na = f.get("param_names_any")
+            if na:
+                a["pa_own"] += na[0]
+                a["pa_all"] += na[1]
+            la = f.get("locals_named_any")
+            if la:
+                a["la_own"] += la[0]
+                a["la_all"] += la[1]
             r = f.get("ret_type")
             if r is not None:
                 a["rt_all"] += 1
@@ -1176,12 +1185,14 @@ def survey(res):
             "param_type_close": q("pt_close", "pt_all"),
             "param_type_kind": q("pt_kind", "pt_all"),
             "param_names": q("pn_named", "pn_all"),
+            "param_names_any": q("pa_own", "pa_all"),
             "ret_type_same": q("rt_same", "rt_all"),
             "ret_type_close": q("rt_close", "rt_all"),
             "locals": int(a["lc_all"]),
             "locals_at_slot": q("lc_slot", "lc_all"),
             "locals_type_close": q("lc_close", "lc_all"),
             "locals_named": q("lc_named", "lc_all"),
+            "locals_named_any": q("la_own", "la_all"),
         }
     return out
 
@@ -1829,6 +1840,15 @@ def types_of(functions):
         if nm:
             a["pn_named"] += nm[0]
             a["pn_all"] += nm[1]
+        # (Named at all, not `a2` or `var_18`: change 931.)
+        na = s.get("param_names_any")
+        if na:
+            a["pa_own"] += na[0]
+            a["pa_all"] += na[1]
+        la = s.get("locals_named_any")
+        if la:
+            a["la_own"] += la[0]
+            a["la_all"] += la[1]
         r = s.get("ret_type")
         if r is not None:
             a["rt_all"] += 1
@@ -1844,6 +1864,7 @@ def types_of(functions):
         "param_type_close": q("pt_close", "pt_all"),
         "param_type_kind": q("pt_kind", "pt_all"),
         "param_names": q("pn_named", "pn_all"),
+        "param_names_any": q("pa_own", "pa_all"),
         "ret_type_same": q("rt_same", "rt_all"),
         "ret_type_close": q("rt_close", "rt_all"),
         "locals": a["lc_all"],
@@ -1851,6 +1872,7 @@ def types_of(functions):
         "locals_type_same": q("lc_same", "lc_all"),
         "locals_type_close": q("lc_close", "lc_all"),
         "locals_named": q("lc_named", "lc_all"),
+        "locals_named_any": q("la_own", "la_all"),
     }
 
 
@@ -1933,6 +1955,31 @@ def pct(x):
     return "   -  " if x is None else f"{100 * x:5.1f}%"
 
 
+def run_bytecode(a):
+    """`--bytecode`: tools/corpus/bytecode.py with this run's kire and
+    cores, its sources and builds in OUT/bytecode, its results in
+    target/bytecode-result.json (where the device's corpus task leaves
+    them). Its exit status."""
+    if IS_WINDOWS:
+        return "--bytecode is for Linux or WSL (Lua's tests run in Lua's VM there, WebAssembly under wasmtime)"
+    if not os.path.exists(RSO):
+        return f"no {RSO}: build it first (cargo build --release)"
+    out = os.path.join(os.path.abspath(a.out), "bytecode")
+    os.makedirs(out, exist_ok=True)
+    jobs = max(1, (os.cpu_count() or 2) - max(0, a.spare_cores))
+    cmd = [sys.executable, "-u", os.path.join(HERE, "bytecode.py"), "--out", out,
+           "--json", os.path.join(ROOT, "target", "bytecode-result.json"), "--jobs", str(jobs)]
+    if a.only:
+        cmd += ["--only", a.only]
+    env = dict(os.environ, KIRE=os.path.abspath(RSO))
+    for name in a.switch:
+        if not re.fullmatch(r"KIRE_[A-Z0-9_]+", name):
+            return f"--switch {name}: not a switch's name (KIRE_...)"
+        env[name] = "1"
+    print(" ".join(cmd), flush=True)
+    return subprocess.call(cmd, env=env)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where to fetch and build (default tools/corpus/out)")
@@ -1974,7 +2021,12 @@ def main():
     ap.add_argument("--no-cache", action="store_true",
                     help="compile every function's decompiled C and run it side by side again, not taking what "
                          "an earlier run kept for the same C (OUT/cache)")
+    ap.add_argument("--bytecode", action="store_true",
+                    help="only the Lua bytecode and WebAssembly measures (tools/corpus/bytecode.py, Linux): "
+                         "OUT/bytecode, every file's results in target/bytecode-result.json")
     a = ap.parse_args()
+    if a.bytecode:
+        sys.exit(run_bytecode(a))
     global READABLE_CHECK, SOLVER
     READABLE_CHECK = a.readable_check
     SOLVER = a.solver
@@ -2156,8 +2208,8 @@ def main():
         print(f"\nThe survey's measures (DecompileBench over all functions: Hex-Rays 58% / 42%, Ghidra 41% / 28%; "
               f"SAILR gotos a function: SAILR 0.36, Hex-Rays 0.83, Ghidra 0.89; types and names without prototypes)")
         print(f"  {'binary':<22} {'compiles':>8} {'behaves':>8} {'base':>6} {'goto/fn':>7} {'base':>5} {'cfg ed':>6} "
-              f"{'own':>5} {'size':>5} {'param types same/close/kind':>27} {'names':>6} {'result same/close':>17} "
-              f"{'locals slot/type~/named':>23}")
+              f"{'own':>5} {'size':>5} {'param types same/close/kind':>27} {'names/any':>13} {'result same/close':>17} "
+              f"{'locals slot/type~/named/any':>29}")
         for b, v in sorted(sv.items(), key=lambda x: (x[0] == "all", x[0])):
             o = bsv.get(b, {})
             types = f"{pct(v['param_type_same'])}/{pct(v['param_type_close'])}/{pct(v['param_type_kind'])}"
@@ -2165,8 +2217,8 @@ def main():
             print(f"  {b:<22} {pct(v['recompiles']):>8} {pct(v['behaves']):>8} {pct(o.get('behaves')):>6} "
                   f"{f2(v['gotos_per_fn']):>7} {f2(o.get('gotos_per_fn')):>5} {f1(v['cfg_distance']):>6} "
                   f"{f1(v['cfg_distance_own']):>5} {f1(v['cfg_size_diff']):>5} {types:>27} "
-                  f"{pct(v['param_names']):>6} {res_t:>17} "
-                  f"{pct(v.get('locals_at_slot')) + '/' + pct(v.get('locals_type_close')) + '/' + pct(v.get('locals_named')):>23}")
+                  f"{pct(v['param_names']) + '/' + pct(v.get('param_names_any')):>13} {res_t:>17} "
+                  f"{pct(v.get('locals_at_slot')) + '/' + pct(v.get('locals_type_close')) + '/' + pct(v.get('locals_named')) + '/' + pct(v.get('locals_named_any')):>29}")
         print(f"  (cfg ed: the control-flow graph's edit distance to the source function's, an upper bound; own: "
               f"functions with no\n   control flow inlined from elsewhere; size: the graphs' sizes apart, which "
               f"the distance can't be below)")
@@ -2202,13 +2254,13 @@ def main():
             if ty:
                 print(f"\n  Names and types, against the program with its debug information (the copy's decompiled "
                       f"code scored by check-decompiler):")
-                print(f"  {'binary':<22} {'param types same/close':>22} {'names':>6} {'result same/close':>17} "
-                      f"{'locals':>6} {'at slot':>7} {'type~':>6} {'named':>6}")
+                print(f"  {'binary':<22} {'param types same/close':>22} {'names/any':>13} {'result same/close':>17} "
+                      f"{'locals':>6} {'at slot':>7} {'type~':>6} {'named/any':>13}")
                 for b, v in ty.items():
                     print(f"  {b:<22} {pct(v['param_type_same']) + '/' + pct(v['param_type_close']):>22} "
-                          f"{pct(v['param_names']):>6} {pct(v['ret_type_same']) + '/' + pct(v['ret_type_close']):>17} "
+                          f"{pct(v['param_names']) + '/' + pct(v.get('param_names_any')):>13} {pct(v['ret_type_same']) + '/' + pct(v['ret_type_close']):>17} "
                           f"{v['locals']:>6} {pct(v['locals_at_slot']):>7} {pct(v['locals_type_close']):>6} "
-                          f"{pct(v['locals_named']):>6}")
+                          f"{pct(v['locals_named']) + '/' + pct(v.get('locals_named_any')):>13}")
             kc = {b: r["consts"] for b, r in st.items() if r.get("consts", {}).get("functions")}
             if kc:
                 print("\nKnown constants (stripped: the functions found using AES's tables, SHA-2's numbers, CRC "

@@ -7,6 +7,7 @@
 
 pub mod bytecode;
 pub mod decompile;
+pub mod deobf;
 pub mod jar;
 
 /// Parsed JVM `.class` file.
@@ -26,6 +27,24 @@ pub struct ClassFile {
     pub bootstrap_methods: Vec<BootstrapMethod>,
     pub inner_classes: Vec<InnerClassInfo>,
     pub record_components: Vec<RecordComponent>,
+    pub annotations: Vec<Annotation>,
+}
+
+/// Parsed JVMS §4.7.16 annotation (`RuntimeVisibleAnnotations` / `RuntimeInvisibleAnnotations`).
+#[derive(Clone, Debug)]
+pub struct Annotation {
+    /// Field descriptor of annotation type (e.g. `Ljava/lang/Deprecated;`).
+    pub type_desc: String,
+    pub elements: Vec<(String, ElementValue)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ElementValue {
+    Const(String),
+    Enum(String, String),
+    Class(String),
+    Annotation(Annotation),
+    Array(Vec<ElementValue>),
 }
 
 /// Constant pool entry (1-indexed in JVMS; index 0 and second slots of Long/Double are `Empty`).
@@ -58,6 +77,7 @@ pub struct FieldInfo {
     pub descriptor: String,
     pub signature: Option<String>,
     pub constant_value: Option<u16>,
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +88,7 @@ pub struct MethodInfo {
     pub signature: Option<String>,
     pub code: Option<CodeAttr>,
     pub exceptions: Vec<String>,
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +101,7 @@ pub struct CodeAttr {
     pub exception_table: Vec<ExceptionEntry>,
     pub line_numbers: Vec<(u16, u16)>,
     pub local_vars: Vec<LocalVarEntry>,
+    pub local_var_types: Vec<LocalVarEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +334,7 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
         let attr_count = c.u16()? as usize;
         let mut signature = None;
         let mut constant_value = None;
+        let mut annotations = Vec::new();
         for _ in 0..attr_count {
             let aname = cp_utf8(&cp, c.u16()?).unwrap_or_default().to_string();
             let alen = c.u32()? as usize;
@@ -324,6 +347,9 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
                     let sidx = u16::from_be_bytes([adata[0], adata[1]]);
                     signature = cp_utf8(&cp, sidx).map(str::to_string);
                 }
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    parse_annotations_attr(adata, &cp, &mut annotations);
+                }
                 _ => {}
             }
         }
@@ -333,6 +359,7 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
             descriptor,
             signature,
             constant_value,
+            annotations,
         });
     }
 
@@ -347,6 +374,7 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
         let mut signature = None;
         let mut code = None;
         let mut exceptions = Vec::new();
+        let mut annotations = Vec::new();
         for _ in 0..attr_count {
             let aname = cp_utf8(&cp, c.u16()?).unwrap_or_default().to_string();
             let alen = c.u32()? as usize;
@@ -372,6 +400,9 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
                     let sidx = u16::from_be_bytes([adata[0], adata[1]]);
                     signature = cp_utf8(&cp, sidx).map(str::to_string);
                 }
+                "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                    parse_annotations_attr(adata, &cp, &mut annotations);
+                }
                 _ => {}
             }
         }
@@ -382,6 +413,7 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
             signature,
             code,
             exceptions,
+            annotations,
         });
     }
 
@@ -392,6 +424,7 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
     let mut bootstrap_methods = Vec::new();
     let mut inner_classes = Vec::new();
     let mut record_components = Vec::new();
+    let mut annotations = Vec::new();
     for _ in 0..attr_count {
         let aname = cp_utf8(&cp, c.u16()?).unwrap_or_default().to_string();
         let alen = c.u32()? as usize;
@@ -475,6 +508,9 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
                     }
                 }
             }
+            "RuntimeVisibleAnnotations" | "RuntimeInvisibleAnnotations" => {
+                parse_annotations_attr(adata, &cp, &mut annotations);
+            }
             _ => {}
         }
     }
@@ -494,6 +530,7 @@ pub fn parse(data: &[u8]) -> Option<ClassFile> {
         bootstrap_methods,
         inner_classes,
         record_components,
+        annotations,
     })
 }
 
@@ -528,6 +565,7 @@ fn parse_code_attr(adata: &[u8], attr_file_off: u64, cp: &[CpEntry]) -> Option<C
     let sub_count = c.u16()? as usize;
     let mut line_numbers = Vec::new();
     let mut local_vars = Vec::new();
+    let mut local_var_types = Vec::new();
     for _ in 0..sub_count {
         let aname = cp_utf8(cp, c.u16()?).unwrap_or_default();
         let alen = c.u32()? as usize;
@@ -561,6 +599,24 @@ fn parse_code_attr(adata: &[u8], attr_file_off: u64, cp: &[CpEntry]) -> Option<C
                     }
                 }
             }
+            "LocalVariableTypeTable" => {
+                let mut sc = Cursor::new(sub);
+                if let Some(n) = sc.u16() {
+                    for _ in 0..n {
+                        if let (Some(start_pc), Some(length), Some(ni), Some(si), Some(index)) =
+                            (sc.u16(), sc.u16(), sc.u16(), sc.u16(), sc.u16())
+                        {
+                            local_var_types.push(LocalVarEntry {
+                                start_pc,
+                                length,
+                                name: cp_utf8(cp, ni).unwrap_or_default().to_string(),
+                                descriptor: cp_utf8(cp, si).unwrap_or_default().to_string(),
+                                index,
+                            });
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -573,7 +629,130 @@ fn parse_code_attr(adata: &[u8], attr_file_off: u64, cp: &[CpEntry]) -> Option<C
         exception_table,
         line_numbers,
         local_vars,
+        local_var_types,
     })
+}
+
+fn parse_annotations_attr(data: &[u8], cp: &[CpEntry], out: &mut Vec<Annotation>) {
+    let mut c = Cursor::new(data);
+    let Some(n) = c.u16() else { return };
+    for _ in 0..n {
+        if let Some(ann) = parse_annotation(&mut c, cp, 0) {
+            out.push(ann);
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_annotation(c: &mut Cursor<'_>, cp: &[CpEntry], depth: usize) -> Option<Annotation> {
+    if depth > 8 {
+        return None;
+    }
+    let type_idx = c.u16()?;
+    let type_desc = cp_utf8(cp, type_idx)?.to_string();
+    let num_pairs = c.u16()? as usize;
+    let mut elements = Vec::with_capacity(num_pairs);
+    for _ in 0..num_pairs {
+        let name_idx = c.u16()?;
+        let name = cp_utf8(cp, name_idx)?.to_string();
+        let val = parse_element_value(c, cp, depth + 1)?;
+        elements.push((name, val));
+    }
+    Some(Annotation {
+        type_desc,
+        elements,
+    })
+}
+
+fn parse_element_value(c: &mut Cursor<'_>, cp: &[CpEntry], depth: usize) -> Option<ElementValue> {
+    if depth > 12 {
+        return None;
+    }
+    let tag = c.u8()?;
+    match tag {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' => {
+            let idx = c.u16()?;
+            let s = match (tag, cp.get(idx as usize)?) {
+                (b'Z', CpEntry::Integer(v)) => if *v != 0 { "true".into() } else { "false".into() },
+                (b'C', CpEntry::Integer(v)) => {
+                    if (32..=126).contains(v) {
+                        format!("'{}'", *v as u8 as char)
+                    } else {
+                        format!("(char) {v}")
+                    }
+                }
+                (b'B' | b'I' | b'S', CpEntry::Integer(v)) => v.to_string(),
+                (b'J', CpEntry::Long(v)) => format!("{v}L"),
+                (b'F', CpEntry::Float(v)) => format!("{v}f"),
+                (b'D', CpEntry::Double(v)) => format!("{v}"),
+                (b's', CpEntry::Utf8(u)) => quote_java_string(u),
+                _ => "null".into(),
+            };
+            Some(ElementValue::Const(s))
+        }
+        b'e' => {
+            let type_idx = c.u16()?;
+            let const_idx = c.u16()?;
+            let ty = parse_field_type(cp_utf8(cp, type_idx)?).0;
+            let cname = cp_utf8(cp, const_idx)?.to_string();
+            Some(ElementValue::Enum(ty, cname))
+        }
+        b'c' => {
+            let idx = c.u16()?;
+            let desc = cp_utf8(cp, idx)?;
+            let ty = if desc == "V" {
+                "void".into()
+            } else {
+                parse_field_type(desc).0
+            };
+            Some(ElementValue::Class(ty))
+        }
+        b'@' => Some(ElementValue::Annotation(parse_annotation(c, cp, depth + 1)?)),
+        b'[' => {
+            let n = c.u16()? as usize;
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(parse_element_value(c, cp, depth + 1)?);
+            }
+            Some(ElementValue::Array(items))
+        }
+        _ => None,
+    }
+}
+
+/// Format a parsed `Annotation` as valid Java syntax (e.g. `@Deprecated`, `@SerializedName("id")`).
+pub fn format_annotation(ann: &Annotation) -> String {
+    let ty = parse_field_type(&ann.type_desc).0;
+    if ann.elements.is_empty() {
+        return format!("@{ty}");
+    }
+    if ann.elements.len() == 1 && ann.elements[0].0 == "value" {
+        return format!("@{ty}({})", format_element_value(&ann.elements[0].1));
+    }
+    let pairs: Vec<String> = ann
+        .elements
+        .iter()
+        .map(|(k, v)| format!("{k} = {}", format_element_value(v)))
+        .collect();
+    format!("@{ty}({})", pairs.join(", "))
+}
+
+fn format_element_value(ev: &ElementValue) -> String {
+    match ev {
+        ElementValue::Const(s) => s.clone(),
+        ElementValue::Enum(ty, c) => format!("{ty}.{c}"),
+        ElementValue::Class(ty) => format!("{ty}.class"),
+        ElementValue::Annotation(a) => format_annotation(a),
+        ElementValue::Array(items) => {
+            if items.len() == 1 {
+                format_element_value(&items[0])
+            } else {
+                let inner: Vec<String> = items.iter().map(format_element_value).collect();
+                format!("{{{}}}", inner.join(", "))
+            }
+        }
+    }
 }
 
 pub fn cp_utf8(cp: &[CpEntry], idx: u16) -> Option<&str> {
@@ -1018,10 +1197,10 @@ mod tests {
         assert!(java.contains("package com.example;"), "{java}");
         assert!(java.contains("public class Calc"), "{java}");
         assert!(java.contains("public static final int VERSION = 42;"), "{java}");
-        assert!(java.contains("public static int sumUpTo(int arg0)"), "{java}");
-        assert!(java.contains("for (int var2 = 0; var2 < arg0; var2++)"), "{java}");
-        assert!(java.contains("var1 += var2;"), "{java}");
-        assert!(java.contains("return var1;"), "{java}");
+        assert!(java.contains("public static int sumUpTo(int n)"), "{java}");
+        assert!(java.contains("for (int n3 = 0; n3 < n; n3++)"), "{java}");
+        assert!(java.contains("n2 += n3;"), "{java}");
+        assert!(java.contains("return n2;"), "{java}");
 
         // End-to-end Obj::parse + functions::find
         let obj = crate::model::Obj::parse("Calc.class", &bytes).expect("Obj::parse");

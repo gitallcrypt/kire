@@ -231,6 +231,23 @@ pub fn vuln_audit(conn: &Connection, bin_id: i64) -> Result<Value, (u16, String)
     for row in rows.flatten() {
         let (fid, addr, fname, body) = row;
         let code = extract_cached_text(&body);
+        // (The parameters by the names the code gives them too, `s` for
+        // `a1`: change 933.)
+        let param_names: Vec<String> = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v["vars"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .filter(|v| v["kind"] == "param")
+            .flat_map(|v| {
+                v["names"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let func_name = if fname.is_empty() {
             format!("sub_{addr:x}")
         } else {
@@ -259,7 +276,10 @@ pub fn vuln_audit(conn: &Connection, bin_id: i64) -> Result<Value, (u16, String)
                     let arg_ids = idents_in(args_str);
                     let tainted_param = arg_ids
                         .iter()
-                        .any(|id| id.starts_with('a') && id[1..].chars().all(|c| c.is_ascii_digit()));
+                        .any(|id| {
+                            (id.starts_with('a') && id[1..].chars().all(|c| c.is_ascii_digit()))
+                                || param_names.iter().any(|n| n == id)
+                        });
                     let sev = if base_sev == "high" || (base_sev == "medium" && has_source) {
                         high += 1;
                         "high"

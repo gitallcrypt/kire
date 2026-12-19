@@ -10,6 +10,8 @@
 #                 no debug information)
 #   sigs          sigs.cpp, functions whose parameters only their mangled
 #                 names give (symbols, no debug information)
+#   lambda.exe    lambda.cpp with lambda.pdb (clang, MSVC ABI): a lambda's
+#                 closure type (change 929)
 set -e
 cd "$(dirname "$0")"
 out=../../types
@@ -22,6 +24,9 @@ clang $T -O1 -g -gcodeview -fno-exceptions -c zoo.cpp -o build/zoo.obj
 lld-link /nologo /nodefaultlib /subsystem:console /entry:mainCRTStartup /debug \
   /pdbaltpath:%_PDB% /pdb:"$out/zoo.pdb" build/zoo.obj /out:"$out/zoo.exe"
 cp "$out/zoo.exe" "$out/nopdb/zoo.exe"
+clang $T -O1 -g -gcodeview -fno-exceptions -c lambda.cpp -o build/lambda.obj
+lld-link /nologo /nodefaultlib /subsystem:console /entry:mainCRTStartup /debug \
+  /pdbaltpath:%_PDB% /pdb:"$out/lambda.pdb" build/lambda.obj /out:"$out/lambda.exe"
 g++ -m32 -O1 -fno-exceptions -fno-stack-protector -fno-pie -fno-asynchronous-unwind-tables \
   -fno-omit-frame-pointer -c zoo.cpp -o build/zoo32.o
 gcc -m32 -O1 -fno-stack-protector -fno-pie -c rt32.c -o build/rt32.o

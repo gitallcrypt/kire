@@ -757,11 +757,18 @@ fn decompile_func_named(m: &WasmModule, f: &WasmFunc, names: &[String]) -> Strin
             Op::Load(name, ma) => {
                 let addr = pop(&mut stack);
                 if let Some(const_addr) = const_mem_addr(&addr, *ma) {
-                    stack.push(fixed_name(const_addr, load_c_type(name)));
+                    let v = fixed_name(const_addr, load_c_type(name));
+                    stack.push(if name.starts_with("i64.load") && *name != "i64.load" { format!("(int64_t){v}") } else { v });
                 } else {
                     let cty = load_c_type(name);
                     let ptr = format_mem_addr(&addr, *ma);
-                    stack.push(format!("*({cty}*)({ptr})"));
+                    // (A 64-bit value loaded from fewer bytes: 64 bits in C
+                    // too, or a shift or a sum of two keeps 32.)
+                    if name.starts_with("i64.load") && *name != "i64.load" {
+                        stack.push(format!("(int64_t)*({cty}*)({ptr})"));
+                    } else {
+                        stack.push(format!("*({cty}*)({ptr})"));
+                    }
                 }
             }
             Op::Store(name, ma) => {
@@ -973,7 +980,8 @@ fn format_unary(op: &str, a: &str) -> String {
         "f64.trunc" => format!("__builtin_trunc({a})"),
         "i32.wrap_i64" => format!("(int32_t)({a})"),
         "i64.extend_i32_s" => format!("(int64_t)({a})"),
-        "i64.extend_i32_u" => format!("(uint64_t)(uint32_t)({a})"),
+        // (Signed in C: a signed comparison with it stays signed.)
+        "i64.extend_i32_u" => format!("(int64_t)(uint32_t)({a})"),
         "f32.convert_i32_s" | "f32.convert_i64_s" | "f32.demote_f64" => format!("(float)({a})"),
         "f64.convert_i32_s" | "f64.convert_i64_s" | "f64.promote_f32" => format!("(double)({a})"),
         "i32.trunc_f32_s" | "i32.trunc_f64_s" | "i32.trunc_sat_f32_s" | "i32.trunc_sat_f64_s" => {
@@ -982,9 +990,11 @@ fn format_unary(op: &str, a: &str) -> String {
         "i64.trunc_f32_s" | "i64.trunc_f64_s" | "i64.trunc_sat_f32_s" | "i64.trunc_sat_f64_s" => {
             format!("(int64_t)({a})")
         }
-        "i32.extend8_s" | "i64.extend8_s" => format!("(int8_t)({a})"),
-        "i32.extend16_s" | "i64.extend16_s" => format!("(int16_t)({a})"),
-        "i64.extend32_s" => format!("(int32_t)({a})"),
+        "i32.extend8_s" => format!("(int8_t)({a})"),
+        "i32.extend16_s" => format!("(int16_t)({a})"),
+        "i64.extend8_s" => format!("(int64_t)(int8_t)({a})"),
+        "i64.extend16_s" => format!("(int64_t)(int16_t)({a})"),
+        "i64.extend32_s" => format!("(int64_t)(int32_t)({a})"),
         other => format!("__wasm_{}({a})", other.replace('.', "_")),
     }
 }
@@ -996,18 +1006,21 @@ fn format_binary(op: &str, a: &str, b: &str) -> String {
         "i32.sub" | "i64.sub" | "f32.sub" | "f64.sub" => "-",
         "i32.mul" | "i64.mul" | "f32.mul" | "f64.mul" => "*",
         "i32.div_s" | "i64.div_s" | "f32.div" | "f64.div" => "/",
-        "i32.div_u" => return format!("((uint32_t){a} / (uint32_t){b})"),
-        "i64.div_u" => return format!("((uint64_t){a} / (uint64_t){b})"),
+        // (The results of unsigned operations signed again: what reads
+        // them, a signed comparison or shift, an `__auto_type`, gets the
+        // type the value has in WebAssembly.)
+        "i32.div_u" => return format!("(int32_t)((uint32_t){a} / (uint32_t){b})"),
+        "i64.div_u" => return format!("(int64_t)((uint64_t){a} / (uint64_t){b})"),
         "i32.rem_s" | "i64.rem_s" => "%",
-        "i32.rem_u" => return format!("((uint32_t){a} % (uint32_t){b})"),
-        "i64.rem_u" => return format!("((uint64_t){a} % (uint64_t){b})"),
+        "i32.rem_u" => return format!("(int32_t)((uint32_t){a} % (uint32_t){b})"),
+        "i64.rem_u" => return format!("(int64_t)((uint64_t){a} % (uint64_t){b})"),
         "i32.and" | "i64.and" => "&",
         "i32.or" | "i64.or" => "|",
         "i32.xor" | "i64.xor" => "^",
         "i32.shl" | "i64.shl" => "<<",
         "i32.shr_s" | "i64.shr_s" => ">>",
-        "i32.shr_u" => return format!("((uint32_t){a} >> {b})"),
-        "i64.shr_u" => return format!("((uint64_t){a} >> {b})"),
+        "i32.shr_u" => return format!("(int32_t)((uint32_t){a} >> {b})"),
+        "i64.shr_u" => return format!("(int64_t)((uint64_t){a} >> {b})"),
         "i32.eq" | "i64.eq" | "f32.eq" | "f64.eq" => "==",
         "i32.ne" | "i64.ne" | "f32.ne" | "f64.ne" => "!=",
         "i32.lt_s" | "i64.lt_s" | "f32.lt" | "f64.lt" => "<",
@@ -1068,7 +1081,10 @@ mod tests {
             "return __wasm_i32_rotl(p0, p1);",
             "return __wasm_i32_clz((p0 | 1));",
             // Unsigned 32-bit division as 32-bit.
-            "v0 = ((uint32_t)p0 / (uint32_t)p1);",
+            // (An unsigned operation's result signed again.)
+            "v0 = (int32_t)((uint32_t)p0 / (uint32_t)p1);",
+            // (A 32-bit value widened and shifted as 64 bits.)
+            "return ((int64_t)*(uint32_t*)(p0) << (int64_t)(uint32_t)(p1)) + (int64_t)*(uint32_t*)(p0 + 4);",
             // A counter in memory stepped, not the pointer to it.
             "++*(int32_t*)(p0);",
             // A variable at a fixed address, said where it is.

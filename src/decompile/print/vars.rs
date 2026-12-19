@@ -1533,6 +1533,12 @@ impl Printer<'_> {
         let mut copies: Vec<(Option<VarKey>, u32)> = Vec::new();
         // (priority, order seen, name)
         let mut want: HashMap<(u8, u16), (u8, usize, String)> = HashMap::default();
+        // (The names offered that say only what kind of value it is: see
+        // `weak_names`.)
+        let mut weak_offers: HashSet<((u8, u16), String)> = HashSet::default();
+        // (And what a library function's result is, `fp` from `fopen`,
+        // named so by its type too.)
+        let mut strong_offers: HashSet<((u8, u16), String)> = HashSet::default();
         let mut seen = 0usize;
         let mut offer = |k: Option<(u8, u16)>, prio: u8, name: &str| {
             let Some(k) = k else { return };
@@ -1606,6 +1612,13 @@ impl Printer<'_> {
                         if let Some(r) = result_name(n) {
                             // (Memory: what it is for, from its type, first.)
                             offer(ret, if r == "buf" { 3 } else { 0 }, r);
+                            if let Some(k) = ret {
+                                if super::weak_result_name(r) {
+                                    weak_offers.insert((k, r.to_string()));
+                                } else {
+                                    strong_offers.insert((k, r.to_string()));
+                                }
+                            }
                         }
                     }
                     // (A function of the binary's without a prototype: the
@@ -1653,6 +1666,101 @@ impl Printer<'_> {
                 }
             }
         }
+        // Then what its callers call them (change 932): after the names
+        // from its own code.
+        for (i, n) in &f.caller_names {
+            let i = *i;
+            if param_want.contains_key(&i)
+                || (i == 0 && f.this_param)
+                || f.named_params.iter().any(|(k, _)| *k == i)
+                || self.param_decl(i).is_some_and(|(m, _)| *m != format!("a{}", i + 1))
+            {
+                continue;
+            }
+            param_want.insert(i, (param_want.len(), n.clone()));
+        }
+        // Then names by convention, which say less (so not carried down to
+        // the functions it passes them to: `weak_names`).
+        // By use (change 933, `KIRE_NAMES_BY_USE_OFF`): a loop's counters
+        // (set to a constant, stepped by one, compared; `i`, `j`, `k` in
+        // the order they are first set, below); a parameter one is
+        // compared with, its bound, `n` (then `m`); a parameter called
+        // through, `fn`.
+        let mut conventional: HashSet<u32> = HashSet::default();
+        let by_use = !crate::switches::on("KIRE_NAMES_BY_USE_OFF");
+        let counters: Vec<VarKey> = if by_use { loop_counters(f, &key) } else { Vec::new() };
+        if by_use {
+            let mut called: Vec<u32> = Vec::new();
+            let mut bounds: Vec<u32> = Vec::new();
+            for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+                if let StmtKind::Call {
+                    callee: Callee::Ptr(e), ..
+                } = &st.kind
+                    && let Some(i) = param_of(e)
+                {
+                    called.push(i);
+                }
+                for e in st.exprs() {
+                    e.walk(&mut |x| match x {
+                        Expr::Call(c, _) => {
+                            if let Callee::Ptr(e) = &**c
+                                && let Some(i) = param_of(e)
+                            {
+                                called.push(i);
+                            }
+                        }
+                        Expr::Cmp(_, a, b, _) | Expr::Flags(_, a, b, _) => {
+                            for (u, v) in [(a, b), (b, a)] {
+                                if key(u).is_some_and(|k| counters.contains(&k))
+                                    && let Some(i) = param_of(v)
+                                {
+                                    bounds.push(i);
+                                }
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+            }
+            for i in called {
+                if !param_want.contains_key(&i) {
+                    param_want.insert(i, (param_want.len(), "fn".to_string()));
+                    conventional.insert(i);
+                }
+            }
+            for i in bounds {
+                if !param_want.contains_key(&i) {
+                    let n = if conventional.iter().any(|j| param_want[j].1 == "n") { "m" } else { "n" };
+                    param_want.insert(i, (param_want.len(), n.to_string()));
+                    conventional.insert(i);
+                }
+            }
+        }
+        // By type (change 933; only with `KIRE_NAMES_BY_TYPE_ON` since 934:
+        // `s` for every string and `x` for every double tell a reader
+        // nothing the type doesn't, and a type guessed wrong names it
+        // wrong): a string `s`, a `double` `x`, a function pointer `fn`, a
+        // pointer to a struct with a name of its own (a library's, one
+        // renamed) as the struct's (`FILE*` `fp`); not a struct the
+        // decompiler named itself (`lstop_a1`), nor one whose name would
+        // hide its type.
+        if crate::switches::on("KIRE_NAMES_BY_TYPE_ON") {
+            for (i, &(_, w)) in f.params.iter().enumerate() {
+                let i = i as u32;
+                if param_want.contains_key(&i) || param_of(&Expr::Param(i, w)).is_none() {
+                    continue;
+                }
+                let n = match self.param_decl(i) {
+                    Some((_, ty)) => type_convention(ty, &is_type),
+                    // (A float in a vector register: its type as declared.)
+                    None if self.param_is_float(i) => Some("x".to_string()),
+                    None => None,
+                };
+                let Some(n) = n else { continue };
+                param_want.insert(i, (param_want.len(), n));
+                conventional.insert(i);
+            }
+        }
         // Names already in use: functions, globals, types.
         // (From here on a name is taken if a type has it too: `is_type`.)
         for b in &f.blocks {
@@ -1681,6 +1789,9 @@ impl Printer<'_> {
                 k += 1;
             }
             taken.insert(name.clone());
+            if conventional.contains(&i) {
+                self.weak_names.borrow_mut().insert(name.clone());
+            }
             pnamed.insert(i, name);
         }
         drop(pnamed);
@@ -1774,6 +1885,7 @@ impl Printer<'_> {
                                 && !crate::decompile::emit::keyword(last) =>
                         {
                             offer(Some(k), 2, last);
+                            weak_offers.insert((k, last.to_string()));
                         }
                         _ => {}
                     }
@@ -1790,7 +1902,18 @@ impl Printer<'_> {
                     n
                 };
                 offer(Some(k), 2, &n);
+                weak_offers.insert((k, n.clone()));
             }
+        }
+        // (The loop counters, last of all: `i`, `j`, `k`.)
+        for (at, &k) in counters.iter().enumerate() {
+            // (Directly: `offer` takes no name of one letter.)
+            if given(k) || want.contains_key(&k) {
+                continue;
+            }
+            let n = ["i", "j", "k"][at % 3];
+            want.insert(k, (5, usize::MAX - counters.len() + at, n.to_string()));
+            weak_offers.insert((k, n.to_string()));
         }
         let mut order: Vec<(VarKey, (u8, usize, String))> = want.into_iter().collect();
         order.sort_by_key(|(k, (p, at, _))| (*p, *at, *k));
@@ -1858,6 +1981,9 @@ impl Printer<'_> {
                 i += 1;
             }
             taken.insert(name.clone());
+            if weak_offers.contains(&(k, n.clone())) && !strong_offers.contains(&(k, n.clone())) {
+                self.weak_names.borrow_mut().insert(name.clone());
+            }
             named.insert(k, name);
         }
         // A register whose own name is a parameter's (MIPS's a1-a3 beside
@@ -3130,6 +3256,18 @@ impl Printer<'_> {
             .var_info(crate::decompile::typing::Var::Stack(o))
             .and_then(|v| v.name.clone())
         {
+            // (Debug information's local of a type's name, C++'s
+            // `FrameInfo FrameInfo;` in MSVC's C runtime's
+            // `__FrameHandler3::CxxCallCatchBlock`: in C the variable hides
+            // the type from the declarations after it (`FrameInfo*
+            // frameInfo;`). In C that compiles, `FrameInfo_2`. Change 925,
+            // `KIRE_TYPE_NAMED_LOCAL_KEPT`.)
+            if self.ctx.compilable.get()
+                && (self.env.typedefs.contains_key(&n) || self.env.records.contains_key(&n))
+                && !crate::switches::on("KIRE_TYPE_NAMED_LOCAL_KEPT")
+            {
+                return format!("{n}_2");
+            }
             return n;
         }
         if let Some(n) = self.slot_named.borrow().get(&o) {
@@ -3843,4 +3981,94 @@ fn could_be_param(e: &Expr) -> bool {
         Expr::Load(a, ..) => matches!(**a, Expr::StackAddr(_)),
         _ => false,
     }
+}
+
+/// A loop's counters (change 933): register variables set only to a
+/// constant or to themselves plus or minus one, both, and compared with
+/// something; in the order they are first set.
+fn loop_counters(f: &Func, key: &dyn Fn(&Expr) -> Option<VarKey>) -> Vec<VarKey> {
+    let strip = |e: &Expr| -> Expr {
+        let mut e = e;
+        while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = e {
+            e = x;
+        }
+        e.clone()
+    };
+    // (first set, set to a constant, stepped, set otherwise)
+    let mut sets: HashMap<VarKey, (usize, bool, bool, bool)> = HashMap::default();
+    let mut compared: HashSet<VarKey> = HashSet::default();
+    for (at, st) in f.blocks.iter().flat_map(|b| &b.stmts).enumerate() {
+        for d in st.defs() {
+            let Some(k) = key(&Expr::Loc(d)) else { continue };
+            let e = sets.entry(k).or_insert((at, false, false, false));
+            match &st.kind {
+                StmtKind::Assign(l, v) if *l == d => match strip(v) {
+                    Expr::Const(..) => e.1 = true,
+                    Expr::Bin(BinOp::Add | BinOp::Sub, a, b, _)
+                        if key(&a) == Some(k) && matches!(strip(&b), Expr::Const(1, _)) =>
+                    {
+                        e.2 = true
+                    }
+                    _ => e.3 = true,
+                },
+                _ => e.3 = true,
+            }
+        }
+        for e in st.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::Cmp(_, a, b, _) | Expr::Flags(_, a, b, _) = x {
+                    compared.extend(key(a));
+                    compared.extend(key(b));
+                }
+            });
+        }
+    }
+    let mut out: Vec<(usize, VarKey)> = sets
+        .into_iter()
+        .filter(|(k, (_, init, step, other))| *init && *step && !*other && compared.contains(k))
+        .map(|(k, (at, ..))| (at, k))
+        .collect();
+    out.sort_unstable();
+    out.into_iter().map(|(_, k)| k).collect()
+}
+
+/// A parameter's name by its type alone (change 933; see
+/// `names_from_use`): `s`, `x`, `fn`, or a named struct's.
+fn type_convention(ty: &crate::decompile::proto::CType, is_type: &dyn Fn(&str) -> bool) -> Option<String> {
+    use crate::decompile::proto::TKind;
+    if ty.text.contains("(*") {
+        return Some("fn".into());
+    }
+    if matches!(ty.text.as_str(), "double" | "float" | "long double") {
+        return Some("x".into());
+    }
+    match ty.kind {
+        TKind::Float => return Some("x".into()),
+        TKind::Pointer => {}
+        _ => return None,
+    }
+    let p = ty.pointee.as_deref()?;
+    let bare = p.text.trim_start_matches("const ").trim_start_matches("volatile ").trim();
+    if matches!(bare, "char" | "signed char" | "wchar_t" | "char16_t" | "char32_t") {
+        return Some("s".into());
+    }
+    let n = pointee_name(ty)?;
+    // (Not the type's own name, `node` for a `node*`, which would hide
+    // it: its last part, `state` for `internal_state`, or nothing.)
+    let own = ["struct ", "union ", "class "]
+        .iter()
+        .find_map(|k| bare.strip_prefix(k))
+        .unwrap_or(bare);
+    if is_type(&n) || n.eq_ignore_ascii_case(own) {
+        let (_, last) = n.rsplit_once('_')?;
+        if last.is_empty()
+            || last.starts_with(|c: char| c.is_ascii_digit())
+            || is_type(last)
+            || crate::decompile::emit::keyword(last)
+        {
+            return None;
+        }
+        return Some(last.to_string());
+    }
+    Some(n)
 }

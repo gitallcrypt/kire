@@ -61,7 +61,7 @@ or names). Query parameters are listed in parentheses.
 | `POST` | `/api/binary/{id}/decompile_all` | Start background decompilation of all functions in one binary |
 | `GET` | `/api/function/{id}` | Function metadata, callers, callees, xrefs, vtables, tags, constants, comment, bookmark, coverage |
 | `GET` | `/api/function/{id}/disasm` | Disassembly of a function (`syntax=intel\|att`) |
-| `GET` | `/api/function/{id}/decompile` | Decompiled C (or C# for `.NET`) with address-to-line map |
+| `GET` | `/api/function/{id}/decompile` | Decompiled C, C# (`.NET`), Java (`.class`/`.jar`), Lua (`.luac`), Python (`.pyc`), or C-like WebAssembly (`.wasm`) with address-to-line map |
 | `GET` | `/api/function/{id}/compilable` | Standalone compilable C for one function |
 | `GET` | `/api/function/{id}/recompile` | Recompile a function on a compile server and compare (`server`) |
 | `GET` | `/api/function/{id}/compare` | Compare decompiled C against original source (when available) |
@@ -81,6 +81,7 @@ or names). Query parameters are listed in parentheses.
 | `GET` | `/api/function/{id}/coverage` | Instruction/line coverage for a function |
 | `GET` | `/api/function/{id}/arg_source` | Trace where a call's argument value came from (`site`, `arg`) |
 | `GET` | `/api/function/{id}/yara` | Generate a YARA rule from the function's masked bytes |
+| `GET` | `/api/hashdb` | Resolve 32-bit API hashes (`hash`, `algo`) or scan a `binary` / `function` for hashed imports |
 | `PUT` | `/api/function/{id}/name` | Rename a function (`{ "name": "..." }`) |
 | `PUT` | `/api/function/{id}/comment` | Set a function or instruction comment |
 | `PUT` | `/api/function/{id}/prototype` | Set a C prototype for a function |

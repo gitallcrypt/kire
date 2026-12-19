@@ -2149,6 +2149,7 @@ pub(crate) fn api(
             super::yara::generate_for_function(conn, fn_id(conn, id)?, max_bytes)
                 .map_err(|m| (400, m))
         }
+        ["hashdb"] => hashdb_api(conn, &p),
         ["annotations", "export"] => {
             let bid = p.get("binary").and_then(|v| v.trim().parse::<i64>().ok());
             let text = super::sync::export_annotations(conn, bid).map_err(|m| (500, m))?;
@@ -2296,6 +2297,17 @@ fn project(conn: &Connection) -> ApiResult {
     // (`kire`: the build answering, beside `meta`'s `created_by` and
     // `analysis_version`.)
     let mut analysis = analysis;
+    // Binaries another build analysed: current, `db cache --refresh`
+    // analyses them again (since change 921).
+    if let Ok(older) = super::analysis::analysed_by_other_build(conn)
+        && !older.is_empty()
+        && analysis.is_object()
+    {
+        analysis["analysed_by_another_build"] = json!({
+            "binaries": older.iter().map(|o| o.1.clone()).collect::<Vec<_>>(),
+            "note": "current (the same analysis version); `db cache --refresh` analyses them again with this build"
+        });
+    }
     if let Some((done, total, binary)) = super::analysis::refresh_progress() {
         analysis["being_updated"] = json!({
             "binaries_done": done, "binaries": total, "now": binary,
@@ -3093,16 +3105,26 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
     let binary_id = t["binary_id"].as_i64().unwrap_or(0);
     let name = t["name"].as_str().unwrap_or("").to_string();
     let def = super::query::load_type(conn, id).map_err(|e| (500, e))?;
+    let is_jvm = t["sources"].as_str().unwrap_or("").contains("jvm");
     let mut st = conn
         .prepare_cached(
             "SELECT id FROM types WHERE binary_id = ?1 AND name = ?2 ORDER BY members DESC LIMIT 1",
         )
         .map_err(db_err)?;
+    let mut st_any = conn
+        .prepare_cached("SELECT id FROM types WHERE name = ?1 ORDER BY members DESC LIMIT 1")
+        .map_err(db_err)?;
     let mut type_id = |n: &str| -> Option<i64> {
         if n.is_empty() {
             return None;
         }
-        st.query_row(params![binary_id, n], |r| r.get(0)).ok()
+        st.query_row(params![binary_id, n], |r| r.get(0))
+            .ok()
+            .or_else(|| {
+                is_jvm
+                    .then(|| st_any.query_row(params![n], |r| r.get(0)).ok())
+                    .flatten()
+            })
     };
     let members: Vec<Value> = def
         .members
@@ -3146,13 +3168,23 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
         v["entries"] = Value::Array(slots);
         vts.push(v);
     }
-    let derived = rows(
-        conn,
-        "SELECT DISTINCT d.id, d.name, d.kind, m.kind AS how FROM type_members m JOIN types d ON d.id = m.type_id
-         WHERE m.name = ?1 AND m.kind IN ('base', 'virtual base') AND d.binary_id = ?2
-         ORDER BY d.name",
-        &[&name, &binary_id],
-    )?;
+    let derived = if is_jvm {
+        rows(
+            conn,
+            "SELECT DISTINCT d.id, d.name, d.kind, m.kind AS how FROM type_members m JOIN types d ON d.id = m.type_id
+             WHERE m.name = ?1 AND m.kind IN ('base', 'virtual base')
+             ORDER BY d.name",
+            &[&name],
+        )?
+    } else {
+        rows(
+            conn,
+            "SELECT DISTINCT d.id, d.name, d.kind, m.kind AS how FROM type_members m JOIN types d ON d.id = m.type_id
+             WHERE m.name = ?1 AND m.kind IN ('base', 'virtual base') AND d.binary_id = ?2
+             ORDER BY d.name",
+            &[&name, &binary_id],
+        )?
+    };
     let elsewhere = rows(
         conn,
         "SELECT t.id, t.binary_id, b.name AS binary, b.path, t.size, t.members, t.sources FROM types t
@@ -3160,35 +3192,58 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
          WHERE t.name = ?1 AND t.id <> ?2 ORDER BY b.name COLLATE NOCASE",
         &[&name, &id],
     )?;
-    // Functions named as its methods: `zoo::Dog::speak` or .NET `DemoApp.Calculator::SumTo`.
-    let prefix = format!("{name}::");
-    let functions: Vec<Value> = rows(
-        conn,
-        &format!(
-            "SELECT f.id, printf('%x', f.address) AS address, f.size, {label} AS label, f.demangled
-             FROM functions f WHERE f.binary_id = ?1 AND instr(COALESCE(f.demangled, f.name), ?2) > 0
-             ORDER BY f.address"
-        ),
-        &[&binary_id, &prefix],
-    )?
-    .into_iter()
-    .filter_map(|mut f| {
-        let raw = f["demangled"].as_str().or_else(|| f["label"].as_str())?;
-        let method = function_qualified_name(raw).strip_prefix(&prefix)?;
-        // `legs`vtordisp{-4,0}'`, a thunk, is for `legs`.
-        let method = match method.find('`') {
-            Some(i) if i > 0 => &method[..i],
-            _ => method,
-        }
-        .to_string();
-        if method.contains("::") {
-            return None;
-        }
-        f["method"] = json!(method);
-        Some(f)
-    })
-    .take(500)
-    .collect();
+    // Functions named as its methods: `zoo::Dog::speak`, .NET `DemoApp.Calculator::SumTo`,
+    // or JVM `Resource.getBytes` in this class's binary.
+    let functions: Vec<Value> = if is_jvm {
+        let simple = name.rsplit('.').next().unwrap_or(&name);
+        let jprefix = format!("{simple}.");
+        rows(
+            conn,
+            &format!(
+                "SELECT f.id, printf('%x', f.address) AS address, f.size, {label} AS label, f.demangled
+                 FROM functions f WHERE f.binary_id = ?1 ORDER BY f.address"
+            ),
+            &[&binary_id],
+        )?
+        .into_iter()
+        .filter_map(|mut f| {
+            let raw = f["label"].as_str()?;
+            let method = raw.strip_prefix(&jprefix)?.to_string();
+            f["method"] = json!(method);
+            Some(f)
+        })
+        .take(500)
+        .collect()
+    } else {
+        let prefix = format!("{name}::");
+        rows(
+            conn,
+            &format!(
+                "SELECT f.id, printf('%x', f.address) AS address, f.size, {label} AS label, f.demangled
+                 FROM functions f WHERE f.binary_id = ?1 AND instr(COALESCE(f.demangled, f.name), ?2) > 0
+                 ORDER BY f.address"
+            ),
+            &[&binary_id, &prefix],
+        )?
+        .into_iter()
+        .filter_map(|mut f| {
+            let raw = f["demangled"].as_str().or_else(|| f["label"].as_str())?;
+            let method = function_qualified_name(raw).strip_prefix(&prefix)?;
+            // `legs`vtordisp{-4,0}'`, a thunk, is for `legs`.
+            let method = match method.find('`') {
+                Some(i) if i > 0 => &method[..i],
+                _ => method,
+            }
+            .to_string();
+            if method.contains("::") {
+                return None;
+            }
+            f["method"] = json!(method);
+            Some(f)
+        })
+        .take(500)
+        .collect()
+    };
     // As C++, with the functions in the vtable slots named.
     let slot_names: std::collections::HashMap<u64, String> = vts
         .iter()
@@ -3206,16 +3261,135 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
         super::decls::type_users(conn, binary_id, id).unwrap_or(Value::Null)
     };
     let mut text = String::new();
-    crate::types::cpp::render(
-        &def,
-        &|n| super::query::type_exists(conn, binary_id, n),
-        &|a| slot_names.get(&a).cloned(),
-        &mut text,
-    );
+    if is_jvm {
+        crate::types::render_java(&def, &mut text);
+    } else {
+        crate::types::cpp::render(
+            &def,
+            &|n| super::query::type_exists(conn, binary_id, n),
+            &|a| slot_names.get(&a).cloned(),
+            &mut text,
+        );
+    }
     Ok(
         json!({ "type": t, "members": members, "vtables": vts, "derived": derived,
                "elsewhere": elsewhere, "functions": functions, "used_by": used_by, "text": text }),
     )
+}
+
+/// Resolve one or more 32-bit API hashes (`?hash=0xec0e4e8e,...`), or scan a
+/// binary (`?binary=ID`) or function (`?function=ID`) for hashed imports
+/// (ROR13, Metasploit `ror13_add_dll`, ROR7, CRC-32, DJB2, FNV-1a, FNV-1, SDBM).
+fn hashdb_api(conn: &Connection, p: &Params) -> ApiResult {
+    let algo_str = p.text("algo");
+    let algo = if algo_str.is_empty() {
+        None
+    } else {
+        Some(crate::hashdb::HashAlgo::parse(&algo_str).ok_or_else(|| {
+            (
+                400,
+                format!(
+                    "unknown hash algorithm '{algo_str}' (expected: ror13, ror13_add_dll, ror7, crc32, djb2, djb2_xor, fnv1a_32, fnv1_32, sdbm)"
+                ),
+            )
+        })?)
+    };
+
+    let hash_param = p.text("hash");
+    if !hash_param.is_empty() {
+        let mut results = Vec::new();
+        for tok in hash_param.split([',', ' ', '\n']).filter(|s| !s.is_empty()) {
+            let val = crate::hashdb::parse_hash(tok)
+                .ok_or_else(|| (400, format!("invalid 32-bit hash '{tok}'")))?;
+            let matches: Vec<Value> = crate::hashdb::lookup(val, algo)
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "algo": m.algo.name(),
+                        "dll": m.dll,
+                        "name": m.name,
+                        "display": m.display_name(),
+                    })
+                })
+                .collect();
+            results.push(json!({
+                "hash": format!("{val:#010x}"),
+                "matches": matches,
+            }));
+        }
+        return Ok(json!({ "results": results }));
+    }
+
+    let fn_param = p.text("function");
+    let bin_param = p.text("binary");
+    if fn_param.is_empty() && bin_param.is_empty() {
+        return Err((400, "give hash, binary, or function".into()));
+    }
+
+    let (binary_id, target_fn_id) = if !fn_param.is_empty() {
+        let fid = fn_id(conn, &fn_param)?;
+        let bid: i64 = conn
+            .query_row("SELECT binary_id FROM functions WHERE id = ?1", [fid], |r| {
+                r.get(0)
+            })
+            .map_err(|_| (404, "no such function".into()))?;
+        (bid, Some(fid))
+    } else {
+        (parse_id(&bin_param)?, None)
+    };
+
+    let (path, sha): (String, String) = conn
+        .query_row(
+            "SELECT path, sha256 FROM binaries WHERE id = ?1",
+            [binary_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| (404, "no such binary".into()))?;
+
+    let mut st = conn
+        .prepare("SELECT id, address, size, COALESCE(name, '') FROM functions WHERE binary_id = ?1 ORDER BY address")
+        .map_err(db_err)?;
+    let frows: Vec<(i64, u64, u64, String)> = st
+        .query_map([binary_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(db_err)?
+        .collect::<Result<_, _>>()
+        .map_err(db_err)?;
+
+    let spans: Vec<(u64, u64)> = frows.iter().map(|&(_, a, s, _)| (a, s)).collect();
+    let only_func = target_fn_id.and_then(|fid| frows.iter().position(|r| r.0 == fid));
+    let hits = super::funcs::with_binary(&path, &sha, |obj, _, _| {
+        Ok(crate::hashdb::scan_binary(obj, &spans, algo, only_func))
+    })
+    .map_err(|m| (400, m))?;
+
+    let items: Vec<Value> = hits
+        .into_iter()
+        .map(|h| {
+            let (fid, fname) = h
+                .func
+                .and_then(|i| frows.get(i))
+                .map(|r| (Some(r.0), (!r.3.is_empty()).then_some(r.3.as_str())))
+                .unwrap_or((None, None));
+            json!({
+                "address": format!("{:#x}", h.address),
+                "hash": format!("{:#010x}", h.hash),
+                "algo": h.algo.name(),
+                "dll": h.dll,
+                "name": h.name,
+                "in_code": h.in_code,
+                "function_id": fid,
+                "function": fname,
+            })
+        })
+        .collect();
+    Ok(json!({ "binary_id": binary_id, "hits": items }))
 }
 
 /// Decompile a whole `.NET` type (class/struct/interface/enum/record) to C#.
@@ -3229,9 +3403,18 @@ fn type_decompile(conn: &Connection, id: i64) -> ApiResult {
     let path = row["path"].as_str().unwrap_or("");
     let sha = row["sha256"].as_str().unwrap_or("");
     let text = super::funcs::with_binary(path, sha, |obj, _, _| {
+        if let Some(cf) = obj.jvm() {
+            let siblings = load_jvm_pool(conn, path, obj);
+            let pool: std::collections::HashMap<String, &crate::jvm::ClassFile> = siblings
+                .iter()
+                .map(|c| (c.this_class.clone(), c))
+                .collect();
+            let pool_opt = (!pool.is_empty()).then_some(&pool);
+            return Ok(crate::jvm::decompile::decompile_class_with_pool(cf, pool_opt));
+        }
         let asm = obj
             .dotnet()
-            .ok_or_else(|| "not a .NET assembly".to_string())?;
+            .ok_or_else(|| "not a .NET assembly or JVM class".to_string())?;
         let td = asm
             .type_defs
             .iter()
@@ -4393,6 +4576,7 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
     let r = super::funcs::with_binary(&path, &sha, |obj, full, file| {
         let mut p: Option<Prep> = None;
         let mut ctx: Option<crate::decompile::Ctx> = None;
+        let mut jvm_siblings: Option<Vec<crate::jvm::ClassFile>> = None;
         let mut disasm: std::collections::HashMap<(String, Option<String>), super::funcs::DisasmPrep> =
             Default::default();
         // (The graph's own: names and the analysis's facts only, as
@@ -4438,6 +4622,7 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
                     None => {}
                 }
                 ctx = None;
+                jvm_siblings = None;
                 graph_ctx = None;
                 unit_ctx = None;
                 disasm.clear();
@@ -4461,6 +4646,7 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
                 Job::Code { items, deadline, reply } => {
                     let p = p.as_ref().expect("read above");
                     let ctx = ctx.get_or_insert_with(|| ctx_for(&conn, binary_id, obj, p, Some(&memo)));
+                    let siblings = jvm_siblings.get_or_insert_with(|| load_jvm_pool(&conn, &p.path, obj));
                     for (k, &(id, address, size)) in items.iter().enumerate() {
                         if k > 0 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
                             break;
@@ -4470,7 +4656,7 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
                             .get(&address)
                             .cloned()
                             .unwrap_or_else(|| format!("sub_{address:x}"));
-                        let r = while_busy(|| match crate::decompile::decompile(obj, ctx, address, size, &name) {
+                        let r = while_busy(|| match decompile_with_jvm_pool(obj, ctx, address, size, &name, siblings) {
                             Ok(out) => decompiled_json(&conn, binary_id, id, address, size, p, out),
                             Err(msg) => Err((409, msg)),
                         });
@@ -4795,6 +4981,7 @@ pub(crate) fn decompile_each_from(
     let p = prep(conn, binary_id)?;
     super::funcs::with_binary(&p.path, &p.sha, |obj, _, _| {
         let ctx = ctx_for(conn, binary_id, obj, &p, None);
+        let siblings = load_jvm_pool(conn, &p.path, obj);
         let mut done = 0;
         loop {
             if done > 0 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
@@ -4807,7 +4994,7 @@ pub(crate) fn decompile_each_from(
                 .get(&address)
                 .cloned()
                 .unwrap_or_else(|| format!("sub_{address:x}"));
-            let r = match crate::decompile::decompile(obj, &ctx, address, size, &name) {
+            let r = match decompile_with_jvm_pool(obj, &ctx, address, size, &name, &siblings) {
                 Ok(out) => decompiled_json(conn, binary_id, id, address, size, &p, out),
                 Err(msg) => Err((409, msg)),
             };
@@ -4838,8 +5025,9 @@ pub(crate) fn decompile_shared(
     let p = prep(conn, binary_id).map_err(|(_, m)| m)?;
     super::funcs::with_binary(&p.path, &p.sha, |obj, _, _| {
         let ctx = ctx_for(conn, binary_id, obj, &p, None);
+        let siblings = load_jvm_pool(conn, &p.path, obj);
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let (next, p) = (&next, &p);
+        let (next, p, siblings) = (&next, &p, &siblings);
         let t0 = std::time::Instant::now();
         std::thread::scope(|sc| {
             let forks = crate::progress::step(format!("decompiler set-up: {} threads started", threads.max(1)));
@@ -4864,7 +5052,7 @@ pub(crate) fn decompile_shared(
                             .get(&address)
                             .cloned()
                             .unwrap_or_else(|| format!("sub_{address:x}"));
-                        let r = while_busy(|| match crate::decompile::decompile(obj, &ctx, address, size, &name) {
+                        let r = while_busy(|| match decompile_with_jvm_pool(obj, &ctx, address, size, &name, siblings) {
                             Ok(out) => decompiled_json(&c, binary_id, id, address, size, p, out),
                             Err(msg) => Err((409, msg)),
                         });
@@ -4883,6 +5071,127 @@ pub(crate) fn decompile_shared(
         });
         Ok(())
     })
+}
+
+/// Load only the sibling JVM `.class` files from the same JAR (or standalone project
+/// set) that `obj` directly references in its constant pool (plus one hop from any
+/// loaded inner/anonymous classes). Used so single-method DB decompilation can resolve
+/// cross-class string decoders, inline anonymous classes, and fold enum `$SwitchMap$`
+/// switches without parsing every class in the database.
+fn load_jvm_pool(
+    conn: &Connection,
+    binary_path: &str,
+    obj: &crate::model::Obj,
+) -> Vec<crate::jvm::ClassFile> {
+    let Some(cf) = obj.jvm() else {
+        return Vec::new();
+    };
+    let mut want_classes: std::collections::HashSet<String> =
+        crate::jvm::decompile::referenced_class_names(cf)
+            .into_iter()
+            .collect();
+    if want_classes.is_empty() {
+        return Vec::new();
+    }
+    let my_jar = crate::jvm::jar::jar_name_from_path(binary_path);
+    let Ok(mut st) = conn.prepare(
+        "SELECT path, sha256, name FROM binaries WHERE format = 'jvm-class'",
+    ) else {
+        return Vec::new();
+    };
+    let rows: Vec<(String, String, String)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+
+    let load_matching = |want: &std::collections::HashSet<String>,
+                         loaded: &mut std::collections::HashSet<String>,
+                         out: &mut Vec<crate::jvm::ClassFile>| {
+        let want_files: std::collections::HashSet<String> = want
+            .iter()
+            .map(|c| format!("{}.class", c.rsplit('/').next().unwrap_or(c)))
+            .collect();
+        for (path, sha, name) in &rows {
+            if !want_files.contains(name) {
+                continue;
+            }
+            let same_scope = match (&my_jar, crate::jvm::jar::jar_name_from_path(path)) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_scope {
+                continue;
+            }
+            let Ok(bin) = super::funcs::load_binary(path, sha) else {
+                continue;
+            };
+            let Some(sib) = crate::jvm::parse(&bin.data) else {
+                continue;
+            };
+            if want.contains(&sib.this_class) && loaded.insert(sib.this_class.clone()) {
+                out.push(sib);
+            }
+        }
+    };
+
+    let mut loaded: std::collections::HashSet<String> = Default::default();
+    loaded.insert(cf.this_class.clone());
+    let mut out = Vec::new();
+    load_matching(&want_classes, &mut loaded, &mut out);
+
+    // One extra hop for anonymous/inner classes so inlined anonymous methods can also
+    // resolve cross-class string decoders or nested enum switch maps.
+    let mut hop: std::collections::HashSet<String> = Default::default();
+    for sib in &out {
+        if sib.this_class.contains('$') {
+            for r in crate::jvm::decompile::referenced_class_names(sib) {
+                if !loaded.contains(&r) {
+                    hop.insert(r);
+                }
+            }
+        }
+    }
+    if !hop.is_empty() {
+        want_classes.extend(hop.iter().cloned());
+        load_matching(&hop, &mut loaded, &mut out);
+    }
+    out
+}
+
+fn decompile_with_jvm_pool(
+    obj: &crate::model::Obj,
+    ctx: &crate::decompile::Ctx,
+    address: u64,
+    size: u64,
+    name: &str,
+    jvm_siblings: &[crate::jvm::ClassFile],
+) -> Result<crate::decompile::Output, String> {
+    if !jvm_siblings.is_empty()
+        && let Some(cf) = obj.jvm()
+        && let Some(method) = cf
+            .methods
+            .iter()
+            .find(|m| m.code.as_ref().is_some_and(|c| c.code_offset == address))
+    {
+        let pool: std::collections::HashMap<String, &crate::jvm::ClassFile> = jvm_siblings
+            .iter()
+            .map(|c| (c.this_class.clone(), c))
+            .collect();
+        return Ok(crate::decompile::Output {
+            text: crate::jvm::decompile::decompile_method_with_pool(cf, method, Some(&pool)),
+            map: Vec::new(),
+            vars: Vec::new(),
+            data: Vec::new(),
+            tables: Vec::new(),
+            cfg_loops: 0,
+            low_sp: None,
+            dispatch: Vec::new(),
+            decoded: Vec::new(),
+        });
+    }
+    crate::decompile::decompile(obj, ctx, address, size, name)
 }
 
 /// What the resources of a binary's libraries say by id (those it needs
@@ -5703,7 +6012,8 @@ fn decompile_links(
         }
     }
     // Imports: the function in the library that provides them.
-    for c in super::funcs::callees(conn, id, 5000).map_err(db_err)? {
+    let callees_list = super::funcs::callees(conn, id, 5000).map_err(db_err)?;
+    for c in &callees_list {
         let Some(r) = c.remote.as_ref() else { continue };
         let mut ns: Vec<String> = Vec::new();
         if let Some(imp) = &c.import {
@@ -5732,9 +6042,13 @@ fn decompile_links(
             }
         }
     }
-    // JVM `.class` binaries: link unqualified same-class method calls
-    // (`totalValue`, `this.totalCents`) and cross-class calls/constructors
-    // (`demo.Item`, `it.totalCents`, `describe`) across classes in the project.
+    // JVM `.class` binaries:
+    // - Same-class methods: match bare `method`, `this.method`, or `ThisClass.method`
+    //   (never arbitrary `otherVar.method`).
+    // - Resolved cross-class callees of this function: match `Cls.method` and, when
+    //   unambiguous among this function's callees, `<var>.method` (excluding `this.method`).
+    // - Other JVM classes in the project: only match when the word explicitly qualifies
+    //   the class name (`Cls`, `pkg.Cls`, `Cls.method`, `pkg.Cls.method`).
     let is_jvm: bool = conn
         .query_row(
             "SELECT format = 'jvm-class' FROM binaries WHERE id = ?1",
@@ -5744,7 +6058,7 @@ fn decompile_links(
         .unwrap_or(false);
     if is_jvm {
         for (full, fids) in by_name {
-            let Some((_, method)) = full.rsplit_once('.') else {
+            let Some((cls, method)) = full.rsplit_once('.') else {
                 continue;
             };
             let Some(&fid) = fids.iter().find(|&&f| f != id) else {
@@ -5753,13 +6067,52 @@ fn decompile_links(
             if method == "<init>" || method == "<clinit>" {
                 continue;
             }
-            let dot_method = format!(".{method}");
+            let this_m = format!("this.{method}");
+            let cls_m = format!("{cls}.{method}");
+            let dot_cls_m = format!(".{cls}.{method}");
             for &w in &words {
-                if w == method || w.ends_with(&dot_method) {
+                if w == method || w == this_m || w == cls_m || w.ends_with(&dot_cls_m) {
                     links.entry(w.to_string()).or_insert(json!(fid));
                 }
             }
         }
+        // Resolved callees of this function (e.g. `it.totalCents` -> `Item.totalCents`).
+        let mut callee_by_method: std::collections::HashMap<&str, Option<i64>> = Default::default();
+        for c in &callees_list {
+            let Some(r) = c.remote.as_ref() else { continue };
+            let Some((cls, method)) = r.label.rsplit_once('.') else {
+                continue;
+            };
+            if method == "<init>" || method == "<clinit>" {
+                continue;
+            }
+            let cls_m = format!("{cls}.{method}");
+            let dot_cls_m = format!(".{cls}.{method}");
+            for &w in &words {
+                if w == cls_m || w.ends_with(&dot_cls_m) {
+                    links.entry(w.to_string()).or_insert(json!(r.id));
+                }
+            }
+            callee_by_method
+                .entry(method)
+                .and_modify(|slot| {
+                    if *slot != Some(r.id) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(r.id));
+        }
+        for (method, unique_fid) in callee_by_method {
+            let Some(fid) = unique_fid else { continue };
+            let dot_method = format!(".{method}");
+            let this_m = format!("this.{method}");
+            for &w in &words {
+                if w != this_m && w.ends_with(&dot_method) {
+                    links.entry(w.to_string()).or_insert(json!(fid));
+                }
+            }
+        }
+        // Explicitly qualified cross-class constructors and static calls.
         if let Ok(mut st) = conn.prepare_cached(
             "SELECT f.name, f.id FROM functions f
              JOIN binaries b ON b.id = f.binary_id
@@ -5779,11 +6132,59 @@ fn decompile_links(
                         }
                     }
                 } else if method != "<clinit>" {
-                    let dot_method = format!(".{method}");
+                    let cls_m = format!("{cls}.{method}");
+                    let dot_cls_m = format!(".{cls}.{method}");
                     for &w in &words {
-                        if w == method || w.ends_with(&dot_method) {
+                        if w == cls_m || w.ends_with(&dot_cls_m) {
                             links.entry(w.to_string()).or_insert(json!(other_fid));
                         }
+                    }
+                }
+            }
+        }
+    }
+    // Python `.pyc` binaries: link method calls (`c.inc`, `self.describe`, `def inc`)
+    // to their qualified `Class.method` code objects, and cross-`.pyc` functions/classes
+    // across modules in the same project.
+    let is_pyc: bool = conn
+        .query_row(
+            "SELECT format LIKE 'python-%-pyc' FROM binaries WHERE id = ?1",
+            [binary_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if is_pyc {
+        for (full, fids) in by_name {
+            let Some((_, method)) = full.rsplit_once('.') else {
+                continue;
+            };
+            let Some(&fid) = fids.iter().find(|&&f| f != id) else {
+                continue;
+            };
+            let dot_method = format!(".{method}");
+            for &w in &words {
+                if w == method || w.ends_with(&dot_method) {
+                    links.entry(w.to_string()).or_insert(json!(fid));
+                }
+            }
+        }
+        if let Ok(mut st) = conn.prepare_cached(
+            "SELECT f.name, f.id FROM functions f
+             JOIN binaries b ON b.id = f.binary_id
+             WHERE b.format LIKE 'python-%-pyc' AND f.binary_id != ?1
+               AND f.name IS NOT NULL AND f.name != '<module>'",
+        ) && let Ok(rows) = st.query_map([binary_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (other_name, other_fid) in rows.flatten() {
+                let short = other_name
+                    .rsplit_once('.')
+                    .map(|(_, m)| m)
+                    .unwrap_or(other_name.as_str());
+                let dot_short = format!(".{short}");
+                for &w in &words {
+                    if w == other_name || w == short || w.ends_with(&dot_short) {
+                        links.entry(w.to_string()).or_insert(json!(other_fid));
                     }
                 }
             }

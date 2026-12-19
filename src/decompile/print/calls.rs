@@ -568,7 +568,17 @@ impl Printer<'_> {
                                 | crate::decompile::proto::TKind::Uint
                                 | crate::decompile::proto::TKind::Pointer
                         ),
-                        None => matches!(a, Expr::Load(_, lw, false) if u32::from(*lw) == q.ty.size)
+                        None => (matches!(a, Expr::Load(_, lw, false) if u32::from(*lw) == q.ty.size)
+                            // (Or a register's variable, declared a number,
+                            // `__acrt_stdio_free_stream(rcx)` in MSVC's C
+                            // runtime. Change 925,
+                            // `KIRE_SCALAR_VAR_TO_STRUCT_ARGS_OFF`.)
+                            // (Or narrower, a 32-bit register's,
+                            // zero-extended, `w8` for ARM64's
+                            // `_CRT_DOUBLE`.)
+                            || (matches!(a, Expr::Loc(Loc::Reg(_) | Loc::Web(..)))
+                                && u32::from(a.width()) <= q.ty.size
+                                && !crate::switches::on("KIRE_SCALAR_VAR_TO_STRUCT_ARGS_OFF")))
                             && !crate::switches::on("KIRE_SCALAR_TO_STRUCT_ARGS_OFF"),
                     }
                 {
@@ -667,8 +677,10 @@ impl Printer<'_> {
                     // float's bytes: its bytes as the pointer,
                     // `D3D12_SetScissor(*(SDL_Renderer**)&var_6c.r, ...)`.
                     // Change 675, `KIRE_FLOAT_INTO_POINTER_OFF`.)
-                    if q.ty.kind == TKind::Pointer
-                        && !crate::switches::on("KIRE_FLOAT_INTO_POINTER_OFF")
+                    let lvalue = !text[i].is_empty()
+                        && text[i].chars().all(|ch| ch.is_ascii_alphanumeric() || "_.[]>-".contains(ch));
+                    let float_bits = || {
+                        !crate::switches::on("KIRE_FLOAT_INTO_POINTER_OFF")
                         && matches!(&args[i], Expr::Load(..) | Expr::Loc(Loc::Stack(..)))
                         && u32::from(args[i].width()) == q.ty.size
                         && match self.c_type(&args[i]) {
@@ -677,9 +689,21 @@ impl Printer<'_> {
                             // `var_6c.r`: a float where the slot is one.)
                             None => matches!(&args[i], Expr::Loc(Loc::Stack(o, _)) if self.f.float_slots.contains(o)),
                         }
-                        && !text[i].is_empty()
-                        && text[i].chars().all(|ch| ch.is_ascii_alphanumeric() || "_.[]>-".contains(ch))
-                    {
+                    };
+                    // (A struct of one pointer passed where the callee
+                    // takes a pointer: C++'s conversion of a wrapper class,
+                    // MSVC's C runtime's `__crt_stdio_stream` passed to
+                    // `_lock_file(FILE*)`, which the PDB's prototype calls
+                    // by value. Its bytes as the pointer, as the machine
+                    // passes them, `_lock_file(*(_iobuf**)&stream)`. Change
+                    // 925, `KIRE_STRUCT_INTO_POINTER_OFF`.)
+                    let struct_bits = || {
+                        !crate::switches::on("KIRE_STRUCT_INTO_POINTER_OFF")
+                            && self
+                                .c_type(&args[i])
+                                .is_some_and(|t| t.kind == TKind::Aggregate && t.pointee.is_none() && t.size == q.ty.size)
+                    };
+                    if q.ty.kind == TKind::Pointer && lvalue && (float_bits() || struct_bits()) {
                         text[i] = format!("*({}*)&{}", q.ty.text.trim(), text[i]);
                     }
                     continue;

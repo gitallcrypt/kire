@@ -32,6 +32,14 @@ C. That gives measures that don't need to understand C:
   decompiled variable there, of the same type, of the same kind and size,
   named as the source names them. Locals kept in registers have no slot
   and aren't counted.
+- **names at all** (`param_names_any`, `locals_named_any`, not in the
+  score): the parameters, and the locals at a slot, given a name of
+  their own rather than one made up (`a2`, `var_18`, a register's,
+  `v5`), whatever the source calls them: without debug information the
+  binary says nothing of most source names (Lua's `lua_State* L`), so a
+  name that tells something (`path` for the source's `filename`) counts
+  here and not in `param_names`. `KIRE_PARAM_DUMP=1` prints each
+  parameter's and local's names, the source's and ours.
 
 With `--external DUMP` another tool's decompiled code is scored the same
 way (`tools/compare`); the corpus uses it for the stripped and
@@ -242,6 +250,9 @@ with that version's `luac`, with its debug information and stripped
   check themselves with `assert`, so a run that ends without an error is
   "the same"; a file whose original fails here (some need Lua's C test
   library, or the debug information `-s` takes away) gives no verdict.
+  The decompiled file runs three times (`--runs`), each run must pass:
+  some tests draw random numbers, and math.lua's `goto doagain` written
+  as an empty `while` loop ran for ever with one draw in nine.
 
 A decompiler that drops a condition (`assert(true)`) passes more
 asserts, not fewer, so "the same" is the weakest of the three; the
@@ -249,8 +260,9 @@ errors are listed by kind to show what to fix. It needs `lua5.3`,
 `lua5.4` and their `luac`s (docs/test-setup.md) and runs Lua's tests in
 Lua's own VM, on Linux.
 
-WebAssembly (`--what wasm`): zlib's `minigzip` and bzip2 built with
-clang for WASI (`--target=wasm32-wasi -O2 -g`, Ubuntu's `wasi-libc`),
+WebAssembly (`--what wasm`): zlib's `minigzip`, bzip2, lz4's command
+line program and Lua's interpreter (`onelua.c`; WASI has no `setjmp`,
+so a stand-in aborts on a Lua error) built with clang for WASI (`--target=wasm32-wasi -O2 -g`, Ubuntu's `wasi-libc`),
 each function decompiled on its own and compiled as C for the same
 target (`clang -fsyntax-only`), after the module's own declarations as
 Kire writes them (its imports, globals, helpers and fixed addresses)
@@ -258,8 +270,16 @@ and a prototype of each of its functions. Then the whole module's C is
 built again as a module (clang for WASI, its own memory placed above the
 original's, which gets the original's data before it starts) and run
 against the original (wasmtime for Python, with a fuel limit): each
-program compresses a file twice and decompresses the result, and the
-two must give the same exit code and the same bytes.
+compressor compresses a file twice and decompresses the result, Lua
+runs `tools/corpus/wasm-input.lua` (floats, strings, tables,
+metatables), and the two must give the same exit code and the same
+bytes.
+
+`tools/corpus/corpus.py --bytecode` runs it with the corpus's own
+settings (its `kire`, `--spare-cores`, `--only`, `--switch`), its
+sources and builds in `OUT/bytecode`, and every file's results in
+`target/bytecode-result.json`; that is how the corpus task in WSL
+runs it (`corpus ["--bytecode","--spare-cores","12"]`).
 
 ## Smaller tools
 

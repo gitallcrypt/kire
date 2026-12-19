@@ -5,13 +5,24 @@ use std::fmt::Write;
 
 use super::bytecode::{Insn, Operand, decode, newarray_type_name};
 use super::{
-    ACC_ABSTRACT, ACC_NATIVE, ACC_STATIC, ClassFile, CpEntry, MethodInfo, cp_class, cp_member_ref,
-    cp_name_and_type, cp_utf8, format_class_modifiers, format_member_modifiers, java_type_slots,
-    parse_field_type, parse_method_descriptor, quote_java_string, short_class_name,
+    ACC_ABSTRACT, ACC_NATIVE, ACC_STATIC, ClassFile, CpEntry, LocalVarEntry, MethodInfo, cp_class,
+    cp_member_ref, cp_name_and_type, cp_utf8, format_class_modifiers, format_member_modifiers,
+    java_type_slots, parse_field_type, parse_method_descriptor, quote_java_string,
+    short_class_name,
 };
 
 /// Decompile an entire `.class` file to Java source.
 pub fn decompile_class(cf: &ClassFile) -> String {
+    decompile_class_with_pool(cf, None)
+}
+
+/// Decompile an entire `.class` file to Java source, with an optional map of sibling
+/// classes (`internal/ClassName` → `&ClassFile`) from the same JAR/project so cross-class
+/// static string decoders (e.g. `Decryptor.d(...)`) can be evaluated statically.
+pub fn decompile_class_with_pool(
+    cf: &ClassFile,
+    pool: Option<&HashMap<String, &ClassFile>>,
+) -> String {
     let mut out = String::new();
     let (pkg, simple) = cf.package_and_simple_name();
     let _ = writeln!(
@@ -24,11 +35,27 @@ pub fn decompile_class(cf: &ClassFile) -> String {
             .map(|s| format!(", source: {s}"))
             .unwrap_or_default()
     );
-    if let Some(pkg) = pkg {
+    if let Some(ref pkg) = pkg {
         let _ = writeln!(out, "package {pkg};\n");
     }
 
-    if !cf.record_components.is_empty() {
+    let mut body_out = String::new();
+    let is_record = !cf.record_components.is_empty();
+    let is_enum = (cf.access_flags & super::ACC_ENUM) != 0;
+    let hints = super::deobf::recover_stripped_names(cf);
+    if let Some(ref ch) = hints.class_hint {
+        let _ = writeln!(body_out, "// inferred class: {ch}");
+    }
+
+    // Class-level annotations (omitting Kotlin's binary `@kotlin.Metadata` blob)
+    for ann in &cf.annotations {
+        if ann.type_desc == "Lkotlin/Metadata;" {
+            continue;
+        }
+        let _ = writeln!(body_out, "{}", super::format_annotation(ann));
+    }
+
+    if is_record {
         let mut rmods = Vec::new();
         if cf.access_flags & super::ACC_PUBLIC != 0 {
             rmods.push("public");
@@ -50,17 +77,17 @@ pub fn decompile_class(cf: &ClassFile) -> String {
         } else {
             format!("{} ", rmods.join(" "))
         };
-        let _ = write!(out, "{prefix}record {simple}({})", comps.join(", "));
+        let _ = write!(body_out, "{prefix}record {simple}({})", comps.join(", "));
     } else {
         let mods = format_class_modifiers(cf.access_flags);
-        let _ = write!(out, "{mods} {simple}");
+        let _ = write!(body_out, "{mods} {simple}");
     }
     if let Some(sup) = &cf.super_class
         && sup != "java/lang/Object"
         && sup != "java/lang/Enum"
         && sup != "java/lang/Record"
     {
-        let _ = write!(out, " extends {}", short_class_name(sup));
+        let _ = write!(body_out, " extends {}", short_class_name(sup));
     }
     if !cf.interfaces.is_empty() {
         let kw = if cf.access_flags & super::ACC_INTERFACE != 0 {
@@ -69,42 +96,209 @@ pub fn decompile_class(cf: &ClassFile) -> String {
             "implements"
         };
         let ifs: Vec<String> = cf.interfaces.iter().map(|i| short_class_name(i)).collect();
-        let _ = write!(out, " {kw} {}", ifs.join(", "));
+        let _ = write!(body_out, " {kw} {}", ifs.join(", "));
     }
-    out.push_str(" {\n");
+    body_out.push_str(" {\n");
 
-    // Fields
-    for f in &cf.fields {
-        let fmods = format_member_modifiers(f.access_flags, false);
-        let (fty, _) = parse_field_type(&f.descriptor);
-        let _ = write!(out, "    ");
-        if !fmods.is_empty() {
-            let _ = write!(out, "{fmods} ");
+    // Enum constants header (`RED, GREEN, BLUE;`)
+    let mut enum_consts: Vec<&str> = Vec::new();
+    if is_enum {
+        for f in &cf.fields {
+            if (f.access_flags & super::ACC_ENUM) != 0 {
+                enum_consts.push(&f.name);
+            }
         }
-        let _ = write!(out, "{fty} {}", f.name);
-        if let Some(cv) = f.constant_value {
-            let _ = write!(out, " = {}", cf.format_cp_literal(cv));
+        if !enum_consts.is_empty() {
+            let _ = writeln!(body_out, "    {};", enum_consts.join(", "));
         }
-        out.push_str(";\n");
     }
-    if !cf.fields.is_empty() && !cf.methods.is_empty() {
+
+    // If `<clinit>` consists solely of simple `FIELD = expr;` assignments to static fields of
+    // this class, fold them onto the field declarations and omit the empty `static { }` block.
+    let mut static_field_inits: HashMap<String, String> = HashMap::new();
+    let mut folded_clinit = false;
+    if !is_enum
+        && let Some(clinit) = cf.methods.iter().find(|m| m.name == "<clinit>")
+        && let Some(code) = &clinit.code
+    {
+        let mut s_names = HashMap::new();
+        let mut s_types = HashMap::new();
+        let insns = decode(&code.code);
+        let clines = decompile_body(cf, clinit, &insns, &mut s_names, &mut s_types, &[], pool);
+        let static_field_names: HashSet<&str> = cf
+            .fields
+            .iter()
+            .filter(|f| (f.access_flags & ACC_STATIC) != 0 && f.constant_value.is_none())
+            .map(|f| f.name.as_str())
+            .collect();
+        let mut candidate: HashMap<String, String> = HashMap::new();
+        let mut all_simple = !clines.is_empty();
+        for ln in &clines {
+            let t = ln.trim();
+            if let Some((lhs, rhs)) = t.strip_suffix(';').and_then(|s| s.split_once(" = "))
+                && static_field_names.contains(lhs)
+                && !candidate.contains_key(lhs)
+            {
+                candidate.insert(lhs.to_string(), rhs.to_string());
+            } else {
+                all_simple = false;
+                break;
+            }
+        }
+        if all_simple {
+            static_field_inits = candidate;
+            folded_clinit = true;
+        }
+    }
+
+    // Fields (skipping record component backing fields, enum constants, and synthetic `$VALUES`)
+    let mut emitted_fields = !enum_consts.is_empty();
+    for f in &cf.fields {
+        if is_record && cf.record_components.iter().any(|rc| rc.name == f.name) {
+            continue;
+        }
+        if is_enum && ((f.access_flags & super::ACC_ENUM) != 0 || f.name == "$VALUES") {
+            continue;
+        }
+        let fmods = format_member_modifiers(f.access_flags, false);
+        let fty = f
+            .signature
+            .as_deref()
+            .and_then(parse_generic_type)
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| parse_field_type(&f.descriptor).0);
+        for ann in &f.annotations {
+            let _ = writeln!(body_out, "    {}", super::format_annotation(ann));
+        }
+        let _ = write!(body_out, "    ");
+        if !fmods.is_empty() {
+            let _ = write!(body_out, "{fmods} ");
+        }
+        let (fname, renamed) = sanitize_java_ident(&f.name, "f");
+        if renamed {
+            let _ = write!(body_out, "/* orig: {} */ ", f.name);
+        }
+        let _ = write!(body_out, "{fty} {fname}");
+        if let Some(cv) = f.constant_value {
+            let _ = write!(body_out, " = {}", cf.format_cp_literal(cv));
+        } else if let Some(init_expr) = static_field_inits.get(&f.name) {
+            let _ = write!(body_out, " = {init_expr}");
+        }
+        if let Some(fh) = hints.field_hints.get(&f.name) {
+            let _ = writeln!(body_out, "; /* inferred: {fh} */");
+        } else {
+            body_out.push_str(";\n");
+        }
+        emitted_fields = true;
+    }
+
+    // Methods (skipping compiler-generated record/enum boilerplate, empty default ctor, folded `<clinit>`, and inlined `lambda$` helpers)
+    let ctor_count = cf.methods.iter().filter(|m| m.name == "<init>").count();
+    let mut visible_methods: Vec<&MethodInfo> = Vec::new();
+    for m in &cf.methods {
+        if (m.access_flags & super::ACC_SYNTHETIC) != 0 && m.name.starts_with("lambda$") {
+            continue;
+        }
+        if folded_clinit && m.name == "<clinit>" {
+            continue;
+        }
+        if is_record && is_synthetic_record_method(cf, m) {
+            continue;
+        }
+        if is_enum && is_synthetic_enum_method(m) {
+            continue;
+        }
+        if !is_record
+            && !is_enum
+            && ctor_count == 1
+            && is_trivial_default_ctor(cf, m)
+        {
+            continue;
+        }
+        visible_methods.push(m);
+    }
+    if emitted_fields && !visible_methods.is_empty() {
+        body_out.push('\n');
+    }
+    for (idx, m) in visible_methods.iter().enumerate() {
+        if idx > 0 {
+            body_out.push('\n');
+        }
+        if let Some(mh) = hints.method_hints.get(&m.name) {
+            let _ = writeln!(body_out, "    // inferred method: {mh}");
+        }
+        body_out.push_str(&decompile_method_indented(cf, m, "    ", pool));
+    }
+
+    // Nest direct named member inner classes from the JAR/project class pool.
+    if let Some(p) = pool {
+        let mut nested_seen: HashSet<&str> = HashSet::new();
+        for ic in &cf.inner_classes {
+            if ic.outer.as_deref() == Some(cf.this_class.as_str())
+                && ic.inner != cf.this_class
+                && let Some(ref iname) = ic.inner_name
+                && nested_seen.insert(ic.inner.as_str())
+                && let Some(&inner_cf) = p.get(ic.inner.as_str())
+                && !is_synthetic_switchmap_class(inner_cf)
+            {
+                body_out.push('\n');
+                let inner_src = decompile_class_with_pool(inner_cf, None);
+                // Strip the `// Decompiled...`, `package ...;`, and `import ...;` header from the nested class
+                // and replace its full `Outer$Inner` name with `iname`, indented by 4 spaces.
+                let full_simple = inner_cf.package_and_simple_name().1;
+                let mut started = false;
+                for ln in inner_src.lines() {
+                    if !started {
+                        if ln.starts_with("// Decompiled")
+                            || ln.starts_with("package ")
+                            || ln.starts_with("import ")
+                            || ln.trim().is_empty()
+                        {
+                            continue;
+                        }
+                        started = true;
+                        let fixed = if ln.contains(&full_simple) {
+                            ln.replacen(&full_simple, iname, 1)
+                        } else {
+                            ln.to_string()
+                        };
+                        let _ = writeln!(body_out, "    {fixed}");
+                    } else if ln.trim().is_empty() {
+                        body_out.push('\n');
+                    } else {
+                        let _ = writeln!(body_out, "    {ln}");
+                    }
+                }
+            }
+        }
+    }
+
+    body_out.push_str("}\n");
+
+    let (imports, shortened_body) = lift_java_imports(pkg.as_deref(), &simple, &body_out);
+    if !imports.is_empty() {
+        for imp in &imports {
+            let _ = writeln!(out, "import {imp};");
+        }
         out.push('\n');
     }
-
-    // Methods
-    for (idx, m) in cf.methods.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&decompile_method_indented(cf, m, "    "));
-    }
-
-    out.push_str("}\n");
+    out.push_str(&shortened_body);
     out
 }
 
 /// Decompile a single method to Java source (for `--decompile=<name>`, viewer, API, MCP).
 pub fn decompile_method(cf: &ClassFile, m: &MethodInfo) -> String {
+    decompile_method_with_pool(cf, m, None)
+}
+
+/// Decompile a single method to Java source with an optional pool of sibling classes
+/// (`internal/ClassName` -> `&ClassFile`) for cross-class string decryption,
+/// anonymous-class inlining, and enum `$SwitchMap$` folding.
+pub fn decompile_method_with_pool(
+    cf: &ClassFile,
+    m: &MethodInfo,
+    pool: Option<&HashMap<String, &ClassFile>>,
+) -> String {
     let (_, simple) = cf.package_and_simple_name();
     let mut out = String::new();
     let _ = writeln!(
@@ -114,29 +308,82 @@ pub fn decompile_method(cf: &ClassFile, m: &MethodInfo) -> String {
         if m.name == "<init>" { &simple } else { &m.name },
         cf.java_version()
     );
-    out.push_str(&decompile_method_indented(cf, m, ""));
+    out.push_str(&decompile_method_indented(cf, m, "", pool));
     out
 }
 
-fn decompile_method_indented(cf: &ClassFile, m: &MethodInfo, indent: &str) -> String {
+/// Return the internal names (e.g. `"com/example/Decryptor"`) of non-JDK classes
+/// referenced in `cf`'s constant pool (excluding `cf.this_class` itself and array types).
+pub fn referenced_class_names(cf: &ClassFile) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for entry in &cf.constant_pool {
+        let super::CpEntry::Class(ni) = entry else {
+            continue;
+        };
+        let Some(name) = super::cp_utf8(&cf.constant_pool, *ni) else {
+            continue;
+        };
+        if name.is_empty()
+            || name.starts_with('[')
+            || name == cf.this_class
+            || name.starts_with("java/")
+            || name.starts_with("javax/")
+            || name.starts_with("sun/")
+            || name.starts_with("jdk/")
+            || name.starts_with("org/w3c/")
+            || name.starts_with("org/xml/")
+            || name.starts_with("org/ietf/")
+            || name.starts_with("org/omg/")
+        {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn decompile_method_indented(
+    cf: &ClassFile,
+    m: &MethodInfo,
+    indent: &str,
+    pool: Option<&HashMap<String, &ClassFile>>,
+) -> String {
     let mut out = String::new();
     let (_, simple) = cf.package_and_simple_name();
     let is_static = (m.access_flags & ACC_STATIC) != 0;
     let is_ctor = m.name == "<init>";
     let is_clinit = m.name == "<clinit>";
-    let (param_types, ret_type) = parse_method_descriptor(&m.descriptor);
+    let (param_types, ret_type) = m
+        .signature
+        .as_deref()
+        .and_then(parse_generic_method_signature)
+        .unwrap_or_else(|| parse_method_descriptor(&m.descriptor));
 
-    // Map local slots -> names
+    // Map local slots -> names (ignoring poisoned/illegal LVT entries)
     let mut slot_names: HashMap<u16, String> = HashMap::new();
     let mut slot_types: HashMap<u16, String> = HashMap::new();
+    let code_len = m.code.as_ref().map(|c| c.code.len() as u32).unwrap_or(0);
     if let Some(code) = &m.code {
         for lv in &code.local_vars {
-            slot_names.entry(lv.index).or_insert_with(|| lv.name.clone());
+            if (lv.start_pc as u32) <= code_len && is_valid_java_ident(&lv.name) {
+                slot_names.entry(lv.index).or_insert_with(|| lv.name.clone());
+            }
             let (ty, _) = parse_field_type(&lv.descriptor);
             slot_types.entry(lv.index).or_insert(ty);
         }
+        // Prefer generic types from `LocalVariableTypeTable` (e.g. `List<Integer>` over raw `List`).
+        for lvt in &code.local_var_types {
+            if let Some((gty, _)) = parse_generic_type(&lvt.descriptor) {
+                slot_types.insert(lvt.index, gty);
+            }
+        }
     }
 
+    let mut used_names: HashSet<String> = slot_names.values().cloned().collect();
+    used_names.insert("this".into());
     let mut param_slots = Vec::new();
     let mut slot: u16 = 0;
     if !is_static {
@@ -145,10 +392,14 @@ fn decompile_method_indented(cf: &ClassFile, m: &MethodInfo, indent: &str) -> St
         slot = 1;
     }
     let mut param_decls = Vec::new();
-    for (i, pty) in param_types.iter().enumerate() {
+    for pty in &param_types {
         let pname = slot_names
             .entry(slot)
-            .or_insert_with(|| format!("arg{i}"))
+            .or_insert_with(|| {
+                let n = type_based_var_name(pty, &used_names);
+                used_names.insert(n.clone());
+                n
+            })
             .clone();
         slot_types.entry(slot).or_insert_with(|| pty.clone());
         param_slots.push(slot);
@@ -156,6 +407,12 @@ fn decompile_method_indented(cf: &ClassFile, m: &MethodInfo, indent: &str) -> St
         slot += java_type_slots(pty);
     }
 
+    // Method-level annotations
+    if !is_clinit {
+        for ann in &m.annotations {
+            let _ = writeln!(out, "{indent}{}", super::format_annotation(ann));
+        }
+    }
     // Signature header
     let _ = write!(out, "{indent}");
     if is_clinit {
@@ -166,9 +423,14 @@ fn decompile_method_indented(cf: &ClassFile, m: &MethodInfo, indent: &str) -> St
             let _ = write!(out, "{mods} ");
         }
         if is_ctor {
-            let _ = write!(out, "{simple}({})", param_decls.join(", "));
+            let (cname, _) = sanitize_java_ident(&simple, "Cls");
+            let _ = write!(out, "{cname}({})", param_decls.join(", "));
         } else {
-            let _ = write!(out, "{ret_type} {}({})", m.name, param_decls.join(", "));
+            let (mname, renamed) = sanitize_java_ident(&m.name, "m");
+            if renamed {
+                let _ = write!(out, "/* orig: {} */ ", m.name);
+            }
+            let _ = write!(out, "{ret_type} {mname}({})", param_decls.join(", "));
         }
         if !m.exceptions.is_empty() {
             let exs: Vec<String> = m.exceptions.iter().map(|e| short_class_name(e)).collect();
@@ -187,7 +449,7 @@ fn decompile_method_indented(cf: &ClassFile, m: &MethodInfo, indent: &str) -> St
 
     out.push_str(" {\n");
     let insns = decode(&code.code);
-    let body = decompile_body(cf, m, &insns, &mut slot_names, &mut slot_types, &param_slots);
+    let body = decompile_body(cf, m, &insns, &mut slot_names, &mut slot_types, &param_slots, pool);
     let inner_indent = format!("{indent}    ");
     for line in body {
         let _ = writeln!(out, "{inner_indent}{line}");
@@ -229,6 +491,7 @@ fn decompile_body(
     slot_names: &mut HashMap<u16, String>,
     slot_types: &mut HashMap<u16, String>,
     param_slots: &[u16],
+    pool: Option<&HashMap<String, &ClassFile>>,
 ) -> Vec<String> {
     if insns.is_empty() {
         return Vec::new();
@@ -238,6 +501,7 @@ fn decompile_body(
     let mut leaders: BTreeSet<u32> = BTreeSet::new();
     leaders.insert(insns[0].pc);
     let code_ex = m.code.as_ref().map(|c| c.exception_table.as_slice()).unwrap_or(&[]);
+    let lvt = m.code.as_ref().map(|c| c.local_vars.as_slice()).unwrap_or(&[]);
     for ex in code_ex {
         leaders.insert(ex.start_pc as u32);
         leaders.insert(ex.end_pc as u32);
@@ -398,6 +662,7 @@ fn decompile_body(
         };
         let mut stmts = Vec::new();
         let mut ends_uncond = false;
+        let mut last_call_ret_ty: Option<String> = None;
 
         let mut j = 0;
         while j < slice.len() {
@@ -432,16 +697,21 @@ fn decompile_body(
                 }
                 0x15..=0x19 => {
                     if let Operand::Local(slot) = insn.operand {
-                        stack.push(local_name(slot, slot_names));
+                        stack.push(local_name_at(slot, insn.pc, lvt, slot_names));
                     }
                 }
                 0x1a..=0x2d => {
                     let slot = ((insn.opcode - 0x1a) % 4) as u16;
-                    stack.push(local_name(slot, slot_names));
+                    stack.push(local_name_at(slot, insn.pc, lvt, slot_names));
                 }
                 0x2e..=0x35 => {
                     let idx_e = pop(&mut stack);
                     let arr_e = pop(&mut stack);
+                    if let Some(ct) = last_call_ret_ty.take()
+                        && let Some(elem_ty) = ct.strip_suffix("[]")
+                    {
+                        last_call_ret_ty = Some(elem_ty.to_string());
+                    }
                     stack.push(format!("{arr_e}[{idx_e}]"));
                 }
                 0x36..=0x4e => {
@@ -471,12 +741,32 @@ fn decompile_body(
                         (s, ty)
                     };
                     let val = strip_outer_parens(&pop(&mut stack));
-                    let name = local_name(slot, slot_names);
+                    let call_ty = last_call_ret_ty.take();
+                    let inferred_final = if inferred_ty == "Object"
+                        && let Some(ct) = call_ty.as_deref()
+                        && ct != "void"
+                    {
+                        ct
+                    } else {
+                        inferred_ty
+                    };
+                    let ty_for_slot = slot_types
+                        .get(&slot)
+                        .map(String::as_str)
+                        .unwrap_or(inferred_final);
+                    // When LVT is stripped, assign a descriptive type-based name on first store.
+                    if !slot_names.contains_key(&slot) && !has_valid_lvt_at(slot, insn.pc, lvt) {
+                        let used: HashSet<String> = slot_names.values().cloned().collect();
+                        let tname = type_based_var_name(ty_for_slot, &used);
+                        slot_names.insert(slot, tname);
+                    }
+                    let name = local_name_at(slot, insn.pc, lvt, slot_names);
+                    let val = coerce_java_arg(&val, ty_for_slot);
                     if declared_locals.insert(slot) {
                         let ty = slot_types
                             .get(&slot)
                             .cloned()
-                            .unwrap_or_else(|| inferred_ty.to_string());
+                            .unwrap_or_else(|| inferred_final.to_string());
                         stmts.push(Stmt::Line(format!("{ty} {name} = {val};")));
                     } else if let Some(rhs) = val.strip_prefix(&format!("{name} + ")) {
                         stmts.push(Stmt::Line(format!("{name} += {rhs};")));
@@ -490,15 +780,43 @@ fn decompile_body(
                     let val = strip_outer_parens(&pop(&mut stack));
                     let idx_e = pop(&mut stack);
                     let arr_e = pop(&mut stack);
-                    let lhs = format!("{arr_e}[{idx_e}]");
-                    if val == format!("{lhs} + 1") {
-                        stmts.push(Stmt::Line(format!("{lhs}++;")));
-                    } else if val == format!("{lhs} - 1") {
-                        stmts.push(Stmt::Line(format!("{lhs}--;")));
-                    } else if let Some(rhs) = val.strip_prefix(&format!("{lhs} + ")) {
-                        stmts.push(Stmt::Line(format!("{lhs} += {rhs};")));
+                    // Fold inline array initializer: `new T[N]; dup; iconst_0; v0; *astore; dup; iconst_1; v1; *astore ...`
+                    if arr_e.starts_with("new ")
+                        && (arr_e.ends_with(']') || arr_e.ends_with('}'))
+                        && stack.last().is_some_and(|s| s == &arr_e)
+                        && idx_e.parse::<usize>().is_ok()
+                    {
+                        let elem = if insn.opcode == 0x55 {
+                            coerce_java_arg(&val, "char")
+                        } else {
+                            val
+                        };
+                        let updated = if arr_e.ends_with(']')
+                            && let Some(br) = arr_e.rfind('[')
+                        {
+                            format!("{}[]{{{elem}}}", &arr_e[..br])
+                        } else {
+                            format!("{}, {elem}}}", &arr_e[..arr_e.len() - 1])
+                        };
+                        if let Some(top) = stack.last_mut() {
+                            *top = updated;
+                        }
                     } else {
-                        stmts.push(Stmt::Line(format!("{lhs} = {val};")));
+                        let elem = if insn.opcode == 0x55 {
+                            coerce_java_arg(&val, "char")
+                        } else {
+                            val
+                        };
+                        let lhs = format!("{arr_e}[{idx_e}]");
+                        if elem == format!("{lhs} + 1") {
+                            stmts.push(Stmt::Line(format!("{lhs}++;")));
+                        } else if elem == format!("{lhs} - 1") {
+                            stmts.push(Stmt::Line(format!("{lhs}--;")));
+                        } else if let Some(rhs) = elem.strip_prefix(&format!("{lhs} + ")) {
+                            stmts.push(Stmt::Line(format!("{lhs} += {rhs};")));
+                        } else {
+                            stmts.push(Stmt::Line(format!("{lhs} = {elem};")));
+                        }
                     }
                 }
                 0x57 => {
@@ -576,7 +894,7 @@ fn decompile_body(
                         stack.swap(n - 1, n - 2);
                     }
                 }
-                // Binary arithmetic & bitwise
+                // Binary arithmetic & bitwise (with constant folding for obfuscated integer expressions)
                 0x60..=0x73 | 0x78..=0x83 => {
                     let b = pop(&mut stack);
                     let a = pop(&mut stack);
@@ -593,15 +911,34 @@ fn decompile_body(
                         0x80 | 0x81 => "|",
                         _ => "^",
                     };
-                    stack.push(format!("({a} {op} {b})"));
+                    let is_long = matches!(
+                        insn.opcode,
+                        0x61 | 0x65 | 0x69 | 0x6d | 0x71 | 0x79 | 0x7b | 0x7d | 0x7f | 0x81 | 0x83
+                    );
+                    if let Some(folded) = fold_const_binop(&a, op, &b, is_long) {
+                        stack.push(folded);
+                    } else {
+                        stack.push(format!("({a} {op} {b})"));
+                    }
                 }
                 0x74..=0x77 => {
                     let a = pop(&mut stack);
-                    stack.push(format!("-{a}"));
+                    if insn.opcode == 0x74
+                        && let Ok(n) = strip_outer_parens(&a).parse::<i32>()
+                    {
+                        stack.push(n.wrapping_neg().to_string());
+                    } else if insn.opcode == 0x75
+                        && let Some(s) = strip_outer_parens(&a).strip_suffix('L')
+                        && let Ok(n) = s.parse::<i64>()
+                    {
+                        stack.push(format!("{}L", n.wrapping_neg()));
+                    } else {
+                        stack.push(format!("-{a}"));
+                    }
                 }
                 0x84 => {
                     if let Operand::Iinc(slot, delta) = insn.operand {
-                        let name = local_name(slot, slot_names);
+                        let name = local_name_at(slot, insn.pc, lvt, slot_names);
                         let line = match delta {
                             1 => format!("{name}++;"),
                             -1 => format!("{name}--;"),
@@ -726,14 +1063,13 @@ fn decompile_body(
                     }
                 }
                 0xac..=0xb0 => {
-                    let mut v = strip_outer_parens(&pop(&mut stack));
-                    if insn.opcode == 0xac && parse_method_descriptor(&m.descriptor).1 == "boolean" {
-                        if v == "0" {
-                            v = "false".into();
-                        } else if v == "1" {
-                            v = "true".into();
-                        }
-                    }
+                    let v = strip_outer_parens(&pop(&mut stack));
+                    let v = if insn.opcode == 0xac {
+                        let rty = parse_method_descriptor(&m.descriptor).1;
+                        coerce_java_arg(&v, &rty)
+                    } else {
+                        v
+                    };
                     stmts.push(Stmt::Return(Some(v)));
                     ends_uncond = true;
                 }
@@ -759,19 +1095,17 @@ fn decompile_body(
                     if let Operand::Cp(idx) = insn.operand
                         && let Some((owner, name, _)) = cp_member_ref(&cf.constant_pool, idx)
                     {
-                        if owner == cf.this_class {
-                            stmts.push(Stmt::Line(format!("{name} = {val};")));
+                        let lhs = if owner == cf.this_class {
+                            name
                         } else {
-                            stmts.push(Stmt::Line(format!(
-                                "{}.{name} = {val};",
-                                short_class_name(&owner)
-                            )));
-                        }
+                            format!("{}.{name}", short_class_name(&owner))
+                        };
+                        stmts.push(Stmt::Line(format_assign(&lhs, &val)));
                     }
                 }
                 0xb4 => {
                     // getfield
-                    let obj = pop(&mut stack);
+                    let obj = wrap_receiver(&pop(&mut stack));
                     if let Operand::Cp(idx) = insn.operand
                         && let Some((_, name, _)) = cp_member_ref(&cf.constant_pool, idx)
                     {
@@ -781,11 +1115,12 @@ fn decompile_body(
                 0xb5 => {
                     // putfield
                     let val = strip_outer_parens(&pop(&mut stack));
-                    let obj = pop(&mut stack);
+                    let obj = wrap_receiver(&pop(&mut stack));
                     if let Operand::Cp(idx) = insn.operand
                         && let Some((_, name, _)) = cp_member_ref(&cf.constant_pool, idx)
                     {
-                        stmts.push(Stmt::Line(format!("{obj}.{name} = {val};")));
+                        let lhs = format!("{obj}.{name}");
+                        stmts.push(Stmt::Line(format_assign(&lhs, &val)));
                     }
                 }
                 0xb6..=0xb9 => {
@@ -802,17 +1137,35 @@ fn decompile_body(
                             .collect();
                         args.reverse();
                         for (arg, pty) in args.iter_mut().zip(ptys.iter()) {
-                            if pty == "boolean" {
-                                if arg == "0" {
-                                    *arg = "false".into();
-                                } else if arg == "1" {
-                                    *arg = "true".into();
-                                }
-                            }
+                            *arg = coerce_java_arg(arg, pty);
                         }
 
                         if insn.opcode == 0xb8 {
-                            // invokestatic
+                            // invokestatic — check if this is an obfuscated string decoder
+                            // (either in the same class or a sibling class in the same JAR/project)
+                            let target_cf = if owner == cf.this_class && name != m.name {
+                                Some(cf)
+                            } else if owner != cf.this_class {
+                                pool.and_then(|p| p.get(owner.as_str()).copied())
+                            } else {
+                                None
+                            };
+                            if rty == "String"
+                                && let Some(tcf) = target_cf
+                                && let Some(decrypted) = super::deobf::try_eval_string_decoder(
+                                    tcf,
+                                    &name,
+                                    &desc,
+                                    &args,
+                                    &cf.this_class,
+                                    &m.name,
+                                )
+                            {
+                                last_call_ret_ty = Some("String".into());
+                                stack.push(decrypted);
+                                j += 1;
+                                continue;
+                            }
                             let call = if owner == cf.this_class {
                                 format!("{name}({})", args.join(", "))
                             } else {
@@ -821,6 +1174,7 @@ fn decompile_body(
                             if rty == "void" {
                                 stmts.push(Stmt::Line(format!("{call};")));
                             } else {
+                                last_call_ret_ty = Some(rty.clone());
                                 stack.push(call);
                             }
                         } else {
@@ -831,11 +1185,29 @@ fn decompile_body(
                                     // Pop the duplicated `/*new*/Cls` if present on top of stack
                                     if stack.last().is_some_and(|s| s == &recv) {
                                         stack.pop();
-                                        stack.push(format!(
-                                            "new {}({})",
-                                            short_class_name(new_cls),
-                                            args.join(", ")
-                                        ));
+                                        let short_cls = short_class_name(new_cls);
+                                        if let Some(anon_cf) =
+                                            pool.and_then(|p| p.get(new_cls).copied())
+                                            && is_anonymous_class(anon_cf)
+                                            && let Some(inlined) =
+                                                format_anonymous_class(anon_cf, &args, pool)
+                                        {
+                                            last_call_ret_ty = Some(
+                                                anon_cf
+                                                    .interfaces
+                                                    .first()
+                                                    .or(anon_cf.super_class.as_ref())
+                                                    .map(|s| short_class_name(s))
+                                                    .unwrap_or(short_cls),
+                                            );
+                                            stack.push(inlined);
+                                        } else {
+                                            last_call_ret_ty = Some(short_cls.clone());
+                                            stack.push(format!(
+                                                "new {short_cls}({})",
+                                                args.join(", ")
+                                            ));
+                                        }
                                     } else {
                                         stmts.push(Stmt::Line(format!(
                                             "new {}({});",
@@ -866,24 +1238,34 @@ fn decompile_body(
                             } else {
                                 // Collapse `new StringBuilder().append(a).append(b).toString()` -> `a + b`
                                 // only at `.toString()` so stored `StringBuilder` locals never leak a marker!
-                                if owner == "java/lang/StringBuilder"
+                                // Collapse auto-unboxing (`n.intValue()` -> `n`) on plain local/field receivers
+                                // (keep explicit casts like `((Boolean) o).booleanValue()` untouched).
+                                if args.is_empty()
+                                    && is_unbox_call(&owner, &name)
+                                    && is_plain_ident(&recv)
+                                {
+                                    last_call_ret_ty = Some(rty.clone());
+                                    stack.push(recv);
+                                } else if owner == "java/lang/StringBuilder"
                                     && name == "toString"
                                     && args.is_empty()
                                     && let Some(concat) = collapse_string_builder(&recv)
                                 {
                                     stack.push(concat);
                                 } else {
+                                    let recv_w = wrap_receiver(&recv);
                                     let call = if insn.opcode == 0xb7
                                         && recv == "this"
                                         && cf.super_class.as_deref() == Some(owner.as_str())
                                     {
                                         format!("super.{name}({})", args.join(", "))
                                     } else {
-                                        format!("{recv}.{name}({})", args.join(", "))
+                                        format!("{recv_w}.{name}({})", args.join(", "))
                                     };
                                     if rty == "void" {
                                         stmts.push(Stmt::Line(format!("{call};")));
                                     } else {
+                                        last_call_ret_ty = Some(rty.clone());
                                         stack.push(call);
                                     }
                                 }
@@ -932,7 +1314,7 @@ fn decompile_body(
                     }
                 }
                 0xbe => {
-                    let arr = pop(&mut stack);
+                    let arr = wrap_receiver(&pop(&mut stack));
                     stack.push(format!("{arr}.length"));
                 }
                 0xbf => {
@@ -1040,7 +1422,12 @@ fn decompile_body(
     }
 
     // 3. Structure basic blocks into readable Java statements (if/else, while, switch, try/catch).
-    structure_blocks(&blocks, code_ex)
+    let lines = structure_blocks(&blocks, code_ex);
+    if let Some(p) = pool {
+        fold_enum_switch_maps(lines, p)
+    } else {
+        lines
+    }
 }
 
 fn format_invokedynamic(cf: &ClassFile, bsm_idx: u16, name: &str, args: &[String]) -> String {
@@ -1126,7 +1513,7 @@ fn format_invokedynamic(cf: &ClassFile, bsm_idx: u16, name: &str, args: &[String
                     slot += java_type_slots(pty);
                 }
                 let linsns = decode(&code.code);
-                let lbody = decompile_body(cf, lm, &linsns, &mut lnames, &mut ltypes, &pslots);
+                let lbody = decompile_body(cf, lm, &linsns, &mut lnames, &mut ltypes, &pslots, None);
                 if lbody.len() == 1 {
                     let line = lbody[0].trim();
                     let body_expr = line
@@ -1200,7 +1587,9 @@ fn structure_blocks(blocks: &[BasicBlock], ex_table: &[super::ExceptionEntry]) -
     if out.last().map(String::as_str) == Some("return;") {
         out.pop();
     }
-    lower_java_lines(out)
+    // Two passes so `while -> for` runs first and array `for`-each / nested loops fold cleanly on pass 2.
+    let pass1 = lower_java_lines(out);
+    lower_java_lines(pass1)
 }
 
 /// Post-pass lowerings on structured Java lines:
@@ -1211,6 +1600,237 @@ fn lower_java_lines(lines: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
+        // -3. Invert empty `if (COND) { } else { BODY }` -> `if (!COND) { BODY }`
+        if i + 2 < lines.len() {
+            let l0 = lines[i].trim();
+            let l1 = lines[i + 1].trim();
+            let indent = &lines[i][..lines[i].len() - l0.len()];
+            if let Some(cond) = l0.strip_prefix("if (").and_then(|s| s.strip_suffix(") {"))
+                && l1 == "} else {"
+            {
+                let close_if = format!("{indent}}}");
+                if let Some(rel_end) = lines[i + 2..].iter().position(|l| l == &close_if) {
+                    let end_idx = i + 2 + rel_end;
+                    out.push(format!("{indent}if ({}) {{", negate_cond(cond)));
+                    out.extend(lines[i + 2..=end_idx].iter().cloned());
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+
+        // -2. 2-stage `switch (str)` (javac hashCode + equals + int switch):
+        //     `T s = expr; int idx = -1; switch (s.hashCode()) { case H: if (s.equals("foo")) { idx = 0; } break; ... } switch (idx) { case 0: ... }`
+        if i + 4 < lines.len() {
+            let l0 = lines[i].trim();
+            let l1 = lines[i + 1].trim();
+            let l2 = lines[i + 2].trim();
+            let indent = &lines[i][..lines[i].len() - l0.len()];
+            if let Some((lhs0, orig_expr)) =
+                l0.strip_suffix(';').and_then(|s| s.split_once(" = "))
+                && let Some(svar) = lhs0.split_whitespace().last()
+                && let Some(idx_var) = l1
+                    .strip_prefix("int ")
+                    .and_then(|s| s.strip_suffix(" = -1;"))
+                && l2 == format!("switch ({svar}.hashCode()) {{")
+            {
+                let close_sw = format!("{indent}}}");
+                if let Some(rel_end1) = lines[i + 3..].iter().position(|l| l == &close_sw) {
+                    let end1 = i + 3 + rel_end1;
+                    let sw2_hdr = format!("{indent}switch ({idx_var}) {{");
+                    if end1 + 1 < lines.len()
+                        && lines[end1 + 1] == sw2_hdr
+                        && let Some(rel_end2) =
+                            lines[end1 + 2..].iter().position(|l| l == &close_sw)
+                    {
+                        let end2 = end1 + 2 + rel_end2;
+                        let mut idx_to_str: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+                        let eq_pat = format!("if ({svar}.equals(\"");
+                        let assign_pat = format!("{idx_var} = ");
+                        let mut k = i + 3;
+                        while k < end1 {
+                            let lt = lines[k].trim();
+                            if let Some(rest) = lt.strip_prefix(&eq_pat)
+                                && let Some(str_lit_end) = rest.find("\")) {")
+                            {
+                                let lit = format!("\"{}\"", &rest[..str_lit_end]);
+                                if k + 1 < end1
+                                    && let Some(num_s) = lines[k + 1]
+                                        .trim()
+                                        .strip_prefix(&assign_pat)
+                                        .and_then(|s| s.strip_suffix(';'))
+                                    && let Ok(num) = num_s.parse::<i32>()
+                                {
+                                    idx_to_str.entry(num).or_default().push(lit);
+                                }
+                            }
+                            k += 1;
+                        }
+                        if !idx_to_str.is_empty() {
+                            out.push(format!("{indent}switch ({orig_expr}) {{"));
+                            for ln in &lines[end1 + 2..end2] {
+                                let lt = ln.trim();
+                                let ln_ind = &ln[..ln.len() - lt.len()];
+                                if let Some(num_s) =
+                                    lt.strip_prefix("case ").and_then(|s| s.strip_suffix(':'))
+                                    && let Ok(num) = num_s.parse::<i32>()
+                                    && let Some(lits) = idx_to_str.get(&num)
+                                {
+                                    for lit in lits {
+                                        out.push(format!("{ln_ind}case {lit}:"));
+                                    }
+                                    continue;
+                                }
+                                out.push(ln.clone());
+                            }
+                            out.push(close_sw);
+                            i = end2 + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // -1.5. Array `for (T x : arrExpr)` (javac array for-each lowering):
+        //       `T[] arr = arrExpr; int len = arr.length; for (int idx = 0; idx < len; idx++) { T x = arr[idx]; ... }`
+        if i + 4 < lines.len() {
+            let l0 = lines[i].trim();
+            let l1 = lines[i + 1].trim();
+            let l2 = lines[i + 2].trim();
+            let l3 = lines[i + 3].trim();
+            let indent = &lines[i][..lines[i].len() - l0.len()];
+            if let Some((lhs0, arr_init)) = l0.strip_suffix(';').and_then(|s| s.split_once(" = "))
+                && lhs0.contains("[] ")
+                && let Some(arr_var) = lhs0.split_whitespace().last()
+                && let Some(len_var) = l1
+                    .strip_prefix("int ")
+                    .and_then(|s| s.strip_suffix(&format!(" = {arr_var}.length;")))
+                && let Some(rest_for) = l2.strip_prefix("for (int ")
+                && let Some((idx_var, for_tail)) = rest_for.split_once(" = 0; ")
+                && for_tail == format!("{idx_var} < {len_var}; {idx_var}++) {{")
+                && let Some(elem_decl) = l3.strip_suffix(&format!(" = {arr_var}[{idx_var}];"))
+            {
+                let close_for = format!("{indent}}}");
+                if let Some(rel_end) = lines[i + 4..].iter().position(|l| l == &close_for) {
+                    let end_idx = i + 4 + rel_end;
+                    let used_in_body = lines[i + 4..end_idx].iter().any(|l| {
+                        contains_ident(l, arr_var)
+                            || contains_ident(l, idx_var)
+                            || contains_ident(l, len_var)
+                    });
+                    if !used_in_body {
+                        out.push(format!("{indent}for ({elem_decl} : {arr_init}) {{"));
+                        out.extend(lines[i + 4..=end_idx].iter().cloned());
+                        i = end_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // -1. `try (Type res = init) { BODY }` (javac try-with-resources lowering):
+        //     `Type res = init;`
+        //     `try { BODY; res.close(); [return X;] } catch (Throwable t1) { }`
+        //     `try { res.close(); } catch (Throwable t2) { t1.addSuppressed(t2); } throw t1;`
+        if i + 5 < lines.len() {
+            let l0 = lines[i].trim();
+            let l1 = lines[i + 1].trim();
+            let indent = &lines[i][..lines[i].len() - l0.len()];
+            if l1 == "try {"
+                && let Some(decl_no_semi) = l0.strip_suffix(';')
+                && let Some((lhs, _rhs)) = decl_no_semi.split_once(" = ")
+                && let Some(res_var) = lhs.split_whitespace().last()
+                && lhs.split_whitespace().count() >= 2
+            {
+                let catch_prefix = format!("{indent}}} catch (Throwable ");
+                if let Some(rel_catch) = lines[i + 2..].iter().position(|l| l.starts_with(&catch_prefix)) {
+                    let catch_idx = i + 2 + rel_catch;
+                    if let Some(ex1) = lines[catch_idx]
+                        .strip_prefix(&catch_prefix)
+                        .and_then(|s| s.strip_suffix(") {"))
+                    {
+                        let throw_line = format!("{indent}throw {ex1};");
+                        let close_stmt = format!("{res_var}.close();");
+                        let suppressed_pat = format!("{ex1}.addSuppressed(");
+                        if let Some(rel_throw) = lines[catch_idx + 1..].iter().position(|l| l == &throw_line) {
+                            let throw_idx = catch_idx + 1 + rel_throw;
+                            let has_suppressed = lines[catch_idx + 1..throw_idx]
+                                .iter()
+                                .any(|l| l.contains(&suppressed_pat));
+                            if has_suppressed {
+                                out.push(format!("{indent}try ({decl_no_semi}) {{"));
+                                let mut body: Vec<String> = lines[i + 2..catch_idx]
+                                    .iter()
+                                    .filter(|l| l.trim() != close_stmt)
+                                    .cloned()
+                                    .collect();
+                                // Simplify `Type tmp = EXPR; return tmp;` -> `return EXPR;`
+                                if body.len() >= 2
+                                    && let Some(ret_var) = body
+                                        .last()
+                                        .and_then(|l| l.trim().strip_prefix("return "))
+                                        .and_then(|s| s.strip_suffix(';'))
+                                {
+                                    let prev_t = body[body.len() - 2].trim().to_string();
+                                    let prev_ind = &body[body.len() - 2]
+                                        [..body[body.len() - 2].len() - prev_t.len()];
+                                    if let Some((plhs, prhs)) =
+                                        prev_t.strip_suffix(';').and_then(|s| s.split_once(" = "))
+                                        && plhs.split_whitespace().last() == Some(ret_var)
+                                    {
+                                        let ret_line = format!("{prev_ind}return {prhs};");
+                                        body.pop();
+                                        body.pop();
+                                        body.push(ret_line);
+                                    }
+                                }
+                                out.extend(body);
+                                out.push(format!("{indent}}}"));
+                                i = throw_idx + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0.5. Fold `while (true) { if (COND) break; ... }` -> `while (!COND) { ... }`
+        if i + 2 < lines.len() {
+            let l0 = lines[i].trim();
+            let indent = &lines[i][..lines[i].len() - l0.len()];
+            if l0 == "while (true) {" {
+                let close_line = format!("{indent}}}");
+                if let Some(rel_close) = lines[i + 1..].iter().position(|l| l == &close_line) {
+                    let close_idx = i + 1 + rel_close;
+                    let first_t = lines[i + 1].trim();
+                    let folded_cond = if let Some(c) = first_t
+                        .strip_prefix("if (")
+                        .and_then(|s| s.strip_suffix(") break;"))
+                    {
+                        Some((negate_cond(c), i + 2))
+                    } else if i + 3 < close_idx
+                        && let Some(c) = first_t
+                            .strip_prefix("if (")
+                            .and_then(|s| s.strip_suffix(") {"))
+                        && lines[i + 2].trim() == "break;"
+                        && lines[i + 3].trim() == "}"
+                    {
+                        Some((negate_cond(c), i + 4))
+                    } else {
+                        None
+                    };
+                    if let Some((wcond, body_start)) = folded_cond {
+                        out.push(format!("{indent}while ({wcond}) {{"));
+                        out.extend(lines[body_start..=close_idx].iter().cloned());
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // 0. `synchronized (LOCK) { ... }` block
         if i + 2 < lines.len() {
             let l0 = lines[i].trim();
@@ -1323,6 +1943,107 @@ fn lower_java_lines(lines: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Fold `javac` synthetic enum switches (`switch (Outer$1.$SwitchMap$pkg$Enum[x.ordinal()]) { case 1: ... }`)
+/// into clean `switch (x) { case RED: ... }` by reading the `$SwitchMap$` table from `<clinit>` in `pool`.
+fn fold_enum_switch_maps(
+    lines: Vec<String>,
+    pool: &HashMap<String, &ClassFile>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let lt = lines[i].trim();
+        let indent = &lines[i][..lines[i].len() - lt.len()];
+        if let Some(inner) = lt.strip_prefix("switch (").and_then(|s| s.strip_suffix(") {"))
+            && let Some((arr_part, idx_part)) = inner.split_once('[')
+            && arr_part.contains("$SwitchMap$")
+            && let Some(enum_expr) = idx_part.strip_suffix(".ordinal()]")
+            && let Some(case_map) = resolve_switch_map(arr_part, pool)
+        {
+            let close_sw = format!("{indent}}}");
+            if let Some(rel_end) = lines[i + 1..].iter().position(|l| l == &close_sw) {
+                let end_idx = i + 1 + rel_end;
+                out.push(format!("{indent}switch ({enum_expr}) {{"));
+                for ln in &lines[i + 1..end_idx] {
+                    let t = ln.trim();
+                    let ln_ind = &ln[..ln.len() - t.len()];
+                    if let Some(num_s) = t.strip_prefix("case ").and_then(|s| s.strip_suffix(':'))
+                        && let Ok(num) = num_s.parse::<i32>()
+                        && let Some(cname) = case_map.get(&num)
+                    {
+                        out.push(format!("{ln_ind}case {cname}:"));
+                        continue;
+                    }
+                    out.push(ln.clone());
+                }
+                out.push(close_sw);
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Scan the synthetic switch-map helper class's `<clinit>` for `field[Enum.CONST.ordinal()] = K`.
+fn resolve_switch_map(
+    arr_expr: &str,
+    pool: &HashMap<String, &ClassFile>,
+) -> Option<BTreeMap<i32, String>> {
+    let (owner_hint, field_name) = arr_expr.rsplit_once('.')?;
+    let helper_cf = pool
+        .iter()
+        .find(|(k, _)| {
+            let dot = k.replace(['/', '$'], ".");
+            dot == owner_hint || dot.ends_with(&format!(".{owner_hint}"))
+        })
+        .map(|(_, v)| *v)?;
+    let clinit = helper_cf.methods.iter().find(|m| m.name == "<clinit>")?;
+    let code = clinit.code.as_ref()?;
+    let insns = decode(&code.code);
+    let mut map = BTreeMap::new();
+    let mut in_target_field = false;
+    let mut last_enum_const: Option<String> = None;
+    let mut last_int: Option<i32> = None;
+    for ins in &insns {
+        match ins.opcode {
+            0xb2 => {
+                // getstatic
+                if let Operand::Cp(idx) = ins.operand
+                    && let Some((_, fname, _)) = cp_member_ref(&helper_cf.constant_pool, idx)
+                {
+                    if fname == field_name {
+                        in_target_field = true;
+                        last_enum_const = None;
+                        last_int = None;
+                    } else if in_target_field {
+                        last_enum_const = Some(fname);
+                    }
+                }
+            }
+            0x02..=0x08 => last_int = Some((ins.opcode as i32) - 3),
+            0x10 | 0x11 => {
+                if let Operand::Int(v) = ins.operand {
+                    last_int = Some(v);
+                }
+            }
+            0x4f => {
+                // iastore
+                if in_target_field
+                    && let (Some(cname), Some(k)) = (last_enum_const.take(), last_int.take())
+                {
+                    map.insert(k, cname);
+                }
+                in_target_field = false;
+            }
+            _ => {}
+        }
+    }
+    if map.is_empty() { None } else { Some(map) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_region(
     blocks: &[BasicBlock],
@@ -1385,6 +2106,7 @@ fn emit_region(
             let inner_skip = after_try_pc.or(skip_goto);
 
             out.push(format!("{indent}try {{"));
+            let try_body_start = out.len();
             emit_region(
                 blocks,
                 pc_to_idx,
@@ -1399,6 +2121,7 @@ fn emit_region(
                 handler_starts,
                 out,
             );
+            let mut branch_ranges: Vec<(usize, usize)> = vec![(try_body_start, out.len())];
             for (pos, &(h_idx, h)) in h_entries.iter().enumerate() {
                 if emitted[h_idx] {
                     continue;
@@ -1419,11 +2142,13 @@ fn emit_region(
                     ex_name = vname.to_string();
                     skip_first = true;
                 }
+                let is_finally = h.catch_type.is_none();
                 if let Some(ct) = h.catch_type.as_deref() {
                     out.push(format!("{indent}}} catch ({} {ex_name}) {{", short_class_name(ct)));
                 } else {
                     out.push(format!("{indent}}} finally {{"));
                 }
+                let clause_body_start = out.len();
                 emitted[h_idx] = true;
                 let hb = &blocks[h_idx];
                 let start_st = usize::from(skip_first);
@@ -1444,7 +2169,7 @@ fn emit_region(
                 match h_last {
                     Some(Stmt::Return(Some(v))) => out.push(format!("{indent}    return {v};")),
                     Some(Stmt::Return(None)) => out.push(format!("{indent}    return;")),
-                    Some(Stmt::Throw(ex)) if h.catch_type.is_some() => {
+                    Some(Stmt::Throw(ex)) if !is_finally => {
                         out.push(format!("{indent}    throw {ex};"));
                     }
                     Some(Stmt::Goto(t)) if inner_skip != Some(*t) && hb.fallthrough != Some(*t) && pc_to_idx.get(t).copied() != Some(h_idx + 1) => {
@@ -1477,6 +2202,44 @@ fn emit_region(
                         handler_starts,
                         out,
                     );
+                }
+                if is_finally {
+                    // Strip trailing compiler-generated `throw <ex_name>;` at the end of `finally`.
+                    let throw_pat = format!("throw {ex_name};");
+                    while out.len() > clause_body_start
+                        && out.last().is_some_and(|l| l.trim() == throw_pat)
+                    {
+                        out.pop();
+                    }
+                    // Deduplicate identical trailing `finally` lines from the `try` and `catch` blocks.
+                    let fin_lines: Vec<String> = out[clause_body_start..]
+                        .iter()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if !fin_lines.is_empty() {
+                        let mut to_remove: Vec<usize> = Vec::new();
+                        for &(bs, be) in &branch_ranges {
+                            let body_slice = &out[bs..be];
+                            if body_slice.len() >= fin_lines.len() {
+                                let tail_start = be - fin_lines.len();
+                                let matches_fin = out[tail_start..be]
+                                    .iter()
+                                    .zip(fin_lines.iter())
+                                    .all(|(a, b)| a.trim() == b);
+                                if matches_fin {
+                                    for idx_rm in tail_start..be {
+                                        to_remove.push(idx_rm);
+                                    }
+                                }
+                            }
+                        }
+                        for idx_rm in to_remove.into_iter().rev() {
+                            out.remove(idx_rm);
+                        }
+                    }
+                } else {
+                    branch_ranges.push((clause_body_start, out.len()));
                 }
             }
             out.push(format!("{indent}}}"));
@@ -2011,10 +2774,19 @@ fn emit_region(
 /// Simplify boolean comparisons like `x.equals("a") == 0` -> `!x.equals("a")`
 /// and `(x instanceof Foo) != 0` -> `x instanceof Foo`.
 fn simplify_bool_cond(cond: &str) -> String {
+    let c = strip_outer_parens(cond);
+    if let Some(inner) = c.strip_suffix(" ? 1 : 0") {
+        return simplify_bool_cond(inner);
+    }
+    if let Some(inner) = c.strip_suffix(" ? 0 : 1") {
+        return negate_cond(&simplify_bool_cond(inner));
+    }
     let looks_bool = |lhs: &str| -> bool {
         lhs.contains(" instanceof ")
             || lhs.contains(".equals(")
             || lhs.contains(".equalsIgnoreCase(")
+            || lhs.contains(".areEqual(")
+            || lhs.contains(".booleanValue()")
             || lhs.contains(".isEmpty()")
             || lhs.contains(".hasNext()")
             || lhs.contains(".contains(")
@@ -2026,18 +2798,18 @@ fn simplify_bool_cond(cond: &str) -> String {
             || lhs.contains(".can")
             || lhs.contains(".openProgram(")
     };
-    if let Some(lhs) = cond.strip_suffix(" != 0")
+    if let Some(lhs) = c.strip_suffix(" != 0")
         && looks_bool(lhs)
     {
         return strip_outer_parens(lhs);
     }
-    if let Some(lhs) = cond.strip_suffix(" == 0")
+    if let Some(lhs) = c.strip_suffix(" == 0")
         && looks_bool(lhs)
     {
         let inner = strip_outer_parens(lhs);
         return format!("!{inner}");
     }
-    cond.to_string()
+    c
 }
 
 fn local_name(slot: u16, names: &mut HashMap<u16, String>) -> String {
@@ -2045,6 +2817,824 @@ fn local_name(slot: u16, names: &mut HashMap<u16, String>) -> String {
         .entry(slot)
         .or_insert_with(|| format!("var{slot}"))
         .clone()
+}
+
+/// PC-scoped local variable lookup using `LocalVariableTable` ranges so reused slots
+/// (such as `catch` variables) don't pick up stale names from an earlier PC range,
+/// while ignoring poisoned/illegal obfuscator LVT names.
+fn local_name_at(
+    slot: u16,
+    pc: u32,
+    lvt: &[LocalVarEntry],
+    names: &mut HashMap<u16, String>,
+) -> String {
+    // Prefer an exact range match first; fall back to `start_pc` right after `astore` (pc + 1..=2).
+    if let Some(e) = lvt.iter().find(|e| {
+        e.index == slot
+            && pc >= e.start_pc as u32
+            && pc < (e.start_pc as u32) + (e.length as u32)
+            && is_valid_java_ident(&e.name)
+    }) {
+        return e.name.clone();
+    }
+    if let Some(e) = lvt.iter().find(|e| {
+        e.index == slot
+            && pc + 2 >= e.start_pc as u32
+            && pc < (e.start_pc as u32) + (e.length as u32)
+            && is_valid_java_ident(&e.name)
+    }) {
+        return e.name.clone();
+    }
+    local_name(slot, names)
+}
+
+fn has_valid_lvt_at(slot: u16, pc: u32, lvt: &[LocalVarEntry]) -> bool {
+    lvt.iter().any(|e| {
+        e.index == slot
+            && pc + 2 >= e.start_pc as u32
+            && pc < (e.start_pc as u32) + (e.length as u32)
+            && is_valid_java_ident(&e.name)
+    })
+}
+
+fn is_java_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "try"
+            | "void"
+            | "volatile"
+            | "while"
+            | "true"
+            | "false"
+            | "null"
+            | "_"
+    )
+}
+
+fn is_valid_java_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || is_java_keyword(s) {
+        return false;
+    }
+    let first = b[0];
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    b[1..]
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
+}
+
+/// Sanitize obfuscated/keyword/Unicode identifiers into valid Java identifiers.
+/// Returns `(sanitized_name, was_renamed)`.
+fn sanitize_java_ident(s: &str, prefix: &str) -> (String, bool) {
+    if is_valid_java_ident(s) {
+        return (s.to_string(), false);
+    }
+    if is_java_keyword(s) {
+        return (format!("{prefix}_{s}"), true);
+    }
+    // Deterministic 16-bit FNV-1a hash for invisible/Unicode/illegal names.
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in s.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    (format!("{prefix}_{:04x}", h & 0xffff), true)
+}
+
+/// Generate a readable variable name from a Java type when `LocalVariableTable` is stripped.
+fn type_based_var_name(ty: &str, used: &HashSet<String>) -> String {
+    let base_no_gen = ty.split('<').next().unwrap_or(ty).trim();
+    let is_arr = base_no_gen.ends_with("[]");
+    let elem = base_no_gen.trim_end_matches("[]").trim();
+    let simple = elem.rsplit('.').next().unwrap_or(elem);
+
+    let stem: String = if is_arr {
+        match simple {
+            "byte" => "bytes".into(),
+            "char" => "chars".into(),
+            "int" => "ints".into(),
+            "long" => "longs".into(),
+            "String" => "strs".into(),
+            "Object" => "arr".into(),
+            other => {
+                let mut s = lower_camel(other);
+                if !s.ends_with('s') {
+                    s.push('s');
+                }
+                s
+            }
+        }
+    } else {
+        match simple {
+            "String" => "str".into(),
+            "StringBuilder" | "StringBuffer" => "sb".into(),
+            "Iterator" | "ListIterator" => "it".into(),
+            "List" | "ArrayList" | "LinkedList" => "list".into(),
+            "Map" | "HashMap" | "TreeMap" | "LinkedHashMap" => "map".into(),
+            "Set" | "HashSet" | "TreeSet" => "set".into(),
+            "BufferedReader" | "Reader" => "reader".into(),
+            "BufferedWriter" | "Writer" => "writer".into(),
+            "InputStream" => "inStream".into(),
+            "OutputStream" => "outStream".into(),
+            "Throwable" | "Exception" | "RuntimeException" | "IOException" => "ex".into(),
+            "Class" => "cls".into(),
+            "Object" => "obj".into(),
+            "boolean" => "flag".into(),
+            "char" => "ch".into(),
+            "int" => "n".into(),
+            "long" => "l".into(),
+            "double" => "d".into(),
+            "float" => "f".into(),
+            "byte" => "b".into(),
+            "short" => "s".into(),
+            other => lower_camel(other),
+        }
+    };
+    let stem = if is_valid_java_ident(&stem) {
+        stem
+    } else {
+        "v".into()
+    };
+    if !used.contains(&stem) {
+        return stem;
+    }
+    for n in 2..=999 {
+        let cand = format!("{stem}{n}");
+        if !used.contains(&cand) {
+            return cand;
+        }
+    }
+    format!("{stem}_x")
+}
+
+fn lower_camel(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_ascii_lowercase(), chars.as_str()),
+        None => "v".into(),
+    }
+}
+
+/// Fold constant integer/long binary expressions (defeats XOR/arithmetic constant obfuscation).
+fn fold_const_binop(a: &str, op: &str, b: &str, is_long: bool) -> Option<String> {
+    let a = strip_outer_parens(a);
+    let b = strip_outer_parens(b);
+    if is_long {
+        let av = a.strip_suffix('L').unwrap_or(&a).parse::<i64>().ok()?;
+        let bv = b.strip_suffix('L').unwrap_or(&b).parse::<i64>().ok()?;
+        let res = match op {
+            "+" => av.wrapping_add(bv),
+            "-" => av.wrapping_sub(bv),
+            "*" => av.wrapping_mul(bv),
+            "/" => av.checked_div(bv)?,
+            "%" => av.checked_rem(bv)?,
+            "<<" => av.wrapping_shl((bv & 63) as u32),
+            ">>" => av.wrapping_shr((bv & 63) as u32),
+            ">>>" => ((av as u64).wrapping_shr((bv & 63) as u32)) as i64,
+            "&" => av & bv,
+            "|" => av | bv,
+            "^" => av ^ bv,
+            _ => return None,
+        };
+        Some(format!("{res}L"))
+    } else {
+        let av = a.parse::<i32>().ok()?;
+        let bv = b.parse::<i32>().ok()?;
+        let res = match op {
+            "+" => av.wrapping_add(bv),
+            "-" => av.wrapping_sub(bv),
+            "*" => av.wrapping_mul(bv),
+            "/" => av.checked_div(bv)?,
+            "%" => av.checked_rem(bv)?,
+            "<<" => av.wrapping_shl((bv & 31) as u32),
+            ">>" => av.wrapping_shr((bv & 31) as u32),
+            ">>>" => ((av as u32).wrapping_shr((bv & 31) as u32)) as i32,
+            "&" => av & bv,
+            "|" => av | bv,
+            "^" => av ^ bv,
+            _ => return None,
+        };
+        Some(res.to_string())
+    }
+}
+
+/// Coerce integer/ternary expressions into valid Java `boolean` or `char` literals
+/// when the target descriptor type is `boolean` (`Z`) or `char` (`C`).
+fn coerce_java_arg(val: &str, ty: &str) -> String {
+    let v = strip_outer_parens(val);
+    if ty == "boolean" {
+        if v == "0" {
+            return "false".into();
+        }
+        if v == "1" {
+            return "true".into();
+        }
+        if let Some(cond) = v.strip_suffix(" ? 1 : 0") {
+            return strip_outer_parens(cond);
+        }
+        if let Some(cond) = v.strip_suffix(" ? 0 : 1") {
+            return negate_cond(&strip_outer_parens(cond));
+        }
+    } else if ty == "char"
+        && let Ok(code) = v.parse::<u16>()
+    {
+        return match code {
+            0 => "'\\0'".into(),
+            9 => "'\\t'".into(),
+            10 => "'\\n'".into(),
+            13 => "'\\r'".into(),
+            39 => "'\\''".into(),
+            92 => "'\\\\'".into(),
+            32..=126 => format!("'{}'", code as u8 as char),
+            _ => format!("(char) {code}"),
+        };
+    } else if ty == "Object" {
+        // Auto-boxing: unwrap `Integer.valueOf(10)` -> `10` when passed to an `Object` / generic parameter.
+        for prefix in [
+            "Integer.valueOf(",
+            "Long.valueOf(",
+            "Double.valueOf(",
+            "Float.valueOf(",
+            "Boolean.valueOf(",
+            "Character.valueOf(",
+            "Byte.valueOf(",
+            "Short.valueOf(",
+        ] {
+            if let Some(inner) = v.strip_prefix(prefix).and_then(|s| s.strip_suffix(')'))
+                && !inner.starts_with('"')
+                && !inner.contains(',')
+            {
+                return inner.to_string();
+            }
+        }
+    }
+    v
+}
+
+fn format_assign(lhs: &str, val: &str) -> String {
+    if val == format!("{lhs} + 1") {
+        format!("{lhs}++;")
+    } else if val == format!("{lhs} - 1") {
+        format!("{lhs}--;")
+    } else if let Some(rhs) = val.strip_prefix(&format!("{lhs} + ")) {
+        format!("{lhs} += {rhs};")
+    } else if let Some(rhs) = val.strip_prefix(&format!("{lhs} - ")) {
+        format!("{lhs} -= {rhs};")
+    } else {
+        format!("{lhs} = {val};")
+    }
+}
+
+fn is_unbox_call(owner: &str, name: &str) -> bool {
+    matches!(
+        (owner, name),
+        ("java/lang/Integer", "intValue")
+            | ("java/lang/Long", "longValue")
+            | ("java/lang/Short", "shortValue")
+            | ("java/lang/Byte", "byteValue")
+            | ("java/lang/Double", "doubleValue")
+            | ("java/lang/Float", "floatValue")
+            | ("java/lang/Boolean", "booleanValue")
+            | ("java/lang/Character", "charValue")
+    )
+}
+
+fn is_plain_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(ident) {
+        let abs = start + pos;
+        let end = abs + ident.len();
+        let left_ok = abs == 0 || !is_id(hb[abs - 1]);
+        let right_ok = end >= hb.len() || !is_id(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Wrap a cast expression like `(Boolean) o` in parentheses when used as a `.member` receiver
+/// (`((Boolean) o).booleanValue()`).
+fn wrap_receiver(s: &str) -> String {
+    if s.starts_with('(') && s.contains(") ") && strip_outer_parens(s) == s {
+        format!("({s})")
+    } else {
+        s.to_string()
+    }
+}
+
+/// True for compiler-generated `javac` enum switch-map helper classes (e.g. `Outer$1`
+/// containing only `$SwitchMap$*` fields and `<clinit>`).
+fn is_synthetic_switchmap_class(cf: &ClassFile) -> bool {
+    !cf.fields.is_empty()
+        && cf.fields.iter().all(|f| f.name.starts_with("$SwitchMap$"))
+        && cf.methods.iter().all(|m| m.name == "<clinit>")
+}
+
+/// True if `cf` is an anonymous inner class (`Outer$1`, `Outer$2`, ...) with purely numeric
+/// suffix after the last `$`.
+fn is_anonymous_class(cf: &ClassFile) -> bool {
+    if is_synthetic_switchmap_class(cf) {
+        return false;
+    }
+    if let Some((_, suffix)) = cf.this_class.rsplit_once('$') {
+        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+/// True if `cf` should be omitted as a standalone top-level file during JAR/project export
+/// because it is either a synthetic `$SwitchMap$` helper or a named member inner class whose
+/// enclosing outer class is present in `pool`.
+pub fn is_nested_or_synthetic_inner(
+    cf: &ClassFile,
+    pool: &HashMap<String, &ClassFile>,
+) -> bool {
+    if is_synthetic_switchmap_class(cf) {
+        return true;
+    }
+    cf.inner_classes.iter().any(|ic| {
+        ic.inner == cf.this_class
+            && ic.inner_name.is_some()
+            && ic
+                .outer
+                .as_deref()
+                .is_some_and(|o| o != cf.this_class && pool.contains_key(o))
+    })
+}
+
+/// Inline a small anonymous inner class (`new Outer$1(args)`) as `new SuperType(args) { ... }`.
+fn format_anonymous_class(
+    anon_cf: &ClassFile,
+    args: &[String],
+    pool: Option<&HashMap<String, &ClassFile>>,
+) -> Option<String> {
+    let visible: Vec<&MethodInfo> = anon_cf
+        .methods
+        .iter()
+        .filter(|m| {
+            m.name != "<init>"
+                && m.name != "<clinit>"
+                && (m.access_flags & super::ACC_SYNTHETIC) == 0
+        })
+        .collect();
+    if visible.is_empty() || visible.len() > 2 {
+        return None;
+    }
+    let super_ty = anon_cf
+        .interfaces
+        .first()
+        .or(anon_cf.super_class.as_ref())
+        .map(|s| short_class_name(s))?;
+    // Drop synthetic enclosing `this` argument if the first ctor arg is `this`.
+    let clean_args: Vec<&str> = args
+        .iter()
+        .enumerate()
+        .filter(|&(idx, a)| !(idx == 0 && a == "this"))
+        .map(|(_, a)| a.as_str())
+        .collect();
+    let mut parts = Vec::new();
+    for m in visible {
+        let rendered = decompile_method_indented(anon_cf, m, "", pool);
+        let one_line: Vec<&str> = rendered.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if one_line.len() > 6 {
+            return None;
+        }
+        parts.push(one_line.join(" "));
+    }
+    Some(format!(
+        "new {super_ty}({}) {{ {} }}",
+        clean_args.join(", "),
+        parts.join(" ")
+    ))
+}
+
+/// True when `m` is the compiler-synthesized empty default constructor
+/// (`public Foo() { super(); }`) of a class extending `java.lang.Object`.
+fn is_trivial_default_ctor(cf: &ClassFile, m: &MethodInfo) -> bool {
+    if m.name != "<init>" || m.descriptor != "()V" {
+        return false;
+    }
+    if cf.super_class.as_deref() != Some("java/lang/Object") {
+        return false;
+    }
+    if let Some(code) = &m.code {
+        let insns = decode(&code.code);
+        return insns.len() == 3
+            && insns[0].opcode == 0x2a
+            && insns[1].opcode == 0xb7
+            && insns[2].opcode == 0xb1;
+    }
+    false
+}
+
+/// Extract fully-qualified class references (e.g. `java.io.BufferedReader`) from `body`,
+/// shorten non-colliding ones to simple names, and return sorted `import` lines (skipping
+/// `java.lang.*` and same-package types).
+fn lift_java_imports(
+    this_pkg: Option<&str>,
+    this_simple: &str,
+    body: &str,
+) -> (Vec<String>, String) {
+    const JAVA_LANG_RESERVED: &[&str] = &[
+        "Object", "String", "System", "Integer", "Long", "Short", "Byte", "Boolean",
+        "Character", "Float", "Double", "Number", "Math", "Class", "Enum", "Record",
+        "Throwable", "Exception", "RuntimeException", "Error", "Thread", "Runnable",
+        "StringBuilder", "StringBuffer", "CharSequence", "Comparable", "Iterable",
+        "AutoCloseable", "Override", "SuppressWarnings", "Deprecated", "Void",
+    ];
+
+    // 1. Collect all candidate FQNs outside string/char literals and `//` comments.
+    let mut simple_to_fqns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'"' || ch == b'\'' {
+            let q = ch;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_ascii_lowercase() {
+            let start = i;
+            let prev_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric()
+                    || bytes[start - 1] == b'_'
+                    || bytes[start - 1] == b'$'
+                    || bytes[start - 1] == b'.');
+            if prev_ok {
+                let mut cur = start;
+                let mut pkg_segs = 0usize;
+                let mut found_cls: Option<(usize, usize)> = None;
+                loop {
+                    let seg_start = cur;
+                    while cur < bytes.len()
+                        && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_')
+                    {
+                        cur += 1;
+                    }
+                    if cur == seg_start {
+                        break;
+                    }
+                    let seg = &body[seg_start..cur];
+                    if seg.as_bytes()[0].is_ascii_lowercase() {
+                        pkg_segs += 1;
+                        if cur < bytes.len() && bytes[cur] == b'.' {
+                            cur += 1;
+                            continue;
+                        }
+                        break;
+                    } else if seg.as_bytes()[0].is_ascii_uppercase() && pkg_segs >= 2 {
+                        found_cls = Some((seg_start, cur));
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((cls_start, cls_end)) = found_cls {
+                    let next_ok = cls_end >= bytes.len()
+                        || !(bytes[cls_end].is_ascii_alphanumeric()
+                            || bytes[cls_end] == b'_'
+                            || bytes[cls_end] == b'$');
+                    if next_ok {
+                        let fqn = &body[start..cls_end];
+                        let simp = &body[cls_start..cls_end];
+                        simple_to_fqns
+                            .entry(simp.to_string())
+                            .or_default()
+                            .insert(fqn.to_string());
+                        i = cls_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Keep only unambiguous simple names that don't clash with `this_simple` or `java.lang`.
+    let mut replace_map: HashMap<String, String> = HashMap::new();
+    let mut imports: BTreeSet<String> = BTreeSet::new();
+    for (simp, fqns) in &simple_to_fqns {
+        if fqns.len() != 1
+            || simp == this_simple
+            || JAVA_LANG_RESERVED.contains(&simp.as_str())
+        {
+            continue;
+        }
+        let fqn = fqns.iter().next().unwrap();
+        let pkg = fqn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        replace_map.insert(fqn.clone(), simp.clone());
+        if pkg != "java.lang" && this_pkg != Some(pkg) {
+            imports.insert(fqn.clone());
+        }
+    }
+    if replace_map.is_empty() {
+        return (Vec::new(), body.to_string());
+    }
+
+    // 3. Rewrite occurrences outside strings/comments.
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let st = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&body[st..i]);
+            continue;
+        }
+        if ch == b'"' || ch == b'\'' {
+            let st = i;
+            let q = ch;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&body[st..i]);
+            continue;
+        }
+        if ch.is_ascii_lowercase() {
+            let start = i;
+            let prev_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric()
+                    || bytes[start - 1] == b'_'
+                    || bytes[start - 1] == b'$'
+                    || bytes[start - 1] == b'.');
+            if prev_ok {
+                let mut cur = start;
+                let mut pkg_segs = 0usize;
+                let mut found_end = None;
+                loop {
+                    let seg_start = cur;
+                    while cur < bytes.len()
+                        && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_')
+                    {
+                        cur += 1;
+                    }
+                    if cur == seg_start {
+                        break;
+                    }
+                    let seg = &body[seg_start..cur];
+                    if seg.as_bytes()[0].is_ascii_lowercase() {
+                        pkg_segs += 1;
+                        if cur < bytes.len() && bytes[cur] == b'.' {
+                            cur += 1;
+                            continue;
+                        }
+                        break;
+                    } else if seg.as_bytes()[0].is_ascii_uppercase() && pkg_segs >= 2 {
+                        found_end = Some(cur);
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(end) = found_end {
+                    let fqn = &body[start..end];
+                    if let Some(simp) = replace_map.get(fqn) {
+                        out.push_str(simp);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_char = body[i..].chars().next().unwrap();
+        out.push(ch_char);
+        i += ch_char.len_utf8();
+    }
+
+    (imports.into_iter().collect(), out)
+}
+
+/// True for compiler-generated `record` methods (`toString`/`hashCode`/`equals` via
+/// `ObjectMethods.bootstrap`, trivial component accessors, and the default canonical constructor).
+fn is_synthetic_record_method(cf: &ClassFile, m: &MethodInfo) -> bool {
+    let (ptys, _) = parse_method_descriptor(&m.descriptor);
+    // Record `toString`, `hashCode`, `equals` using `invokedynamic` (0xba)
+    if matches!(m.name.as_str(), "toString" | "hashCode" | "equals")
+        && let Some(code) = &m.code
+        && decode(&code.code).iter().any(|ins| ins.opcode == 0xba)
+    {
+        return true;
+    }
+    // Trivial component accessor (`public T x() { return this.x; }`)
+    if ptys.is_empty()
+        && cf.record_components.iter().any(|rc| rc.name == m.name)
+        && let Some(code) = &m.code
+        && decode(&code.code).len() <= 3
+    {
+        return true;
+    }
+    // Default canonical constructor (`aload_0; invokespecial Record.<init>; (aload_i; putfield)*; return`)
+    if m.name == "<init>"
+        && ptys.len() == cf.record_components.len()
+        && let Some(code) = &m.code
+    {
+        let insns = decode(&code.code);
+        // Only suppress when every instruction is a standard load / super.<init> / putfield / return
+        let trivial = insns.iter().all(|ins| {
+            matches!(
+                ins.opcode,
+                0x15..=0x2d | 0xb7 | 0xb5 | 0xb1
+            )
+        });
+        if trivial {
+            return true;
+        }
+    }
+    false
+}
+
+/// True for compiler-generated `enum` boilerplate (`values()`, `valueOf(String)`, `$values()`,
+/// default `private Enum(String, int)`, and enum-constant-only `<clinit>`).
+fn is_synthetic_enum_method(m: &MethodInfo) -> bool {
+    if m.name == "values" && m.descriptor.starts_with("()") {
+        return true;
+    }
+    if m.name == "valueOf" && m.descriptor.starts_with("(Ljava/lang/String;)") {
+        return true;
+    }
+    if m.name == "$values" && (m.access_flags & super::ACC_SYNTHETIC) != 0 {
+        return true;
+    }
+    if m.name == "<init>" && m.descriptor == "(Ljava/lang/String;I)V" {
+        return true;
+    }
+    if m.name == "<clinit>" {
+        return true;
+    }
+    false
+}
+
+/// Parse a JVM generic method `Signature` attribute (e.g. `(Ljava/util/List<Ljava/lang/Integer;>;)I`)
+/// into `(param_types, return_type)`. Returns `None` for type-parameter headers or unsupported forms
+/// so callers cleanly fall back to `parse_method_descriptor`.
+fn parse_generic_method_signature(sig: &str) -> Option<(Vec<String>, String)> {
+    let mut s = sig.strip_prefix('(')?;
+    let mut params = Vec::new();
+    while !s.starts_with(')') {
+        let (ty, rest) = parse_generic_type(s)?;
+        params.push(ty);
+        s = rest;
+    }
+    let rest = s.strip_prefix(')')?;
+    let (ret, _) = if let Some(r) = rest.strip_prefix('V') {
+        ("void".to_string(), r)
+    } else {
+        parse_generic_type(rest)?
+    };
+    Some((params, ret))
+}
+
+fn parse_generic_type(s: &str) -> Option<(String, &str)> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    match b[0] {
+        b'B' => Some(("byte".into(), &s[1..])),
+        b'C' => Some(("char".into(), &s[1..])),
+        b'D' => Some(("double".into(), &s[1..])),
+        b'F' => Some(("float".into(), &s[1..])),
+        b'I' => Some(("int".into(), &s[1..])),
+        b'J' => Some(("long".into(), &s[1..])),
+        b'S' => Some(("short".into(), &s[1..])),
+        b'Z' => Some(("boolean".into(), &s[1..])),
+        b'[' => {
+            let (inner, rest) = parse_generic_type(&s[1..])?;
+            Some((format!("{inner}[]"), rest))
+        }
+        b'L' => {
+            let mut cur = &s[1..];
+            let mut name_end = 0;
+            let bytes = cur.as_bytes();
+            while name_end < bytes.len() && bytes[name_end] != b';' && bytes[name_end] != b'<' {
+                name_end += 1;
+            }
+            if name_end >= bytes.len() {
+                return None;
+            }
+            let base = short_class_name(&cur[..name_end]);
+            cur = &cur[name_end..];
+            if let Some(mut g) = cur.strip_prefix('<') {
+                let mut targs = Vec::new();
+                while !g.starts_with('>') {
+                    if let Some(r) = g.strip_prefix('*') {
+                        targs.push("?".into());
+                        g = r;
+                    } else if let Some(r) = g.strip_prefix('+') {
+                        let (t, rest) = parse_generic_type(r)?;
+                        targs.push(format!("? extends {t}"));
+                        g = rest;
+                    } else if let Some(r) = g.strip_prefix('-') {
+                        let (t, rest) = parse_generic_type(r)?;
+                        targs.push(format!("? super {t}"));
+                        g = rest;
+                    } else {
+                        let (t, rest) = parse_generic_type(g)?;
+                        targs.push(t);
+                        g = rest;
+                    }
+                }
+                let after = g.strip_prefix('>')?.strip_prefix(';')?;
+                Some((format!("{base}<{}>", targs.join(", ")), after))
+            } else {
+                let after = cur.strip_prefix(';')?;
+                Some((base, after))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn pop(stack: &mut Vec<String>) -> String {

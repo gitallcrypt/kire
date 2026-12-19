@@ -114,6 +114,9 @@ pub struct Func {
     /// Parameters named by what the function is (a Rust trait method's
     /// `self` and `f`): (index, name).
     pub named_params: Vec<(u32, String)>,
+    /// Parameters named by their callers, where nothing else names them
+    /// (`Summary::names_down`): (index, name). Change 932.
+    pub caller_names: Vec<(u32, String)>,
     /// The return type, when inferred (no prototype).
     pub ret_decl: Option<super::proto::CType>,
     /// Names and types people gave the variables.
@@ -1490,6 +1493,13 @@ pub struct Summary {
     /// (`Loader_Extract(&g_loader)`): a method's `this` that is always
     /// that object, whose vtable then says what its virtual calls call.
     pub this_global: Option<u64>,
+    /// Its parameters' names from its callers, where nothing names them
+    /// otherwise: what most of the callers that pass something named
+    /// there call it (`fp` from `fp = fopen(...)`, or a parameter of
+    /// theirs named so in turn). Worked out after the analysis
+    /// (`analysis::caller_names`): no other summary depends on it, and
+    /// its callers don't name their arguments after it. Change 932.
+    pub names_down: Vec<Option<String>>,
     /// 32-bit ARM and MIPS without a prototype: the parameters that are
     /// one 64-bit number in a pair of registers (`pair_params`), by the
     /// first register's number; and whether the register before the pair
@@ -2766,6 +2776,7 @@ pub fn summary(f: &Func, callee: &dyn Fn(u64) -> Option<Summary>) -> Summary {
         returned: Vec::new(),
         param_names: Vec::new(),
         this_global: None,
+        names_down: Vec::new(),
         pairs64: Vec::new(),
         pad: false,
         ret_mem: None,

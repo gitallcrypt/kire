@@ -10,7 +10,7 @@ how what is learnt about one function reaches others in
 ```
                       ┌──────────────── kire FILE [options] ────────────────┐
  file ──► model::Obj ─┤  headers, symbols, relocs, disassembly, strings, types,  │──► text
-                      │  functions, build, exceptions, decompiled C / C#         │
+                      │  functions, build, exceptions, decompiled C / C# / Java / Lua / Python / WASM │
                       └──────────────────────────────────────────────────────────┘
                       ┌──────────────── kire db PROJECT add FILE ───────────┐
  file ──► model::Obj ─┤  db::extract::extract  ──►  Facts  ──►  SQLite tables     │
@@ -58,7 +58,7 @@ and architecture names, and the raw bytes. Everything else reads `Obj`.
 
 ## The decompiler
 
-`decompile/` turns one native function's machine code into C (compilable C, or readable C with light C++ touches such as demangled names and `try`/`catch` for C++ binaries), while `dotnet/` turns `.NET` CIL methods and types into structured C#. The native entries are
+`decompile/` turns one native function's machine code into C (compilable C, or readable C with light C++ touches such as demangled names and `try`/`catch` for C++ binaries), while `dotnet/`, `jvm/`, `lua/`, `wasm/`, and `pyc/` handle `.NET` (C#), Java/JVM (`.class`/`.jar`), Lua 5.1–5.4 (`.luac`), WebAssembly (`.wasm`), and Python 3.8–3.13 (`.pyc`) respectively. The native entries are
 `decompile::decompile` (one function) and `decompile::analyze_binary`
 (the whole-program analysis, run once per binary when it is added).
 
@@ -209,6 +209,10 @@ above.
 | `model.rs`, `headers.rs`, `private.rs`, `symbols.rs`, `relocs.rs`, `lines.rs`, `disasm/*` | Reading a file |
 | `lx.rs`, `lx_ordinals.rs`, `ne.rs`, `mz.rs`, `packing.rs`, `rar.rs`, `sfx.rs`, `unpack.rs`, `dumps.rs` | Containers, packers, SFX overlays, dumps |
 | `dotnet/*` (ECMA-335 metadata, CIL disasm, C# decompiler, lowerings, deobfuscator, Portable PDB, Single-File bundle) | `.NET` / C# |
+| `jvm/*` (`.class` parser, `.jar` extraction, bytecode disasm, Java decompiler, `.zip` source export) | Java / JVM |
+| `lua/*` (Lua 5.1–5.4 `.luac` parser, bytecode disasm, Lua decompiler) | Lua |
+| `wasm/*` (`.wasm` binary parser, WAT disasm, structured C-like decompiler) | WebAssembly |
+| `pyc/*` (CPython 3.8–3.13 PEP 552 header & marshal parser, `dis`-style disasm, Python decompiler) | Python |
 | `firmware/*` (raw blobs, uImage, FIT/FDT, TRX, vendor headers, SquashFS, CPIO, JFFS2, UBI, LZMA, RTOS symbols) | Embedded firmware |
 | `asm.rs`, `isa_asm.rs`, `objlink.rs`, `runcode.rs` | Built-in multi-arch assembler & standalone `run` |
 | `strings/*`, `debuginfo.rs`, `symsrv.rs`, `types/*`, `langmeta/*`, `build.rs`, `eh.rs` | Reading a file |

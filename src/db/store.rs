@@ -457,7 +457,7 @@ pub fn keep_decoded(conn: &Connection, function: i64, body: &str) {
 #[allow(clippy::too_many_arguments)]
 pub fn cache(
     project: &Path,
-    conn: &Connection,
+    conn: &mut Connection,
     sel: &[String],
     fill: bool,
     clear: bool,
@@ -474,6 +474,22 @@ pub fn cache(
     // dropped (made again when shown). Since change 461.
     if refresh {
         let ids: Vec<i64> = selected(conn, sel)?.into_iter().map(|b| b.0).collect();
+        // First the analysis of those another build analysed (since change
+        // 921: it stays current under the same analysis version).
+        if !crate::switches::on("KIRE_CACHE_REFRESH_KEEPS_ANALYSIS") {
+            for (id, name, by) in super::analysis::analysed_by_other_build(conn)? {
+                if !ids.contains(&id) {
+                    continue;
+                }
+                let why = format!(
+                    "db cache --refresh: analysed by another build ({})",
+                    by.as_deref().unwrap_or("not recorded")
+                );
+                super::analysis::analyze_stored(conn, id, None, &why)?;
+                let _ = writeln!(out, "  {name}: analysed again");
+            }
+        }
+        let conn: &Connection = conn;
         let here = stamp(conn).unwrap_or_default();
         let mut dropped = 0;
         for &b in &ids {
@@ -488,6 +504,7 @@ pub fn cache(
         fill_decompiled_with(project, conn, &ids, true, out)?;
         let _ = writeln!(out, "{dropped} kept disassembly listings of older builds dropped");
     }
+    let conn: &Connection = conn;
     let st = stamp(conn).unwrap_or_default();
     if fill {
         let mut done = 0;
@@ -561,6 +578,19 @@ pub fn cache(
         kept.0,
         kept.1
     );
+    // Binaries another build analysed (current still: `--refresh`).
+    let older = super::analysis::analysed_by_other_build(conn)?;
+    if !older.is_empty() {
+        let names: Vec<&str> = older.iter().map(|o| o.1.as_str()).collect();
+        let _ = writeln!(
+            out,
+            "analysis: {} binar{} analysed by another build ({}): --refresh analyses {} again",
+            older.len(),
+            if older.len() == 1 { "y" } else { "ies" },
+            names.join(", "),
+            if older.len() == 1 { "it" } else { "them" }
+        );
+    }
     // Each binary's decompiled code (MCP's decompile_status).
     let v = super::kept::status(conn, None, None, None)?;
     for b in v["binaries"].as_array().into_iter().flatten() {

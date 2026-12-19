@@ -271,6 +271,9 @@
 # from argchain.c (an argument passed down through three functions'
 # parameters to the call it ends in):
 #   argchain            x86-64 ELF (gcc -O2 -fno-inline, symbols)
+# from names.c (parameters and variables named without debug information,
+# changes 932-934):
+#   names               x86-64 ELF (gcc -O2 -fno-inline, symbols)
 # from libstub.s (an AROS program's library stub by hand: a jump through
 # arosc.library's base, the epilogue after it never run):
 #   libstub             i386 ELF (gcc -m32 -nostdlib -static)
@@ -431,6 +434,8 @@ objcopy --set-section-flags .rodata=contents,alloc,load,data "$out/x87b"
 gcc -O2 -fno-stack-protector -fcf-protection=none fieldpath.c -o "$out/fieldpath"
 gcc -O2 -fno-stack-protector -fcf-protection=none -fno-inline -fno-ipa-sra -fno-ipa-cp \
   argchain.c -o "$out/argchain"
+gcc -O2 -fno-stack-protector -fcf-protection=none -fno-inline -fno-ipa-sra -fno-ipa-cp \
+  names.c -o "$out/names"
 gcc -m32 -nostdlib -static -no-pie libstub.s -o "$out/libstub"
 gcc -O2 -fPIC -shared -fno-stack-protector -fcf-protection=none libscale.c -o "$out/libscale.so"
 gcc -O2 -fno-stack-protector -fcf-protection=none withlib.c -o "$out/withlib" -L"$out" -lscale \
@@ -575,6 +580,11 @@ gcc -O2 -g -fno-stack-protector -fcf-protection=none in6.c -o "$out/in6"
 # `mov al, ah; shl al, 2; or al, ah` (changes 753 and 754): the first
 # byte write keeps ah.
 gcc -O2 -g -fno-stack-protector -fcf-protection=none ahbits.c -o "$out/ahbits"
+# A struct of one pointer used as the pointer (change 925): through its
+# bits.
+gcc -O2 -g -fno-stack-protector -fcf-protection=none structptr.c -o "$out/structptr"
+# A local named as its type, as C++ allows (change 925): `Frame_2`.
+g++ -O2 -g -fno-stack-protector -fcf-protection=none tname.cpp -o "$out/tname"
 # A seventh argument in the slot `push rax` made, the slot read back after
 # the call (change 784); stackargs.c's ARM build is arm/stackargs-arm.
 clang -O2 -s stackargs.c -o "$out/stackargs-stripped"

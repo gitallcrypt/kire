@@ -207,6 +207,11 @@ pub fn disassemble(
         out.push_str(&crate::wasm::bytecode::disassemble_module(wm));
         return;
     }
+    // Python `.pyc` bytecode: disassemble CPython instructions (`dis` style).
+    if let Some(pyc) = obj.pyc() {
+        out.push_str(&crate::pyc::bytecode::disassemble_file(pyc));
+        return;
+    }
     // IL-only .NET assembly: disassemble managed CIL methods (`ildasm`-style).
     if let Some(asm) = obj.dotnet()
         && asm.is_il_only()

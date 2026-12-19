@@ -52,6 +52,29 @@ pub fn decompile_proto(proto: &LuaProto, version: LuaVersion) -> String {
     out
 }
 
+/// A name made for a function's own register or parameter (`v3`, `a0`,
+/// `i5`), or another (`v3_2`) where one of its upvalues has it: a stripped
+/// chunk's names come from registers, and the function that makes this
+/// one may call its own `v3`.
+fn own_name(proto: &LuaProto, base: String) -> String {
+    let key = proto as *const LuaProto as usize;
+    let taken = |n: &str| UPNAMES.with(|u| u.borrow().iter().any(|(&(p, _), v)| p == key && v == n));
+    if !taken(&base) {
+        return base;
+    }
+    (2..).map(|k| format!("{base}_{k}")).find(|n| !taken(n)).unwrap_or(base)
+}
+
+/// The variable a stripped chunk's register is: its parameter's (`a1`)
+/// for a parameter's, else `v3` (`own_name`).
+fn reg_var(proto: &LuaProto, r: u8) -> String {
+    if r < proto.num_params {
+        own_name(proto, format!("a{r}"))
+    } else {
+        own_name(proto, format!("v{r}"))
+    }
+}
+
 fn format_params(proto: &LuaProto) -> String {
     let mut ps = Vec::new();
     for i in 0..proto.num_params {
@@ -60,7 +83,7 @@ fn format_params(proto: &LuaProto) -> String {
             .get(i as usize)
             .filter(|lv| lv.start_pc == 0 && !lv.name.starts_with('('))
             .map(|lv| lv.name.clone())
-            .unwrap_or_else(|| format!("a{i}"));
+            .unwrap_or_else(|| own_name(proto, format!("a{i}")));
         ps.push(name);
     }
     if proto.is_vararg {
@@ -86,6 +109,150 @@ fn local_name_at(proto: &LuaProto, reg: u8, pc: usize) -> Option<String> {
         }
     }
     None
+}
+
+/// The `do ... end` blocks of a function, from its locals' scopes: the
+/// first instruction of the first declaration of locals whose scopes end
+/// together, and that end (after the block's `CLOSE`, if one). Not a
+/// loop's own locals, which their loop ends.
+fn do_blocks(proto: &LuaProto, version: LuaVersion, insns: &[Insn]) -> HashMap<usize, Vec<usize>> {
+    let mut groups: HashMap<usize, (usize, u8)> = HashMap::new(); // end -> (first start, its register)
+    for (k, lv) in proto.local_vars.iter().enumerate() {
+        let (s, e) = (lv.start_pc as usize, lv.end_pc as usize);
+        if lv.name.starts_with('(') || s == 0 || e <= s || e > insns.len() {
+            continue;
+        }
+        // (A loop's variables start at its body.)
+        if let Some(prev) = insns.get(s - 1)
+            && (matches!(prev.op, Op::ForPrep | Op::TForPrep)
+                || (prev.op == Op::Jmp && bytecode::jump_target(prev, version).is_some_and(|t| insns.get(t).is_some_and(|i| i.op == Op::TForCall))))
+        {
+            continue;
+        }
+        let reg = proto.local_vars[..k]
+            .iter()
+            .filter(|o| (o.start_pc as usize) <= s && s < o.end_pc as usize)
+            .count() as u8;
+        let g = groups.entry(e).or_insert((s, reg));
+        if s < g.0 {
+            *g = (s, reg);
+        }
+    }
+    let mut starts: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (e, (s, reg)) in groups {
+        // Back over the instructions that work out the first one's value:
+        // they write its register or those above.
+        let mut b = s;
+        while b > 0 {
+            let i = &insns[b - 1];
+            let part = match i.op {
+                Op::ExtraArg | Op::MmBin | Op::MmBinI | Op::MmBinK => true,
+                Op::Call => i.c != 1 && i.a >= reg,
+                Op::Jmp => bytecode::jump_target(i, version).is_some_and(|t| t > b - 1 && t <= s),
+                Op::Test | Op::TestSet | Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI => {
+                    b - 1 + 1 < s
+                }
+                _ => is_operand_insn(i, version) && i.a >= reg || matches!(i.op, Op::NewTable | Op::Closure | Op::LoadNil | Op::VarArg) && i.a >= reg,
+            };
+            if !part {
+                break;
+            }
+            b -= 1;
+        }
+        let end = if insns.get(e).is_some_and(|i| i.op == Op::Close && i.a >= reg) { e + 1 } else { e };
+        // (A jump from outside into it would go to a label the block
+        // hides: no block. Its first instruction is labelled before `do`.)
+        let jumps_in = insns.iter().enumerate().any(|(k, i)| {
+            (k < b || k >= end) && bytecode::jump_target(i, version).is_some_and(|t| t > b && t < end)
+        });
+        if !jumps_in {
+            starts.entry(b).or_default().push(end);
+        }
+    }
+    starts
+}
+
+/// Whether `insns[head..=last]` is a loop nested in the code: every jump
+/// in it lands in it or just after it (a `break`), and none from outside
+/// lands inside it after its start.
+fn loop_nested(insns: &[Insn], version: LuaVersion, head: usize, last: usize) -> bool {
+    insns.iter().enumerate().all(|(k, i)| {
+        let Some(t) = bytecode::jump_target(i, version) else {
+            return true;
+        };
+        if (head..=last).contains(&k) { (head..=last + 1).contains(&t) } else { !(head < t && t <= last) }
+    })
+}
+
+/// Whether the loop at `head` starts with its condition: operands, then a
+/// test whose jump leaves the loop (a `while` with a `goto` back to its
+/// start too, which stays a `while`).
+fn while_like(
+    proto: &LuaProto,
+    insns: &[Insn],
+    version: LuaVersion,
+    head: usize,
+    last: usize,
+    materialized: &HashSet<u8>,
+) -> bool {
+    let mut k = head;
+    while k < last && is_operand_insn(&insns[k], version) {
+        // (Not where an operand is a statement: given to a local, or
+        // stripped, to a register used again.)
+        let i = &insns[k];
+        let writes = !matches!(i.op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg);
+        if writes
+            && (local_name_at(proto, i.a, k + 1).is_some() || (proto.local_vars.is_empty() && materialized.contains(&i.a)))
+        {
+            return false;
+        }
+        k += 1;
+    }
+    k < last
+        && is_test_op(insns[k].op)
+        && insns.get(k + 1).is_some_and(|j| j.op == Op::Jmp && bytecode::jump_target(j, version) == Some(last + 1))
+}
+
+/// Whether an instruction is a test (its next, a `JMP`, taken or skipped).
+fn is_test_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test | Op::TestSet
+    )
+}
+
+/// At the end of a loop's body (`indent` the loop's): the label of its
+/// end, where a `goto` goes on with the next time round (`continue`).
+fn loop_end_label(out: &mut Vec<String>, indent: &str, end: usize) {
+    if label_here(end) {
+        out.push(format!("{indent}    ::L_{end}::"));
+    }
+}
+
+/// Whether nothing but a return of no values, a jump or a `CLOSE` is left
+/// in `insns[from..to]`: no statement for a block's locals to be hidden
+/// from.
+fn trailing_only(insns: &[Insn], from: usize, to: usize) -> bool {
+    insns[from..to.min(insns.len())].iter().all(|i| {
+        matches!(i.op, Op::Return0 | Op::Jmp | Op::Close | Op::ForLoop | Op::TForLoop)
+            || (i.op == Op::Return && i.b == 1)
+    })
+}
+
+/// The lowest register of the locals that start in `insns[from..to]`.
+fn local_regs_from(proto: &LuaProto, from: usize, to: usize) -> Option<u8> {
+    proto
+        .local_vars
+        .iter()
+        .enumerate()
+        .filter(|(_, lv)| (lv.start_pc as usize) >= from && (lv.start_pc as usize) < to)
+        .map(|(k, lv)| {
+            proto.local_vars[..k]
+                .iter()
+                .filter(|o| o.start_pc <= lv.start_pc && lv.start_pc < o.end_pc)
+                .count() as u8
+        })
+        .min()
 }
 
 /// Local `k`'s name, made its own when it shadows another of the same name
@@ -536,7 +703,10 @@ fn is_operand_insn(i: &Insn, version: LuaVersion) -> bool {
             | Op::MmBin
             | Op::MmBinI
             | Op::MmBinK
-    ) || (i.op == Op::Call && i.c == 2)
+            // (An empty table, `type{}`; 5.4's `EXTRAARG` after it.)
+            | Op::NewTable
+            | Op::ExtraArg
+    ) || (i.op == Op::Call && matches!(i.c, 0 | 2))
         || (i.op == Op::LoadBool && i.c == 0 && version != LuaVersion::V54)
         || (matches!(i.op, Op::LoadTrue | Op::LoadFalse) && version == LuaVersion::V54)
 }
@@ -581,8 +751,11 @@ fn condition_at(
     loop {
         let mut q = start;
         while q < end && q - start < 24 && is_operand_insn(&insns[q], version) {
-            // (An operand given to a named local is a statement.)
-            if local_name_at(proto, insns[q].a, q + 1).is_some() {
+            // (An operand given to a named local is a statement; a
+            // metamethod's fallback names its operand, writes nothing.)
+            if !matches!(insns[q].op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg)
+                && local_name_at(proto, insns[q].a, q + 1).is_some()
+            {
                 break;
             }
             q += 1;
@@ -661,6 +834,16 @@ fn condition_at(
         let mut cdecl = declared.clone();
         let mut atoms: Vec<String> = Vec::new();
         let mut ok = true;
+        // A value's operands written from its register on are its
+        // temporaries (Lua gives an expression's the registers above the
+        // locals), though a stripped chunk's reuse of them makes them
+        // variables elsewhere.
+        let temps = match used {
+            CondUse::Value { reg, .. } => run[1..].iter().all(|n| {
+                (n.start..n.test).all(|q| matches!(insns[q].op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg) || insns[q].a >= reg)
+            }),
+            CondUse::Branch { .. } => false,
+        };
         for (i, n) in run.iter().enumerate() {
             if i > 0 {
                 if (n.start..n.test).any(label_wanted) {
@@ -668,6 +851,7 @@ fn condition_at(
                     break;
                 }
                 let mut scratch = Vec::new();
+                let was = NO_NAMES.with(|f| f.replace(temps || f.get()));
                 emit_range(
                     proto,
                     version,
@@ -681,6 +865,7 @@ fn condition_at(
                     &mut cdecl,
                     &mut scratch,
                 );
+                NO_NAMES.with(|f| f.set(was));
                 if !scratch.is_empty() {
                     ok = false;
                     break;
@@ -1073,7 +1258,20 @@ fn value_tree(
             return Some(ite(Cond::Atom(c), fall, taken));
         }
         // An operand: worked out as the emitter would, writing nothing.
-        let n = if insns.get(pos + 1).is_some_and(|n| n.op == Op::ExtraArg) { 2 } else { 1 };
+        let mut n = if insns.get(pos + 1).is_some_and(|n| n.op == Op::ExtraArg) { 2 } else { 1 };
+        // A call's every value (`C` 0) goes to the call or table after it
+        // that takes them all (`B` 0): worked out together, as the
+        // emitter knows the stack's top only within one run.
+        while insns[pos + n - 1].op == Op::Call && insns[pos + n - 1].c == 0 {
+            let k = (pos + n..p).find(|&k| matches!(insns[k].op, Op::Call | Op::SetList) && insns[k].b == 0)?;
+            if !(pos + n..k).all(|k| is_operand_insn(&insns[k], version)) || (pos..k).any(|k| insns[k].a == reg) {
+                return None;
+            }
+            n = k + 1 - pos;
+        }
+        // (The instruction that gives the value: the last, not its `EXTRAARG`.)
+        let last = if insns[pos + n - 1].op == Op::ExtraArg { pos + n - 2 } else { pos + n - 1 };
+        let i = &insns[last];
         let mut scratch = Vec::new();
         let mut decl = declared.clone();
         let was = NO_NAMES.with(|f| f.replace(true));
@@ -1356,7 +1554,7 @@ fn decompile_proto_lines_once(proto: &LuaProto, version: LuaVersion, indent: &st
     let mut regs: HashMap<u8, RegState> = HashMap::new();
     let mut declared_locals: HashSet<String> = HashSet::new();
     for i in 0..proto.num_params {
-        let name = local_name_at(proto, i, 0).unwrap_or_else(|| format!("a{i}"));
+        let name = local_name_at(proto, i, 0).unwrap_or_else(|| own_name(proto, format!("a{i}")));
         declared_locals.insert(name.clone());
         regs.insert(i, RegState::local(name));
     }
@@ -1458,11 +1656,14 @@ fn collapse_elseif(lines: Vec<String>) -> Vec<String> {
 fn read_reg(proto: &LuaProto, regs: &HashMap<u8, RegState>, r: u8, pc: usize) -> String {
     if let Some(st) = regs.get(&r) {
         if let Some(elems) = &st.table_elems {
+            if elems.is_empty() {
+                return "{}".into();
+            }
             return format!("{{ {} }}", elems.join(", "));
         }
         return st.expr.clone();
     }
-    local_name_at(proto, r, pc).unwrap_or_else(|| format!("v{r}"))
+    local_name_at(proto, r, pc).unwrap_or_else(|| reg_var(proto, r))
 }
 
 fn read_rk(proto: &LuaProto, regs: &HashMap<u8, RegState>, val: u16, version: LuaVersion, pc: usize) -> String {
@@ -1482,6 +1683,143 @@ thread_local! {
     /// While a value chosen by tests is worked out (`value_tree`): every
     /// register a temporary, so its value comes back as an expression.
     static NO_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The ends of the `do` blocks being written, innermost last.
+    static DO_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The chunk's version, for `assign_reg`'s look ahead (set by `emit_range`).
+    static VERSION: std::cell::Cell<Option<LuaVersion>> = const { std::cell::Cell::new(None) };
+}
+
+/// What an instruction does with register `r`.
+#[derive(PartialEq)]
+enum RegUse {
+    Reads,
+    Writes,
+    Neither,
+    /// A jump, test or return: the look ahead ends here.
+    Stops,
+}
+
+fn reg_use(i: &Insn, r: u8, version: LuaVersion) -> RegUse {
+    let v54 = version == LuaVersion::V54;
+    let r16 = u16::from(r);
+    // A 5.1-5.3 `RK` operand (a constant from 256 on); a 5.4 register.
+    let rk = |x: u16| if v54 { x == r16 } else { x < 256 && x == r16 };
+    let from = |a: u8, n: u16| n == 0 && r >= a || r16 >= u16::from(a) && r16 < u16::from(a) + n;
+    let reads = match i.op {
+        Op::Move | Op::GetI | Op::GetField | Op::Unm | Op::BNot | Op::Not | Op::Len => i.b == r16,
+        Op::AddI | Op::ShrI | Op::ShlI | Op::AddK | Op::SubK | Op::MulK | Op::ModK | Op::PowK => i.b == r16,
+        Op::DivK | Op::IDivK | Op::BAndK | Op::BOrK | Op::BXorK => i.b == r16,
+        Op::SetUpval | Op::SetGlobal | Op::Tbc | Op::Return1 => i.a == r,
+        Op::GetTabUp => !v54 && rk(i.c),
+        Op::GetTable => i.b == r16 || rk(i.c),
+        Op::SetTabUp => (!v54 && rk(i.b)) || (!i.k || !v54) && rk(i.c),
+        Op::SetTable => i.a == r || rk(i.b) || (!i.k || !v54) && rk(i.c),
+        Op::SetI | Op::SetField => i.a == r || (!i.k || !v54) && rk(i.c),
+        Op::Self_ => i.b == r16 || (!i.k || !v54) && rk(i.c),
+        Op::Add | Op::Sub | Op::Mul | Op::Mod | Op::Pow | Op::Div | Op::IDiv => rk(i.b) || rk(i.c),
+        Op::BAnd | Op::BOr | Op::BXor | Op::Shl | Op::Shr => rk(i.b) || rk(i.c),
+        // (A metamethod's fallback names the operands its operation read
+        // already: no read of its own.)
+        Op::Concat if v54 => from(i.a, i.b.max(1)),
+        Op::Concat => r16 >= i.b && r16 <= i.c,
+        Op::Eq | Op::Lt | Op::Le if v54 => i.a == r || i.b == r16,
+        Op::Eq | Op::Lt | Op::Le => rk(i.b) || rk(i.c),
+        Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test => i.a == r,
+        Op::TestSet => i.b == r16,
+        Op::Call | Op::TailCall => from(i.a, i.b),
+        Op::Return => from(i.a, i.b.saturating_sub(1)) && i.b != 1,
+        Op::SetList => from(i.a, if i.b == 0 { 0 } else { i.b + 1 }),
+        _ => false,
+    };
+    if reads {
+        return RegUse::Reads;
+    }
+    match i.op {
+        Op::Jmp
+        | Op::Eq
+        | Op::Lt
+        | Op::Le
+        | Op::EqK
+        | Op::EqI
+        | Op::LtI
+        | Op::LeI
+        | Op::GtI
+        | Op::GeI
+        | Op::Test
+        | Op::TestSet
+        | Op::TailCall
+        | Op::Return
+        | Op::Return0
+        | Op::Return1
+        | Op::ForLoop
+        | Op::ForPrep
+        | Op::TForPrep
+        | Op::TForCall
+        | Op::TForLoop
+        | Op::LoadBool
+        | Op::LFalseSkip
+        | Op::Unknown(_) => RegUse::Stops,
+        Op::LoadNil if version == LuaVersion::V51 => {
+            if r16 >= u16::from(i.a) && r16 <= i.b { RegUse::Writes } else { RegUse::Neither }
+        }
+        Op::LoadNil => {
+            if from(i.a, i.b + 1) { RegUse::Writes } else { RegUse::Neither }
+        }
+        Op::Call => {
+            if from(i.a, i.c.saturating_sub(1)) && i.c != 1 { RegUse::Writes } else { RegUse::Neither }
+        }
+        Op::VarArg => {
+            let n = if v54 { i.c } else { i.b };
+            if from(i.a, n.saturating_sub(1)) && n != 1 { RegUse::Writes } else { RegUse::Neither }
+        }
+        Op::Self_ => {
+            if r == i.a || r16 == u16::from(i.a) + 1 { RegUse::Writes } else { RegUse::Neither }
+        }
+        Op::SetUpval
+        | Op::SetGlobal
+        | Op::SetTabUp
+        | Op::SetTable
+        | Op::SetI
+        | Op::SetField
+        | Op::SetList
+        | Op::MmBin
+        | Op::MmBinI
+        | Op::MmBinK
+        | Op::Close
+        | Op::Tbc
+        | Op::VarArgPrep
+        | Op::ExtraArg => RegUse::Neither,
+        _ => {
+            if i.a == r { RegUse::Writes } else { RegUse::Neither }
+        }
+    }
+}
+
+/// `reg_use`, and a closure made reads the registers it takes as upvalues.
+fn reg_use_in(proto: &LuaProto, i: &Insn, r: u8, version: LuaVersion) -> RegUse {
+    if i.op == Op::Closure
+        && let Some(child) = proto.protos.get(i.bx as usize)
+        && version != LuaVersion::V51
+        && child.upvalues.iter().any(|u| u.instack && u.idx == r)
+    {
+        return RegUse::Reads;
+    }
+    reg_use(i, r, version)
+}
+
+/// Whether register `r` is read after `pc` before it's written again, as
+/// far as the code runs straight on (a jump or test ends the look: not
+/// known, taken as not read).
+fn read_later(proto: &LuaProto, version: LuaVersion, pc: usize, r: u8) -> bool {
+    for k in pc + 1..proto.code.len().min(pc + 256) {
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        match reg_use_in(proto, &i, r, version) {
+            RegUse::Reads => return true,
+            RegUse::Writes | RegUse::Stops => return false,
+            RegUse::Neither => {}
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1501,14 +1839,16 @@ fn assign_reg(
         return;
     }
     if let Some(lname) = local_name_at(proto, reg, pc + 1).or_else(|| local_name_at(proto, reg, pc)) {
+        write_first(proto, regs, declared, out, indent, &lname, pc, Some(reg));
         if declared.insert(lname.clone()) {
             out.push(format!("{indent}local {lname} = {expr}"));
         } else {
             out.push(format!("{indent}{lname} = {expr}"));
         }
         regs.insert(reg, RegState::local(lname));
-    } else if force_emit {
-        let vname = format!("v{reg}");
+    } else if force_emit || (has_call(&expr) && call_would_move(proto, pc, reg)) {
+        let vname = reg_var(proto, reg);
+        write_first(proto, regs, declared, out, indent, &vname, pc, Some(reg));
         if declared.insert(vname.clone()) {
             out.push(format!("{indent}local {vname} = {expr}"));
         } else {
@@ -1518,6 +1858,516 @@ fn assign_reg(
     } else {
         regs.insert(reg, RegState::temp(expr));
     }
+}
+
+/// Before a variable is given a new value: the temporaries still to be
+/// written that read its value now (`i, a[i], a = j, i, i` keeps the
+/// table `a` was before) are written first, to `local vN`, or they'd read
+/// the new one. (`except`: the register being written.)
+#[allow(clippy::too_many_arguments)]
+fn write_first(
+    proto: &LuaProto,
+    regs: &mut HashMap<u8, RegState>,
+    declared: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    indent: &str,
+    name: &str,
+    pc: usize,
+    except: Option<u8>,
+) {
+    let Some(version) = VERSION.with(|v| v.get()) else {
+        return;
+    };
+    if NO_NAMES.with(|n| n.get()) {
+        return;
+    }
+    let mut stale: Vec<u8> = regs
+        .iter()
+        .filter(|(r, st)| {
+            Some(**r) != except
+                && st.closure_proto.is_none()
+                && st.method_self.is_none()
+                && st.expr != reg_var(proto, **r)
+                && local_name_at(proto, **r, pc).is_none()
+                // (`_ENV` given another table: every global read so far,
+                // written as a bare name, reads it.)
+                && (name == "_ENV" || reads_name(&read_reg(proto, regs, **r, pc), name))
+                && read_later(proto, version, pc, **r)
+                && (st.table_elems.is_none() || !still_built(proto, version, pc, **r))
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    stale.sort_unstable();
+    for r in stale {
+        let vname = reg_var(proto, r);
+        if regs.get(&r).is_some_and(|st| st.expr == vname) {
+            // (Written already, by the step for one written before it.)
+            continue;
+        }
+        // (A table being built: as far as it is, its later elements set
+        // on the variable.)
+        let v = read_reg(proto, regs, r, pc);
+        // (Written to its variable, that variable changes too: what reads
+        // it goes first, `v10[v11]` before `v11 = { ... }`.)
+        write_first_nested(proto, regs, declared, out, indent, &vname, pc, Some(r));
+        let kw = if declared.insert(vname.clone()) { "local " } else { "" };
+        out.push(format!("{indent}{kw}{vname} = {v}"));
+        regs.insert(r, RegState::local(vname));
+    }
+}
+
+thread_local! {
+    /// How deep `write_first` is in itself (a value reading another that
+    /// reads it back would go round for ever).
+    static WRITE_FIRST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `write_first` for a variable about to be given a value it is written
+/// to, as deep as 8.
+#[allow(clippy::too_many_arguments)]
+fn write_first_nested(
+    proto: &LuaProto,
+    regs: &mut HashMap<u8, RegState>,
+    declared: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    indent: &str,
+    name: &str,
+    pc: usize,
+    except: Option<u8>,
+) {
+    let depth = WRITE_FIRST_DEPTH.with(|d| d.get());
+    if depth >= 8 {
+        return;
+    }
+    WRITE_FIRST_DEPTH.with(|d| d.set(depth + 1));
+    write_first(proto, regs, declared, out, indent, name, pc, except);
+    WRITE_FIRST_DEPTH.with(|d| d.set(depth));
+}
+
+/// Whether the Lua expression `e` calls a function (`f(`, `o:m(`,
+/// `f "s"` aside).
+fn has_call(e: &str) -> bool {
+    let b = e.as_bytes();
+    let mut in_str: Option<u8> = None;
+    let mut last = b' ';
+    for (k, &c) in b.iter().enumerate() {
+        if let Some(q) = in_str {
+            if c == b'\\' {
+                continue;
+            }
+            if c == q && (k == 0 || b[k - 1] != b'\\') {
+                in_str = None;
+            }
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => in_str = Some(c),
+            b'(' if last.is_ascii_alphanumeric() || matches!(last, b'_' | b')' | b']') => return true,
+            _ => {}
+        }
+        if c != b' ' {
+            last = c;
+        }
+    }
+    false
+}
+
+/// Whether a call's value put in register `reg` at `pc`, left for where
+/// it's read, would run after something it runs before: a store, a jump
+/// or test, its register written first, or another call, unless that
+/// call's value goes (through other such calls) into the instruction
+/// that reads `reg`, after it (Lua reads a call's arguments, a table's
+/// elements, a concatenation's parts in register order).
+fn call_would_move(proto: &LuaProto, pc: usize, reg: u8) -> bool {
+    let Some(version) = VERSION.with(|v| v.get()) else {
+        return false;
+    };
+    let top = proto.max_stack_size.max(reg + 1);
+    let reads = |x: &Insn, r: u8| reg_use_in(proto, x, r, version) == RegUse::Reads;
+    // Tables built after it: stores into them aren't seen elsewhere.
+    let mut fresh: HashSet<u8> = HashSet::new();
+    let mut between: Vec<Insn> = Vec::new();
+    let mut targets: Vec<usize> = Vec::new();
+    for k in pc + 1..proto.code.len().min(pc + 256) {
+        // (A local starting here is the value, written where it starts.)
+        if local_name_at(proto, reg, k).is_some() && local_name_at(proto, reg, pc + 1).is_none() {
+            return between.iter().any(|i| i.op == Op::Call) || targets.iter().any(|&t| t <= pc || t > k);
+        }
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        let read_here = match i.op {
+            // (A loop's start reads its start, limit and step.)
+            Op::ForPrep => reg >= i.a && reg <= i.a.saturating_add(2),
+            _ => reads(&i, reg),
+        };
+        if read_here {
+            // Every jump between lands between, or here: each way from
+            // the call comes here (a value chosen by tests, `a == (b ~= 0)`).
+            if targets.iter().any(|&t| t <= pc || t > k) {
+                return true;
+            }
+            // The values that go into this instruction, back through the
+            // instructions between: each call between must be one.
+            let mut into: HashSet<u8> = (0..top).filter(|&r| reads(&i, r)).collect();
+            for b in between.iter().rev() {
+                let gives = b.op == Op::Call || is_operand_insn(b, version) || b.op == Op::NewTable;
+                if gives && into.contains(&b.a) {
+                    into.extend((0..top).filter(|&r| reads(b, r)));
+                } else if b.op == Op::Call {
+                    return true;
+                }
+            }
+            return false;
+        }
+        match reg_use_in(proto, &i, reg, version) {
+            RegUse::Writes => return true,
+            RegUse::Stops => match i.op {
+                Op::Jmp => match bytecode::jump_target(&i, version) {
+                    Some(t) => targets.push(t),
+                    None => return true,
+                },
+                // (Each followed by its `JMP`.)
+                Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test => {}
+                Op::TestSet | Op::LFalseSkip if i.a != reg => {}
+                Op::LoadBool if i.a != reg => {
+                    if i.c != 0 {
+                        targets.push(k + 2);
+                    }
+                }
+                _ => return true,
+            },
+            _ => {}
+        }
+        match i.op {
+            Op::NewTable => {
+                fresh.insert(i.a);
+            }
+            Op::SetTable | Op::SetI | Op::SetField | Op::SetList if fresh.contains(&i.a) => {}
+            Op::SetTabUp
+            | Op::SetTable
+            | Op::SetI
+            | Op::SetField
+            | Op::SetList
+            | Op::SetUpval
+            | Op::SetGlobal
+            | Op::Close
+            | Op::Tbc => return true,
+            _ => {}
+        }
+        between.push(i);
+    }
+    true
+}
+
+/// Whether an instruction writes its `A` register (or some from it).
+fn writes_reg(i: &Insn, r: u8, version: LuaVersion) -> bool {
+    // (A loop's own: its counter and variable, the generic loop's values.)
+    match i.op {
+        Op::ForPrep | Op::ForLoop => return r >= i.a && r <= i.a.saturating_add(3),
+        Op::TForCall => return r > i.a.saturating_add(2),
+        _ => {}
+    }
+    match reg_use(i, r, version) {
+        RegUse::Writes => true,
+        _ => {
+            i.a == r
+                && !matches!(
+                    i.op,
+                    Op::Jmp
+                        | Op::ExtraArg
+                        | Op::VarArgPrep
+                        | Op::Eq
+                        | Op::Lt
+                        | Op::Le
+                        | Op::EqK
+                        | Op::EqI
+                        | Op::LtI
+                        | Op::LeI
+                        | Op::GtI
+                        | Op::GeI
+                        | Op::Test
+                        | Op::SetList
+                        | Op::SetField
+                        | Op::SetI
+                        | Op::SetTable
+                        | Op::SetTabUp
+                        | Op::SetUpval
+                        | Op::SetGlobal
+                        | Op::MmBin
+                        | Op::MmBinI
+                        | Op::MmBinK
+                        | Op::Return
+                        | Op::Return0
+                        | Op::Return1
+                        | Op::TailCall
+                        | Op::Close
+                        | Op::Tbc
+                        | Op::ForPrep
+                        | Op::ForLoop
+                        | Op::TForPrep
+                        | Op::TForCall
+                        | Op::TForLoop
+                        | Op::Unknown(_)
+                )
+        }
+    }
+}
+
+/// Before a loop (`insns[from..=to]`): a register it reads before it
+/// writes it, and writes, holds one value each time round, so a value
+/// from before the loop kept as text (`nil`, a stripped chunk's register
+/// used again) is written to its variable first: `while not nil do`
+/// read the loop's `a = nil` each time. (`below`: only registers under
+/// it, a `for` loop's own being from it on.)
+#[allow(clippy::too_many_arguments)]
+fn loop_values_first(
+    proto: &LuaProto,
+    version: LuaVersion,
+    insns: &[Insn],
+    from: usize,
+    to: usize,
+    below: Option<u8>,
+    regs: &mut HashMap<u8, RegState>,
+    declared: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    indent: &str,
+) {
+    if NO_NAMES.with(|n| n.get()) || to >= insns.len() || from > to {
+        return;
+    }
+    let mut keys: Vec<u8> = regs
+        .iter()
+        .filter(|(r, st)| {
+            below.is_none_or(|b| **r < b)
+                && st.closure_proto.is_none()
+                && st.method_self.is_none()
+                && st.table_elems.is_none()
+                && st.expr != reg_var(proto, **r)
+                && local_name_at(proto, **r, from).is_none()
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    keys.sort_unstable();
+    for r in keys {
+        let range = &insns[from..=to];
+        let written = range.iter().any(|i| writes_reg(i, r, version));
+        let read_first = range
+            .iter()
+            .find_map(|i| match reg_use_in(proto, i, r, version) {
+                // (Up to the stack's top: values just put there.)
+                RegUse::Reads
+                    if matches!(i.op, Op::Call | Op::TailCall | Op::Return | Op::SetList) && i.b == 0 && r > i.a =>
+                {
+                    None
+                }
+                RegUse::Reads => Some(true),
+                RegUse::Writes => Some(false),
+                _ if writes_reg(i, r, version) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
+        // (Or written in it and read after it: the value it leaves.)
+        let read_after = written && !read_first && read_later(proto, version, to, r);
+        if written && (read_first || read_after) {
+            let vname = reg_var(proto, r);
+            if regs.get(&r).is_some_and(|st| st.expr == vname) {
+                continue;
+            }
+            let v = read_reg(proto, regs, r, from);
+            write_first_nested(proto, regs, declared, out, indent, &vname, from, Some(r));
+            let kw = if declared.insert(vname.clone()) { "local " } else { "" };
+            out.push(format!("{indent}{kw}{vname} = {v}"));
+            regs.insert(r, RegState::local(vname));
+        }
+    }
+}
+
+/// A store into the table being built in register `t` (`SETTABLE`,
+/// `SETFIELD`, `SETI` at `pc`) whose key or value is read from one of
+/// `operands`, a variable written again before the table is used: put in
+/// the constructor, the variable would be read when it has its later
+/// value (stripped sort.lua's `{[v15] = 1, [v15] = 2}` with `v15` set to
+/// -10, -9, ... between). Not when a `SETLIST` follows, which a table
+/// written out would lose.
+fn store_reads_changed(
+    proto: &LuaProto,
+    regs: &HashMap<u8, RegState>,
+    version: LuaVersion,
+    pc: usize,
+    t: u8,
+    operands: &[u8],
+) -> bool {
+    if NO_NAMES.with(|n| n.get()) {
+        return false;
+    }
+    let vars: Vec<u8> = operands
+        .iter()
+        .copied()
+        .filter(|&r| r != t && regs.get(&r).is_some_and(|st| declared_var(proto, r, &st.expr)))
+        .collect();
+    if vars.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for k in pc + 1..proto.code.len().min(pc + 256) {
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if i.a == t && i.op == Op::SetList {
+            return false;
+        }
+        if vars.iter().any(|&r| writes_reg(&i, r, version)) {
+            changed = true;
+        }
+        let tu = reg_use_in(proto, &i, t, version);
+        let into_t = i.a == t && matches!(i.op, Op::SetTable | Op::SetField | Op::SetI);
+        if !into_t && tu != RegUse::Neither {
+            return changed;
+        }
+    }
+    changed
+}
+
+/// Whether `expr`, held by register `r`, is that register's own variable
+/// (`v15`): a stripped chunk's register used again.
+fn declared_var(proto: &LuaProto, r: u8, expr: &str) -> bool {
+    expr == reg_var(proto, r)
+}
+
+/// The table being built in register `t` written out to its variable
+/// (`local v13 = { ... }`), so what follows stores into it.
+#[allow(clippy::too_many_arguments)]
+fn table_written_out(
+    proto: &LuaProto,
+    regs: &mut HashMap<u8, RegState>,
+    declared: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    indent: &str,
+    t: u8,
+    pc: usize,
+) {
+    let vname = reg_var(proto, t);
+    let v = read_reg(proto, regs, t, pc);
+    write_first_nested(proto, regs, declared, out, indent, &vname, pc, Some(t));
+    let kw = if declared.insert(vname.clone()) { "local " } else { "" };
+    out.push(format!("{indent}{kw}{vname} = {v}"));
+    regs.insert(t, RegState::local(vname));
+}
+
+/// Whether the value put in register `r` at `pc` needs its variable (a
+/// stripped chunk's register used again): unless it is read once, the
+/// first read reached with no jump or test before (where branches join, a
+/// value left in one branch is lost) and no second read on any way on
+/// from it. Then a table, function or constant stands in its reader, not
+/// built or written again where each reads it.
+fn read_again(proto: &LuaProto, version: LuaVersion, pc: usize, r: u8) -> bool {
+    let open = |i: &Insn| matches!(i.op, Op::Call | Op::TailCall | Op::Return | Op::SetList) && i.b == 0 && r > i.a;
+    // The first read, straight on.
+    let mut first = None;
+    for k in pc + 1..proto.code.len().min(pc + 256) {
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        match reg_use_in(proto, &i, r, version) {
+            RegUse::Reads if !open(&i) => {
+                first = Some(i);
+                break;
+            }
+            RegUse::Stops => return !matches!(i.op, Op::Return0 | Op::Return | Op::Return1 | Op::TailCall),
+            _ if writes_reg(&i, r, version) => return false,
+            _ => {}
+        }
+    }
+    let Some(first) = first else {
+        return true;
+    };
+    if writes_reg(&first, r, version) {
+        return false;
+    }
+    // Every way on from it: another read.
+    let mut todo: Vec<usize> = successors(&first, version);
+    let mut seen: HashSet<usize> = HashSet::new();
+    while let Some(k) = todo.pop() {
+        if k >= proto.code.len() || !seen.insert(k) {
+            continue;
+        }
+        if seen.len() > 4096 {
+            return true;
+        }
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if !open(&i) && reg_use_in(proto, &i, r, version) == RegUse::Reads {
+            return true;
+        }
+        if writes_reg(&i, r, version) {
+            continue;
+        }
+        todo.extend(successors(&i, version));
+    }
+    false
+}
+
+/// Where the code goes on from an instruction.
+fn successors(i: &Insn, version: LuaVersion) -> Vec<usize> {
+    let next = i.pc + 1;
+    let target = bytecode::jump_target(i, version);
+    match i.op {
+        Op::Return | Op::Return0 | Op::Return1 | Op::TailCall => vec![],
+        Op::Jmp => target.into_iter().collect(),
+        Op::ForPrep if version != LuaVersion::V54 => target.into_iter().collect(),
+        Op::TForPrep => target.into_iter().collect(),
+        Op::ForPrep | Op::ForLoop | Op::TForLoop => {
+            let mut v = vec![next];
+            v.extend(target);
+            v
+        }
+        Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test | Op::TestSet => {
+            vec![next, next + 1]
+        }
+        Op::LFalseSkip => vec![next + 1],
+        Op::LoadBool if i.c != 0 => vec![next + 1],
+        _ => vec![next],
+    }
+}
+
+/// Whether a constant loaded into a stripped chunk's register used again
+/// goes to its variable: unless it is read at most once, with no jump or
+/// test before (`read_again`), where it can stand in its reader. A
+/// constructor of more than 50 values loads each batch into the same
+/// registers: as variables, every batch read the last one's values.
+fn const_kept(proto: &LuaProto, version: LuaVersion, pc: usize, r: u8) -> bool {
+    read_again(proto, version, pc, r)
+}
+
+/// Whether the table being built in register `r` gets more of its
+/// constructor after `pc` (a `SETLIST` or `SETFIELD` into it before it is
+/// read): written out now, those would be lost.
+fn still_built(proto: &LuaProto, version: LuaVersion, pc: usize, r: u8) -> bool {
+    for k in pc + 1..proto.code.len().min(pc + 256) {
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if i.a == r && matches!(i.op, Op::SetList | Op::SetField | Op::SetI | Op::SetTable) {
+            return true;
+        }
+        match reg_use_in(proto, &i, r, version) {
+            RegUse::Neither => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether the Lua expression `e` reads the variable `name` (not a field
+/// of that name, `t.name`).
+fn reads_name(e: &str, name: &str) -> bool {
+    let b = e.as_bytes();
+    let mut from = 0;
+    while let Some(k) = e[from..].find(name) {
+        let at = from + k;
+        let end = at + name.len();
+        let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let field = at >= 1 && (b[at - 1] == b':' || (b[at - 1] == b'.' && !(at >= 2 && b[at - 2] == b'.')));
+        let before = at == 0 || !word(b[at - 1]);
+        let after = !b.get(end).is_some_and(|&d| word(d));
+        if before && after && !field {
+            return true;
+        }
+        from = end;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1536,14 +2386,56 @@ fn emit_range(
 ) {
     let mut pc = start;
     let mut last_vararg_reg: Option<u8> = None;
-    while pc < end {
-        let insn = &insns[pc];
-        if label_here(pc) {
-            out.push(format!("{indent}::L_{pc}::"));
+    VERSION.with(|v| v.set(Some(version)));
+    // The lines written by the time each instruction was reached (after
+    // its label): a loop back to it must run them all again.
+    let mut out_at: HashMap<usize, usize> = HashMap::new();
+    // Loops by a jump back (`while`, `repeat`, `goto`): from their start
+    // to the last jump back to it.
+    let mut back_to: HashMap<usize, usize> = HashMap::new();
+    for (k, i) in insns.iter().enumerate().take(end).skip(start) {
+        if i.op == Op::Jmp
+            && let Some(t) = bytecode::jump_target(i, version)
+            && t <= k
+            && t >= start
+        {
+            let e = back_to.entry(t).or_insert(k);
+            *e = (*e).max(k);
         }
+    }
+    let do_starts = if NO_NAMES.with(|n| n.get()) { HashMap::new() } else { do_blocks(proto, version, insns) };
+    while pc < end {
+        // A block whose locals' scope ends before this range does, with
+        // statements after it: `do ... end` (or a later `f = print` would
+        // be the block's `local function f`).
+        if let Some(e) = do_starts
+            .get(&pc)
+            .and_then(|ends| ends.iter().copied().filter(|&e| e > pc && e < end && !trailing_only(insns, e, end)).max())
+        {
+            if label_here(pc) {
+                out.push(format!("{indent}::L_{pc}::"));
+            }
+            out.push(format!("{indent}do"));
+            let inner = format!("{indent}    ");
+            let mut dregs = regs.clone();
+            let mut ddecl = declared.clone();
+            DO_ENDS.with(|d| d.borrow_mut().push(e));
+            emit_range(proto, version, insns, pc, e, &inner, break_target, materialized, &mut dregs, &mut ddecl, out);
+            DO_ENDS.with(|d| d.borrow_mut().pop());
+            out.push(format!("{indent}end"));
+            // (Its locals' registers are free again; the others' values
+            // are as the block left them.)
+            let first = local_regs_from(proto, pc, e);
+            *regs = dregs.into_iter().filter(|(r, _)| first.is_none_or(|f| *r < f)).collect();
+            pc = e;
+            continue;
+        }
+        let insn = &insns[pc];
         // A local that starts here whose value was built as a temporary (a
         // table constructor finished by `SETLIST`/`SETFIELD`, a value from
-        // several instructions): `local name = <value>`.
+        // several instructions): `local name = <value>`. (Before a label
+        // here: the value was worked out before it, and a `goto` back to
+        // the label mustn't set it again.)
         if !NO_NAMES.with(|n| n.get()) {
             for (reg, name) in locals_starting_at(proto, pc) {
                 if let Some(st) = regs.get(&reg)
@@ -1556,6 +2448,51 @@ fn emit_range(
                 }
             }
         }
+        if let Some(&last) = back_to.get(&pc) {
+            loop_values_first(proto, version, insns, pc, last, None, regs, declared, out, indent);
+        }
+        if label_here(pc) {
+            // A loop by a `goto` back, its jump back not a test's: `while
+            // true do ... end`, a jump out of it `break` (the label kept for
+            // other jumps to its start).
+            if let Some(&last) = back_to.get(&pc)
+                && last > pc
+                && last < end
+                && !(last > 0 && is_test_op(insns[last - 1].op))
+                && loop_nested(insns, version, pc, last)
+                && !while_like(proto, insns, version, pc, last, materialized)
+            {
+                let others = insns
+                    .iter()
+                    .enumerate()
+                    .any(|(k, i)| k != last && i.op == Op::Jmp && bytecode::jump_target(i, version) == Some(pc));
+                if others {
+                    out.push(format!("{indent}::L_{pc}::"));
+                }
+                out_at.entry(pc).or_insert(out.len());
+                out.push(format!("{indent}while true do"));
+                let mut bregs = regs.clone();
+                let mut bdecl = declared.clone();
+                emit_range(
+                    proto,
+                    version,
+                    insns,
+                    pc,
+                    last,
+                    &format!("{indent}    "),
+                    Some(last + 1),
+                    materialized,
+                    &mut bregs,
+                    &mut bdecl,
+                    out,
+                );
+                out.push(format!("{indent}end"));
+                pc = last + 1;
+                continue;
+            }
+            out.push(format!("{indent}::L_{pc}::"));
+        }
+        out_at.entry(pc).or_insert(out.len());
 
         // 1. Numeric `for` loop (`FORPREP` ... `FORLOOP`)
         if insn.op == Op::ForPrep
@@ -1575,12 +2512,13 @@ fn emit_range(
                 let step = read_reg(proto, regs, a + 2, pc);
                 let ivar = local_name_at(proto, a + 3, pc + 1)
                     .or_else(|| local_name_at(proto, a, pc + 1))
-                    .unwrap_or_else(|| format!("i{}", a + 3));
+                    .unwrap_or_else(|| own_name(proto, format!("i{}", a + 3)));
                 let step_str = if step == "1" || step == "1.0" {
                     String::new()
                 } else {
                     format!(", {step}")
                 };
+                loop_values_first(proto, version, insns, pc + 1, forloop_pc, Some(a), regs, declared, out, indent);
                 out.push(format!("{indent}for {ivar} = {init}, {limit}{step_str} do"));
                 let mut body_regs = regs.clone();
                 body_regs.insert(a + 3, RegState::local(ivar.clone()));
@@ -1599,6 +2537,7 @@ fn emit_range(
                     &mut body_decl,
                     out,
                 );
+                loop_end_label(out, indent, body_end);
                 out.push(format!("{indent}end"));
                 pc = after_loop;
                 continue;
@@ -1629,6 +2568,7 @@ fn emit_range(
             None
         };
         if let Some((a, tfor_pc, nvars, after_loop)) = gen_for {
+            loop_values_first(proto, version, insns, pc + 1, after_loop.min(end).saturating_sub(1), Some(a), regs, declared, out, indent);
             let iter_expr = read_reg(proto, regs, a, pc);
             let base_var = if version == LuaVersion::V54 { a + 4 } else { a + 3 };
             let mut vars = Vec::new();
@@ -1636,7 +2576,7 @@ fn emit_range(
             let mut body_decl = declared.clone();
             for k in 0..nvars {
                 let vn = local_name_at(proto, base_var + k, pc + 1)
-                    .unwrap_or_else(|| format!("v{}", base_var + k));
+                    .unwrap_or_else(|| reg_var(proto, base_var + k));
                 body_regs.insert(base_var + k, RegState::local(vn.clone()));
                 body_decl.insert(vn.clone());
                 vars.push(vn);
@@ -1656,6 +2596,7 @@ fn emit_range(
                 &mut body_decl,
                 out,
             );
+            loop_end_label(out, indent, tfor_pc);
             out.push(format!("{indent}end"));
             pc = after_loop;
             continue;
@@ -1750,13 +2691,17 @@ fn emit_range(
                 CondUse::Branch { body, other } => (body, other),
             };
             let cond = cl.cond.text();
-            // Check for `while (cond) do ... end`: `insns[skip_pc - 1]` is `JMP` back to `pc` (or near `pc`).
+            // Check for `while (cond) do ... end`: `insns[skip_pc - 1]` is
+            // `JMP` back to where the condition starts being worked out:
+            // nothing written since (`goto doagain` to a loop's start
+            // further up is no `while`).
             if skip_pc > body
                 && skip_pc <= end
                 && insns[skip_pc - 1].op == Op::Jmp
                 && let Some(back) = bytecode::jump_target(&insns[skip_pc - 1], version)
                 && back <= pc
                 && back >= start
+                && out_at.get(&back) == Some(&out.len())
             {
                 out.push(format!("{indent}while {cond} do"));
                 let mut body_regs = regs.clone();
@@ -1774,6 +2719,7 @@ fn emit_range(
                     &mut body_decl,
                     out,
                 );
+                loop_end_label(out, indent, skip_pc - 1);
                 out.push(format!("{indent}end"));
                 pc = skip_pc;
                 continue;
@@ -1857,9 +2803,12 @@ fn emit_range(
         // 4. Unconditional `JMP`
         if insn.op == Op::Jmp {
             if let Some(tgt) = bytecode::jump_target(insn, version) {
+                // (To a `do` block's end with statements still before it:
+                // `goto` the label after the block.)
+                let out_of_do = tgt == end && !trailing_only(insns, pc + 1, end);
                 if Some(tgt) == break_target {
                     out.push(format!("{indent}break"));
-                } else if tgt != pc + 1 && tgt != end {
+                } else if tgt != pc + 1 && (tgt != end || out_of_do) {
                     note_goto(tgt);
                     out.push(format!("{indent}goto L_{tgt}"));
                 }
@@ -1889,7 +2838,7 @@ fn emit_range(
                     insn.a,
                     insn.sbx.to_string(),
                     pc,
-                    force_mat && !before_forprep,
+                    force_mat && !before_forprep && const_kept(proto, version, pc, insn.a),
                 );
             }
             Op::LoadF => {
@@ -1902,7 +2851,7 @@ fn emit_range(
                     insn.a,
                     format!("{:.1}", insn.sbx as f64),
                     pc,
-                    force_mat,
+                    force_mat && const_kept(proto, version, pc, insn.a),
                 );
             }
             Op::LoadK => {
@@ -1923,7 +2872,7 @@ fn emit_range(
                     insn.a,
                     val,
                     pc,
-                    force_mat && !before_forprep,
+                    force_mat && !before_forprep && const_kept(proto, version, pc, insn.a),
                 );
             }
             Op::LoadKX => {
@@ -1937,20 +2886,24 @@ fn emit_range(
                     .get(ki)
                     .map(|c| konst(c, version))
                     .unwrap_or_else(|| format!("K[{ki}]"));
-                assign_reg(proto, regs, declared, out, indent, insn.a, val, pc, false);
+                let keep = force_mat && const_kept(proto, version, pc, insn.a);
+                assign_reg(proto, regs, declared, out, indent, insn.a, val, pc, keep);
                 if insns.get(pc + 1).is_some_and(|n| n.op == Op::ExtraArg) {
                     pc += 1;
                 }
             }
             Op::LoadFalse | Op::LFalseSkip => {
-                assign_reg(proto, regs, declared, out, indent, insn.a, "false".into(), pc, false);
+                let keep = insn.op == Op::LoadFalse && force_mat && const_kept(proto, version, pc, insn.a);
+                assign_reg(proto, regs, declared, out, indent, insn.a, "false".into(), pc, keep);
             }
             Op::LoadTrue => {
-                assign_reg(proto, regs, declared, out, indent, insn.a, "true".into(), pc, false);
+                let keep = force_mat && const_kept(proto, version, pc, insn.a);
+                assign_reg(proto, regs, declared, out, indent, insn.a, "true".into(), pc, keep);
             }
             Op::LoadBool => {
                 let v = if insn.b != 0 { "true" } else { "false" };
-                assign_reg(proto, regs, declared, out, indent, insn.a, v.into(), pc, false);
+                let keep = insn.c == 0 && force_mat && const_kept(proto, version, pc, insn.a);
+                assign_reg(proto, regs, declared, out, indent, insn.a, v.into(), pc, keep);
             }
             Op::LoadNil => {
                 let end_r = if version == LuaVersion::V51 {
@@ -1959,7 +2912,9 @@ fn emit_range(
                     insn.a.saturating_add(insn.b as u8)
                 };
                 for r in insn.a..=end_r {
-                    assign_reg(proto, regs, declared, out, indent, r, "nil".into(), pc, false);
+                    // (A stripped chunk's register used again: as a constant.)
+                    let keep = proto.local_vars.is_empty() && materialized.contains(&r) && const_kept(proto, version, pc, r);
+                    assign_reg(proto, regs, declared, out, indent, r, "nil".into(), pc, keep);
                 }
             }
             Op::GetUpval => {
@@ -1968,6 +2923,7 @@ fn emit_range(
             }
             Op::SetUpval => {
                 let uv = upval_name(proto, insn.b as usize);
+                write_first(proto, regs, declared, out, indent, &uv, pc, None);
                 let val = read_reg(proto, regs, insn.a, pc);
                 out.push(format!("{indent}{uv} = {val}"));
             }
@@ -1991,6 +2947,7 @@ fn emit_range(
                         _ => c.format_lua(),
                     })
                     .unwrap_or_else(|| format!("G[{}]", insn.bx));
+                write_first(proto, regs, declared, out, indent, &name, pc, None);
                 if let Some(st) = regs.get(&insn.a)
                     && let Some(pidx) = st.closure_proto
                     && let Some(child) = proto.protos.get(pidx)
@@ -2033,6 +2990,10 @@ fn emit_range(
                         .unwrap_or_else(|| format!("{uv}[K[{}]]", insn.b - 256)),
                     _ => format_index_expr(&uv, &read_reg(proto, regs, insn.b as u8, pc)),
                 };
+                if lhs.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    // (A global by its name.)
+                    write_first(proto, regs, declared, out, indent, &lhs, pc, None);
+                }
                 let is_const_val = match version {
                     LuaVersion::V54 => insn.k,
                     _ => insn.c >= 256,
@@ -2091,6 +3052,18 @@ fn emit_range(
                 assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, false);
             }
             Op::SetTable => {
+                if regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some()) {
+                    let mut ops = Vec::new();
+                    if version == LuaVersion::V54 || insn.b < 256 {
+                        ops.push(insn.b as u8);
+                    }
+                    if !(version == LuaVersion::V54 && insn.k) && insn.c < 256 {
+                        ops.push(insn.c as u8);
+                    }
+                    if store_reads_changed(proto, regs, version, pc, insn.a, &ops) {
+                        table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                    }
+                }
                 let key = read_rk(proto, regs, insn.b, version, pc);
                 let val = if version == LuaVersion::V54 && insn.k {
                     proto
@@ -2128,8 +3101,21 @@ fn emit_range(
                     let tbl = read_reg(proto, regs, insn.a, pc);
                     out.push(format!("{indent}{} = {val}", format_index_expr(&tbl, &key)));
                 }
+                if force_mat
+                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                    && !still_built(proto, version, pc, insn.a)
+                    && read_again(proto, version, pc, insn.a)
+                {
+                    table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                }
             }
             Op::SetI => {
+                if !insn.k
+                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                    && store_reads_changed(proto, regs, version, pc, insn.a, &[insn.c as u8])
+                {
+                    table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                }
                 let val = if insn.k {
                     proto
                         .constants
@@ -2148,8 +3134,21 @@ fn emit_range(
                     let tbl = read_reg(proto, regs, insn.a, pc);
                     out.push(format!("{indent}{}[{}] = {val}", prefix_expr(&tbl), insn.b));
                 }
+                if force_mat
+                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                    && !still_built(proto, version, pc, insn.a)
+                    && read_again(proto, version, pc, insn.a)
+                {
+                    table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                }
             }
             Op::SetField => {
+                if !insn.k
+                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                    && store_reads_changed(proto, regs, version, pc, insn.a, &[insn.c as u8])
+                {
+                    table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                }
                 let val = if insn.k {
                     proto
                         .constants
@@ -2190,6 +3189,13 @@ fn emit_range(
                         .unwrap_or_else(|| format!("{}[K[{}]]", prefix_expr(&tbl), insn.b));
                     out.push(format!("{indent}{lhs} = {val}"));
                 }
+                if force_mat
+                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                    && !still_built(proto, version, pc, insn.a)
+                    && read_again(proto, version, pc, insn.a)
+                {
+                    table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                }
             }
             Op::NewTable => {
                 // In Lua 5.4, `NEWTABLE` is followed by `EXTRAARG`.
@@ -2201,7 +3207,10 @@ fn emit_range(
                     .get(pc + 1 + extra..=(pc + 8 + extra).min(end.saturating_sub(1)))
                     .is_some_and(|s| s.iter().any(|n| n.op == Op::SetList && n.a == insn.a));
                 let has_local = local_name_at(proto, insn.a, pc + 1 + extra).is_some();
-                if !next_is_setlist && (has_local || force_mat) {
+                // (A register used again, stripped: a variable, unless its
+                // constructor goes on, `SETLIST` after many values; written
+                // out first, those would be lost.)
+                if !next_is_setlist && (has_local || (force_mat && !still_built(proto, version, pc + extra, insn.a))) {
                     assign_reg(
                         proto,
                         regs,
@@ -2239,6 +3248,12 @@ fn emit_range(
                     && let Some(elems) = &mut st.table_elems
                 {
                     elems.extend(items);
+                    // (Stripped, a register read more than once: the table
+                    // built, written to its variable, not built again
+                    // where each reads it.)
+                    if force_mat && !still_built(proto, version, pc, insn.a) && read_again(proto, version, pc, insn.a) {
+                        table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                    }
                 }
             }
             Op::Self_ => {
@@ -2371,12 +3386,53 @@ fn emit_range(
                     0
                 };
                 // Its upvalues by the names they have here.
+                let mut self_named = false;
                 if version != LuaVersion::V51
                     && let Some(child) = proto.protos.get(pidx)
                 {
                     for (i, uv) in child.upvalues.iter().enumerate() {
                         let name = if uv.instack {
-                            local_name_at(proto, uv.idx, pc + 1).or_else(|| local_name_at(proto, uv.idx, pc))
+                            local_name_at(proto, uv.idx, pc + 1).or_else(|| local_name_at(proto, uv.idx, pc)).or_else(|| {
+                                // Stripped: the variable the register is here;
+                                // a value kept as text written to it first (a
+                                // register a closure takes is a variable).
+                                if NO_NAMES.with(|n| n.get()) || uv.name.is_some() {
+                                    return None;
+                                }
+                                let r = uv.idx;
+                                let vname = reg_var(proto, r);
+                                match regs.get(&r) {
+                                    // (The function made here, which takes itself.)
+                                    _ if r == insn.a => {
+                                        self_named = true;
+                                        Some(vname)
+                                    }
+                                    Some(st) if declared.contains(&st.expr) && st.table_elems.is_none() && st.closure_proto.is_none() => {
+                                        Some(st.expr.clone())
+                                    }
+                                    // (A function: `local function vN`.)
+                                    Some(st)
+                                        if r != insn.a
+                                            && let Some(cp) = st.closure_proto
+                                            && let Some(f) = proto.protos.get(cp) =>
+                                    {
+                                        let first = declared.insert(vname.clone());
+                                        emit_named_function(f, version, &vname, indent, first, out);
+                                        regs.insert(r, RegState::local(vname.clone()));
+                                        Some(vname)
+                                    }
+                                    Some(st) if st.closure_proto.is_none() && st.method_self.is_none() => {
+                                        let v = read_reg(proto, regs, r, pc);
+                                        write_first_nested(proto, regs, declared, out, indent, &vname, pc, Some(r));
+                                        let kw = if declared.insert(vname.clone()) { "local " } else { "" };
+                                        out.push(format!("{indent}{kw}{vname} = {v}"));
+                                        regs.insert(r, RegState::local(vname.clone()));
+                                        Some(vname)
+                                    }
+                                    Some(_) => None,
+                                    None => Some(vname),
+                                }
+                            })
                         } else {
                             Some(upval_name(proto, uv.idx as usize))
                         };
@@ -2404,6 +3460,14 @@ fn emit_range(
                     declared.insert(lname.clone());
                     emit_named_function(child, version, &lname, indent, true, out);
                     regs.insert(insn.a, RegState::local(lname));
+                } else if (self_named || (force_mat && !next_is_set && read_again(proto, version, pc + upval_skip, insn.a)))
+                    && let Some(child) = proto.protos.get(pidx)
+                {
+                    // (Stripped, a function that calls itself: its variable.)
+                    let vname = reg_var(proto, insn.a);
+                    let first = declared.insert(vname.clone());
+                    emit_named_function(child, version, &vname, indent, first, out);
+                    regs.insert(insn.a, RegState::local(vname));
                 } else {
                     regs.insert(insn.a, st);
                 }
@@ -2451,7 +3515,7 @@ fn emit_range(
                     for k in 0..nret {
                         let r = insn.a + k;
                         let name = local_name_at(proto, r, pc + 1)
-                            .unwrap_or_else(|| format!("v{r}"));
+                            .unwrap_or_else(|| reg_var(proto, r));
                         if declared.insert(name.clone()) {
                             any_new = true;
                         }
@@ -2501,7 +3565,7 @@ fn emit_range(
                     let mut any_new = false;
                     for k in 0..(want - 1) as u8 {
                         let r = insn.a + k;
-                        let name = local_name_at(proto, r, pc + 1).unwrap_or_else(|| format!("v{r}"));
+                        let name = local_name_at(proto, r, pc + 1).unwrap_or_else(|| reg_var(proto, r));
                         any_new |= declared.insert(name.clone());
                         regs.insert(r, RegState::local(name.clone()));
                         names.push(name);
@@ -2810,6 +3874,66 @@ mod tests {
             "assert(i == 10)",
             "do return -n end",
             "(\"%d\"):format(3)",
+            "assert(select(n, table.unpack(t)) == n and select(\"#\", table.unpack(t)) == n)",
+            "assert(#t == 3 and t[1] == n - 2)",
+            "assert(not s and string.find(z, string.rep(\"a\", 2)))",
+            // (The loop's label after the locals set before it.)
+            "local lo = 0\n    ::L_",
+            // (The table and the upvalue as they were before.)
+            "local v17 = p\n    p = q\n    v17[q] = q\n    q = 2",
+            "local v0 = r\n        r = 20\n        v0.x = 10",
+            // (A block whose local ends before the code after it.)
+            "do\n    local function fd(n)\n        return n\n    end\n    print(fd(2))\nend\nfd = print\n",
+            // (`goto` out of a `do` block, to the label after it.)
+            "    xd = xd + 1\n    goto L_398\n",
+            "    goto L_393\nend\n::L_398::\n",
+            // (A new table among a condition's operands.)
+            "assert(type(nil) == \"nil\" and type({}) == \"table\" and type(type) == \"function\")",
+            // (Loops left by `break` only: `while true`, not a label and a
+            // `goto` back.)
+            "while true do\n    local v = side(#acc)\n    if v > 2 then break end\n    acc[#acc + 1] = v\nend\n",
+            "while true do\n    wn = wn + 1\n    if wn > 3 then break end\nend\n",
+            // (A loop by a `goto` back to its start: not an empty `while`.)
+            "while true do\n    tries = tries + 1\n    local r3 = tries * 3\n    if r3 > 7 and tries > 2 then break end\nend\n",
+            // (The calls of a multiple assignment in their order.)
+            "local v20 = side(1)\ng2 = side(2)\ng1 = v20",
+        ] {
+            assert!(dec.contains(want), "{want}\n{dec}");
+        }
+        // Stripped: the registers are used again, so variables (`v13`),
+        // though an expression's temporaries; a table built is written
+        // before its elements' variables are given others.
+        let dec = decompiled(include_bytes!("../../tests/fixtures/lua/values54s.luac"));
+        for want in [
+            "assert(v15 == v13 and select(\"#\", table.unpack(v10)) == v13)",
+            "assert(v15 == 3 and v10[1] == v13 - 2)",
+            "table.move({ 10, 20, 30 }, 1, 3, 2)",
+            // (A call's value read only further on, where it is made.)
+            "local v0, v1, v2, v3 = ...\nlocal v5 = v1 and v2.c or v3(v0)\n",
+            // (A loop's variable set before it, not `while not nil do`.)
+            "v20 = nil\nwhile not v20 do\n    v20 = 0\nend",
+            // (A function's upvalue by the name its maker gives it.)
+            "    local v0 = v21 + 1\n    v21 = v0\n    return v21\n",
+            // (A table of more than 8 values keeps them.)
+            "#{ nil, nil, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }",
+            // (Constants in their readers.)
+            "print(({ [-10] = 1, [-9] = 2, [-8] = 3 })[-9], v28())",
+            // (A constructor's key from a variable set again within it:
+            // stores, not `{ [v29] = "a", [v29] = "b" }`.)
+            "v28 = {}\nv28[v29] = \"a\"\nv29 = v17\nv29 = v29(4)\nv28[v29] = \"b\"",
+            // (A parameter given a value, not a new local.)
+            "    if not a0 then\n        a0 = function(a0)",
+            // (A function and a table read more than once: their variables,
+            // not one made again where each reads it.)
+            "    local v1 = { n = v2, ... }\n    local v3 = #v1\n    v2 = v1.n + v3\n",
+            "v28 = v26\nlocal v30 = v26\nlocal v29 = { v30 }\nv30 = v26\n",
+            // (60 values in two batches in the same registers: each value,
+            // not the variable the next batch gives another.)
+            "\"s49\", \"s50\", \"s51\", \"s52\",",
+            // (`nil` set before a loop that sets the variable: the variable
+            // after it, not `nil`.)
+            "v29 = nil\nfor i33 = 1, 3 do\n    v29 = function()",
+            "local v31 = v29\nprint(v31())",
         ] {
             assert!(dec.contains(want), "{want}\n{dec}");
         }

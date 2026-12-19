@@ -33,6 +33,20 @@ use super::proto::CType;
 use super::{ArgHint, Ctx, arm64, ir, x86};
 use crate::model::{Arch, Obj};
 
+/// What a caller calls a value it passes (`Facts::arg_names`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArgName {
+    /// A name its code gives it (`fp` from `fp = fopen(...)`).
+    Name(String),
+    /// Its own parameter, not named in its own code: named as its callers
+    /// name it, if they do (a chain of functions passing it on).
+    Param(u8),
+    /// Something it gives no name (a constant, a register, a struct
+    /// pointer named for its type only): a caller passing it at some call
+    /// names nothing there.
+    Other,
+}
+
 /// What a function's code says about the functions it calls.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
@@ -77,6 +91,9 @@ pub struct Facts {
     /// fourth argument registers (`x, x >> 31`; see
     /// `passes::sign_extended_pairs`).
     pub ext_pairs: Vec<u64>,
+    /// What it calls the values it passes functions of the binary: (callee,
+    /// argument, name). Change 932 (see `caller_names`).
+    pub arg_names: Vec<(u64, u8, ArgName)>,
     /// It jumps on through a pointer with what came in (see `passed_on`).
     pub open: bool,
     /// It calls through a pointer, not last (see `passed_on`: fewer).
@@ -299,6 +316,17 @@ impl Facts {
         if !self.ext_pairs.is_empty() {
             v["extp"] = json!(self.ext_pairs);
         }
+        if !self.arg_names.is_empty() {
+            v["anames"] = self
+                .arg_names
+                .iter()
+                .map(|(c, k, n)| match n {
+                    ArgName::Name(n) => json!([c, k, n]),
+                    ArgName::Param(i) => json!([c, k, i]),
+                    ArgName::Other => json!([c, k, null]),
+                })
+                .collect();
+        }
         if self.open {
             v["open"] = json!(true);
         }
@@ -410,6 +438,22 @@ impl Facts {
                 .get("extp")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default(),
+            arg_names: v
+                .get("anames")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| {
+                            let n = match x.get(2)? {
+                                Value::String(n) => ArgName::Name(n.clone()),
+                                Value::Null => ArgName::Other,
+                                i => ArgName::Param(i.as_u64()? as u8),
+                            };
+                            Some((x.get(0)?.as_u64()?, x.get(1)?.as_u64()? as u8, n))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default(),
             open: v.get("open").and_then(Value::as_bool).unwrap_or(false),
             open_call: v.get("open_call").and_then(Value::as_bool).unwrap_or(false),
@@ -749,6 +793,7 @@ fn empty_summary() -> Summary {
         returned: Vec::new(),
         param_names: Vec::new(),
         this_global: None,
+        names_down: Vec::new(),
         pairs64: Vec::new(),
         pad: false,
         ret_mem: None,
@@ -878,6 +923,7 @@ fn finish(
         sets_more: out.sets_more,
         sets_fresh: out.sets_fresh,
         ext_pairs: out.ext_pairs,
+        arg_names: out.arg_names,
         open: out.open,
         open_call: out.open_call,
         ended: false,
@@ -1691,6 +1737,7 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
         a.summaries = sums;
     }
     this_globals(&mut a);
+    caller_names(&mut a);
     a.structs = recover_structs(ctx, &a.summaries, &a.facts, keep, &a.tables);
     if timing {
         eprintln!(
@@ -1700,6 +1747,103 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
         );
     }
     a
+}
+
+/// Parameters named by their callers (`Summary::names_down`; change 932,
+/// `KIRE_CALLER_NAMES_OFF`): where nothing else names one, the name more
+/// than half of its callers give what they pass there, each caller
+/// counted once. A caller passing
+/// its own parameter on gives that parameter's name, its callers' in
+/// turn: worked through until nothing changes (a chain of functions
+/// passing it down).
+fn caller_names(a: &mut Analysis) {
+    for s in a.summaries.values_mut() {
+        s.names_down.clear();
+    }
+    if crate::switches::on("KIRE_CALLER_NAMES_OFF") {
+        return;
+    }
+    let callers = callers_of(a);
+    let mut ts: Vec<u64> = a.summaries.keys().copied().collect();
+    ts.sort_unstable();
+    // (At most so many rounds: each takes the names one call further.)
+    for _ in 0..16 {
+        let mut found: Vec<(u64, usize, String)> = Vec::new();
+        for &t in &ts {
+            let Some(us) = callers.get(&t) else { continue };
+            let s = &a.summaries[&t];
+            // k -> name -> callers
+            let mut votes: HashMap<usize, HashMap<String, usize>> = HashMap::default();
+            for u in us {
+                let Some(f) = a.facts.get(u) else { continue };
+                // (Its name for each argument, if every call of it here
+                // gives the same: `sub_1240(printer)` and `sub_1240(counter)`
+                // name nothing.)
+                let mut gave: HashMap<usize, Option<String>> = HashMap::default();
+                for (c, k, n) in &f.arg_names {
+                    if *c != t {
+                        continue;
+                    }
+                    let n = match n {
+                        ArgName::Name(n) => Some(n.clone()),
+                        ArgName::Param(i) => a.summaries.get(u).and_then(|su| {
+                            let i = *i as usize;
+                            su.param_names
+                                .get(i)
+                                .cloned()
+                                .flatten()
+                                .or_else(|| su.names_down.get(i).cloned().flatten())
+                        }),
+                        ArgName::Other => None,
+                    };
+                    match gave.entry(*k as usize) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(n);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if *e.get() != n {
+                                e.insert(None);
+                            }
+                        }
+                    }
+                }
+                for (k, n) in gave {
+                    if let Some(n) = n {
+                        *votes.entry(k).or_default().entry(n).or_default() += 1;
+                    }
+                }
+            }
+            // (Callers that pass something it can't name count against:
+            // `file` from one of `lua_getfield`'s thirty callers, the
+            // others passing strings, isn't what it is.)
+            let all = us.iter().filter(|u| a.facts.contains_key(u)).count();
+            for (k, names) in votes {
+                if k >= s.args
+                    || s.param_names.get(k).is_some_and(Option::is_some)
+                    || s.names_down.get(k).is_some_and(Option::is_some)
+                {
+                    continue;
+                }
+                let mut best: Vec<(&String, &usize)> = names.iter().collect();
+                best.sort_by(|x, y| y.1.cmp(x.1).then(x.0.cmp(y.0)));
+                if let Some((n, c)) = best.first()
+                    && **c * 2 > all
+                {
+                    found.push((t, k, (*n).clone()));
+                }
+            }
+        }
+        if found.is_empty() {
+            break;
+        }
+        for (t, k, n) in found {
+            let s = a.summaries.get_mut(&t).expect("listed");
+            if s.names_down.len() <= k {
+                s.names_down.resize(k + 1, None);
+            }
+            s.names_down[k] = Some(n);
+        }
+    }
 }
 
 /// The global object each function is always passed as its first argument:
@@ -3437,6 +3581,7 @@ pub fn reanalyze(
     drop(facts);
     a.summaries = sums;
     this_globals(&mut a);
+    caller_names(&mut a);
     match n {
         Some(n) => {
             a.structs = recover_structs(ctx, &a.summaries, &a.facts, keep, &a.tables);
@@ -3449,6 +3594,59 @@ pub fn reanalyze(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameters_named_by_their_callers() {
+        // Function 100 takes two parameters: callers 1 and 2 pass `fp` in
+        // the first, caller 3 something unnamed; only caller 1 names the
+        // second (`len`), one of three. Function 200 is passed 100's
+        // first parameter, 300's own code names its parameter already.
+        let mut a = Analysis::default();
+        let sum = |args| Summary {
+            args,
+            ..empty_summary()
+        };
+        a.summaries.insert(100, sum(2));
+        a.summaries.insert(200, sum(1));
+        let mut named = sum(1);
+        named.param_names = vec![Some("path".into())];
+        a.summaries.insert(300, named);
+        for u in 1..=3u64 {
+            a.summaries.insert(u, sum(0));
+            let mut arg_names = Vec::new();
+            if u < 3 {
+                arg_names.push((100, 0, ArgName::Name("fp".into())));
+            }
+            if u == 1 {
+                arg_names.push((100, 1, ArgName::Name("len".into())));
+                arg_names.push((300, 0, ArgName::Name("file".into())));
+            }
+            a.facts.insert(
+                u,
+                Facts {
+                    calls: vec![100, 300],
+                    arg_names,
+                    ..Default::default()
+                },
+            );
+        }
+        a.facts.insert(
+            100,
+            Facts {
+                calls: vec![200],
+                arg_names: vec![(200, 0, ArgName::Param(0))],
+                ..Default::default()
+            },
+        );
+        caller_names(&mut a);
+        assert_eq!(a.summaries[&100].names_down, vec![Some("fp".to_string())]);
+        assert_eq!(a.summaries[&200].names_down, vec![Some("fp".to_string())]);
+        assert!(a.summaries[&300].names_down.is_empty());
+        // (Kept with the summary.)
+        let back = crate::decompile::summary_from_json(&crate::decompile::summary_json(&a.summaries[&100]))
+            .expect("read back");
+        assert_eq!(back.names_down, vec![Some("fp".to_string())]);
+    }
 
     #[test]
     fn a_type_few_callers_give_is_not_taken() {
@@ -3603,6 +3801,11 @@ mod tests {
             sets_more: vec![(0x1000, 3)],
             sets_fresh: vec![(0x1000, 2)],
             ext_pairs: vec![0x3000],
+            arg_names: vec![
+                (0x1000, 0, ArgName::Name("fp".into())),
+                (0x2000, 1, ArgName::Param(2)),
+                (0x2000, 2, ArgName::Other),
+            ],
             open: true,
             open_call: true,
             ended: true,

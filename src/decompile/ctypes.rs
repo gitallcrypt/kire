@@ -497,8 +497,7 @@ impl TypeEnv {
                     let t = self
                         .parse_type(mname, abi)
                         .unwrap_or_else(|| opaque(mname, msize.unwrap_or(0)));
-                    let short = mname.rsplit("::").next().unwrap_or(mname);
-                    (format!("base_{short}"), t)
+                    (base_member_name(mname), t)
                 }
                 // MSVC's pointer to the virtual-base table is a vptr kind
                 // too: `vbptr`.
@@ -864,12 +863,11 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
             let Some(ty) = env.parse_type(mname, abi).filter(|t| t.size > 0) else {
                 continue;
             };
-            let short = mname.rsplit("::").next().unwrap_or(mname);
             if let Some(f) = fields
                 .iter_mut()
                 .find(|f| f.offset == o && f.name.starts_with("vptr"))
             {
-                f.name = format!("base_{short}");
+                f.name = base_member_name(mname);
                 f.ty = ty;
             }
         }
@@ -2804,8 +2802,52 @@ fn library_text(os: &str, arch: &str, ptr: u32) -> String {
     text
 }
 
+/// The member a base class is in its derived class's struct: `base_` and
+/// the class's own name, the last part of its qualified name outside its
+/// template arguments, as a C identifier (`__crt_stdio_output::
+/// standard_base<char,__crt_stdio_output::stream_output_adapter<char> >`
+/// is `base_standard_base_char___crt_stdio_output__stream_output_adapter_char`;
+/// cut at the last `::` it was `base_stream_output_adapter<char> >`, which
+/// the code used as written and the struct as a C name: C2039 in MSVC's C
+/// runtime. Since change 922; KIRE_BASE_NAMES_AS_WRITTEN).
+pub fn base_member_name(class: &str) -> String {
+    if crate::switches::on("KIRE_BASE_NAMES_AS_WRITTEN") {
+        let short = class.rsplit("::").next().unwrap_or(class);
+        return format!("base_{short}");
+    }
+    let b = class.as_bytes();
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut k = 0;
+    while k < b.len() {
+        match b[k] {
+            b'<' => depth += 1,
+            b'>' => depth -= 1,
+            b':' if depth == 0 && b.get(k + 1) == Some(&b':') => {
+                start = k + 2;
+                k += 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    format!("base_{}", crate::decompile::emit::ident(&class[start..]))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn base_members_named_outside_template_arguments() {
+        assert_eq!(
+            super::base_member_name(
+                "__crt_stdio_output::standard_base<char,__crt_stdio_output::stream_output_adapter<char> >"
+            ),
+            "base_standard_base_char___crt_stdio_output__stream_output_adapter_char"
+        );
+        assert_eq!(super::base_member_name("ns::Shape"), "base_Shape");
+        assert_eq!(super::base_member_name("Plain"), "base_Plain");
+    }
+
     #[test]
     fn library_types_lay_out() {
         let size = |env: &TypeEnv, n: &str| {

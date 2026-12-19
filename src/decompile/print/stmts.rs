@@ -898,6 +898,13 @@ impl Printer<'_> {
     }
 
     pub(super) fn store(&self, a: &Expr, v: &Expr, w: u8) -> String {
+        // (Written through a struct of one pointer: through its bits, as
+        // a read is. Change 925, `KIRE_STRUCT_ADDRESS_BITS_OFF`.)
+        if matches!(a, Expr::Param(..) | Expr::Loc(_))
+            && let Some(Expr::Load(b, ..)) = self.struct_results_as_bits(&Expr::Load(Box::new(a.clone()), w, false))
+        {
+            return self.store(&b, v, w);
+        }
         // (A float the value is: one the IR says, or a call of a function
         // that returns one, `fstp qword [ebp-0x10]` of `sin`'s result
         // after the call in stripped x86 SDL3's

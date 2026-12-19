@@ -145,6 +145,11 @@ pub struct Printer<'a> {
     /// Stack variables named from how they are used: their address passed
     /// to a library function's parameter (`ReadFile(..., &read, ...)`).
     slot_named: std::cell::RefCell<HashMap<i64, String>>,
+    /// Names `names_from_use` gave that say only what kind of value it is
+    /// (a struct pointer's type's name, `buf` for what `malloc` returns):
+    /// not what it is to a function it is passed to, which isn't named
+    /// after them (`analysis::caller_names`; change 932).
+    weak_names: std::cell::RefCell<HashSet<String>>,
     /// The width each register variable is declared with (see
     /// `var_widths`): its name everywhere (`eax_2`, not `rax_2` here and
     /// `eax_2` there), cast where it is read narrower.
@@ -245,6 +250,20 @@ fn good_name(n: &str) -> bool {
         && !n.starts_with("__")
         && !(n.starts_with('a') && n[1..].chars().all(|c| c.is_ascii_digit()))
         && !n.starts_with("var_")
+}
+
+/// A name `result_name` gives that says only what kind of value it is
+/// (`buf`, `cmp`), not what it is to a function it is passed to.
+fn weak_result_name(n: &str) -> bool {
+    matches!(n, "buf" | "cmp" | "found" | "copy" | "value" | "now" | "error" | "nread" | "nwritten")
+}
+
+/// Whether `names_from_use` gave the name only for what kind of value it
+/// is (see `weak_names`).
+impl Printer<'_> {
+    pub fn weak_name(&self, n: &str) -> bool {
+        self.weak_names.borrow().contains(n)
+    }
 }
 
 /// What a variable holding what a well-known function returns is called.
@@ -922,6 +941,7 @@ impl<'a> Printer<'a> {
             named: Default::default(),
             param_named: Default::default(),
             slot_named: Default::default(),
+            weak_names: Default::default(),
             single_defs: Default::default(),
             written: Default::default(),
             vec_comp: Default::default(),
@@ -1176,6 +1196,24 @@ impl<'a> Printer<'a> {
     fn c_pointer(&self, e: &Expr) -> bool {
         self.c_type(e)
             .is_some_and(|t| t.kind == super::proto::TKind::Pointer)
+    }
+
+    /// A pointer whose bits an `&`, `|` or `^` takes: typed so, or in C
+    /// that compiles a member its struct declares a pointer. (A member
+    /// typed a pointer to a function pointer, `void (*)()*`, the C
+    /// runtime's `_onexit_table_t::_first`, comes as a number: XORed with
+    /// the `/GS` cookie as it is, `r8 ^ table->_first`, which C refuses.
+    /// Change 929, `KIRE_MEMBER_POINTER_BITS_OFF`.)
+    fn pointer_bits(&self, e: &Expr) -> bool {
+        if self.is_pointer(e) {
+            return true;
+        }
+        let Expr::Load(a, w, fl) = e else { return false };
+        self.ctx.compilable.get()
+            && !crate::switches::on("KIRE_MEMBER_POINTER_BITS_OFF")
+            && super::typing::access(self, a, *w, *fl).is_some_and(|p| {
+                p.ty.kind == super::proto::TKind::Pointer || p.ty.text.trim_end().ends_with('*')
+            })
     }
 
     /// A pointer to a struct only declared (not `void*`).

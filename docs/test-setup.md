@@ -95,12 +95,14 @@ python3 tools/corpus/corpus.py --stripped                # the corpus: about an 
 python3 tools/corpus/corpus.py --holdout --stripped      # the hold-out
 python3 tools/corpus/corpus.py --only lua,zlib           # some programs
 python3 tools/corpus/corpus.py --spare-cores 12          # leave cores to the rest of the computer
+python3 tools/corpus/corpus.py --bytecode                # Lua bytecode and WebAssembly: some minutes
 ```
 
 `KIRE=path/to/kire` picks another build, `--out DIR` where sources and
 builds go (by default `tools/corpus/out`; they are kept between runs: the first run fetches and builds
 everything, the later ones only measure). The result is
 `OUT/result.json`; `tools/corpus/headline.py NEW OLD` compares two.
+`--bytecode`'s results go to `target/bytecode-result.json`.
 [measuring.md](measuring.md) explains what each number means.
 
 ## 4. MSVC (Windows)

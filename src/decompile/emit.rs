@@ -501,7 +501,103 @@ fn vptr_union(text: &str, vtbl: &str) -> Option<String> {
 /// Replace names that aren't C identifiers (`f.isra.0`, `ns::f`, `T<int>`)
 /// by ones that are, wherever they stand alone.
 fn sanitize(text: &str, odd: &Renames) -> String {
-    odd.apply(text)
+    // (The known names first: a function's own, `X<void>::operator()
+    // <<lambda_...>,...>`, is one.)
+    lambda_names(&odd.apply(text)).into_owned()
+}
+
+/// MSVC's names of a lambda's type in a function, as its PDB writes them
+/// (`_fwrite_internal::__l2::<lambda_26974eb5...>`,
+/// `f::__l2::<lambda_ab61...>::()::__l4::<lambda_c586...>`), as the unit
+/// declares the type: `lambda_26974eb5...` (the last lambda's). The C
+/// runtime's guarded calls take them: C2143 at the `::` (since change 922;
+/// KIRE_LAMBDA_NAMES_AS_WRITTEN).
+fn lambda_names(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("<lambda_") || crate::switches::on("KIRE_LAMBDA_NAMES_AS_WRITTEN") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut from = 0;
+    while let Some(k) = text[from..].find("<lambda_") {
+        let at = from + k;
+        let Some(close) = text[at..].find('>').map(|c| at + c) else {
+            break;
+        };
+        let hex = &text[at + 8..close];
+        // (MSVC's hashed names only, 32 hex digits: `<lambda_1>` is
+        // numbered within its function, and two functions' would be one
+        // `lambda_1`; it keeps its scope, as a C identifier. Change 929.)
+        if hex.len() < 16 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            from = at + 1;
+            continue;
+        }
+        // The whole name: this lambda, and before it `::` and parts
+        // (names, `()`, other lambdas) back to where it starts; and on, a
+        // lambda in this one's scope (`::()::__l4::<lambda_...>`).
+        let mut end = close + 1;
+        loop {
+            let rest = &text[end..];
+            if !rest.starts_with("::") {
+                break;
+            }
+            // (Scopes, then another lambda: the name goes on.)
+            let mut e = end;
+            let mut found = None;
+            while text[e..].starts_with("::") {
+                e += 2;
+                if text[e..].starts_with("()") {
+                    e += 2;
+                } else if text[e..].starts_with("<lambda_") {
+                    found = text[e..].find('>').map(|c| e + c + 1);
+                    break;
+                } else {
+                    let w = text[e..].bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+                    if w == 0 {
+                        break;
+                    }
+                    e += w;
+                }
+            }
+            match found {
+                Some(f) => end = f,
+                None => break,
+            }
+        }
+        let mut start = at;
+        while start >= 2 && &text[start - 2..start] == "::" {
+            let mut s0 = start - 2;
+            if s0 >= 2 && &text[s0 - 2..s0] == "()" {
+                s0 -= 2;
+            } else if s0 >= 1 && b[s0 - 1] == b'>' {
+                match text[..s0].rfind("<lambda_") {
+                    Some(o) => s0 = o,
+                    None => break,
+                }
+            } else {
+                let w = text[..s0].bytes().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+                if w == 0 {
+                    break;
+                }
+                s0 -= w;
+            }
+            start = s0;
+        }
+        if start < done {
+            from = end;
+            continue;
+        }
+        // The last lambda of the name.
+        let last = text[..end].rfind("<lambda_").unwrap_or(at);
+        let name = &text[last + 1..end - 1];
+        out.push_str(&text[done..start]);
+        out.push_str(name);
+        done = end;
+        from = end;
+    }
+    out.push_str(&text[done..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Names that aren't C identifiers and what they become, found in one pass
@@ -880,6 +976,20 @@ fn clean_type(t: &CType, odd: &Renames) -> CType {
         pointee: t.pointee.as_deref().map(|p| Box::new(clean_type(p, odd))),
         ..t.clone()
     }
+}
+
+/// A type's text for the names it needs, its names as C identifiers, as
+/// the types the unit declares are keyed (`clean_env`): a global's,
+/// prototype's or returned struct's type named from C++
+/// (`__crt_state_management::dual_state_global<long>`) read as its
+/// pieces (`dual_state_global`, `long`) left the type undeclared (MSVC's C
+/// runtime: `__acrt_global_new_mode`). Change 924,
+/// `KIRE_DECL_TYPES_AS_WRITTEN`.
+fn type_text(t: &CType, odd: &Renames) -> String {
+    if crate::switches::on("KIRE_DECL_TYPES_AS_WRITTEN") {
+        return t.declare("");
+    }
+    clean_type(t, odd).declare("")
 }
 
 /// The types with their names (and the names in them) as C identifiers
@@ -1479,6 +1589,22 @@ impl Emit<'_> {
     fn need(&mut self, n: &str, depth: u32) {
         self.need_typedef(n, depth);
         self.need_record(n, depth);
+        // (A struct named by its tag, `struct _stat64`, that debug
+        // information knows by its bare name, which a function of the
+        // same name takes: MSVC's C runtime's `_stat64`. Its record, which
+        // nothing else declared. Change 924, `KIRE_TAGGED_RECORD_BARE_OFF`.)
+        if let Some((kw, bare)) = tag_split(n)
+            && matches!(kw, "struct" | "union" | "class")
+            && !self.env.records.contains_key(n)
+            && self
+                .env
+                .records
+                .get(bare)
+                .is_some_and(|r| r.union == (kw == "union"))
+            && !crate::switches::on("KIRE_TAGGED_RECORD_BARE_OFF")
+        {
+            self.need_record(bare, depth);
+        }
     }
 
     /// A typedef, after the typedefs it names (and the struct an array of
@@ -2453,6 +2579,11 @@ const DEFINED: &[&str] = &[
     "__bits_double",
     "__bits_float",
     "__m128",
+    // (Since the preamble defines it too: another program's PDB in the
+    // project (SDL3's, from `<immintrin.h>`) declaring its own `__m256`
+    // had it defined again after the unit's, C2371 in MSVC's C runtime's
+    // `memmove` and `strnlen`. Change 928.)
+    "__m256",
     "__vec_i64",
     "__vec_i32",
     "__vec_f64",
@@ -2801,7 +2932,23 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
         }
     }
     // Names used as functions or globals aren't types here.
+    // (A struct of a function's name, `_stat64` and MSVC's C runtime's
+    // `_stat64()`: the struct by its tag, as the code names it, `struct
+    // _stat64`. Change 924, `KIRE_TAGGED_RECORD_BARE_OFF`.)
+    let tagged: Vec<String> = if crate::switches::on("KIRE_TAGGED_RECORD_BARE_OFF") {
+        Vec::new()
+    } else {
+        types
+            .iter()
+            .filter(|n| calls.contains(*n) || globals.contains(*n))
+            .filter_map(|n| {
+                let r = env.records.get(n)?;
+                Some(format!("{} {n}", if r.union { "union" } else { "struct" }))
+            })
+            .collect()
+    };
     types.retain(|n| !calls.contains(n) && !globals.contains(n));
+    types.extend(tagged);
     lap("names used");
     // Functions passed or compared, not called: declared as functions too.
     let known_fn = |n: &str| {
@@ -2878,15 +3025,15 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                         }
                     }
                 }
-                type_words(&p.ret.declare(""), &mut types);
+                type_words(&type_text(&p.ret, odd), &mut types);
                 for q in &p.params {
-                    type_words(&q.ty.declare(""), &mut types);
+                    type_words(&type_text(&q.ty, odd), &mut types);
                 }
                 format!("{};", no_refs(&c_only(&sanitize(&p.declaration(&format!("{}{c}", conv_attr(&p))), odd))))
             }
             None if let Some(t) = (names.ret_struct)(c) => {
                 let d = t.declare("");
-                type_words(&d, &mut types);
+                type_words(&type_text(&t, odd), &mut types);
                 format!("{} {c}();", d.trim_end())
             }
             None => {
@@ -3021,7 +3168,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
             // MSVC's /GS cookie: as its compiler declares it.
             _ if g == "__security_cookie" => "uintptr_t __security_cookie".to_string(),
             (Some(t), _) => {
-                type_words(&t.declare(""), &mut types);
+                type_words(&type_text(&t, odd), &mut types);
                 sanitize(&t.declare(g), odd)
             }
             (None, Some(1)) => format!("uint8_t {g}"),
@@ -3770,6 +3917,26 @@ fn tag_uses(text: &str, name: &str, tag: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn msvc_lambda_type_names_as_the_unit_declares_them() {
+        // The PDB's names of lambdas' types in a function, scopes and all,
+        // as the unit declares them (`typedef struct lambda_H lambda_H;`):
+        // the last lambda's (change 922).
+        let t = "uint64_t f(_fwrite_internal::__l2::<lambda_26974eb5b2a9c8d7e6f50413a2b1c0d9>* this, \
+                 common_flush_all::__l2::<lambda_ab61c0ffee0011223344556677889900>::()::__l4::<lambda_c586d1e2f3a4b5c6d7e8f90a1b2c3d4e>* action, \
+                 struct <lambda_1f2e3d4c5b6a79881f2e3d4c5b6a7988>* p, int <lambda_x> q, g::__l5::<lambda_1>* r);";
+        let got = lambda_names(t);
+        assert!(got.contains("(lambda_26974eb5b2a9c8d7e6f50413a2b1c0d9* this,"), "{got}");
+        assert!(got.contains(" lambda_c586d1e2f3a4b5c6d7e8f90a1b2c3d4e* action,"), "{got}");
+        assert!(got.contains("struct lambda_1f2e3d4c5b6a79881f2e3d4c5b6a7988* p"), "{got}");
+        // (Not a lambda's hex name: left.)
+        assert!(got.contains("<lambda_x>"), "{got}");
+        // (Numbered in its function, `<lambda_1>`: left with its scope,
+        // change 929.)
+        assert!(got.contains("g::__l5::<lambda_1>* r"), "{got}");
+        assert_eq!(lambda_names("no lambdas"), "no lambdas");
+    }
+
     /// The arguments each call passes, nested calls, strings and all
     /// (change 501).
     #[test]
@@ -3875,6 +4042,73 @@ mod tests {
         assert!(u.contains("int puts(char* "), "{u}");
         assert!(u.contains("eax_2 = g_isra_0(rbx, counter);"), "{u}");
         assert!(u.contains("int32_t f(struct node* a1);"), "{u}");
+    }
+
+    /// Another program's `__m256` (SDL3's PDB, from `<immintrin.h>`) left
+    /// to the preamble's own (change 928).
+    #[test]
+    fn another_programs_m256_left_to_the_preamble() {
+        use super::super::ctypes::{Abi, DebugMember};
+        let abi = Abi::new(8, false);
+        let texts = vec!["// f at 0x10\nint32_t f(char* p)\n{\n    __m256 y;\n\n    y = *(__m256*)p;\n    return y.i32[0];\n}\n".to_string()];
+        let mut env = TypeEnv::default();
+        let m: DebugMember = ("field".into(), "m256_f32".into(), "float[8]".into(), Some(0), Some(32), None, None);
+        env.add_debug_record("__m256", true, 32, &[m], abi);
+        let names = Names {
+            platform: None,
+            proto: &|_| None,
+            returns: &|_| None,
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|_| None,
+            global_type: &|_| None,
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &env, &names, &[]);
+        assert!(!u.contains("m256_f32"), "{u}");
+        assert!(!u.contains("typedef union __m256 __m256;"), "{u}");
+    }
+
+
+    /// A struct that a function's name takes (`_stat64` and `_stat64()`),
+    /// declared by its tag, and a global's type with a C++ name declared
+    /// as the C identifier the declaration names (change 924).
+    #[test]
+    fn types_of_function_names_and_globals_cpp_types_declared() {
+        use super::super::ctypes::{Abi, DebugMember};
+        let abi = Abi::new(8, false);
+        let texts = vec![
+            "// f at 0x10\nint32_t f(struct _stat64* a1)\n{\n    ns_box = 1;\n    return _stat64(0, a1);\n}\n".to_string(),
+        ];
+        let mut env = TypeEnv::default();
+        let int: DebugMember = ("field".into(), "st_size".into(), "long long".into(), Some(0), Some(8), None, None);
+        env.add_debug_record("_stat64", false, 8, &[int], abi);
+        let val: DebugMember = ("field".into(), "_value".into(), "long".into(), Some(0), Some(4), None, None);
+        env.add_debug_record("ns::box<long>", false, 4, &[val], abi);
+        let boxed = env.parse_type("ns::box<long>", abi).expect("the record's type");
+        let names = Names {
+            platform: None,
+            proto: &|_| None,
+            returns: &|n| (n == "_stat64").then_some(true),
+            float_ret: &|_| None,
+            float_sig: &|_| None,
+            ret_struct: &|_| None,
+            in_memory: &|_| None,
+            global: &|n| (n == "ns_box").then_some(4),
+            global_type: &|n| (n == "ns_box").then(|| boxed.clone()),
+            noreturn: &|_| false,
+            conv: &|_| None,
+            api_conv: &|_| None,
+        };
+        let u = unit(&texts, &env, &names, &["ns::box<long>".to_string()]);
+        assert!(u.contains("struct _stat64 {"), "{u}");
+        assert!(u.contains("struct ns__box_long {"), "{u}");
+        assert!(u.contains("extern ns__box_long ns_box;"), "{u}");
+        assert!(!u.contains("typedef struct box box;"), "{u}");
     }
 
     /// Calls through a class's vtable as calls of its vtable struct's

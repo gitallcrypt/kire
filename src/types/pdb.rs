@@ -119,7 +119,14 @@ pub fn types(path: &Path) -> Vec<TypeDef> {
             ),
             _ => continue,
         };
-        if props.forward_reference() || name.starts_with("<unnamed-") || name.contains("<lambda_") {
+        // (A lambda's closure kept since change 929: a function's local or
+        // parameter of it, `lambda_f788... wcs_to_mbs;` in MSVC's C
+        // runtime, had no struct to be (C2079, 47 of the 239 library first
+        // errors at 927); `KIRE_PDB_LAMBDAS_OFF` leaves them out as before.)
+        if props.forward_reference()
+            || name.starts_with("<unnamed-")
+            || (name.contains("<lambda_") && crate::switches::on("KIRE_PDB_LAMBDAS_OFF"))
+        {
             continue;
         }
         let mut t = TypeDef::new(kind, name, FROM_PDB);
@@ -135,6 +142,24 @@ pub fn types(path: &Path) -> Vec<TypeDef> {
         out.push(t);
     }
     out
+}
+
+/// Names each once, in order: a name given again is `name_2`, `name_3`
+/// (MSVC's `__formal` for every unnamed parameter; change 927).
+fn unique_names(names: Vec<String>) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(|n| {
+            let mut name = n.clone();
+            let mut k = 2;
+            while !seen.insert(name.clone()) {
+                name = format!("{n}_{k}");
+                k += 1;
+            }
+            name
+        })
+        .collect()
 }
 
 struct Cx<'a, 't> {
@@ -491,7 +516,10 @@ impl Cx<'_, '_> {
                     return format!("{ret} (*)({})", self.args(f.argument_list));
                 }
                 let base = self.type_name(p.underlying_type, depth + 1);
-                if p.attributes.is_reference() {
+                // (A C++ reference is a pointer in the code, and in the C
+                // these names go into: `__crt_cached_ptd_host& ptd;` is C2143.
+                // Since change 922; KIRE_PDB_REFERENCES_AS_WRITTEN.)
+                if p.attributes.is_reference() && crate::switches::on("KIRE_PDB_REFERENCES_AS_WRITTEN") {
                     format!("{base}&")
                 } else {
                     format!("{base}*")
@@ -663,6 +691,17 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                     names.remove(0);
                 }
                 if names.len() >= p.params.len() - skip {
+                    // (Each once: MSVC names every unnamed parameter
+                    // `__formal`, and two of them in one prototype are one
+                    // parameter twice in C, C2040 and "redefinition of
+                    // parameter" (the C runtime's
+                    // `__FrameHandler3::UnwindNestedFrames`): the second
+                    // `__formal_2`. Change 927, `KIRE_PDB_PARAM_NAMES_TWICE`.)
+                    let names = if crate::switches::on("KIRE_PDB_PARAM_NAMES_TWICE") {
+                        names
+                    } else {
+                        unique_names(names)
+                    };
                     for (q, n) in p.params.iter_mut().skip(skip).zip(names) {
                         q.name = Some(n);
                     }
@@ -1277,6 +1316,18 @@ fn complete_size(t: &pdb2::Type<'_>, sizes: &mut std::collections::HashMap<Strin
 #[cfg(test)]
 mod tests {
     use super::public_data_name;
+
+    #[test]
+    fn unnamed_parameters_named_once_each() {
+        // (MSVC's `__formal` for each unnamed parameter: one parameter
+        // twice in C. Change 927.)
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::unique_names(n(&["a", "__formal", "__formal", "b", "__formal"])),
+            n(&["a", "__formal", "__formal_2", "b", "__formal_3"])
+        );
+        assert_eq!(super::unique_names(n(&["x", "x_2", "x"])), n(&["x", "x_2", "x_3"]));
+    }
 
     #[test]
     fn data_names() {

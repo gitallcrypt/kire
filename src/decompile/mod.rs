@@ -1342,6 +1342,9 @@ pub(crate) struct SumOut {
     pub sets_more: Vec<(u64, u8)>,
     /// ... only those nothing reads on the way (`args_set_fresh`).
     pub sets_fresh: Vec<(u64, u8)>,
+    /// What it calls the values it passes functions of the binary
+    /// (`Facts::arg_names`). Only with `types`.
+    pub arg_names: Vec<(u64, u8, analysis::ArgName)>,
     /// The functions it passes a sign-extended number in the third and
     /// fourth argument registers (`passes::sign_extended_pairs`).
     pub ext_pairs: Vec<u64>,
@@ -1893,6 +1896,7 @@ pub(crate) fn summarize_with(
             sets: Vec::new(),
             sets_more: Vec::new(),
             sets_fresh: Vec::new(),
+            arg_names: Vec::new(),
             ext_pairs: Vec::new(),
             open: false,
             open_call: false,
@@ -2103,6 +2107,7 @@ pub(crate) fn summarize_with(
             sets,
             sets_more,
             sets_fresh,
+            arg_names: Vec::new(),
             ext_pairs,
             open,
             open_call,
@@ -2534,6 +2539,13 @@ pub(crate) fn summarize_with(
         Some(n.split('@').next().unwrap_or(n).to_string())
     };
     let mut hints = Vec::new();
+    // (What it calls what it passes: change 932.)
+    let mut arg_names = Vec::new();
+    let own_names = if crate::switches::on("KIRE_CALLER_NAMES_OFF") {
+        None
+    } else {
+        Some(printer.param_names())
+    };
     let ret_hints = result_hints(&f, ctx, &callee_type);
     let mut calls = calls;
     for b in &f.blocks {
@@ -2607,9 +2619,35 @@ pub(crate) fn summarize_with(
                             hints.push((*t, k, h.clone()));
                         }
                     }
+                    if let Some(own) = &own_names
+                        && k < 256
+                        && let Some(n) = arg_name(&printer, own, a)
+                    {
+                        for t in &targets {
+                            arg_names.push((*t, k as u8, n.clone()));
+                        }
+                    }
                 }
             }
         }
+    }
+    // (What it gives no name kept only beside a name it gives the same
+    // argument at another call: see `analysis::caller_names`. In a fixed
+    // order, each once.)
+    {
+        let named: HashSet<(u64, u8)> = arg_names
+            .iter()
+            .filter(|x| !matches!(x.2, analysis::ArgName::Other))
+            .map(|x| (x.0, x.1))
+            .collect();
+        arg_names.retain(|x| !matches!(x.2, analysis::ArgName::Other) || named.contains(&(x.0, x.1)));
+        let key = |n: &analysis::ArgName| match n {
+            analysis::ArgName::Name(s) => (0u8, s.clone()),
+            analysis::ArgName::Param(i) => (1, i.to_string()),
+            analysis::ArgName::Other => (2, String::new()),
+        };
+        arg_names.sort_by_key(|x| (x.0, x.1, key(&x.2)));
+        arg_names.dedup();
     }
     // A function of the binary stored where a function pointer of a
     // known type goes (`wc.lpfnWndProc = wnd_proc` before
@@ -2723,6 +2761,7 @@ pub(crate) fn summarize_with(
         sets,
         sets_more,
         sets_fresh,
+        arg_names,
         ext_pairs,
         open,
         open_call,
@@ -3471,6 +3510,60 @@ pub enum ArgHint {
     Global(u64),
 }
 
+/// What a caller calls a value it passes a function of the binary, as its
+/// code prints it (change 932): a name its code gives it (`fp` from `fp =
+/// fopen(...)`, without the `_2` of a second one; a parameter's a
+/// prototype names), or its own parameter (named as its summary names it,
+/// or as its callers do: `analysis::caller_names`). Something else (no name it
+/// gives) for a name made up (`rax`, `var_18`), a name for only what kind
+/// of value it is (`Printer::weak_name`), `result`, `main`'s parameters'
+/// names (what they are to `main`, not to the function it passes them to:
+/// `argc` was the length `skip_spaces` takes), or anything but a
+/// variable.
+fn arg_name(p: &print::Printer, own: &[String], a: &ir::Expr) -> Option<analysis::ArgName> {
+    let mut a = a;
+    while let ir::Expr::Zext(x, ..) | ir::Expr::Sext(x, ..) | ir::Expr::Trunc(x, _) = a {
+        a = x;
+    }
+    if !matches!(a, ir::Expr::Param(..) | ir::Expr::Loc(_)) {
+        return Some(analysis::ArgName::Other);
+    }
+    let t = p.expr(a, 0);
+    // (Its own parameter, as the summary names it: the names the code gives
+    // it while the analysis goes on aren't always those it ends with,
+    // `memset`'s `s` for ARM's `pool_zero`'s pool, passed on to `pool_grab`.)
+    // (A name a prototype gives it, the declarations' or the debug
+    // information's, as it is.)
+    if let Some(i) = own.iter().position(|n| *n == t) {
+        let declared = p
+            .param_decl(i as u32)
+            .is_some_and(|(n, _)| *n == t && *n != format!("a{}", i + 1));
+        if !declared {
+            return Some(match u8::try_from(i) {
+                Ok(i) => analysis::ArgName::Param(i),
+                Err(_) => analysis::ArgName::Other,
+            });
+        }
+    }
+    if compare::made_up_name(&t) || p.weak_name(&t) {
+        return Some(analysis::ArgName::Other);
+    }
+    let base = match t.rsplit_once('_') {
+        Some((b, d)) if !b.is_empty() && !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()) => b,
+        _ => t.as_str(),
+    };
+    let ok = base.len() <= 32
+        && base.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !matches!(base, "result" | "this" | "argc" | "argv" | "envp")
+        && !compare::made_up_name(base);
+    Some(if ok {
+        analysis::ArgName::Name(base.to_string())
+    } else {
+        analysis::ArgName::Other
+    })
+}
+
 /// The address of code an argument is (a function passed on).
 /// The functions an argument may be: an address of code, or an entry of
 /// a table of them (`table[i]`).
@@ -4181,6 +4274,9 @@ pub fn summary_json(s: &passes::Summary) -> serde_json::Value {
     if let Some(g) = s.this_global {
         v["gthis"] = serde_json::json!(g);
     }
+    if !s.names_down.is_empty() {
+        v["pdown"] = serde_json::json!(s.names_down);
+    }
     if let Some(n) = s.ret_mem {
         v["retmem"] = serde_json::json!(n);
     }
@@ -4286,6 +4382,11 @@ pub fn summary_from_json(v: &serde_json::Value) -> Option<passes::Summary> {
             .map(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect())
             .unwrap_or_default(),
         this_global: v.get("gthis").and_then(serde_json::Value::as_u64),
+        names_down: v
+            .get("pdown")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
         pairs64: v
             .get("pairs64")
             .and_then(serde_json::Value::as_array)
@@ -4531,6 +4632,7 @@ fn go_special(obj: &Obj, ctx: &Ctx, t: u64) -> Option<passes::Summary> {
         returned: Vec::new(),
         param_names: Vec::new(),
         this_global: None,
+        names_down: Vec::new(),
         pairs64: Vec::new(),
         pad: false,
         ret_mem: None,
@@ -5574,6 +5676,22 @@ fn decompile_with_reroot(
             decoded: Vec::new(),
         });
     }
+    // Python `.pyc` code object: decompile CPython bytecode to Python.
+    if let Some(pyc) = obj.pyc()
+        && let Some(func) = pyc.func_by_vma(start)
+    {
+        return Ok(Output {
+            text: crate::pyc::decompile::decompile_func(pyc, func),
+            map: Vec::new(),
+            vars: Vec::new(),
+            data: Vec::new(),
+            tables: Vec::new(),
+            cfg_loops: 0,
+            low_sp: None,
+            dispatch: Vec::new(),
+            decoded: Vec::new(),
+        });
+    }
     // .NET managed method: decompile CIL to C# directly.
     if let Some(asm) = obj.dotnet()
         && let Some(method) = asm.method_at_va(start)
@@ -5862,6 +5980,11 @@ pub fn dump_ir(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Result<String, St
         && let Some(f) = wm.func_by_va(start)
     {
         return Ok(crate::wasm::bytecode::disassemble_func(wm, f));
+    }
+    if let Some(pyc) = obj.pyc()
+        && let Some(f) = pyc.func_by_vma(start)
+    {
+        return Ok(crate::pyc::bytecode::disassemble_func(pyc, f));
     }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         use std::fmt::Write;
@@ -6856,6 +6979,7 @@ fn prepare_with(
         param_decls: Vec::new(),
         this_param: false,
         named_params: Vec::new(),
+        caller_names: Vec::new(),
         ret_decl: None,
         vars: HashMap::default(),
         big_endian: obj
@@ -8129,6 +8253,19 @@ fn decompile_inner(
             .collect();
         f.notes
             .push("parameters named as the Rust trait method its name says it implements".into());
+    }
+
+    // Parameters named by their callers (change 932).
+    if f.proto.is_none()
+        && let Some(k) = ctx.known_ref().get(&start)
+    {
+        f.caller_names = k
+            .names_down
+            .iter()
+            .enumerate()
+            .take(f.params.len())
+            .filter_map(|(i, n)| Some((i as u32, n.clone()?)))
+            .collect();
     }
 
     // MSVC's catch and `__finally` blocks, compiled as functions of their
@@ -11230,6 +11367,15 @@ pub fn dump(
         for f in &wm.funcs {
             if matches(&f.name, f.code_offset, pattern) {
                 out.push_str(&crate::wasm::decompile::decompile_func(wm, f));
+                out.push('\n');
+            }
+        }
+        return;
+    }
+    if let Some(pyc) = obj.pyc() {
+        for f in &pyc.funcs {
+            if matches(&f.display_name, f.vma, pattern) || matches(&f.code.name, f.vma, pattern) {
+                out.push_str(&crate::pyc::decompile::decompile_func(pyc, f));
                 out.push('\n');
             }
         }

@@ -145,20 +145,54 @@ pub fn dump_file_header(obj: &Obj, out: &mut String) {
         .map(|(_, n)| *n)
         .collect();
     let _ = writeln!(out, "{}", names.join(", "));
-    let entry = obj
-        .file
-        .as_ref()
-        .map(|f| {
-            let e = f.entry();
-            // A PE image without an entry point reports the image base.
-            if f.format() == object::BinaryFormat::Pe && e == f.relative_address_base() {
-                0
-            } else {
-                e
-            }
-        })
-        .unwrap_or(0);
+    let entry = if obj.pyc().is_some() {
+        crate::pyc::PYC_BASE_VMA
+    } else {
+        obj.file
+            .as_ref()
+            .map(|f| {
+                let e = f.entry();
+                // A PE image without an entry point reports the image base.
+                if f.format() == object::BinaryFormat::Pe && e == f.relative_address_base() {
+                    0
+                } else {
+                    e
+                }
+            })
+            .unwrap_or(0)
+    };
     let _ = writeln!(out, "start address 0x{}", obj.fmt_vma(entry));
+    if let Some(pyc) = obj.pyc() {
+        let _ = writeln!(
+            out,
+            "Python bytecode: CPython {} (magic {} / 0x{:04x})",
+            pyc.version, pyc.magic, pyc.magic
+        );
+        if let Some(h) = pyc.source_hash {
+            let _ = writeln!(
+                out,
+                "PEP 552 header: hash-based (flags 0x{:08x}, check_source={}, hash 0x{:016x})",
+                pyc.flags,
+                pyc.check_source(),
+                h
+            );
+        } else {
+            let ts = if pyc.timestamp != 0 {
+                crate::util::ctime_utc(pyc.timestamp as i64)
+            } else {
+                "0".into()
+            };
+            let _ = writeln!(
+                out,
+                "PEP 552 header: timestamp-based (flags 0x{:08x}, mtime {}, source {} bytes)",
+                pyc.flags, ts, pyc.source_size
+            );
+        }
+        if !pyc.root.filename.is_empty() {
+            let _ = writeln!(out, "source filename: {}", pyc.root.filename);
+        }
+        let _ = writeln!(out, "code objects: {}", pyc.funcs.len());
+    }
 }
 
 /// `-h`

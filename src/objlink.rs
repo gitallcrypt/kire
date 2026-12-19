@@ -45,6 +45,58 @@ pub fn wanted(data: &[u8]) -> bool {
         )
 }
 
+/// Does this ELF object file have multiple non-empty executable sections
+/// (e.g. C++ COMDAT `.text.*` or `-ffunction-sections`) whose functions
+/// would all collide at section-relative address `0`?
+pub fn has_multiple_code_sections(data: &[u8]) -> bool {
+    if !wanted(data) {
+        return false;
+    }
+    let b64 = data[4] == 2;
+    let (shoff, shentsize, shnum) = if b64 {
+        (rd(data, 40, 8), rd(data, 58, 2), rd(data, 60, 2))
+    } else {
+        (rd(data, 32, 4), rd(data, 46, 2), rd(data, 48, 2))
+    };
+    let (Some(shoff), Some(shentsize), Some(shnum)) = (shoff, shentsize, shnum) else {
+        return false;
+    };
+    let (shoff, shentsize, shnum) = (shoff as usize, shentsize as usize, shnum as usize);
+    let mut code_secs = 0usize;
+    for i in 0..shnum {
+        let o = shoff.saturating_add(i.saturating_mul(shentsize));
+        let (flags, size) = if b64 {
+            (rd(data, o + 8, 8), rd(data, o + 32, 8))
+        } else {
+            (rd(data, o + 8, 4), rd(data, o + 20, 4))
+        };
+        if let (Some(f), Some(sz)) = (flags, size)
+            && (f & SHF_ALLOC != 0)
+            && (f & SHF_EXECINSTR != 0)
+            && sz > 0
+        {
+            code_secs += 1;
+            if code_secs >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// If `data` is a relocatable ELF `.o` with multiple executable sections
+/// (C++ COMDAT / `-ffunction-sections`), lay its sections out at distinct
+/// non-overlapping addresses and apply relocations so functions don't
+/// collide at `0x0`. Otherwise returns `data` unchanged.
+pub fn linked_comdat(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if has_multiple_code_sections(data)
+        && let Ok(laid_out) = link(data)
+    {
+        return std::borrow::Cow::Owned(laid_out);
+    }
+    std::borrow::Cow::Borrowed(data)
+}
+
 fn rd(d: &[u8], o: usize, n: usize) -> Option<u64> {
     let b = d.get(o..o + n)?;
     let mut v = 0u64;
@@ -624,5 +676,126 @@ fn apply(out: &mut [u8], machine: u16, typ: u32, o: usize, p: u64, s: u64, g: u6
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal ELF64 x86-64 `ET_REL` object with two COMDAT code sections
+    /// (`.text._Z3foov` and `.text._Z3barv`), both at section-relative offset 0,
+    /// where `foo` has an `R_X86_64_PLT32` call relocation to `bar`.
+    fn make_two_comdat_elf64() -> Vec<u8> {
+        let mut buf = Vec::new();
+        // ELF64 header (64 bytes), shoff patched at the end.
+        buf.extend_from_slice(&[
+            0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        buf.extend_from_slice(&ET_REL.to_le_bytes()); // e_type
+        buf.extend_from_slice(&EM_X86_64.to_le_bytes()); // e_machine
+        buf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+        buf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+        buf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+        buf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff (patched)
+        buf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        buf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+        buf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+        buf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf.extend_from_slice(&7u16.to_le_bytes()); // e_shnum (null + 2 text + rela + symtab + strtab + shstrtab)
+        buf.extend_from_slice(&6u16.to_le_bytes()); // e_shstrndx
+
+        // Section 1: .text._Z3foov: `call rel32; ret`
+        let foo_off = buf.len() as u64;
+        buf.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0xc3]);
+        let foo_sz = 6u64;
+
+        // Section 2: .text._Z3barv: `mov eax, 42; ret`
+        let bar_off = buf.len() as u64;
+        buf.extend_from_slice(&[0xb8, 42, 0, 0, 0, 0xc3]);
+        let bar_sz = 6u64;
+
+        // Section 3: .rela.text._Z3foov (1 entry: r_offset=1, sym=2 (`_Z3barv`), type=4 (R_X86_64_PLT32), addend=-4)
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let rela_off = buf.len() as u64;
+        buf.extend_from_slice(&1u64.to_le_bytes()); // r_offset
+        buf.extend_from_slice(&((2u64 << 32) | 4u64).to_le_bytes()); // r_info
+        buf.extend_from_slice(&(-4i64).to_le_bytes()); // r_addend
+        let rela_sz = 24u64;
+
+        // Section 4: .symtab (3 symbols: null, _Z3foov in sec 1, _Z3barv in sec 2)
+        let sym_off = buf.len() as u64;
+        let push_sym = |b: &mut Vec<u8>, name: u32, info: u8, shndx: u16, val: u64, sz: u64| {
+            b.extend_from_slice(&name.to_le_bytes());
+            b.push(info);
+            b.push(0);
+            b.extend_from_slice(&shndx.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+            b.extend_from_slice(&sz.to_le_bytes());
+        };
+        push_sym(&mut buf, 0, 0, 0, 0, 0);
+        push_sym(&mut buf, 1, (1 << 4) | 2, 1, 0, foo_sz); // STB_GLOBAL | STT_FUNC
+        push_sym(&mut buf, 9, (1 << 4) | 2, 2, 0, bar_sz);
+        let sym_sz = 3 * 24u64;
+
+        // Section 5: .strtab
+        let str_off = buf.len() as u64;
+        let strtab = b"\0_Z3foov\0_Z3barv\0";
+        buf.extend_from_slice(strtab);
+        let str_sz = strtab.len() as u64;
+
+        // Section 6: .shstrtab
+        let shstr_off = buf.len() as u64;
+        let shstrtab = b"\0.text._Z3foov\0.text._Z3barv\0.rela.text._Z3foov\0.symtab\0.strtab\0.shstrtab\0";
+        buf.extend_from_slice(shstrtab);
+        let shstr_sz = shstrtab.len() as u64;
+
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let shoff = buf.len() as u64;
+        wr(&mut buf, 40, 8, shoff).unwrap();
+
+        let push_sh = |b: &mut Vec<u8>, name: u32, typ: u32, flags: u64, off: u64, sz: u64, link: u32, info: u32, align: u64, entsz: u64| {
+            b.extend_from_slice(&name.to_le_bytes());
+            b.extend_from_slice(&typ.to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+            b.extend_from_slice(&off.to_le_bytes());
+            b.extend_from_slice(&sz.to_le_bytes());
+            b.extend_from_slice(&link.to_le_bytes());
+            b.extend_from_slice(&info.to_le_bytes());
+            b.extend_from_slice(&align.to_le_bytes());
+            b.extend_from_slice(&entsz.to_le_bytes());
+        };
+        push_sh(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        push_sh(&mut buf, 1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, foo_off, foo_sz, 0, 0, 16, 0);
+        push_sh(&mut buf, 15, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, bar_off, bar_sz, 0, 0, 16, 0);
+        push_sh(&mut buf, 29, SHT_RELA, 0, rela_off, rela_sz, 4, 1, 8, 24);
+        push_sh(&mut buf, 48, SHT_SYMTAB, 0, sym_off, sym_sz, 5, 1, 8, 24);
+        push_sh(&mut buf, 56, SHT_STRTAB, 0, str_off, str_sz, 0, 0, 1, 0);
+        push_sh(&mut buf, 64, SHT_STRTAB, 0, shstr_off, shstr_sz, 0, 0, 1, 0);
+        buf
+    }
+
+    #[test]
+    fn comdat_object_sections_get_distinct_addresses_and_resolved_calls() {
+        let raw = make_two_comdat_elf64();
+        assert!(has_multiple_code_sections(&raw));
+        let laid = linked_comdat(&raw);
+        let obj = crate::model::Obj::parse("comdat.o", &laid).expect("parse laid-out COMDAT object");
+        assert!(!obj.relocatable);
+        let fx = crate::functions::find(&obj, true, None);
+        let foo = fx.list.iter().find(|f| f.name.as_deref() == Some("_Z3foov")).expect("foo");
+        let bar = fx.list.iter().find(|f| f.name.as_deref() == Some("_Z3barv")).expect("bar");
+        assert_ne!(foo.address, bar.address, "COMDAT functions must not collide at 0");
+        assert!(foo.address >= BASE && bar.address >= BASE);
+        assert!(
+            fx.calls.iter().any(|c| c.target == Some(bar.address)),
+            "relocated call from foo to bar should resolve to bar's VMA"
+        );
     }
 }

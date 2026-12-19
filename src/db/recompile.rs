@@ -924,7 +924,53 @@ pub fn to_msvc(unit: &str) -> String {
         let kept = crate::decompile::emit::used_only(h, &rest);
         s.replace_range(i..i + h.len(), kept.trim_end());
     }
+    if !crate::switches::on("KIRE_MSVC_PRAGMA_FUNCTION_OFF") {
+        s = intrinsics_defined(&s);
+    }
     s
+}
+
+/// The C library's functions cl makes intrinsics of (with /O2, and on
+/// ARM64 more of them): a unit defining one, the C runtime's own `strlen`
+/// or `log10`, stopped at C2169 "intrinsic function, cannot be defined"
+/// (219 of the 642 library first errors in the MSVC run at 924).
+/// `#pragma function(name)` before the definition has cl call it instead,
+/// as the C runtime's sources do. (Not the compiler's own, `__copysign`
+/// and `_InterlockedAdd`, which are only intrinsics.)
+const CL_INTRINSIC_FUNCTIONS: &[&str] = &[
+    "abs", "labs", "llabs", "_abs64", "fabs", "fabsf", "acos", "acosf", "asin", "asinf", "atan", "atanf",
+    "atan2", "atan2f", "ceil", "ceilf", "cos", "cosf", "cosh", "coshf", "exp", "expf", "floor", "floorf",
+    "fmod", "fmodf", "log", "logf", "log10", "log10f", "pow", "powf", "sin", "sinf", "sinh", "sinhf",
+    "sqrt", "sqrtf", "tan", "tanf", "tanh", "tanhf", "_dclass", "_fdclass", "_dsign", "_fdsign", "memchr",
+    "memcmp", "memcpy", "memmove", "memset", "strcat", "strchr", "strcmp", "strcpy", "strlen", "strncat",
+    "strncmp", "strncpy", "_strset", "wcscat", "wcschr", "wcscmp", "wcscpy", "wcslen", "wcsncat",
+    "wcsncmp", "wcsncpy", "_wcsset", "_rotl", "_rotr", "_lrotl", "_lrotr", "_rotl64", "_rotr64",
+];
+
+/// `#pragma function(name)` before each definition of a function cl
+/// would take as an intrinsic (`CL_INTRINSIC_FUNCTIONS`). Change 926,
+/// `KIRE_MSVC_PRAGMA_FUNCTION_OFF`.
+fn intrinsics_defined(unit: &str) -> String {
+    let lines: Vec<&str> = unit.lines().collect();
+    let mut out = String::with_capacity(unit.len() + 64);
+    for (i, l) in lines.iter().enumerate() {
+        let defined = lines.get(i + 1).is_some_and(|n| n.trim_end() == "{")
+            && !l.starts_with(|c: char| c.is_whitespace() || c == '#' || c == '/')
+            && l.trim_end().ends_with(')');
+        if defined
+            && let Some(head) = l.split('(').next()
+            && let Some(name) = head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).rfind(|w| !w.is_empty())
+            && CL_INTRINSIC_FUNCTIONS.contains(&name)
+        {
+            out.push_str(&format!("#pragma function({name})\n"));
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !unit.ends_with('\n') {
+        out.pop();
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3038,6 +3084,14 @@ mod tests {
                 assert!(part.trim_start().starts_with('{'), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn msvc_intrinsic_functions_defined() {
+        // (Change 926: the C runtime's `strlen` defined, cl's C2169.)
+        let m = to_msvc("size_t strlen(char* s)\n{\n    return 0;\n}\nint frob(int x)\n{\n    return strlen(0);\n}\n");
+        assert!(m.contains("#pragma function(strlen)\nsize_t strlen(char* s)\n{"), "{m}");
+        assert!(!m.contains("#pragma function(frob)"), "{m}");
     }
 
     #[test]

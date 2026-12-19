@@ -665,6 +665,19 @@ fn param_number(t: &str) -> Option<usize> {
     (n >= 1).then_some(n)
 }
 
+/// The number of a parameter of the function `code` is, by the name its
+/// code gives it (`vars`: `s` for `a1`, a name by convention since change
+/// 933, or one from what it is passed to), or as `a3`.
+fn param_number_in(code: &Value, t: &str) -> Option<usize> {
+    let t = t.trim();
+    for v in code["vars"].as_array().into_iter().flatten() {
+        if v["kind"] == "param" && v["names"].as_array().is_some_and(|ns| ns.iter().any(|n| n == t)) {
+            return v["key"].as_str().and_then(param_number);
+        }
+    }
+    param_number(t)
+}
+
 /// The string literals the callers of function `id` (as the code calls
 /// it, `name`) pass as its `n`th argument (from 1), as the code writes
 /// them (`"MsoCommandBar"`).
@@ -782,7 +795,7 @@ fn passed_calls(
 /// `*(int32_t*)(a1 * 4 + 0x302883c8)`: a table of pointers indexed by
 /// parameter `a1`: (the parameter's number, the scale, the table's
 /// address).
-fn indexed_table(t: &str) -> Option<(usize, u64, u64)> {
+fn indexed_table(t: &str, param_number: &dyn Fn(&str) -> Option<usize>) -> Option<(usize, u64, u64)> {
     let t = t.trim().strip_prefix('*')?;
     // (A cast, `(int32_t*)` or `(char**)`, before the address.)
     let t = match t.strip_prefix('(') {
@@ -988,7 +1001,7 @@ pub(crate) fn events(
                         }
                     }
                     let Some(p) = proc_ else { continue };
-                    if let Some(n) = param_number(&p)
+                    if let Some(n) = param_number_in(&code, &p)
                         && !crate::switches::on("KIRE_WRAPPED_WNDPROC_OFF")
                     {
                         // (Each caller: one class each, MSACCESS's 30.)
@@ -1000,8 +1013,8 @@ pub(crate) fn events(
                     // number passed in: `*(a1 * 4 + 0x302883c8)`, each
                     // caller's number into the table's string.)
                     if !passed_procs.is_empty()
-                        && let Some(pn) = param_number(&p)
-                        && let Some((cn, scale, base)) = class.as_deref().and_then(indexed_table)
+                        && let Some(pn) = param_number_in(&code, &p)
+                        && let Some((cn, scale, base)) = class.as_deref().and_then(|c| indexed_table(c, &|x| param_number_in(&code, x)))
                         && !crate::switches::on("KIRE_TABLE_CLASSES_OFF")
                     {
                         let is_fn = |a: &str| by_name.contains_key(a.trim_start_matches('&'));
@@ -1027,8 +1040,8 @@ pub(crate) fn events(
                         }
                     }
                     if !passed_procs.is_empty()
-                        && let Some(pn) = param_number(&p)
-                        && let Some(cn) = class.as_deref().and_then(param_number)
+                        && let Some(pn) = param_number_in(&code, &p)
+                        && let Some(cn) = class.as_deref().and_then(|c| param_number_in(&code, c))
                         && !crate::switches::on("KIRE_PAIRED_CLASSES_OFF")
                     {
                         let is_fn = |a: &str| by_name.contains_key(a.trim_start_matches('&'));
@@ -1045,7 +1058,7 @@ pub(crate) fn events(
                         }
                     }
                     // (A class name passed in, `a3`: what the callers pass.)
-                    let class = class.map(|c| match param_number(&c) {
+                    let class = class.map(|c| match param_number_in(&code, &c) {
                         Some(n) => {
                             let given = passed_in(conn, *cid, cname, n, code_of);
                             if given.is_empty() {
