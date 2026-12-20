@@ -163,6 +163,9 @@ pub fn serve(
         mcp,
         mcp_token,
     });
+    // Warm the primary binary's decompiler session in the background as soon
+    // as the project opens so the first function click doesn't pay cold setup.
+    warm_project(project);
     for _ in 0..threads {
         let server = Arc::clone(&server);
         let state = Arc::clone(&state);
@@ -1961,7 +1964,7 @@ pub(crate) fn api(
                     |r| r.get(0),
                 )
                 .map_err(|_| (404, format!("no type {name} in binary {b}")))?;
-            type_detail(conn, tid)
+            type_detail(conn, tid, true)
         }
         ["goto"] => super::goto::goto_any(conn, None, &p.text("q")),
         ["binary", id, "function", addr] => function_at(conn, parse_id(id)?, addr),
@@ -2159,7 +2162,8 @@ pub(crate) fn api(
         ["types"] => types(conn, None, &p),
         ["declarations"] => declarations(conn, &p),
         ["analysis"] => analysis_status(conn),
-        ["type", id] => type_detail(conn, parse_id(id)?),
+        ["type", id] => type_detail(conn, parse_id(id)?, p.get("users") != Some("0")),
+        ["type", id, "users"] => type_detail_users(conn, parse_id(id)?),
         ["type", id, "decompile"] => type_decompile(conn, parse_id(id)?),
         ["strings"] => strings(conn, None, &p),
         ["symbols"] => symbols(conn, &p),
@@ -3094,7 +3098,7 @@ pub(crate) fn function_qualified_name(demangled: &str) -> &str {
 
 /// One type: its members in layout order, its vtables with the functions in
 /// them, the classes deriving from it and the same type in other binaries.
-fn type_detail(conn: &Connection, id: i64) -> ApiResult {
+fn type_detail(conn: &Connection, id: i64, include_users: bool) -> ApiResult {
     let t = one(
         conn,
         "SELECT t.id, t.binary_id, b.name AS binary, b.path, t.kind, t.name, t.size, t.source_file,
@@ -3216,33 +3220,42 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
         .collect()
     } else {
         let prefix = format!("{name}::");
-        rows(
-            conn,
-            &format!(
-                "SELECT f.id, printf('%x', f.address) AS address, f.size, {label} AS label, f.demangled
-                 FROM functions f WHERE f.binary_id = ?1 AND instr(COALESCE(f.demangled, f.name), ?2) > 0
-                 ORDER BY f.address"
-            ),
-            &[&binary_id, &prefix],
-        )?
-        .into_iter()
-        .filter_map(|mut f| {
-            let raw = f["demangled"].as_str().or_else(|| f["label"].as_str())?;
-            let method = function_qualified_name(raw).strip_prefix(&prefix)?;
-            // `legs`vtordisp{-4,0}'`, a thunk, is for `legs`.
-            let method = match method.find('`') {
-                Some(i) if i > 0 => &method[..i],
-                _ => method,
-            }
-            .to_string();
-            if method.contains("::") {
-                return None;
-            }
-            f["method"] = json!(method);
-            Some(f)
-        })
-        .take(500)
-        .collect()
+        let cached = session(conn, binary_id).and_then(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.send(Job::TypeMethods { name: name.clone(), reply: tx }).ok()?;
+            rx.recv().ok()
+        });
+        let raw_rows = match cached {
+            Some(Ok(r)) => r,
+            _ => rows(
+                conn,
+                &format!(
+                    "SELECT f.id, printf('%x', f.address) AS address, f.size, {label} AS label, f.demangled
+                     FROM functions f WHERE f.binary_id = ?1 AND instr(COALESCE(f.demangled, f.name), ?2) > 0
+                     ORDER BY f.address"
+                ),
+                &[&binary_id, &prefix],
+            )?,
+        };
+        raw_rows
+            .into_iter()
+            .filter_map(|mut f| {
+                let raw = f["demangled"].as_str().or_else(|| f["label"].as_str())?;
+                let method = function_qualified_name(raw).strip_prefix(&prefix)?;
+                // `legs`vtordisp{-4,0}'`, a thunk, is for `legs`.
+                let method = match method.find('`') {
+                    Some(i) if i > 0 => &method[..i],
+                    _ => method,
+                }
+                .to_string();
+                if method.contains("::") {
+                    return None;
+                }
+                f["method"] = json!(method);
+                Some(f)
+            })
+            .take(500)
+            .collect()
     };
     // As C++, with the functions in the vtable slots named.
     let slot_names: std::collections::HashMap<u64, String> = vts
@@ -3254,8 +3267,9 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
             Some((a, n))
         })
         .collect();
-    // Where it is used (`KIRE_TYPE_USERS_OFF`: not looked for).
-    let used_by = if crate::switches::on("KIRE_TYPE_USERS_OFF") {
+    // Where it is used (`KIRE_TYPE_USERS_OFF`: not looked for; `?users=0`:
+    // deferred to `/api/type/{id}/users` so the type page renders immediately).
+    let used_by = if !include_users || crate::switches::on("KIRE_TYPE_USERS_OFF") {
         Value::Null
     } else {
         super::decls::type_users(conn, binary_id, id).unwrap_or(Value::Null)
@@ -3275,6 +3289,22 @@ fn type_detail(conn: &Connection, id: i64) -> ApiResult {
         json!({ "type": t, "members": members, "vtables": vts, "derived": derived,
                "elsewhere": elsewhere, "functions": functions, "used_by": used_by, "text": text }),
     )
+}
+
+/// Where a type is used (`GET /api/type/{id}/users`): deferred from
+/// `GET /api/type/{id}?users=0` so clicking a type on huge databases renders
+/// the layout, methods, and vtables immediately.
+fn type_detail_users(conn: &Connection, id: i64) -> ApiResult {
+    let binary_id: i64 = conn
+        .query_row("SELECT binary_id FROM types WHERE id = ?1", [id], |r| r.get(0))
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => (404, "no such type".to_string()),
+            e => db_err(e),
+        })?;
+    if crate::switches::on("KIRE_TYPE_USERS_OFF") {
+        return Ok(Value::Null);
+    }
+    super::decls::type_users(conn, binary_id, id).map_err(|m| (500, m))
 }
 
 /// Resolve one or more 32-bit API hashes (`?hash=0xec0e4e8e,...`), or scan a
@@ -4470,6 +4500,15 @@ enum Job {
     /// Names given since it was set up (`inputs_key`'s `names`): read
     /// again, the rest kept.
     Renamed,
+    /// Pre-warm `prep` + `ctx_for` in the background when a project opens.
+    Warm,
+    /// Look up C++ methods belonging to a class/type using an in-memory
+    /// per-binary `owner -> Vec<function_id>` index (avoids scanning 780k+
+    /// `functions` rows on every type click).
+    TypeMethods {
+        name: String,
+        reply: std::sync::mpsc::Sender<Result<Vec<Value>, (u16, String)>>,
+    },
     /// A function's basic blocks (`function_graph`).
     Graph {
         address: u64,
@@ -4483,6 +4522,55 @@ enum Job {
 /// (`names_key`).
 type Sessions =
     std::collections::HashMap<(String, i64), (String, Option<String>, std::sync::mpsc::Sender<Job>)>;
+
+fn sessions() -> &'static std::sync::Mutex<Sessions> {
+    static SESSIONS: std::sync::OnceLock<std::sync::Mutex<Sessions>> = std::sync::OnceLock::new();
+    SESSIONS.get_or_init(Default::default)
+}
+
+/// Drop cached decompiler sessions for projects other than `keep` so
+/// switching projects frees their memory immediately.
+pub(crate) fn drop_sessions_except(keep: &Path) {
+    let keep = keep.to_string_lossy();
+    if let Ok(mut all) = sessions().lock() {
+        all.retain(|(proj, _), _| proj == keep.as_ref());
+    }
+}
+
+/// Warm the primary native binary's decompiler session in the background
+/// so the first function click on a freshly opened project is fast.
+pub(crate) fn warm_project(project: &Path) {
+    if crate::switches::on("KIRE_SETUP_EACH_REQUEST") {
+        return;
+    }
+    let path = project.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("kire warm".into())
+        .spawn(move || {
+            let Ok(conn) = open(&path) else { return };
+            let bid: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM binaries
+                     WHERE format NOT IN ('jvm-class', 'pyc', 'wasm', 'lua')
+                     ORDER BY explicit DESC, size DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(bid) = bid
+                && let Some(tx) = session(&conn, bid)
+            {
+                let _ = tx.send(Job::Warm);
+            }
+        });
+}
+
+/// Called when the server switches to another project: drop sessions for
+/// the previous project and start warming the new one in the background.
+pub(crate) fn on_project_switched(project: &Path) {
+    drop_sessions_except(project);
+    warm_project(project);
+}
 
 /// The count of names given (`names`, kept by triggers on `user_names`:
 /// schema.sql; since change 464): a kept decompiler reads its names again
@@ -4515,14 +4603,13 @@ fn inputs_key(conn: &Connection) -> Option<String> {
 /// what it has written), nor an in-memory project. Since change 460;
 /// `KIRE_SETUP_EACH_REQUEST`: set up for each, as before.
 fn session(conn: &Connection, binary_id: i64) -> Option<std::sync::mpsc::Sender<Job>> {
-    static SESSIONS: std::sync::OnceLock<std::sync::Mutex<Sessions>> = std::sync::OnceLock::new();
     if crate::switches::on("KIRE_SETUP_EACH_REQUEST") || !conn.is_autocommit() {
         return None;
     }
     let project = conn.path().filter(|p| !p.is_empty())?.to_string();
     let key = inputs_key(conn)?;
     let names = names_key(conn);
-    let mut all = SESSIONS.get_or_init(Default::default).lock().ok()?;
+    let mut all = sessions().lock().ok()?;
     if let Some((k, n, tx)) = all.get_mut(&(project.clone(), binary_id))
         && *k == key
     {
@@ -4548,9 +4635,9 @@ fn session(conn: &Connection, binary_id: i64) -> Option<std::sync::mpsc::Sender<
     Some(tx)
 }
 
-/// `session`'s thread: set up, then each job as it comes.
+/// `session`'s thread: set up, then each job as it comes (kept alive until
+/// inputs change, the project switches, or the server stops).
 fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<Job>) {
-    let idle = std::time::Duration::from_secs(600);
     // (A job that came before the binary could be read: told so.)
     let fail = |rx: &std::sync::mpsc::Receiver<Job>, msg: (u16, String)| {
         while let Ok(job) = rx.recv_timeout(std::time::Duration::from_millis(1)) {
@@ -4598,7 +4685,10 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
         // (The types with the recovered structs, for each context set up
         // here: the same declarations and structs while this thread runs.)
         let memo: crate::decompile::TypesMemo = Default::default();
-        while let Ok(job) = rx.recv_timeout(idle) {
+        // Lazy per-binary `owner_class -> Vec<function_id>` index for fast
+        // `type_detail` method lookups on huge binaries (e.g. libcef).
+        let mut class_methods: Option<std::collections::HashMap<String, Vec<i64>>> = None;
+        while let Ok(job) = rx.recv() {
             // Names given since: those read again, and what was set up
             // with them made again when next needed (the facts, the
             // declarations and the parsed structs kept). Since change 464.
@@ -4615,15 +4705,28 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
                             p.names = names;
                             p.sized = sized;
                             p.links = links;
+                            if let Some(c) = ctx.as_mut() {
+                                let n2 = p.names.clone();
+                                c.update_names(Box::new(move |a| n2.get(&a).cloned()), p.sized.clone());
+                            }
+                            if let Some(g) = graph_ctx.as_mut() {
+                                let n2 = p.names.clone();
+                                g.update_names(Box::new(move |a| n2.get(&a).cloned()), p.sized.clone());
+                            }
                         }
                     }
                     // (Read in full when next needed.)
-                    Some(Err(_)) => p = None,
-                    None => {}
+                    Some(Err(_)) => {
+                        p = None;
+                        ctx = None;
+                        graph_ctx = None;
+                    }
+                    None => {
+                        ctx = None;
+                        graph_ctx = None;
+                    }
                 }
-                ctx = None;
                 jvm_siblings = None;
-                graph_ctx = None;
                 unit_ctx = None;
                 disasm.clear();
                 eh = None;
@@ -4631,8 +4734,14 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
             }
             // (The decompiler's facts, for all but the disassembly and the
             // exception entries.)
-            if !matches!(job, Job::Disasm { .. } | Job::Exceptions { .. } | Job::Protos { .. } | Job::Structs { .. })
-                && p.is_none()
+            if !matches!(
+                job,
+                Job::Disasm { .. }
+                    | Job::Exceptions { .. }
+                    | Job::Protos { .. }
+                    | Job::Structs { .. }
+                    | Job::TypeMethods { .. }
+            ) && p.is_none()
             {
                 match prep(&conn, binary_id) {
                     Ok(x) => p = Some(x),
@@ -4782,6 +4891,44 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
                 }
                 // (Handled above.)
                 Job::Renamed => {}
+                Job::Warm => {
+                    let p = p.as_ref().expect("read above");
+                    let _ = ctx.get_or_insert_with(|| ctx_for(&conn, binary_id, obj, p, Some(&memo)));
+                }
+                Job::TypeMethods { name, reply } => {
+                    let index = class_methods.get_or_insert_with(|| {
+                        let mut map: std::collections::HashMap<String, Vec<i64>> = Default::default();
+                        if let Ok(mut st) = conn.prepare(
+                            "SELECT id, COALESCE(demangled, name) FROM functions
+                             WHERE binary_id = ?1 AND instr(COALESCE(demangled, name), '::') > 0
+                             ORDER BY address",
+                        ) && let Ok(iter) = st.query_map([binary_id], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        }) {
+                            for (fid, raw) in iter.flatten() {
+                                let q = function_qualified_name(&raw);
+                                if let Some((owner, _)) = q.rsplit_once("::") {
+                                    map.entry(owner.to_string()).or_default().push(fid);
+                                }
+                            }
+                        }
+                        map
+                    });
+                    let mut out = Vec::new();
+                    if let Some(fids) = index.get(&name) {
+                        let label = super::funcs::label("f");
+                        let sql = format!(
+                            "SELECT f.id, printf('%x', f.address) AS address, f.size, {label} AS label, f.demangled
+                             FROM functions f WHERE f.id = ?1"
+                        );
+                        for &fid in fids.iter().take(600) {
+                            if let Ok(row) = one(&conn, &sql, &[&fid]) {
+                                out.push(row);
+                            }
+                        }
+                    }
+                    let _ = reply.send(Ok(out));
+                }
                 Job::Graph { address, size, reply } => {
                     let p = p.as_ref().expect("read above");
                     let g = graph_ctx.get_or_insert_with(|| {
@@ -4823,7 +4970,10 @@ fn job_failed(job: Job, msg: &(u16, String)) {
         Job::Exceptions { reply, .. } | Job::Protos { reply, .. } | Job::Structs { reply, .. } => {
             let _ = reply.send(Err(msg.clone()));
         }
-        Job::Renamed => {}
+        Job::TypeMethods { reply, .. } => {
+            let _ = reply.send(Err(msg.clone()));
+        }
+        Job::Renamed | Job::Warm => {}
     }
 }
 

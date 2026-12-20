@@ -222,8 +222,8 @@ pub struct Ctx<'a> {
     /// Bytes in read-only data (what a constant pool or a string copied
     /// 16 bytes at a time holds).
     pub rodata: std::sync::Arc<dyn Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a>,
-    /// The exception handling tables of the binary.
-    pub eh: std::sync::Arc<Vec<crate::eh::FuncEh>>,
+    /// The exception handling tables of the binary (pre-indexed for O(log N) lookups).
+    pub eh: std::sync::Arc<crate::eh::EhIndex>,
     /// Summaries of the functions, by (address, depth), for every function
     /// decompiled with this context.
     summaries: std::cell::RefCell<HashMap<(u64, u32), Option<passes::Summary>>>,
@@ -413,6 +413,32 @@ pub struct UserVar {
 }
 
 impl<'a> Ctx<'a> {
+    /// Update the name lookup, inside-object lookup, and object sizes in place
+    /// after a user rename, keeping expensive binary-derived tables (`slots`,
+    /// `eh`, `relocated`, `resources`, `known`, `types`, `protos`) intact.
+    pub fn update_names(
+        &mut self,
+        names: Box<dyn Fn(u64) -> Option<String> + Send + Sync + 'a>,
+        mut sized: Vec<(u64, u64, String)>,
+    ) {
+        sized.retain(|s| s.1 > 0);
+        sized.sort();
+        let sizes: HashMap<u64, u64> = sized.iter().map(|s| (s.0, s.1)).collect();
+        let inside = move |a: u64| -> Option<(String, u64)> {
+            let i = sized.partition_point(|s| s.0 <= a);
+            let (start, size, name) = sized.get(i.checked_sub(1)?)?;
+            (a > *start && a < start + size).then(|| (name.clone(), a - start))
+        };
+        let name_at = move |a: u64| -> Option<String> {
+            let n = names(a)?;
+            let n = n.strip_suffix("@plt").map(str::to_string).unwrap_or(n);
+            (!n.is_empty()).then_some(n)
+        };
+        self.name_at = std::sync::Arc::new(name_at);
+        self.inside = std::sync::Arc::new(inside);
+        self.data_size = std::sync::Arc::new(move |a| sizes.get(&a).copied());
+    }
+
     fn known_ref(&self) -> std::sync::RwLockReadGuard<'_, HashMap<u64, passes::Summary>> {
         self.known.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -4525,6 +4551,8 @@ pub fn is_noreturn(name: &str) -> bool {
             | "_exit"
             | "assert_fail"
             | "assert_rtn"
+            | "panic"
+            | "fortify_panic"
             | "cxa_throw"
             | "cxa_rethrow"
             | "cxa_bad_cast"
@@ -5382,7 +5410,7 @@ pub fn context_with<'a>(
         data_size: std::sync::Arc::new(move |a| sizes.get(&a).copied()),
         constant: std::sync::Arc::new(constant),
         rodata: std::sync::Arc::new(rodata),
-        eh: std::sync::Arc::new(eh),
+        eh: std::sync::Arc::new(crate::eh::EhIndex::new(eh)),
         summaries: Default::default(),
         pops: Default::default(),
         known: Default::default(),
@@ -6641,13 +6669,13 @@ fn prepare_with(
     let mut code = code;
     // (And past a size that stops short of it: a Mach-O function's size
     // to its first return, its landing pads after it.)
-    if let Some(e) = ctx.eh.iter().find(|e| e.start == start)
+    if let Some(e) = ctx.eh.find_start(start)
         && e.end > start + code.len() as u64
         && !crate::switches::on("KIRE_EH_END_OFF")
     {
         code = &sec.data[off..sec.data.len().min(off + (e.end - start) as usize)];
     }
-    if let Some(e) = ctx.eh.iter().find(|e| e.start == start)
+    if let Some(e) = ctx.eh.find_start(start)
         && e.end > start
         && ((e.end - start) as usize) < code.len()
     {
@@ -6656,8 +6684,9 @@ fn prepare_with(
         let mut stop = e.end;
         while let Some(n) = ctx
             .eh
+            .at_start(stop)
             .iter()
-            .find(|x| x.start == stop && x.end > x.start && x.parent.is_none())
+            .find(|x| x.end > x.start && x.parent.is_none())
             && ((n.end - start) as usize) <= code.len()
         {
             stop = n.end;
@@ -6668,28 +6697,29 @@ fn prepare_with(
         let end = start + code.len() as u64;
         let funclet = ctx
             .eh
-            .iter()
-            .filter(|x| x.parent == Some(start) && x.start >= e.end && x.start < end)
+            .children(start)
+            .into_iter()
+            .filter(|x| x.start >= e.end && x.start < end)
             .map(|x| x.start)
             .min();
         if let Some(f) = funclet {
             stop = stop.max(e.end).min(f);
             code = &code[..(stop.max(e.end) - start) as usize];
-        } else if ctx.eh.iter().any(|x| x.start >= stop && x.start < end) {
+        } else if !ctx.eh.starts_in(stop, end).is_empty() {
             code = &code[..(stop - start) as usize];
         }
     }
     // Landing pads and handlers in the function: entries of their own.
     let end = start + code.len() as u64;
     let names = |a: u64| (ctx.name_at)(a);
-    let entries = crate::eh::entries(&ctx.eh, start, end, &names);
+    let entries = ctx.eh.entries(start, end, &names);
     // Where the function goes on after a catch, when the tables say
     // (FuncInfo4): reached from the runtime, with the stack as at the
     // protected code (the establisher frame).
     let resumes: Vec<(u64, u64)> = ctx
         .eh
+        .at_start(start)
         .iter()
-        .filter(|e| e.start == start)
         .flat_map(|e| e.regions.iter())
         .flat_map(|r| {
             r.actions.iter().flat_map(move |a| match a {
@@ -6999,7 +7029,7 @@ fn prepare_with(
     // MSVC's protected ranges (each with what happens there, the inner
     // try blocks' clauses first), for `try_blocks`.
     let mut msvc_regions: Vec<(u64, u64, Vec<crate::eh::Action>)> = Vec::new();
-    for e in crate::eh::for_function(&ctx.eh, start, end) {
+    for e in ctx.eh.for_function(start, end) {
         if e.start != start {
             // Funclets after the function: their own.
         } else if let Some(p) = e.parent {
@@ -8376,7 +8406,21 @@ fn decompile_inner(
     if crate::switches::on("KIRE_NODES_DEBUG") {
         eprintln!("{nodes:#?}");
     }
-    let gotos = st.gotos.clone();
+    // (`goto`s to short code that goes on as the code after them would:
+    // that code repeated. Change 938.)
+    // (And a `case` that only jumps to another's start: one case with both
+    // values. Change 939.)
+    structure::merge_goto_cases(&mut nodes);
+    // (Code only one `goto` reaches, moved into its place. Change 942.)
+    structure::move_goto_tails(&mut nodes);
+    let mut left = structure::copy_goto_tails(&mut nodes, &f);
+    // (Code nothing reaches, left after a `goto` or `return`. Change 943.)
+    // (Not where `try` regions or other ways in than the entry are, which
+    // the unwinder enters: as the printer's own, change 685.)
+    if f.try_regions.is_empty() && f.entry_seeds.is_empty() && structure::drop_unreached(&mut nodes) > 0 {
+        left = structure::goto_targets(&nodes);
+    }
+    let gotos: crate::hmap::HashSet<usize> = st.gotos.iter().copied().filter(|b| left.contains(b)).collect();
     if crate::switches::on("KIRE_GOTO_STATS") {
         for r in st.goto_report() {
             eprintln!("GOTO {r}");
@@ -8744,7 +8788,7 @@ fn inline_funclets(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
     }
     // MSVC's slot for the runtime, set to -2 by the prologue: no code of
     // the program's (`var_20 = -2;`).
-    if let Some(fe) = ctx.eh.iter().find(|e| e.start == start)
+    if let Some(fe) = ctx.eh.find_start(start)
         && let Some(d) = crate::eh::unwind_help(obj, fe)
         && !crate::switches::on("KIRE_UNWIND_HELP_KEEP")
     {
@@ -8787,8 +8831,8 @@ fn inline_funclets(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
         if !done.insert(t) || f.blocks.iter().any(|b| b.start == t) {
             continue;
         }
-        let Some(fe) = ctx.eh.iter().find(|e| {
-            e.start == t && e.end > e.start && (e.parent == Some(start) || owner != start)
+        let Some(fe) = ctx.eh.at_start(t).iter().find(|e| {
+            e.end > e.start && (e.parent == Some(start) || owner != start)
         }) else {
             continue;
         };
@@ -9132,7 +9176,7 @@ fn inline_funclets(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
 /// stays what the prologue stored there; SEH's `__finally { counter++; }`).
 fn funclets_leave_frame(obj: &Obj, ctx: &Ctx, start: u64) -> bool {
     use ir::{Loc, StmtKind};
-    ctx.eh.iter().filter(|e| e.parent == Some(start)).all(|e| {
+    ctx.eh.children(start).into_iter().all(|e| {
         let Some((mut g, _)) = lifted(obj, ctx, e.start, e.end.saturating_sub(e.start)) else {
             return false;
         };
@@ -9416,9 +9460,8 @@ fn eh32<'c>(obj: &Obj, ctx: &'c Ctx, start: u64) -> Option<&'c crate::eh::FuncEh
     {
         return None;
     }
-    ctx.eh.iter().find(|e| {
-        e.start == start
-            && e.handler.is_some()
+    ctx.eh.at_start(start).iter().find(|e| {
+        e.handler.is_some()
             && matches!(e.scheme, crate::eh::Scheme::Cxx3 | crate::eh::Scheme::Seh)
     })
 }
@@ -10247,14 +10290,19 @@ fn fewest_gotos(mut f: passes::Func) -> passes::Func {
         let cands = structure::split_candidates(&f, &targets);
         if smallest {
             let mut pick: Option<(usize, usize, passes::Func, crate::hmap::HashSet<usize>)> = None;
-            for &c in cands.iter().take(32) {
+            // (A block, or a tail of several with its tests and loops:
+            // change 938.)
+            for (&c, region) in cands.iter().take(32).flat_map(|c| [(c, false), (c, true)]) {
                 let mut g = f.clone();
-                if !structure::split_shared(&mut g, &[c]) {
+                let cost = if !region && structure::split_shared(&mut g, &[c]) {
+                    structure::copy_cost(&f, c)
+                } else if region && structure::split_region(&mut g, c) {
+                    structure::region_cost(&f, c)
+                } else {
                     continue;
-                }
+                };
                 remerge(&mut g);
                 let (after, t2) = count(&g);
-                let cost = structure::copy_cost(&f, c);
                 if after < gotos && pick.as_ref().is_none_or(|p| (after, cost) < (p.0, p.1)) {
                     pick = Some((after, cost, g, t2));
                 }
@@ -10280,9 +10328,14 @@ fn fewest_gotos(mut f: passes::Func) -> passes::Func {
         }
         let mut moved = false;
         let mut tie: Option<(passes::Func, usize, crate::hmap::HashSet<usize>, usize)> = None;
-        for &c in cands.iter().take(32) {
+        for (&c, region) in cands.iter().take(32).flat_map(|c| [(c, false), (c, true)]) {
             let mut g = f.clone();
-            if !structure::split_shared(&mut g, &[c]) {
+            let done = if region {
+                structure::split_region(&mut g, c)
+            } else {
+                structure::split_shared(&mut g, &[c])
+            };
+            if !done {
                 continue;
             }
             remerge(&mut g);

@@ -3440,19 +3440,67 @@ pub(crate) fn add_paths_with(
     Ok(out)
 }
 
-/// Expand any `.jar` archives in `files` into `<project>.carved/<stem>.jar.extracted/`
-/// so each contained `.class` file is added to the project. Non-JAR paths pass through
-/// unchanged.
+/// Expand any `.jar` archives (and compressed `.ko.gz` / `.ko.xz` Linux kernel
+/// modules) in `files` into `<project>.carved/` so each contained `.class` or
+/// `.ko` file is added to the project. Other paths pass through unchanged.
 pub(crate) fn expand_jar_inputs(
     project: &Path,
     files: &[PathBuf],
     out: &mut String,
 ) -> Result<Vec<PathBuf>, String> {
+    use std::io::Read as _;
     let mut expanded = Vec::with_capacity(files.len());
     for f in files {
-        if let Ok(bytes) = std::fs::read(f)
-            && let Some(jar) = crate::jvm::jar::extract_jar(&bytes)
-        {
+        let Ok(bytes) = std::fs::read(f) else {
+            expanded.push(f.clone());
+            continue;
+        };
+        let fname_lower = f
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname_lower.ends_with(".ko.gz") && bytes.starts_with(&[0x1f, 0x8b]) {
+            let mut dec = flate2::read::GzDecoder::new(bytes.as_slice());
+            let mut raw = Vec::new();
+            dec.read_to_end(&mut raw)
+                .map_err(|e| format!("{}: gzip decompress failed: {e}", f.display()))?;
+            let stem = f
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".gz").or_else(|| s.strip_suffix(".GZ")))
+                .unwrap_or("module.ko");
+            let dir = project.with_extension("carved");
+            let _ = std::fs::create_dir_all(&dir);
+            let dst = dir.join(stem);
+            std::fs::write(&dst, &raw).map_err(|e| format!("{}: {e}", dst.display()))?;
+            out.push_str(&format!(
+                "decompressed {} ({} bytes) from {}\n",
+                stem,
+                raw.len(),
+                f.display()
+            ));
+            expanded.push(dst);
+        } else if fname_lower.ends_with(".ko.xz") && bytes.starts_with(b"\xfd7zXZ\0") {
+            let raw = crate::firmware::lzma::decompress_xz(&bytes, 128 * 1024 * 1024)
+                .map_err(|e| format!("{}: xz decompress failed: {e}", f.display()))?;
+            let stem = f
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".xz").or_else(|| s.strip_suffix(".XZ")))
+                .unwrap_or("module.ko");
+            let dir = project.with_extension("carved");
+            let _ = std::fs::create_dir_all(&dir);
+            let dst = dir.join(stem);
+            std::fs::write(&dst, &raw).map_err(|e| format!("{}: {e}", dst.display()))?;
+            out.push_str(&format!(
+                "decompressed {} ({} bytes) from {}\n",
+                stem,
+                raw.len(),
+                f.display()
+            ));
+            expanded.push(dst);
+        } else if let Some(jar) = crate::jvm::jar::extract_jar(&bytes) {
             let stem = f
                 .file_stem()
                 .and_then(|s| s.to_str())

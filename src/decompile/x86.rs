@@ -38,6 +38,26 @@ const NAMES64: [&str; 16] = [
 ];
 const NAMES32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
 
+/// Whether `name` is a Linux kernel Retbleed / SRSO return thunk (`jmp __x86_return_thunk`).
+fn is_return_thunk(name: &str) -> bool {
+    let n = name.trim_start_matches('_');
+    matches!(
+        n,
+        "x86_return_thunk" | "x86_return_thunk_r11" | "srso_return_thunk" | "srso_alias_return_thunk"
+    )
+}
+
+/// If `name` is a Linux kernel retpoline thunk (`__x86_indirect_thunk_rax`, etc.),
+/// return the register number it calls/jumps through.
+fn retpoline_thunk_reg(name: &str) -> Option<u8> {
+    let reg = name.strip_prefix("__x86_indirect_thunk_")?;
+    NAMES64
+        .iter()
+        .position(|&r| r == reg)
+        .or_else(|| NAMES32.iter().position(|&r| r == reg))
+        .map(|i| i as u8)
+}
+
 pub fn reg_name(r: u8, bits: u32, width: u8) -> String {
     if (FPU0..FPU0 + 8).contains(&r) {
         return format!("st{}", r - FPU0);
@@ -4200,6 +4220,21 @@ impl<'a> Lifter<'a> {
                     }
                     return Some(out);
                 }
+                // Linux kernel ftrace prologue hook (`call __fentry__` / `mcount`):
+                // patched to a 5-byte NOP at load time and preserves all registers.
+                if let Some(n) = name.as_deref()
+                    && matches!(n, "__fentry__" | "mcount" | "_mcount")
+                {
+                    return Some(out);
+                }
+                // Linux kernel retpoline indirect call (`call __x86_indirect_thunk_<reg>`).
+                let callee = if let Some(n) = name.as_deref()
+                    && let Some(reg) = retpoline_thunk_reg(n)
+                {
+                    Callee::Ptr(Expr::reg(reg))
+                } else {
+                    callee
+                };
                 let (clobbers, arg_regs) = call_regs(self.conv);
                 out.push(StmtKind::Call {
                     ret: Some(Loc::Reg(RAX)),
@@ -4214,7 +4249,27 @@ impl<'a> Lifter<'a> {
             }
             M::Jmp => {
                 if is_near(ins) {
-                    out.push(StmtKind::Jump(ins.near_branch_target()));
+                    let tgt = ins.near_branch_target();
+                    let tname = (self.ctx.name_at)(tgt);
+                    if tname.as_deref().is_some_and(is_return_thunk) {
+                        // Linux kernel Retbleed return thunk (`jmp __x86_return_thunk`).
+                        out.push(StmtKind::Return(None));
+                    } else if let Some(reg) = tname.as_deref().and_then(retpoline_thunk_reg) {
+                        // Linux kernel retpoline tail call (`jmp __x86_indirect_thunk_<reg>`).
+                        let (clobbers, arg_regs) = call_regs(self.conv);
+                        out.push(StmtKind::Call {
+                            ret: Some(Loc::Reg(RAX)),
+                            ret2: None,
+                            callee: Callee::Ptr(Expr::reg(reg)),
+                            args: Vec::new(),
+                            clobbers,
+                            arg_regs,
+                            tail: true,
+                            hints: Default::default(),
+                        });
+                    } else {
+                        out.push(StmtKind::Jump(tgt));
+                    }
                 } else if let Some(t) = self.ctx_table(ins) {
                     let target = self.jump_target(ins);
                     out.push(StmtKind::IndirectJump(target, t));
@@ -7533,5 +7588,16 @@ mod tail_tests {
         assert_eq!(tail_exits(&d), Some(vec![None]));
         let d = decoded("51e968f6ffff", 0x40dec0);
         assert_eq!(tail_exits(&d), None);
+    }
+
+    #[test]
+    fn kernel_thunk_helpers() {
+        assert!(is_return_thunk("__x86_return_thunk"));
+        assert!(is_return_thunk("__srso_return_thunk"));
+        assert!(!is_return_thunk("normal_func"));
+        assert_eq!(retpoline_thunk_reg("__x86_indirect_thunk_rax"), Some(0));
+        assert_eq!(retpoline_thunk_reg("__x86_indirect_thunk_r12"), Some(12));
+        assert_eq!(retpoline_thunk_reg("__x86_indirect_thunk_eax"), Some(0));
+        assert_eq!(retpoline_thunk_reg("__x86_return_thunk"), None);
     }
 }

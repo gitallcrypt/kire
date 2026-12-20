@@ -11,7 +11,55 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::e;
 
+/// Compress binary bytes for `binary_files`. Large payloads (>= 4 MiB) are
+/// split into 2 MiB chunks and compressed in parallel as concatenated RFC 1952
+/// gzip members (`MultiGzDecoder` reads them transparently); small payloads use
+/// single-threaded zlib as before.
 fn compress(data: &[u8]) -> Vec<u8> {
+    const PARALLEL_THRESHOLD: usize = 4 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 2 * 1024 * 1024;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+    if data.len() >= PARALLEL_THRESHOLD && threads > 1 {
+        let chunks: Vec<&[u8]> = data.chunks(CHUNK_SIZE).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Vec<u8>>> =
+            (0..chunks.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let workers = threads.min(chunks.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let chunks = &chunks;
+                let next = &next;
+                let results = &results;
+                scope.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= chunks.len() {
+                            break;
+                        }
+                        let mut gz = flate2::write::GzEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        let _ = gz.write_all(chunks[i]);
+                        let piece = gz.finish().unwrap_or_default();
+                        *results[i].lock().unwrap_or_else(|e| e.into_inner()) = piece;
+                    }
+                });
+            }
+        });
+        let total: usize = results
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum();
+        let mut out = Vec::with_capacity(total);
+        for r in results {
+            out.extend_from_slice(&r.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        return out;
+    }
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     // (Writing to a Vec doesn't fail.)
     let _ = z.write_all(data);
@@ -20,9 +68,15 @@ fn compress(data: &[u8]) -> Vec<u8> {
 
 fn decompress(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(data)
-        .read_to_end(&mut out)
-        .ok()?;
+    if data.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::MultiGzDecoder::new(data)
+            .read_to_end(&mut out)
+            .ok()?;
+    } else {
+        flate2::read::ZlibDecoder::new(data)
+            .read_to_end(&mut out)
+            .ok()?;
+    }
     Some(out)
 }
 
@@ -853,4 +907,23 @@ fn fill_decompiled_with(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_decompress_small_zlib_and_large_parallel_gzip() {
+        let small: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let z_small = compress(&small);
+        assert!(!z_small.starts_with(&[0x1f, 0x8b]));
+        assert_eq!(decompress(&z_small).as_deref(), Some(small.as_slice()));
+
+        let large: Vec<u8> = (0..(5 * 1024 * 1024u32))
+            .map(|i| ((i >> 3).wrapping_mul(17) ^ i) as u8)
+            .collect();
+        let z_large = compress(&large);
+        assert_eq!(decompress(&z_large).as_deref(), Some(large.as_slice()));
+    }
 }

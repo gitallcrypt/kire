@@ -355,6 +355,177 @@ pub fn entries(
         .collect()
 }
 
+/// Pre-indexed exception-handling table for O(log N) per-function lookups
+/// during decompilation on very large binaries (e.g. `libcef.dll`).
+#[derive(Debug, Default)]
+pub struct EhIndex {
+    /// All entries, sorted by `(start, end)`.
+    pub list: Vec<FuncEh>,
+    /// Prefix maximum of `list[0..=i].end` for O(log N + K) overlap queries.
+    max_end: Vec<u64>,
+    /// All function/funclet start addresses (built once).
+    separate: HashSet<u64>,
+    /// Sorted `(handler_or_filter_target, list_index)` pairs for O(log N) `entries()`.
+    by_target: Vec<(u64, usize)>,
+    /// `parent_start -> Vec<list_index>` for O(1) funclet child lookup.
+    by_parent: HashMap<u64, Vec<usize>>,
+}
+
+impl EhIndex {
+    pub fn new(mut list: Vec<FuncEh>) -> Self {
+        list.sort_by_key(|f| (f.start, f.end));
+        let mut max_end = Vec::with_capacity(list.len());
+        let mut cur_max = 0u64;
+        let mut separate = HashSet::with_capacity(list.len());
+        let mut by_target = Vec::new();
+        let mut by_parent: HashMap<u64, Vec<usize>> = HashMap::default();
+        for (idx, f) in list.iter().enumerate() {
+            cur_max = cur_max.max(f.end);
+            max_end.push(cur_max);
+            separate.insert(f.start);
+            if let Some(p) = f.parent {
+                by_parent.entry(p).or_default().push(idx);
+            }
+            for r in &f.regions {
+                for a in &r.actions {
+                    by_target.push((a.target(), idx));
+                    if let Some(c) = a.filter_code() {
+                        by_target.push((c, idx));
+                    }
+                }
+            }
+        }
+        by_target.sort_unstable();
+        by_target.dedup();
+        Self {
+            list,
+            max_end,
+            separate,
+            by_target,
+            by_parent,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, FuncEh> {
+        self.list.iter()
+    }
+
+    /// All `FuncEh` entries whose `start == addr` (O(log N)).
+    pub fn at_start(&self, addr: u64) -> &[FuncEh] {
+        let lo = self.list.partition_point(|f| f.start < addr);
+        let hi = self.list[lo..].partition_point(|f| f.start == addr) + lo;
+        &self.list[lo..hi]
+    }
+
+    /// First `FuncEh` entry whose `start == addr` (O(log N)).
+    pub fn find_start(&self, addr: u64) -> Option<&FuncEh> {
+        self.at_start(addr).first()
+    }
+
+    /// All `FuncEh` entries with `start` in `[lo, hi)` (O(log N)).
+    pub fn starts_in(&self, lo: u64, hi: u64) -> &[FuncEh] {
+        let a = self.list.partition_point(|f| f.start < lo);
+        let b = self.list[a..].partition_point(|f| f.start < hi) + a;
+        &self.list[a..b]
+    }
+
+    /// All `FuncEh` entries whose `parent == Some(parent)` (O(1)).
+    pub fn children(&self, parent: u64) -> Vec<&FuncEh> {
+        self.by_parent
+            .get(&parent)
+            .map(|idxs| idxs.iter().map(|&i| &self.list[i]).collect())
+            .unwrap_or_default()
+    }
+
+    /// All `FuncEh` entries overlapping `[start, end)` (O(log N + K)).
+    pub fn for_function(&self, start: u64, end: u64) -> Vec<&FuncEh> {
+        let hi = end.max(start + 1);
+        let right = self.list.partition_point(|f| f.start < hi);
+        let mut out = Vec::new();
+        for i in (0..right).rev() {
+            if self.max_end[i] <= start {
+                break;
+            }
+            if self.list[i].end > start {
+                out.push(&self.list[i]);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Landing pads and handlers inside `start..end`, using the pre-built
+    /// `by_target` and `separate` indexes (O(log N + K)).
+    pub fn entries(
+        &self,
+        start: u64,
+        end: u64,
+        names: &dyn Fn(u64) -> Option<String>,
+    ) -> Vec<(u64, String, u64)> {
+        if self.by_target.is_empty() || end <= start + 1 {
+            return Vec::new();
+        }
+        let lo = self.by_target.partition_point(|&(t, _)| t <= start);
+        let hi = self.by_target[lo..].partition_point(|&(t, _)| t < end) + lo;
+        if lo == hi {
+            return Vec::new();
+        }
+        let mut func_idxs: Vec<usize> = self.by_target[lo..hi].iter().map(|&(_, idx)| idx).collect();
+        func_idxs.sort_unstable();
+        func_idxs.dedup();
+        let mut by: BTreeMap<u64, (Vec<String>, u64)> = BTreeMap::new();
+        for idx in func_idxs {
+            let f = &self.list[idx];
+            for r in &f.regions {
+                let mut add = |t: u64, d: String| {
+                    if t > start && t < end && !self.separate.contains(&t) {
+                        let e = by.entry(t).or_insert_with(|| (Vec::new(), r.begin));
+                        if !e.0.contains(&d) {
+                            e.0.push(d);
+                        }
+                    }
+                };
+                let kind = if f.scheme == Scheme::Itanium {
+                    "landing pad"
+                } else {
+                    "handler"
+                };
+                let mut per: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+                for a in &r.actions {
+                    let mut d = a.describe(names);
+                    if let Action::Catch {
+                        selector: Some(sel),
+                        ..
+                    } = a
+                    {
+                        d.push_str(&format!(" [selector {sel}]"));
+                    }
+                    per.entry(a.target()).or_default().push(d);
+                    if let Some(c) = a.filter_code() {
+                        add(
+                            c,
+                            format!("exception filter for {:#x}..{:#x}", r.begin, r.end),
+                        );
+                    }
+                }
+                for (t, ds) in per {
+                    add(
+                        t,
+                        format!("{kind} for {:#x}..{:#x}: {}", r.begin, r.end, ds.join(", ")),
+                    );
+                }
+            }
+        }
+        by.into_iter()
+            .map(|(a, (v, p))| (a, v.join("; "), p))
+            .collect()
+    }
+}
+
 /// Names for addresses: functions (as `decompile` names them) and import
 /// slots.
 pub fn names(
@@ -2659,5 +2830,50 @@ mod tests {
         assert_eq!(msvc_type_name(".H"), "int");
         assert_eq!(msvc_type_name(".PEAD"), "char *");
         assert_eq!(msvc_type_name(".PEBD"), "char const *");
+    }
+
+    #[test]
+    fn eh_index_matches_linear_lookup() {
+        let f1 = FuncEh {
+            start: 0x1000,
+            end: 0x1200,
+            scheme: Scheme::Itanium,
+            handler: None,
+            handler_name: None,
+            data: None,
+            parent: None,
+            role: None,
+            regions: vec![Region {
+                begin: 0x1010,
+                end: 0x1080,
+                actions: vec![Action::Cleanup { target: 0x1100 }],
+            }],
+            notes: vec![],
+            const_filters: vec![],
+        };
+        let f2 = FuncEh {
+            start: 0x2000,
+            end: 0x2100,
+            scheme: Scheme::Funclet,
+            handler: None,
+            handler_name: None,
+            data: None,
+            parent: Some(0x1000),
+            role: None,
+            regions: vec![],
+            notes: vec![],
+            const_filters: vec![],
+        };
+        let raw = vec![f2.clone(), f1.clone()];
+        let idx = EhIndex::new(raw.clone());
+        assert_eq!(idx.find_start(0x1000).map(|f| f.end), Some(0x1200));
+        assert_eq!(idx.children(0x1000).len(), 1);
+        assert_eq!(idx.children(0x1000)[0].start, 0x2000);
+        assert_eq!(idx.for_function(0x1050, 0x1090).len(), 1);
+        let no_names = |_: u64| None;
+        assert_eq!(
+            idx.entries(0x1000, 0x1200, &no_names),
+            entries(&raw, 0x1000, 0x1200, &no_names)
+        );
     }
 }

@@ -3294,7 +3294,7 @@ function methodFunctions(functions) {
 }
 
 async function renderType(page, id, given = null) {
-  const d = given || await api(`type/${id}`);
+  const d = given || await api(`type/${id}?users=0`);
   const t = d.type;
   title(`${t.name} · ${t.binary}`);
   markSidebar(t.binary_id);
@@ -3421,7 +3421,20 @@ async function renderType(page, id, given = null) {
   }
   if (cols.length) page.append(h("div", { class: "cols" }, cols));
 
-  usedBy(page, d.used_by, t.binary_id);
+  if (d.used_by !== null && d.used_by !== undefined) {
+    usedBy(page, d.used_by, t.binary_id);
+  } else {
+    const usedBox = h("div", {}, h("h2", { id: "used-by" }, "Used by"), h("p", { class: "note" }, "Finding references…"));
+    page.append(usedBox);
+    api(`type/${t.id}/users`).then((u) => {
+      if (!usedBox.isConnected) return;
+      usedBox.replaceChildren();
+      if (u) usedBy(usedBox, u, t.binary_id);
+      else usedBox.remove();
+    }).catch(() => {
+      if (usedBox.isConnected) usedBox.replaceChildren(h("h2", { id: "used-by" }, "Used by"), h("p", { class: "note" }, "Could not load references."));
+    });
+  }
 
   const asLabel = (t.sources || "").includes("jvm") ? "As Java" : (t.sources || "").includes("dotnet") ? "As C#" : "As C++";
   page.append(h("details", { class: "as-text" }, h("summary", {}, asLabel), h("pre", {}, d.text)));

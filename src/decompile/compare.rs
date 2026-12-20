@@ -48,6 +48,15 @@ pub struct Scores {
     /// Those calls: "callee: k of n" (k written, n the prototype's).
     pub wrong_calls: Vec<String>,
     pub gotos: usize,
+    /// The `goto`s in the function's own source (inlined code aside):
+    /// those a decompiler should keep (SAILR's measure counts only the
+    /// ones beyond them).
+    pub source_gotos: usize,
+    /// The `goto`s that jump into a block that doesn't hold them (an `if`
+    /// arm, a loop's body: their label inside braces the `goto` is
+    /// outside of), worse to read than those that only leave blocks.
+    /// Change 942.
+    pub gotos_into: usize,
     pub asm: usize,
     /// Lines that read flags the decompiler couldn't turn into a
     /// comparison (`__flags_`, `__cc_`).
@@ -147,7 +156,7 @@ impl Scores {
             "source_branches": self.source_branches, "decompiled_branches": self.decompiled_branches,
             "inlined_loops": self.inlined_loops, "inlined_branches": self.inlined_branches,
             "wrong_args": self.wrong_args,
-            "gotos": self.gotos, "asm": self.asm,
+            "gotos": self.gotos, "source_gotos": self.source_gotos, "gotos_into": self.gotos_into, "asm": self.asm,
             "flags": self.flags, "casts": self.casts, "vars": self.vars, "raw": self.raw, "typed_score": self.typed_score,
             "call_score": self.call_score, "order_score": self.order_score,
             "flow_score": self.flow_score, "score": self.score,
@@ -1196,6 +1205,72 @@ fn live_lines<'a>(
     out
 }
 
+/// The `goto`s in C `lines` whose label is inside a block (braces) that
+/// doesn't hold the `goto`: a jump into an `if` arm or a loop's body
+/// (`if (a) { L: x(); } ... goto L;`). Those that only leave blocks, to
+/// a label in one around them, aren't counted. A label is a line of its
+/// own, `L_1234:` (`case` and `default` aren't). Change 942.
+pub fn gotos_into(lines: &[&str]) -> usize {
+    let mut path: Vec<usize> = Vec::new();
+    let mut next = 0usize;
+    let mut labels: HashMap<String, Vec<usize>> = HashMap::default();
+    let mut gotos: Vec<(String, Vec<usize>)> = Vec::new();
+    let ident = |w: &str| {
+        !w.is_empty()
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !w.starts_with(|c: char| c.is_ascii_digit())
+    };
+    for l in lines {
+        // (Code not reached from the entry, printed after the function's
+        // end: no reader gets to its `goto`s.)
+        if l.trim() == "// not reached from the entry:" {
+            break;
+        }
+        let code = code_of(l);
+        let t = code.trim();
+        if let Some(name) = t.strip_suffix(":;").or_else(|| t.strip_suffix(':'))
+            && ident(name)
+            && name != "default"
+        {
+            labels.insert(name.to_string(), path.clone());
+            continue;
+        }
+        let b = code.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'{' => {
+                    next += 1;
+                    path.push(next);
+                }
+                b'}' => {
+                    path.pop();
+                }
+                b'g' if code[i..].starts_with("goto")
+                    && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) =>
+                {
+                    let rest = code[i + 4..].trim_start();
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if rest.len() < code[i + 4..].len() && ident(&name) {
+                        gotos.push((name, path.clone()));
+                    }
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    gotos
+        .iter()
+        .filter(|(name, at)| labels.get(name).is_some_and(|lp| !at.starts_with(lp)))
+        .count()
+}
+
 fn constructs(lines: &[&str], rust: bool) -> (usize, usize, usize) {
     let (mut loops, mut branches, mut gotos) = (0, 0, 0);
     for l in lines {
@@ -1478,7 +1553,8 @@ pub fn compare(
         strip_comments(&src_body)
     };
     let src_plain: Vec<&str> = src_plain.iter().map(String::as_str).collect();
-    let (mut sl, mut sb, _) = constructs(&src_plain, rust);
+    let (mut sl, mut sb, sg) = constructs(&src_plain, rust);
+    s.source_gotos = sg;
     // The control-flow graphs, the function's whole body against the
     // decompiled code's (SAILR's edit distance; C only).
     if !rust && let Some((lo, hi)) = s.body {
@@ -1529,6 +1605,7 @@ pub fn compare(
     s.decompiled_loops = dl;
     s.decompiled_branches = db;
     s.gotos = dg;
+    s.gotos_into = gotos_into(&dec_lines);
     s.asm = dec_body.iter().filter(|l| l.contains("__asm(")).count();
     s.flags = dec_body
         .iter()
@@ -2171,6 +2248,41 @@ mod tests {
         assert_eq!((s.source_loops, s.decompiled_loops), (1, 1));
         assert_eq!(s.gotos, 0);
         assert!(s.score > 0.99, "{s:?}");
+    }
+
+    #[test]
+    fn a_goto_into_a_block_is_counted_apart() {
+        // `goto L1` jumps into the `if`'s arm; `goto L2` only leaves it.
+        let c = "int f(int a)\n{\n    if (a) {\n    L1:\n        a++;\n        if (a > 9) {\n            goto L2;\n        }\n    }\n    if (a < 0) {\n        goto L1;\n    }\nL2:\n    return a;\n}\n";
+        let lines: Vec<&str> = c.lines().collect();
+        assert_eq!(gotos_into(&lines), 1);
+        // Code not reached from the entry, after the end: not counted.
+        let c = "int f(int a)\n{\n    while (a) {\n    L1:\n        a--;\n    }\n    return a;\n    // not reached from the entry:\n    goto L1;\n}\n";
+        let lines: Vec<&str> = c.lines().collect();
+        assert_eq!(gotos_into(&lines), 0);
+    }
+
+    #[test]
+    fn the_sources_own_gotos_are_counted_apart() {
+        // One `goto` in the source, two in the decompiled code: one
+        // beyond the source's (SAILR's count).
+        let source: Vec<String> = [
+            "int f(int n) {",
+            "    if (n < 0)",
+            "        goto out;",
+            "    n = get(n);",
+            "out:",
+            "    return n;",
+            "}",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let dec = "int f(int a1)\n{\n    if (a1 < 0)\n        goto L1;\n    if (a1 == 0)\n        goto L1;\n    a1 = get(a1);\nL1:\n    return a1;\n}\n";
+        let smap = [(0x10, 0, 12), (0x14, 0, 13), (0x18, 0, 14), (0x20, 0, 16)];
+        let dmap = [(0x10, 3), (0x14, 4), (0x18, 7), (0x20, 9)];
+        let s = compare(&smap, &source, 11, dec, &dmap, &[(0x18, "get".into(), Some((1, 1, false)))]);
+        assert_eq!((s.source_gotos, s.gotos), (1, 2), "{s:?}");
     }
 
     #[test]

@@ -155,6 +155,7 @@ pub(crate) fn open(name: &str) -> Result<Value, String> {
         return Err(format!("{}: unsupported project schema version {version}", path.display()));
     }
     switch_to(p, path.clone());
+    super::serve::on_project_switched(&path);
     Ok(json!({ "current": path.display().to_string(), "created": false }))
 }
 

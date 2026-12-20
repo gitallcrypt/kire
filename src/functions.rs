@@ -1188,6 +1188,7 @@ impl<'o, 'a> Finder<'o, 'a> {
                 }
             }
         }
+        let is_kmod = self.obj.sections.iter().any(|s| s.name == ".modinfo");
         for s in file.symbols() {
             if s.is_undefined() || matches!(s.kind(), SymbolKind::Section | SymbolKind::File) {
                 continue;
@@ -1197,6 +1198,7 @@ impl<'o, 'a> Finder<'o, 'a> {
                 || name.starts_with(".L")
                 || (aarch && name.starts_with('$'))
                 || name.starts_with("ltmp")
+                || (is_kmod && name.starts_with("__pfx_") && s.size() == 16)
             {
                 continue;
             }
@@ -1227,6 +1229,11 @@ impl<'o, 'a> Finder<'o, 'a> {
             let SymbolSection::Section(idx) = s.section() else {
                 continue;
             };
+            let is_kire_stub = file
+                .section_by_index(idx)
+                .ok()
+                .and_then(|x| x.name().ok())
+                == Some(".kire.stubs");
             let rank = if s.is_global() {
                 1
             } else if s.is_weak() {
@@ -1234,19 +1241,37 @@ impl<'o, 'a> Finder<'o, 'a> {
             } else {
                 3
             };
+            let mut sources = FROM_SYMBOL;
+            let mut import = None;
+            if is_kire_stub {
+                sources |= FROM_STUB;
+                import = Some(Import {
+                    library: None,
+                    name: name.to_string(),
+                });
+            } else if is_kmod && matches!(name, "init_module" | "cleanup_module") {
+                sources |= FROM_ENTRY;
+            }
             self.add(
                 Some(idx),
                 s.address(),
                 s.size(),
                 Some((name, rank)),
-                FROM_SYMBOL,
+                sources,
                 relocatable && global,
-                None,
+                import,
             );
         }
     }
 
     fn entry(&mut self, file: &object::File) {
+        // Linux kernel modules (`.ko`) are relocatable objects whose entry
+        // points are `init_module` / `cleanup_module` (marked in `symbols`);
+        // `objlink` synthesises `e_entry` at the start of `.text`, which on
+        // Linux 6.x is a 16-byte `__pfx_*` NOP padding block.
+        if self.obj.sections.iter().any(|s| s.name == ".modinfo") {
+            return;
+        }
         let mut entry = file.entry();
         if file.format() == object::BinaryFormat::MachO {
             // LC_MAIN gives a file offset: map it through the segments.
@@ -1897,6 +1922,8 @@ impl<'o, 'a> Finder<'o, 'a> {
         // looked through each round, as before change 447.)
         let log = !crate::switches::on("KIRE_FIND_ROUNDS_OFF");
         self.added = self.map.keys().copied().collect();
+        let mut stored_pointed_done = false;
+        let mut taken_pointed_from = 0usize;
         loop {
             let todo: Vec<(usize, u64)> = if log {
                 let mut v = std::mem::take(&mut self.added);
@@ -1914,7 +1941,14 @@ impl<'o, 'a> Finder<'o, 'a> {
                 let Some((stored, found)) = &stored else {
                     break;
                 };
-                if self.add_pointed(stored, *found, &tables, &taken) == 0
+                if self.add_pointed(
+                    stored,
+                    *found,
+                    &tables,
+                    &taken,
+                    &mut stored_pointed_done,
+                    &mut taken_pointed_from,
+                ) == 0
                     && self.sweep_gaps() == 0
                     && self.add_from_islands(stored, *found, &mut data_targets) == 0
                 {
@@ -2143,16 +2177,52 @@ impl<'o, 'a> Finder<'o, 'a> {
     /// Add the functions only reached through a pointer: stored in data
     /// (outside the jump tables of switches) or taken in code. Returns how
     /// many are new.
+    ///
+    /// `stored` is invariant across rounds, so on rounds after the first
+    /// (`*stored_done == true`) we only inspect newly taken code references
+    /// (`taken[*taken_from..]`), avoiding re-scanning millions of stored
+    /// pointers on every round of large binaries like `libcef.dll`.
     fn add_pointed(
         &mut self,
         stored: &[crate::pointers::Stored],
         found: crate::pointers::Found,
         tables: &BTreeSet<u64>,
         taken: &[(usize, u64, u64, bool)],
+        stored_done: &mut bool,
+        taken_from: &mut usize,
     ) -> usize {
         use crate::pointers::{Found, is_code, read_word};
         let obj = self.obj;
         let ptr = if obj.bits64 { 8 } else { 4 };
+        if *stored_done {
+            let new_taken = taken.get(*taken_from..).unwrap_or(&[]);
+            *taken_from = taken.len();
+            if new_taken.is_empty() {
+                return 0;
+            }
+            let mut cands: Vec<(u64, u16, bool)> = new_taken
+                .iter()
+                .map(|&(_, _, t, rel)| (t, FROM_REF, !rel))
+                .collect();
+            cands.sort_by_key(|c| (c.0, c.2));
+            cands.dedup_by_key(|c| c.0);
+            let mut n = 0;
+            for (t, from, unsure) in cands {
+                let at = if self.obj.arch == Arch::Arm { t & !1 } else { t };
+                if self.map.contains_key(&(0, at)) || self.inside_known(0, at) {
+                    continue;
+                }
+                if !self.starts_function(t, unsure) {
+                    continue;
+                }
+                if self.add(None, t, 0, None, from, false, None) {
+                    n += 1;
+                }
+            }
+            return n;
+        }
+        *stored_done = true;
+        *taken_from = taken.len();
         // The entries of jump tables: from each table's start, while the
         // words are pointers into code.
         let at: HashSet<u64> = stored.iter().map(|s| s.at).collect();
@@ -3176,6 +3246,11 @@ impl<'o, 'a> Finder<'o, 'a> {
                     Mnemonic, OpAccess, Register,
                 };
                 if body.len() < 2 || body[..2] == [0, 0] {
+                    return false;
+                }
+                // Linux 6.x FineIBT / call-padding `__pfx_*` prefix blocks:
+                // 16 consecutive `nop` bytes right before a function.
+                if body.len() >= 16 && body[..16].iter().all(|&b| b == 0x90) {
                     return false;
                 }
                 // Text kept in the code section (Office 97 keeps its strings

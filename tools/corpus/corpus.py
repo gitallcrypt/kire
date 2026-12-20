@@ -76,6 +76,11 @@ FREEBSD_SYSROOT = os.environ.get("FREEBSD_SYSROOT") or os.path.expanduser("~/sys
 # (Kire recompiles a FreeBSD program's C against the same headers.)
 if os.path.isdir(os.path.join(FREEBSD_SYSROOT, "usr", "include")):
     os.environ.setdefault("KIRE_FREEBSD_SYSROOT", FREEBSD_SYSROOT)
+# The same for FreeBSD on AArch64 (`tools/setup/wsl-setup.sh --freebsd
+# arm64`), for the fbsd-arm64 configuration.
+FREEBSD_ARM64_SYSROOT = os.environ.get("FREEBSD_ARM64_SYSROOT") or os.path.expanduser("~/sysroots/freebsd-14.5-arm64")
+if os.path.isdir(os.path.join(FREEBSD_ARM64_SYSROOT, "usr", "include")):
+    os.environ.setdefault("KIRE_FREEBSD_SYSROOT_ARM64", FREEBSD_ARM64_SYSROOT)
 
 # C and C++ builds: name, C compiler, C++ compiler, flags.
 CONFIGS = [
@@ -100,6 +105,8 @@ CONFIGS = [
     # for the programs that say so ("bsd").
     ("fbsd-O2", "clang", "clang++", ["-O2", "-g", "--target=x86_64-unknown-freebsd14",
                                      f"--sysroot={FREEBSD_SYSROOT}", "-fuse-ld=lld"]),
+    ("fbsd-arm64-O2", "clang", "clang++", ["-O2", "-g", "--target=aarch64-unknown-freebsd14",
+                                           f"--sysroot={FREEBSD_ARM64_SYSROOT}", "-fuse-ld=lld"]),
 ]
 
 # MinGW's own tools, and the suffix its programs get.
@@ -118,6 +125,11 @@ def is_bsd(cfg):
     return cfg.startswith("fbsd")
 
 
+def bsd_sysroot(cfg):
+    """The FreeBSD configuration's sysroot."""
+    return FREEBSD_ARM64_SYSROOT if cfg.startswith("fbsd-arm64") else FREEBSD_SYSROOT
+
+
 # Linux programs for other machines: the configuration's prefix -> the
 # cross tools' (the host's nm and strip don't read them).
 CROSS = {"arm64": "aarch64-linux-gnu", "arm32": "arm-linux-gnueabihf", "arm32a": "arm-linux-gnueabihf",
@@ -125,6 +137,9 @@ CROSS = {"arm64": "aarch64-linux-gnu", "arm32": "arm-linux-gnueabihf", "arm32a":
 
 
 def cross_prefix(cfg):
+    # (FreeBSD on AArch64: the Linux cross tools' nm and strip read it.)
+    if cfg.startswith("fbsd-arm64"):
+        return "aarch64-linux-gnu"
     return CROSS.get(cfg.split("-")[0])
 
 
@@ -670,7 +685,7 @@ def build(progs, out, rust, windows=True):
                     or (is_arm64(cfg) and not prog.get("arm64")) \
                     or (is_cross32(cfg) and not prog.get("cross32")) \
                     or (is_bsd(cfg) and not (prog.get("bsd") and shutil.which("ld.lld")
-                                             and os.path.isdir(os.path.join(FREEBSD_SYSROOT, "usr", "include")))):
+                                             and os.path.isdir(os.path.join(bsd_sysroot(cfg), "usr", "include")))):
                 continue
             cfg_out = os.path.join(out, cfg)
             os.makedirs(cfg_out, exist_ok=True)
@@ -1128,6 +1143,13 @@ def survey(res):
             a["n"] += 1
             a["n_rc"] += k.split(":", 1)[0] in recompiled
             a["gotos"] += f.get("gotos") or 0
+            # (Beyond the source's own, SAILR's count: from change 940.)
+            if "gotos_into" in f:
+                a["gi_n"] += 1
+                a["gotos_into"] += f["gotos_into"]
+            if "source_gotos" in f:
+                a["xg_n"] += 1
+                a["xgotos"] += max(0, (f.get("gotos") or 0) - f["source_gotos"])
             if "recompile_score" in f:
                 a["recompiled"] += 1
                 v = f.get("difftest")
@@ -1178,6 +1200,9 @@ def survey(res):
             "recompiles": rc,
             "behaves": rc * a["agrees"] / a["run"] if a["run"] and rc is not None else None,
             "gotos_per_fn": a["gotos"] / n,
+            "extra_gotos_per_fn": q("xgotos", "xg_n"),
+            # (Into a block that doesn't hold them: change 942.)
+            "gotos_into_per_fn": q("gotos_into", "gi_n"),
             "cfg_distance": q("cfg", "cfg_n"),
             "cfg_size_diff": q("cfg_size", "cfg_n"),
             "cfg_distance_own": q("cfg_own", "cfg_own_n"),
@@ -2206,8 +2231,8 @@ def main():
         f1 = lambda v: "-" if v is None else f"{v:.1f}"
         f2 = lambda v: "-" if v is None else f"{v:.2f}"
         print(f"\nThe survey's measures (DecompileBench over all functions: Hex-Rays 58% / 42%, Ghidra 41% / 28%; "
-              f"SAILR gotos a function: SAILR 0.36, Hex-Rays 0.83, Ghidra 0.89; types and names without prototypes)")
-        print(f"  {'binary':<22} {'compiles':>8} {'behaves':>8} {'base':>6} {'goto/fn':>7} {'base':>5} {'cfg ed':>6} "
+              f"gotos a function, and those beyond the source's own (SAILR's count); types and names without prototypes)")
+        print(f"  {'binary':<22} {'compiles':>8} {'behaves':>8} {'base':>6} {'goto/fn':>7} {'base':>5} {'+goto':>5} {'into':>5} {'cfg ed':>6} "
               f"{'own':>5} {'size':>5} {'param types same/close/kind':>27} {'names/any':>13} {'result same/close':>17} "
               f"{'locals slot/type~/named/any':>29}")
         for b, v in sorted(sv.items(), key=lambda x: (x[0] == "all", x[0])):
@@ -2215,7 +2240,7 @@ def main():
             types = f"{pct(v['param_type_same'])}/{pct(v['param_type_close'])}/{pct(v['param_type_kind'])}"
             res_t = f"{pct(v['ret_type_same'])}/{pct(v['ret_type_close'])}"
             print(f"  {b:<22} {pct(v['recompiles']):>8} {pct(v['behaves']):>8} {pct(o.get('behaves')):>6} "
-                  f"{f2(v['gotos_per_fn']):>7} {f2(o.get('gotos_per_fn')):>5} {f1(v['cfg_distance']):>6} "
+                  f"{f2(v['gotos_per_fn']):>7} {f2(o.get('gotos_per_fn')):>5} {f2(v.get('extra_gotos_per_fn')):>5} {f2(v.get('gotos_into_per_fn')):>5} {f1(v['cfg_distance']):>6} "
                   f"{f1(v['cfg_distance_own']):>5} {f1(v['cfg_size_diff']):>5} {types:>27} "
                   f"{pct(v['param_names']) + '/' + pct(v.get('param_names_any')):>13} {res_t:>17} "
                   f"{pct(v.get('locals_at_slot')) + '/' + pct(v.get('locals_type_close')) + '/' + pct(v.get('locals_named')) + '/' + pct(v.get('locals_named_any')):>29}")

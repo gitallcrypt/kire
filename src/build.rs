@@ -572,7 +572,47 @@ fn elf(obj: &Obj, out: &mut Vec<Fact>) {
             ".gnu_debuglink",
         ));
     }
+    elf_modinfo(obj, out);
     elf_annobin(obj, endian, out);
+}
+
+/// Parse Linux kernel module `.modinfo` section (NUL-separated `key=value` entries).
+fn elf_modinfo(obj: &Obj, out: &mut Vec<Fact>) {
+    let Some(sec) = obj.sections.iter().find(|s| s.name == ".modinfo" && !s.data.is_empty()) else {
+        return;
+    };
+    parse_modinfo_bytes(&sec.data, out);
+}
+
+fn parse_modinfo_bytes(data: &[u8], out: &mut Vec<Fact>) {
+    for raw in data.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(raw);
+        let Some((k, v)) = entry.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k {
+            "name" => out.push(fact("module", format!("name: {v}"), true, ".modinfo")),
+            "vermagic" => out.push(fact("target", format!("vermagic: {v}"), true, ".modinfo")),
+            "license" => out.push(fact("module", format!("license: {v}"), true, ".modinfo")),
+            "description" => out.push(fact("module", format!("description: {v}"), true, ".modinfo")),
+            "author" => out.push(fact("module", format!("author: {v}"), true, ".modinfo")),
+            "depends" => out.push(fact("module", format!("depends: {v}"), true, ".modinfo")),
+            "retpoline" if v == "Y" => {
+                out.push(fact("hardening", "retpoline (-mindirect-branch=thunk-extern)", true, ".modinfo"));
+            }
+            "intree" if v == "Y" => {
+                out.push(fact("module", "in-tree kernel module", true, ".modinfo"));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Parse GCC / Clang annobin notes in `.gnu.build.attributes*` sections
@@ -2242,5 +2282,21 @@ mod tests {
         assert!(parsed.contains(&("hardening", "-fstack-protector-strong".into())));
         assert!(parsed.contains(&("hardening", "-D_FORTIFY_SOURCE=2".into())));
         assert!(parsed.contains(&("hardening", "-fstack-clash-protection".into())));
+    }
+
+    #[test]
+    fn modinfo_parsed() {
+        let data = b"name=dm_zero\0license=GPL\0description=dummy target\0author=Jana Saout\0depends=dm-mod\0retpoline=Y\0intree=Y\0vermagic=6.18.0 SMP\0";
+        let mut out = Vec::new();
+        parse_modinfo_bytes(data, &mut out);
+        let texts: Vec<&str> = out.iter().map(|f| f.value.as_str()).collect();
+        assert!(texts.contains(&"name: dm_zero"));
+        assert!(texts.contains(&"license: GPL"));
+        assert!(texts.contains(&"description: dummy target"));
+        assert!(texts.contains(&"author: Jana Saout"));
+        assert!(texts.contains(&"depends: dm-mod"));
+        assert!(texts.contains(&"retpoline (-mindirect-branch=thunk-extern)"));
+        assert!(texts.contains(&"in-tree kernel module"));
+        assert!(texts.contains(&"vermagic: 6.18.0 SMP"));
     }
 }

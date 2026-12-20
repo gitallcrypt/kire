@@ -817,6 +817,16 @@ fn finish(
     pointers: &[usize],
 ) -> (Summary, Facts) {
     let mut s = out.s;
+    // Synthetic external-symbol stubs from `objlink` (`.kire.stubs`) contain a trap
+    // for the emulator, not a real body: never treat them as noreturn unless their
+    // name is a known noreturn function.
+    if obj
+        .sections
+        .iter()
+        .any(|sec| sec.name == ".kire.stubs" && sec.contains(t))
+    {
+        s.noreturn = false;
+    }
     // Known by name not to return (`__report_gsfailure`, `exit`).
     if (ctx.name_at)(t).is_some_and(|n| super::is_noreturn(&n)) {
         s.noreturn = true;
@@ -3276,7 +3286,7 @@ fn worklist<'a>(
     let mut times: HashMap<u64, u32> = HashMap::default();
     const MAX_TIMES: u32 = 12;
     while !queue.is_empty() {
-        let wave: Vec<u64> = std::mem::take(&mut queue)
+        let mut wave: Vec<u64> = std::mem::take(&mut queue)
             .into_iter()
             .filter(|t| {
                 let ok = times.get(t).is_none_or(|&k| k < MAX_TIMES);
@@ -3286,6 +3296,17 @@ fn worklist<'a>(
                 ok
             })
             .collect();
+        // LPT scheduling (largest functions first) so heavy functions start at
+        // the beginning of the wave instead of straggling at the end.
+        wave.sort_unstable_by(|a, b| {
+            setup
+                .sizes
+                .get(b)
+                .copied()
+                .unwrap_or(0)
+                .cmp(&setup.sizes.get(a).copied().unwrap_or(0))
+                .then_with(|| a.cmp(b))
+        });
         for &t in &wave {
             *times.entry(t).or_default() += 1;
         }

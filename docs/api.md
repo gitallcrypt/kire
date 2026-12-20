@@ -96,7 +96,8 @@ or names). Query parameters are listed in parentheses.
 | `GET` | `/api/types` | Paged types across all binaries (`q`, `system`, `offset`, `limit`) |
 | `GET` | `/api/binary/{id}/types` | Paged types of one binary (`q`, `system`, `offset`, `limit`) |
 | `GET` | `/api/binary/{id}/type/{name}` | Look up a type by binary and name |
-| `GET` | `/api/type/{id}` | Type layout, members, vtables, derived classes, and where used |
+| `GET` | `/api/type/{id}` | Type layout, members, vtables, derived classes, and where used (`?users=0` defers `used_by`) |
+| `GET` | `/api/type/{id}/users` | Where a type is used (members, globals, function prototypes, pointer field accesses) |
 | `GET` | `/api/type/{id}/decompile` | Whole-class C# decompilation for a `.NET` type |
 | `GET` | `/api/export-java` | Download all decompiled Java `.class` files (or `?jar=<name>`) as a `.zip` source tree |
 | `GET` | `/api/binary/{id}/structs` | Recovered structs for a binary (`q`, `offset`, `limit`) |

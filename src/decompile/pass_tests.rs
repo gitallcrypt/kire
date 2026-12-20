@@ -1206,3 +1206,235 @@ fn a_blind_jump_on_to_a_shift_helper_is_the_shift() {
     );
     assert!(matches!(kinds.last(), Some(StmtKind::Return(None))));
 }
+
+fn test_rdi(op: super::ir::CmpOp, c: u64) -> Expr {
+    Expr::Cmp(op, Box::new(reg(RDI)), Box::new(Expr::c(c, 8)), 8)
+}
+
+/// Code after a `goto` up to a label nothing jumps to any more: nothing
+/// reaches it, so it goes, a `goto` in it too, and then the code its
+/// label had (change 943); a label still jumped to stays, and so does
+/// the code shown as not reached from the entry.
+#[test]
+fn code_after_a_goto_nothing_reaches_goes() {
+    use super::structure::{Node, drop_unreached};
+    let st = |k: StmtKind| Node::Stmt(Stmt::new(k, 0x1000));
+    let c = test_rdi(super::ir::CmpOp::Eq, 0);
+    let mut nodes = vec![
+        Node::Label(1),
+        Node::If(c.clone(), vec![Node::Goto(1)], Vec::new(), Vec::new()),
+        Node::Goto(1),
+        st(call(0x9000)),
+        Node::Goto(3),
+        Node::Label(3),
+        st(call(0x9100)),
+        st(StmtKind::Return(None)),
+        Node::Comment("not reached from the entry:".into()),
+        st(call(0x9200)),
+    ];
+    // `f()`, `goto L3`, then `L3:` (no `goto` left), `g()`, `return`.
+    assert_eq!(drop_unreached(&mut nodes), 5, "{nodes:#?}");
+    assert_eq!(nodes.len(), 5, "{nodes:#?}");
+    assert!(matches!(nodes[3], Node::Comment(_)), "{nodes:#?}");
+    // A loop after the `goto` with a label inside that is jumped to stays.
+    let mut nodes = vec![
+        Node::If(c.clone(), vec![Node::Goto(4)], Vec::new(), Vec::new()),
+        st(StmtKind::Return(None)),
+        st(call(0x9000)),
+        Node::Loop(super::structure::LoopKind::Forever, vec![Node::Label(4), st(call(0x9100))], Vec::new()),
+    ];
+    assert_eq!(drop_unreached(&mut nodes), 1, "{nodes:#?}");
+    assert!(matches!(nodes[2], Node::Loop(..)), "{nodes:#?}");
+}
+
+/// Code after the function's `return` that only one `goto` reaches,
+/// itself going back to the loop's start or returning (change 942): moved
+/// into the `goto`'s place, inside the loop, its `goto` back only leaving
+/// blocks.
+#[test]
+fn code_only_one_goto_reaches_is_moved_there() {
+    use super::structure::{Node, move_goto_tails};
+    let st = |k: StmtKind| Node::Stmt(Stmt::new(k, 0x1000));
+    let c = test_rdi(super::ir::CmpOp::Eq, 0);
+    // L1: while (...) { if (c) goto L2; f(); }  return;  L2: g(); if (c) goto L1; return;
+    let mut nodes = vec![
+        Node::Loop(
+            super::structure::LoopKind::Forever,
+            vec![
+                Node::Label(1),
+                Node::If(c.clone(), vec![Node::Goto(2)], Vec::new(), Vec::new()),
+                st(call(0x9000)),
+            ],
+            Vec::new(),
+        ),
+        st(StmtKind::Return(None)),
+        Node::Label(2),
+        st(call(0x9100)),
+        Node::If(c.clone(), vec![Node::Goto(1)], Vec::new(), Vec::new()),
+        st(StmtKind::Return(None)),
+    ];
+    assert_eq!(move_goto_tails(&mut nodes), 1);
+    assert_eq!(nodes.len(), 2, "{nodes:#?}");
+    let Node::Loop(_, body, _) = &nodes[0] else { panic!() };
+    let Node::If(_, t, _, _) = &body[1] else { panic!() };
+    assert_eq!(t.len(), 3, "{t:#?}");
+    // Not when code before the label goes on into it.
+    let mut nodes = vec![
+        Node::If(c.clone(), vec![Node::Goto(2)], Vec::new(), Vec::new()),
+        st(call(0x9000)),
+        Node::Label(2),
+        st(call(0x9100)),
+        st(StmtKind::Return(None)),
+    ];
+    assert_eq!(move_goto_tails(&mut nodes), 0);
+}
+
+/// Arms that meet only at the function's return, one a call on the way
+/// there, the other the rest of the function with two tests of its own
+/// (change 941): `if (x == 0) { f(); return; }` and the rest after the
+/// `if`, not in its `else`. Off by default since 944.
+#[test]
+fn a_short_arm_to_the_return_returns_and_the_rest_follows() {
+    use super::ir::CmpOp;
+    use super::structure::{Node, Structurer};
+    let f = Func::from_stmts(&[
+        (0x1000, vec![StmtKind::Branch(test_rdi(CmpOp::Eq, 0), 0x1010, 0x1020)]),
+        (0x1010, vec![call(0x9000), StmtKind::Jump(0x1050)]),
+        // (Two tests of its own, and more than a short return itself:
+        // nine calls.)
+        (0x1020, vec![StmtKind::Branch(test_rdi(CmpOp::Eq, 1), 0x1028, 0x1040)]),
+        (0x1028, vec![StmtKind::Branch(test_rdi(CmpOp::Eq, 2), 0x1030, 0x1040)]),
+        (0x1030, vec![call(0x9100), call(0x9110), call(0x9120), call(0x9130), call(0x9140), StmtKind::Jump(0x1050)]),
+        (0x1040, vec![call(0x9200), call(0x9210), call(0x9220), call(0x9230), StmtKind::Jump(0x1050)]),
+        (0x1050, vec![StmtKind::Return(None)]),
+    ]);
+    // (Off by default since 944: turned on here.)
+    let mut st = Structurer::new(&f);
+    st.early_returns = true;
+    let nodes = st.run();
+    let ifs = nodes.iter().filter(|n| matches!(n, Node::If(..))).count();
+    assert_eq!(ifs, 2, "{nodes:#?}");
+    let nodes = Structurer::new(&f).run();
+    let ifs = nodes.iter().filter(|n| matches!(n, Node::If(..))).count();
+    assert_eq!(ifs, 1, "{nodes:#?}");
+}
+
+/// A tail that ends the function, with a test and a loop, entered from
+/// two places (change 938): copied for the second, so neither jumps
+/// into the other's code. (Off by default since 941: the limit given.)
+#[test]
+fn a_tail_with_a_loop_is_copied_for_each_way_in() {
+    use super::ir::CmpOp;
+    let mut f = Func::from_stmts(&[
+        (0x1000, vec![StmtKind::Branch(test_rdi(CmpOp::Eq, 0), 0x1010, 0x1020)]),
+        (0x1010, vec![call(0x9000), StmtKind::Jump(0x1030)]),
+        (0x1020, vec![call(0x9100), StmtKind::Jump(0x1030)]),
+        // The tail: a test, a loop, a return.
+        (0x1030, vec![StmtKind::Branch(test_rdi(CmpOp::Ne, 1), 0x1040, 0x1050)]),
+        (0x1040, vec![call(0x9200), StmtKind::Branch(test_rdi(CmpOp::Ne, 2), 0x1040, 0x1050)]),
+        (0x1050, vec![StmtKind::Return(None)]),
+    ]);
+    let tail = super::structure::exit_region_upto(&f, 3, 24).expect("a tail");
+    assert_eq!(tail.len(), 3);
+    // (Not from a block a loop goes back to.)
+    assert!(super::structure::exit_region_upto(&f, 4, 24).is_none());
+    assert!(super::structure::split_region_upto(&mut f, 3, 24));
+    assert_eq!(f.blocks.len(), 9);
+    assert_eq!(f.blocks[3].preds.len(), 1);
+    let copy = f.blocks.iter().position(|b| b.start == 0x1031).expect("the copy");
+    assert_eq!(f.blocks[copy].preds.len(), 1);
+    // The copy's own loop and return.
+    assert!(f.blocks.iter().any(|b| b.start == 0x1041 && b.succs.contains(&b_index(&f, 0x1041))));
+    assert!(f.blocks.iter().any(|b| b.start == 0x1051));
+}
+
+fn b_index(f: &Func, start: u64) -> usize {
+    f.blocks.iter().position(|b| b.start == start).expect("a block")
+}
+
+/// `goto L` where the code from `L:` goes on where the code after the
+/// `goto` would (change 938): that code in its place; not where it
+/// would go on elsewhere. (Off by default since 941: the limit given.)
+#[test]
+fn a_goto_to_short_code_that_goes_on_alike_is_that_code() {
+    use super::structure::{Node, copy_goto_tails_upto};
+    let f = Func::from_stmts(&[(0x1000, vec![StmtKind::Return(None)])]);
+    let st = |k: StmtKind| Node::Stmt(Stmt::new(k, 0x1000));
+    let c = test_rdi(super::ir::CmpOp::Eq, 0);
+    let mut nodes = vec![
+        Node::If(
+            c.clone(),
+            vec![Node::Goto(7)],
+            vec![st(call(0x9000)), Node::Label(7), st(call(0x9100))],
+            Vec::new(),
+        ),
+        st(StmtKind::Return(None)),
+    ];
+    let left = copy_goto_tails_upto(&mut nodes, &f, 8);
+    assert!(left.is_empty());
+    let Node::If(_, t, _, _) = &nodes[0] else { panic!() };
+    assert!(matches!(&t[..], [Node::Stmt(s)] if matches!(s.kind, StmtKind::Call { callee: Callee::Addr(0x9100), .. })));
+    // After the `goto`, something else first: it stays.
+    let mut nodes = vec![
+        Node::If(
+            c.clone(),
+            vec![Node::Goto(7), st(call(0x9300))],
+            vec![Node::Label(7), st(call(0x9100))],
+            Vec::new(),
+        ),
+        st(StmtKind::Return(None)),
+    ];
+    assert_eq!(copy_goto_tails_upto(&mut nodes, &f, 8).len(), 1);
+    // Code that returns: anywhere, but not when it has a `goto` itself.
+    let mut nodes = vec![
+        Node::If(c.clone(), vec![Node::Goto(7)], Vec::new(), Vec::new()),
+        st(call(0x9300)),
+        Node::Label(7),
+        st(call(0x9100)),
+        st(StmtKind::Return(None)),
+    ];
+    assert!(copy_goto_tails_upto(&mut nodes, &f, 8).is_empty());
+    let mut nodes = vec![
+        Node::If(c, vec![Node::Goto(7)], Vec::new(), Vec::new()),
+        st(call(0x9300)),
+        Node::Label(7),
+        Node::Label(8),
+        st(call(0x9100)),
+        Node::Goto(8),
+    ];
+    assert_eq!(copy_goto_tails_upto(&mut nodes, &f, 8).len(), 2);
+}
+
+/// A `case` that only jumps to where another case of its switch starts
+/// (change 939): one case with both values; the `default` jumping to a
+/// case makes that case the `default`.
+#[test]
+fn a_case_that_only_jumps_to_another_is_that_case() {
+    use super::structure::{Node, merge_goto_cases};
+    let st = |k: StmtKind| Node::Stmt(Stmt::new(k, 0x1000));
+    let mut nodes = vec![Node::Switch(
+        reg(RDI),
+        vec![
+            (vec![1], vec![Node::Goto(7)]),
+            (vec![2, 3], vec![Node::Label(7), st(call(0x9000)), Node::Break]),
+            (Vec::new(), vec![st(call(0x9100)), Node::Break]),
+        ],
+        Vec::new(),
+    )];
+    assert_eq!(merge_goto_cases(&mut nodes), 1);
+    let Node::Switch(_, arms, _) = &nodes[0] else { panic!() };
+    assert_eq!(arms.len(), 2);
+    assert_eq!(arms[0].0, vec![2, 3, 1]);
+    let mut nodes = vec![Node::Switch(
+        reg(RDI),
+        vec![
+            (vec![2], vec![Node::Label(7), st(call(0x9000)), Node::Break]),
+            (Vec::new(), vec![Node::Goto(7)]),
+        ],
+        Vec::new(),
+    )];
+    assert_eq!(merge_goto_cases(&mut nodes), 1);
+    let Node::Switch(_, arms, _) = &nodes[0] else { panic!() };
+    assert_eq!(arms.len(), 1);
+    assert!(arms[0].0.is_empty());
+}

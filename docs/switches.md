@@ -25,6 +25,7 @@ are set, the `KIRE_*` one counts.
 | `KIRE_COMPILE_CACHE` | A folder where `recompile` keeps compiled units by their text, so a measure run again compiles only what changed. |
 | `KIRE_MSVC_AS_CLANG` | `recompile` compiles an MSVC binary's C with clang for the MSVC ABI where no MSVC is at hand (the comparison does, for every tool). |
 | `KIRE_FREEBSD_SYSROOT` | A folder with FreeBSD's headers and libraries (`lib`, `usr/lib`, `usr/include` from its `base.txz`): `recompile` compiles a FreeBSD program's C with clang for FreeBSD against them, not against Linux's (change 866). tools/corpus sets it from `FREEBSD_SYSROOT`. |
+| `KIRE_FREEBSD_SYSROOT_ARM64` | The same for FreeBSD on AArch64 (its `base.txz` for arm64): `recompile` takes it for an AArch64 FreeBSD program. tools/corpus sets it from `FREEBSD_ARM64_SYSROOT` (default `~/sysroots/freebsd-14.5-arm64`). |
 | `KIRE_CHECK_SOURCE` | `check-decompiler` prints each function's source, from two lines before its first line to its last, as `KIRE_SOURCE\t{json}` (the comparison's judge reads it). |
 | `KIRE_HASH_SEED` | The seed of the hash maps (fixed by default, so output is the same from run to run; set to look for order dependence). |
 | `DIFFTEST_STRIDE_SAMPLE` | tools/difftest (and so the corpus): `--sample N` takes every n-th function, as before change 366, not those a hash of their address chooses (one more function compiling moved the whole sample). |
@@ -63,6 +64,12 @@ worth. The feature is on unless the switch is set.
 | `KIRE_NO_REGIONS`, `KIRE_NO_REGIONS2` | Merging conditions that only lead to each other (before and after structuring). |
 | `KIRE_NO_SPLIT` | Copying back blocks the compiler shared, where that saves `goto`s. |
 | `KIRE_SPLIT_ROUNDS`, `KIRE_SPLIT_LIMIT`, `KIRE_SPLIT_SMALL` | Its rounds (12), the most blocks it tries one by one in (600), the size of a block it copies (8). |
+| `KIRE_SPLIT_REGION` | The most statements of a tail that ends the function (tests and loops in it) it copies for each way in, where that saves `goto`s (0: none, the default since change 941, as the copies took the code further from the source's shape; 24 from change 938). |
+| `KIRE_GOTO_COPY` | The most statements of the code at a `goto`'s label that is repeated in the `goto`'s place, when it goes on where the code after the `goto` would, or returns (0: none, the default since change 941, as the copies took the code further from the source's shape; 8 from change 938). |
+| `KIRE_EARLY_RETURN_ON` | Arms of an `if` that meet only at the function's bare `return`, one a few statements on the way there and the other the rest of the function with two tests of its own, written `if (...) { few; return; }` with the rest after the `if`, instead of `if (...) { rest } else { few }` (change 941; off by default since change 944: one hold-out function behaved differently with it, and no case outside the hold-out shows why). |
+| `KIRE_GOTO_MOVE_OFF` | Code that only one `goto` reaches (after code that doesn't go on, not going on itself) stays where it is, jumped to (as before change 942), instead of being moved into the `goto`'s place when its own `goto`s then only leave blocks. |
+| `KIRE_DEAD_CODE_KEEP` | Code after a `goto`, `return`, `break` or `continue` up to a label no `goto` goes to any more stays in the output (as before change 943), though nothing reaches it. |
+| `KIRE_GOTO_CASES_OFF` | A `case` whose body is only a `goto` to another case's start stays (as before change 939), instead of being one case with both values (`case 1: case 7:`), or none when that is the `default`. |
 | `KIRE_SPLIT_NO_TIES`, `KIRE_SPLIT_NO_REMERGE`, `KIRE_SPLIT_NO_BRANCH` | Its copies that leave as many `goto`s, its merging again afterwards, its copying of blocks that end in a branch. |
 | `KIRE_NO_JOIN_FOLLOW`, `KIRE_NO_CONVERGE`, `KIRE_NO_INNER_FOLLOW` | The structurer's ways of finding where a loop continues. |
 | `KIRE_NO_LOOP_REPEAT` | A loop's repeated region inside another loop. |

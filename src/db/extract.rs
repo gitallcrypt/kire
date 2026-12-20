@@ -569,6 +569,66 @@ pub fn extract(
             object::File::MachO32(_) | object::File::MachO64(_) => macho_facts(file, &mut f),
             _ => generic_symbols(file, &mut f, false),
         }
+        // Linux kernel module (`.ko`) metadata: wire `.modinfo` `depends=` into
+        // project dependencies, mark `__ksymtab_strings` symbols as exported,
+        // and surface `.kire.stubs` external symbols in `f.imports`.
+        if let Some(modinfo) = obj
+            .sections
+            .iter()
+            .find(|s| s.name == ".modinfo" && !s.data.is_empty())
+        {
+            for raw in modinfo.data.split(|&b| b == 0) {
+                if let Some(rest) = raw.strip_prefix(b"depends=") {
+                    for dep in String::from_utf8_lossy(rest)
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let lib = format!("{dep}.ko");
+                        if !f.deps.iter().any(|d| d.library == lib) {
+                            f.deps.push(DepRow {
+                                library: lib,
+                                kind: "needed",
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(ksym_sec) = obj
+                .sections
+                .iter()
+                .find(|s| s.name == "__ksymtab_strings" && !s.data.is_empty())
+            {
+                let exported_names: std::collections::HashSet<String> = ksym_sec
+                    .data
+                    .split(|&b| b == 0)
+                    .filter(|b| !b.is_empty())
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .collect();
+                for sym in &mut f.symbols {
+                    if exported_names.contains(&sym.name) {
+                        sym.exported = true;
+                    }
+                }
+            }
+            let mut seen_imp: std::collections::HashSet<String> =
+                f.imports.iter().map(|i| i.name.clone()).collect();
+            for sym in &f.symbols {
+                if sym.section.as_deref() == Some(".kire.stubs")
+                    && !sym.name.is_empty()
+                    && seen_imp.insert(sym.name.clone())
+                {
+                    f.imports.push(ImportRow {
+                        library: None,
+                        name: sym.name.clone(),
+                        ordinal: None,
+                        version: None,
+                        weak: false,
+                        delay: false,
+                    });
+                }
+            }
+        }
     }
 
     if let Some(opts) = strings {

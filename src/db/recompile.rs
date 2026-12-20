@@ -1090,9 +1090,16 @@ fn local_compiler(r: &Recipe) -> Result<(String, Vec<String>), String> {
             // A FreeBSD program: clang for FreeBSD 14 against FreeBSD's
             // headers, where they are at hand (else Linux's, as before
             // change 866: what differs between them doesn't compile).
+            // (AArch64's own sysroot, `KIRE_FREEBSD_SYSROOT_ARM64`: its
+            // headers differ in the machine's types. Item 7.)
+            let sysroot = if r.arch == "arm64" {
+                "KIRE_FREEBSD_SYSROOT_ARM64"
+            } else {
+                "KIRE_FREEBSD_SYSROOT"
+            };
             if r.freebsd
                 && !crate::switches::on("KIRE_FREEBSD_TARGET_OFF")
-                && let Some(root) = crate::switches::var_os("KIRE_FREEBSD_SYSROOT")
+                && let Some(root) = crate::switches::var_os(sysroot)
                     .filter(|p| std::path::Path::new(p).join("usr/include").is_dir())
             {
                 let triple = match r.arch {

@@ -293,6 +293,10 @@ pub struct Structurer<'a> {
     latch: HashMap<usize, usize>,
     /// Latches not to make steps of (see `run`).
     banned: HashSet<usize>,
+    /// Early returns where they save nesting (941): off by default since
+    /// 944 (`KIRE_EARLY_RETURN_ON`), as one hold-out function behaved
+    /// differently with them and no case outside the hold-out shows why.
+    pub early_returns: bool,
 }
 
 /// Immediate dominators (Cooper, Harvey, Kennedy), over `succs`, from
@@ -461,6 +465,7 @@ impl<'a> Structurer<'a> {
             repeating: 0,
             latch: HashMap::default(),
             banned: HashSet::default(),
+            early_returns: crate::switches::on("KIRE_EARLY_RETURN_ON"),
         };
         if !crate::switches::on("KIRE_NO_JOIN_FOLLOW") {
             s.free_follows();
@@ -938,6 +943,22 @@ impl<'a> Structurer<'a> {
             }
         }
         best.map(|(x, _)| x)
+    }
+
+    /// The blocks `b` dominates that end in a two-way branch, loops'
+    /// headers and the branches back round a loop aside: the tests in the
+    /// code from `b` on.
+    fn nested_tests(&self, b: usize) -> usize {
+        self.order
+            .iter()
+            .copied()
+            .filter(|&x| dominates(&self.idom, b, x))
+            .filter(|&x| !self.loops.contains_key(&x))
+            .filter(|&x| {
+                let s = &self.f.blocks[x].succs;
+                s.len() == 2 && !s.iter().any(|&y| dominates(&self.idom, y, x))
+            })
+            .count()
     }
 
     /// A block with a few statements that ends the function (return, tail
@@ -2710,6 +2731,58 @@ impl<'a> Structurer<'a> {
                     {
                         join = Some(v);
                     }
+                    // The arms meet only at the function's short return,
+                    // one arm a few statements on the way there, the other
+                    // the rest of the function (entered only here): that
+                    // arm returns (`if (g->gcstp & 2) return -1;`) and the
+                    // rest follows the `if`, not inside its `else` (the
+                    // compiler merged the returns; 941).
+                    if self.early_returns
+                        && let Some(j) = join
+                        && self
+                            .small_exit(j)
+                            .is_some_and(|t| matches!(t.kind, StmtKind::Return(_)))
+                        // (Only the `return`: other code there would be
+                        // repeated in the arm, `sqlite3DbFreeNN`'s
+                        // `sqlite3_free(p)` three times.)
+                        && self.f.blocks[j]
+                            .stmts
+                            .iter()
+                            .filter(|s| !matches!(s.kind, StmtKind::Nop))
+                            .count()
+                            == 1
+                    {
+                        let short = |x: usize| x == j || self.tail_copy(x, Some(j)).is_some();
+                        let long = |x: usize| {
+                            x != j
+                                && self.f.blocks[x].preds.len() == 1
+                                && !self.done[x]
+                                && self.return_region(x).is_none()
+                                && self.tail_copy(x, Some(j)).is_none()
+                                && Some(x) != stop
+                                // (Rest with tests of its own, two at least
+                                // besides loops': what the early return
+                                // saves is nesting. A plain rest stays in
+                                // the `if`, as `luaS_hashlongstr`'s
+                                // `if (ts->extra == 0) { ... }`.)
+                                && self.nested_tests(x) >= 2
+                                // (Not a loop's test of its first round:
+                                // the loop tests first.)
+                                && !self.loops.contains_key(&x)
+                                && !(self.f.blocks[x].succs.len() == 1
+                                    && self.loops.contains_key(&self.f.blocks[x].succs[0]))
+                                // (Not a switch's range check: its other
+                                // arm is the `default`.)
+                                && !self.f.blocks[x].stmts.iter().any(|s| {
+                                    matches!(s.kind, StmtKind::IndirectJump(..))
+                                })
+                        };
+                        if short(f) && long(t) {
+                            join = Some(t);
+                        } else if short(t) && long(f) {
+                            join = Some(f);
+                        }
+                    }
                     // An arm that goes straight to where the enclosing
                     // construct continues.
                     // (Through blocks that are only a jump: where the
@@ -4253,6 +4326,14 @@ pub fn copy_cost(f: &Func, b: usize) -> usize {
     body_len(f, b) * f.blocks[b].preds.len().saturating_sub(1)
 }
 
+/// What copying the tail `exit_region(f, b)` onto each way into `b`
+/// adds (as `copy_cost`).
+pub fn region_cost(f: &Func, b: usize) -> usize {
+    exit_region(f, b).map_or(usize::MAX, |r| {
+        r.iter().map(|&x| body_len(f, x)).sum::<usize>() * f.blocks[b].preds.len().saturating_sub(1)
+    })
+}
+
 pub fn split_candidates(f: &Func, targets: &HashSet<usize>) -> Vec<usize> {
     let n = f.blocks.len();
     let mut cands: Vec<usize> = Vec::new();
@@ -4265,6 +4346,195 @@ pub fn split_candidates(f: &Func, targets: &HashSet<usize>) -> Vec<usize> {
     cands.sort_unstable();
     cands.dedup();
     cands
+}
+
+/// The blocks from `b` that end the function on every path and are
+/// entered only through `b` (a tail the compiler shares, loops and tests
+/// in it: `if (p->hasIncrblobCur) { ... for (...) ... } return
+/// clearDatabasePage(...);`), if small: `KIRE_SPLIT_REGION` statements
+/// at most (0 by default since 941: none, the copies took the code
+/// further from the source's shape; 24 in 938), no switch table. With `b`
+/// first. Change 938.
+pub fn exit_region(f: &Func, b: usize) -> Option<Vec<usize>> {
+    let small: usize = crate::switches::var("KIRE_SPLIT_REGION")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    exit_region_upto(f, b, small)
+}
+
+/// `exit_region` with at most `small` statements.
+pub fn exit_region_upto(f: &Func, b: usize, small: usize) -> Option<Vec<usize>> {
+    if small == 0 || b == 0 || b >= f.blocks.len() {
+        return None;
+    }
+    let mut region = vec![b];
+    let mut i = 0;
+    let mut count = 0;
+    while i < region.len() {
+        let x = region[i];
+        i += 1;
+        if region.len() > 16 {
+            return None;
+        }
+        let blk = &f.blocks[x];
+        if f.entry_notes.contains_key(&blk.start) {
+            return None;
+        }
+        count += body_len(f, x);
+        if count > small {
+            return None;
+        }
+        let last = blk.stmts.iter().rev().find(|s| !matches!(s.kind, StmtKind::Nop));
+        match last.map(|s| &s.kind) {
+            Some(StmtKind::Jump(_)) if blk.succs.len() == 1 => {}
+            Some(StmtKind::Branch(..)) if blk.succs.len() == 2 => {}
+            Some(StmtKind::Return(_)) | Some(StmtKind::NoReturn) | Some(StmtKind::Call { tail: true, .. })
+                if blk.succs.is_empty() => {}
+            _ => return None,
+        }
+        for &s in &blk.succs {
+            if s == b {
+                // (A way back to `b`: a loop round it, not a tail.)
+                return None;
+            }
+            if !region.contains(&s) {
+                region.push(s);
+            }
+        }
+    }
+    // Entered only through `b`.
+    for &x in &region[1..] {
+        if f.blocks[x].preds.iter().any(|p| !region.contains(p)) {
+            return None;
+        }
+    }
+    Some(region)
+}
+
+/// The tail `exit_region(f, b)` copied for each way into `b` but the
+/// first: no `goto` back into it from the others. Whether it was.
+/// Change 938, `KIRE_SPLIT_REGION=0` for none.
+pub fn split_region(f: &mut Func, b: usize) -> bool {
+    let Some(region) = exit_region(f, b) else {
+        return false;
+    };
+    split_region_of(f, b, region)
+}
+
+/// `split_region` with a tail of at most `small` statements.
+#[cfg(test)]
+pub fn split_region_upto(f: &mut Func, b: usize, small: usize) -> bool {
+    let Some(region) = exit_region_upto(f, b, small) else {
+        return false;
+    };
+    split_region_of(f, b, region)
+}
+
+fn split_region_of(f: &mut Func, b: usize, region: Vec<usize>) -> bool {
+    let preds = f.blocks[b].preds.clone();
+    if preds.len() < 2 {
+        return false;
+    }
+    let order = f.rpo();
+    let reach: HashSet<usize> = order.iter().copied().collect();
+    let plain = preds.iter().all(|&p| {
+        reach.contains(&p)
+            && !region.contains(&p)
+            && matches!(
+                f.blocks[p]
+                    .stmts
+                    .iter()
+                    .rev()
+                    .find(|s| !matches!(s.kind, StmtKind::Nop))
+                    .map(|s| &s.kind),
+                Some(StmtKind::Jump(_)) | Some(StmtKind::Branch(..))
+            )
+            && f.blocks[p].succs.iter().filter(|&&s| s == b).count() == 1
+    });
+    if !plain {
+        return false;
+    }
+    // Each block of each copy at an address no block starts at (inside
+    // its first instruction): (block, its copy, address, the copy's).
+    let mut starts: HashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
+    let mut maps: Vec<Vec<(usize, usize, u64, u64)>> = Vec::new();
+    let mut next = f.blocks.len();
+    for _ in &preds[1..] {
+        let mut map = Vec::new();
+        for &x in &region {
+            let from = f.blocks[x].start;
+            let Some(to) = (1..16).map(|k| from + k).find(|a| !starts.contains(a)) else {
+                return false;
+            };
+            starts.insert(to);
+            map.push((x, next, from, to));
+            next += 1;
+        }
+        maps.push(map);
+    }
+    for (&p, map) in preds[1..].iter().zip(maps) {
+        let idx = |x: usize| map.iter().find(|m| m.0 == x).map(|m| m.1);
+        let addr = |a: u64| map.iter().find(|m| m.2 == a).map(|m| m.3);
+        let mut copies = Vec::new();
+        for &(x, _, _, to) in &map {
+            let mut c = f.blocks[x].clone();
+            c.start = to;
+            c.succs = c.succs.iter().map(|&s| idx(s).unwrap_or(s)).collect();
+            c.preds = c.preds.iter().filter_map(|&q| idx(q)).collect();
+            if x == b {
+                c.preds = vec![p];
+            }
+            if let Some(st) = c.stmts.iter_mut().rev().find(|s| !matches!(s.kind, StmtKind::Nop)) {
+                match &mut st.kind {
+                    StmtKind::Jump(a) => {
+                        if let Some(t) = addr(*a) {
+                            *a = t;
+                        }
+                    }
+                    StmtKind::Branch(_, y, z) => {
+                        if let Some(t) = addr(*y) {
+                            *y = t;
+                        }
+                        if let Some(t) = addr(*z) {
+                            *z = t;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            copies.push(c);
+        }
+        f.blocks.extend(copies);
+        let cb = idx(b).expect("in the region");
+        let (from, to) = (f.blocks[b].start, f.blocks[cb].start);
+        for s in f.blocks[p].succs.iter_mut() {
+            if *s == b {
+                *s = cb;
+            }
+        }
+        if let Some(st) = f.blocks[p]
+            .stmts
+            .iter_mut()
+            .rev()
+            .find(|s| !matches!(s.kind, StmtKind::Nop))
+        {
+            match &mut st.kind {
+                StmtKind::Jump(a) if *a == from => *a = to,
+                StmtKind::Branch(_, x, y) => {
+                    if *x == from {
+                        *x = to;
+                    }
+                    if *y == from {
+                        *y = to;
+                    }
+                }
+                _ => {}
+            }
+        }
+        f.blocks[b].preds.retain(|&q| q != p);
+    }
+    true
 }
 
 /// `split_candidates`' blocks `cands` copied (see there), those that can
@@ -4375,4 +4645,475 @@ pub fn split_shared(f: &mut Func, cands: &[usize]) -> bool {
         }
     }
     changed
+}
+
+/// Where control goes after the node at `path` (indices from the top
+/// sequence down: into an `If`'s arms 0 and 1, a loop's body, a switch's
+/// arms): the next node of its sequence, or out of the construct around
+/// it (an `if`'s end is the `if`'s own continuation; a loop's body's end
+/// is the loop going round, a switch arm's the switch's continuation).
+#[derive(Clone, Debug, PartialEq)]
+enum Cont {
+    /// The node at this path.
+    At(Vec<usize>),
+    /// The loop at this path, round again.
+    Round(Vec<usize>),
+    /// The end of the function.
+    End,
+}
+
+/// A step down from a node into one of its sequences: (node index, which
+/// sequence: 0 then-arm or loop body or switch arm k, 1 else-arm).
+type Step = (usize, usize);
+
+fn seq_at<'a>(nodes: &'a [Node], path: &[Step]) -> Option<&'a [Node]> {
+    let mut cur = nodes;
+    for &(i, k) in path {
+        cur = match cur.get(i)? {
+            Node::If(_, t, e, _) => {
+                if k == 0 {
+                    t
+                } else {
+                    e
+                }
+            }
+            Node::Loop(_, body, _) if k == 0 => body,
+            Node::Switch(_, arms, _) => &arms.get(k)?.1,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn seq_at_mut<'a>(nodes: &'a mut Vec<Node>, path: &[Step]) -> Option<&'a mut Vec<Node>> {
+    let mut cur = nodes;
+    for &(i, k) in path {
+        cur = match cur.get_mut(i)? {
+            Node::If(_, t, e, _) => {
+                if k == 0 {
+                    t
+                } else {
+                    e
+                }
+            }
+            Node::Loop(_, body, _) if k == 0 => body,
+            Node::Switch(_, arms, _) => &mut arms.get_mut(k)?.1,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// Where control goes after node `i` of the sequence at `path`.
+fn cont_after(nodes: &[Node], path: &[Step], i: usize) -> Cont {
+    let Some(seq) = seq_at(nodes, path) else {
+        return Cont::End;
+    };
+    if i + 1 < seq.len() {
+        let mut p: Vec<usize> = path.iter().flat_map(|&(a, b)| [a, b]).collect();
+        p.push(i + 1);
+        return Cont::At(p);
+    }
+    let Some((&(pi, _), up)) = path.split_last() else {
+        return Cont::End;
+    };
+    match seq_at(nodes, up).and_then(|s| s.get(pi)) {
+        Some(Node::Loop(..)) => Cont::Round(up.iter().flat_map(|&(a, b)| [a, b]).chain([pi]).collect()),
+        _ => cont_after(nodes, up, pi),
+    }
+}
+
+/// Every `goto` and label: (target, path of its sequence, index).
+/// The blocks `goto`s in `nodes` go to.
+pub fn goto_targets(nodes: &[Node]) -> HashSet<usize> {
+    let (mut gotos, mut labels) = (Vec::new(), Vec::new());
+    gotos_and_labels(nodes, &mut Vec::new(), &mut gotos, &mut labels);
+    gotos.iter().map(|g| g.0).collect()
+}
+
+fn gotos_and_labels(nodes: &[Node], path: &mut Vec<Step>, gotos: &mut Vec<(usize, Vec<Step>, usize)>, labels: &mut Vec<(usize, Vec<Step>, usize)>) {
+    for (i, n) in nodes.iter().enumerate() {
+        match n {
+            Node::Goto(b) => gotos.push((*b, path.clone(), i)),
+            Node::Label(b) => labels.push((*b, path.clone(), i)),
+            Node::If(_, t, e, _) => {
+                path.push((i, 0));
+                gotos_and_labels(t, path, gotos, labels);
+                path.pop();
+                path.push((i, 1));
+                gotos_and_labels(e, path, gotos, labels);
+                path.pop();
+            }
+            Node::Loop(_, body, _) => {
+                path.push((i, 0));
+                gotos_and_labels(body, path, gotos, labels);
+                path.pop();
+            }
+            Node::Switch(_, arms, _) => {
+                for (k, a) in arms.iter().enumerate() {
+                    path.push((i, k));
+                    gotos_and_labels(&a.1, path, gotos, labels);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Statements in `nodes` (a construct counts one, with its parts).
+fn size_of(nodes: &[Node], f: &Func) -> usize {
+    nodes
+        .iter()
+        .map(|n| match n {
+            Node::Block(b) => body_len(f, *b).max(1),
+            Node::Stmt(_) | Node::Break | Node::Continue | Node::Goto(_) => 1,
+            Node::If(_, t, e, _) => 1 + size_of(t, f) + size_of(e, f),
+            Node::Loop(_, body, _) => 1 + size_of(body, f),
+            Node::Switch(_, arms, _) => 1 + arms.iter().map(|a| size_of(&a.1, f)).sum::<usize>(),
+            Node::Label(_) | Node::Comment(_) => 0,
+        })
+        .sum()
+}
+
+/// A `break` or `continue` of the loop (or switch) around `nodes`, not of
+/// one inside them.
+fn leaves_around(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Break | Node::Continue => true,
+        Node::If(_, t, e, _) => leaves_around(t) || leaves_around(e),
+        // (A `continue` in a switch is the loop's around it.)
+        Node::Switch(_, arms, _) => arms.iter().any(|a| continues_around(&a.1)),
+        _ => false,
+    })
+}
+
+fn continues_around(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Continue => true,
+        Node::If(_, t, e, _) => continues_around(t) || continues_around(e),
+        Node::Switch(_, arms, _) => arms.iter().any(|a| continues_around(&a.1)),
+        _ => false,
+    })
+}
+
+/// The loop or switch around the sequence at `path`, innermost: its path.
+fn breakable(nodes: &[Node], path: &[Step]) -> Option<Vec<Step>> {
+    let mut best = None;
+    for j in 0..path.len() {
+        let up = &path[..j];
+        if matches!(
+            seq_at(nodes, up).and_then(|s| s.get(path[j].0)),
+            Some(Node::Loop(..) | Node::Switch(..))
+        ) {
+            best = Some(path[..=j].to_vec());
+        }
+    }
+    best
+}
+
+fn without_labels(nodes: &[Node]) -> Vec<Node> {
+    nodes
+        .iter()
+        .filter(|n| !matches!(n, Node::Label(_)))
+        .map(|n| match n {
+            Node::If(c, t, e, a) => Node::If(c.clone(), without_labels(t), without_labels(e), a.clone()),
+            Node::Loop(k, body, a) => Node::Loop(k.clone(), without_labels(body), a.clone()),
+            Node::Switch(v, arms, a) => Node::Switch(
+                v.clone(),
+                arms.iter().map(|(k, b)| (k.clone(), without_labels(b))).collect(),
+                a.clone(),
+            ),
+            n => n.clone(),
+        })
+        .collect()
+}
+
+/// `goto L` where the code from `L:` to the end of its sequence is short
+/// and goes on to where the code after the `goto` would (or doesn't go
+/// on: it returns): that code, repeated in its place (`if (rbx != 0) goto
+/// L; ... else { L: x; y; }` and both go on after the `if`). Up to
+/// `KIRE_GOTO_COPY` statements (0 by default since 941: none, the copies
+/// took the code further from the source's shape; 8 in 938). The targets
+/// of the `goto`s left. Change 938.
+pub fn copy_goto_tails(nodes: &mut Vec<Node>, f: &Func) -> HashSet<usize> {
+    let limit: usize = crate::switches::var("KIRE_GOTO_COPY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    copy_goto_tails_upto(nodes, f, limit)
+}
+
+/// `copy_goto_tails` with code of at most `limit` statements.
+pub fn copy_goto_tails_upto(nodes: &mut Vec<Node>, f: &Func, limit: usize) -> HashSet<usize> {
+    for _ in 0..64 {
+        if limit == 0 {
+            break;
+        }
+        let (mut gotos, mut labels) = (Vec::new(), Vec::new());
+        gotos_and_labels(nodes, &mut Vec::new(), &mut gotos, &mut labels);
+        let mut done = false;
+        for (b, gpath, gi) in &gotos {
+            let Some((_, lpath, li)) = labels.iter().find(|l| l.0 == *b) else {
+                continue;
+            };
+            let Some(seq) = seq_at(nodes, lpath) else { continue };
+            let region = &seq[li + 1..];
+            // (Nor one with `goto`s of its own: they would be more.)
+            if region.is_empty() || size_of(region, f) > limit || count_gotos(region) > 0 {
+                continue;
+            }
+            // (Not a `goto` inside the code it would repeat: a loop.)
+            let flat = |p: &[Step], i: usize| -> Vec<usize> {
+                p.iter().flat_map(|&(a, b)| [a, b]).chain([i]).collect()
+            };
+            let (gflat, lflat) = (flat(gpath, *gi), flat(lpath, *li));
+            if gflat.len() > lflat.len() && gflat[..lflat.len() - 1] == lflat[..lflat.len() - 1] && gflat[lflat.len() - 1] > lflat[lflat.len() - 1] {
+                continue;
+            }
+            let ends = Structurer::ends(region);
+            if !ends && cont_after(nodes, gpath, *gi) != cont_after(nodes, lpath, seq.len() - 1) {
+                continue;
+            }
+            // A `break` or `continue` in it: the same loop (or switch)
+            // around both.
+            if leaves_around(region) && breakable(nodes, gpath) != breakable(nodes, lpath) {
+                continue;
+            }
+            let copy = without_labels(region);
+            let (gpath, gi) = (gpath.clone(), *gi);
+            if let Some(s) = seq_at_mut(nodes, &gpath) {
+                s.splice(gi..gi + 1, copy);
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            break;
+        }
+    }
+    let (mut gotos, mut labels) = (Vec::new(), Vec::new());
+    gotos_and_labels(nodes, &mut Vec::new(), &mut gotos, &mut labels);
+    gotos.into_iter().map(|g| g.0).collect()
+}
+
+/// Code after a node that doesn't go on (a `goto`, `return`, `break`,
+/// `continue`, a call that doesn't return, an `if` whose arms all end),
+/// up to a label a `goto` still goes to: nothing reaches it. Left there
+/// when the structurer wrote a block's copy everywhere it was entered
+/// (`sqlite3ExprCollSeq`'s `TK_COLLATE` case after `goto L_39460;`,
+/// `luaH_next`'s end after `goto L_1bb5a;`). Again until none: a `goto`
+/// in such code goes with it. A comment ends such code (a landing pad,
+/// the code not reached from the entry the printer shows apart). Not
+/// called where the function has `try` regions or other ways in. How
+/// many nodes. Change 943, `KIRE_DEAD_CODE_KEEP`.
+pub fn drop_unreached(nodes: &mut Vec<Node>) -> usize {
+    if crate::switches::on("KIRE_DEAD_CODE_KEEP") {
+        return 0;
+    }
+    fn walk(nodes: &mut Vec<Node>, targets: &HashSet<usize>) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        let mut dead = false;
+        while i < nodes.len() {
+            if dead {
+                // (A label still jumped to; or a comment, which can open
+                // another way in (a landing pad) or the code the printer
+                // shows, or leaves out with a note, as not reached from
+                // the entry.)
+                if matches!(&nodes[i], Node::Label(b) if targets.contains(b))
+                    || matches!(&nodes[i], Node::Comment(_))
+                    // (A construct with such a label inside, jumped into:
+                    // `sqlite3CreateIndex`'s loop.)
+                    || holds_target(std::slice::from_ref(&nodes[i]), targets)
+                {
+                    dead = false;
+                } else {
+                    nodes.remove(i);
+                    n += 1;
+                    continue;
+                }
+            }
+            match &mut nodes[i] {
+                Node::If(_, t, e, _) => n += walk(t, targets) + walk(e, targets),
+                Node::Loop(_, body, _) => n += walk(body, targets),
+                Node::Switch(_, arms, _) => {
+                    for a in arms.iter_mut() {
+                        n += walk(&mut a.1, targets);
+                    }
+                }
+                _ => {}
+            }
+            if Structurer::ends(std::slice::from_ref(&nodes[i])) {
+                dead = true;
+            }
+            i += 1;
+        }
+        n
+    }
+    fn holds_target(nodes: &[Node], targets: &HashSet<usize>) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Label(b) => targets.contains(b),
+            Node::If(_, t, e, _) => holds_target(t, targets) || holds_target(e, targets),
+            Node::Loop(_, body, _) => holds_target(body, targets),
+            Node::Switch(_, arms, _) => arms.iter().any(|a| holds_target(&a.1, targets)),
+            _ => false,
+        })
+    }
+    let mut all = 0;
+    for _ in 0..16 {
+        let (mut gotos, mut labels) = (Vec::new(), Vec::new());
+        gotos_and_labels(nodes, &mut Vec::new(), &mut gotos, &mut labels);
+        let targets: HashSet<usize> = gotos.iter().map(|g| g.0).collect();
+        let n = walk(nodes, &targets);
+        if n == 0 {
+            break;
+        }
+        all += n;
+    }
+    all
+}
+
+/// Code reached only by one `goto` (its label after code that doesn't go
+/// on, its own end not going on either: a return, a `goto`), moved into
+/// that `goto`'s place, when every `goto` of its own then only leaves
+/// blocks (to a label around it) and a `break` or `continue` in it is the
+/// same loop's: `matchbracketclass`'s `%` case back inside the loop,
+/// going round with `goto` the outer loop's start, not after the
+/// function's `return` jumping back into the loop. Nothing is repeated.
+/// How many. Change 942, `KIRE_GOTO_MOVE_OFF`.
+pub fn move_goto_tails(nodes: &mut Vec<Node>) -> usize {
+    if crate::switches::on("KIRE_GOTO_MOVE_OFF") {
+        return 0;
+    }
+    let flat = |p: &[Step]| -> Vec<usize> { p.iter().flat_map(|&(a, b)| [a, b]).collect() };
+    let mut n = 0;
+    for _ in 0..64 {
+        let (mut gotos, mut labels) = (Vec::new(), Vec::new());
+        gotos_and_labels(nodes, &mut Vec::new(), &mut gotos, &mut labels);
+        let mut hit = None;
+        for (l, lpath, li) in &labels {
+            let to: Vec<&(usize, Vec<Step>, usize)> = gotos.iter().filter(|g| g.0 == *l).collect();
+            let [(_, gpath, gi)] = to[..] else { continue };
+            let Some(seq) = seq_at(nodes, lpath) else { continue };
+            // (Not entered but by the `goto`: the code before it doesn't go
+            // on; and its own end doesn't either.)
+            // (Labels nothing jumps to aside: every block has one.)
+            let target = |x: &Node| matches!(x, Node::Label(m) if gotos.iter().any(|g| g.0 == *m));
+            let before: Vec<Node> = seq[..*li]
+                .iter()
+                .filter(|x| !matches!(x, Node::Comment(_)) && !(matches!(x, Node::Label(_)) && !target(x)))
+                .cloned()
+                .collect();
+            if before.is_empty() || matches!(before.last(), Some(Node::Label(_))) || !Structurer::ends(&before) {
+                continue;
+            }
+            let region = &seq[li + 1..];
+            let last: Vec<Node> = region.iter().filter(|x| !matches!(x, Node::Label(_) | Node::Comment(_))).cloned().collect();
+            if last.is_empty() || !Structurer::ends(&last) {
+                continue;
+            }
+            // (Not a `goto` inside the code itself.)
+            let (gf, lf) = (flat(gpath), flat(lpath));
+            if gf.len() > lf.len() && gf[..lf.len()] == lf[..] && gf[lf.len()] > *li {
+                continue;
+            }
+            if gf == lf && *gi > *li {
+                continue;
+            }
+            if leaves_around(region) && breakable(nodes, gpath) != breakable(nodes, lpath) {
+                continue;
+            }
+            // (No label in it that code outside jumps to.)
+            let (mut rg, mut rl) = (Vec::new(), Vec::new());
+            gotos_and_labels(region, &mut Vec::new(), &mut rg, &mut rl);
+            let inside = |m: usize| rg.iter().filter(|g| g.0 == m).count();
+            if rl.iter().any(|x| gotos.iter().filter(|g| g.0 == x.0).count() > inside(x.0)) {
+                continue;
+            }
+            // Its own `goto`s, from the `goto`'s place: to a label in a
+            // sequence around it (leaving blocks), or within the code.
+            let leaves = rg.iter().all(|(m, ..)| {
+                rl.iter().any(|x| x.0 == *m)
+                    || labels.iter().find(|x| x.0 == *m).is_some_and(|(_, mp, _)| {
+                        let mf = flat(mp);
+                        gf.len() >= mf.len() && gf[..mf.len()] == mf[..]
+                    })
+            });
+            if !leaves {
+                continue;
+            }
+            hit = Some((lpath.clone(), *li, gpath.clone(), *gi));
+            break;
+        }
+        let Some((lpath, li, gpath, gi)) = hit else { break };
+        let Some(seq) = seq_at_mut(nodes, &lpath) else { break };
+        let code: Vec<Node> = seq.drain(li..).skip(1).collect();
+        let Some(s) = seq_at_mut(nodes, &gpath) else { break };
+        s.splice(gi..gi + 1, code);
+        n += 1;
+    }
+    n
+}
+
+/// A `case` whose body is only `goto L`, `L:` where another case of the
+/// same switch starts: one case with both values (`case 1: case 7:`), or
+/// none when that is the `default`, or that case the `default` when the
+/// `default` jumps there. How many. Change 939,
+/// `KIRE_GOTO_CASES_OFF`.
+pub fn merge_goto_cases(nodes: &mut [Node]) -> usize {
+    if crate::switches::on("KIRE_GOTO_CASES_OFF") {
+        return 0;
+    }
+    let mut n = 0;
+    for node in nodes.iter_mut() {
+        match node {
+            Node::If(_, t, e, _) => n += merge_goto_cases(t) + merge_goto_cases(e),
+            Node::Loop(_, body, _) => n += merge_goto_cases(body),
+            Node::Switch(_, arms, _) => {
+                for a in arms.iter_mut() {
+                    n += merge_goto_cases(&mut a.1);
+                }
+                loop {
+                    let real = |b: &[Node]| -> Vec<usize> {
+                        (0..b.len()).filter(|&i| !matches!(b[i], Node::Comment(_))).collect()
+                    };
+                    let mut hit = None;
+                    'arms: for (i, a) in arms.iter().enumerate() {
+                        let r = real(&a.1);
+                        let [k] = &r[..] else { continue };
+                        let Node::Goto(l) = a.1[*k] else { continue };
+                        for (j, b) in arms.iter().enumerate() {
+                            if j == i {
+                                continue;
+                            }
+                            // (Its labels first, `L` among them.)
+                            let starts = b
+                                .1
+                                .iter()
+                                .take_while(|x| matches!(x, Node::Label(_) | Node::Comment(_)))
+                                .any(|x| matches!(x, Node::Label(m) if *m == l));
+                            if starts {
+                                hit = Some((i, j));
+                                break 'arms;
+                            }
+                        }
+                    }
+                    let Some((i, j)) = hit else { break };
+                    // (The `default` jumping to a case: that case is the
+                    // `default`, its own values among those it takes.)
+                    let vals = arms[i].0.clone();
+                    if vals.is_empty() {
+                        arms[j].0.clear();
+                    } else if !arms[j].0.is_empty() {
+                        arms[j].0.extend(vals);
+                    }
+                    arms.remove(i);
+                    n += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    n
 }

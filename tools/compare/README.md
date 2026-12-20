@@ -20,9 +20,11 @@ IDA, Ghidra and Kire, and scored the same way:
   / 42% and Ghidra 41% / 28% (its programs, not these: a placement, not
   a ranking);
 - **control flow** (SAILR's measures): `goto`s per function and per 100
-  lines, and the edit distance between each function's control-flow
-  graph and its source's, so that fewer gotos can't hide a shape
-  further from the source;
+  lines, those beyond the source's own `goto`s (`+goto/f`: SAILR counts
+  only those, as a decompiler should keep the source's), and the edit
+  distance between each function's control-flow graph and its
+  source's, so that fewer gotos can't hide a shape further from the
+  source;
 - **names and types against the debug information**: parameters' and
   locals' names (parameters by position, locals by stack slot or
   register where the tools say), and parameter and return types against

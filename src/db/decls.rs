@@ -1827,11 +1827,25 @@ pub fn type_users(
         names.insert(base(u).to_string());
     }
     {
-        let mut st = conn
-            .prepare("SELECT name, underlying FROM types WHERE binary_id = ?1 AND kind = 'typedef' AND underlying IS NOT NULL")
-            .map_err(e)?;
+        let init_names: Vec<String> = names.iter().cloned().collect();
+        let cond = (0..init_names.len())
+            .map(|i| format!("instr(underlying, ?{}) > 0", 2 + i))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT name, underlying FROM types
+             WHERE binary_id = ?1 AND kind = 'typedef' AND underlying IS NOT NULL AND ({cond})"
+        );
+        let mut st = conn.prepare(&sql).map_err(e)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + init_names.len());
+        bind.push(&binary_id);
+        for n in &init_names {
+            bind.push(n);
+        }
         let rows = st
-            .query_map([binary_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map(bind.as_slice(), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(e)?;
         for row in rows {
             let (n, u) = row.map_err(e)?;
@@ -1840,6 +1854,13 @@ pub fn type_users(
             }
         }
     }
+    let name_list: Vec<String> = names.iter().cloned().collect();
+    let instr_any = |col: &str, start_idx: usize| -> String {
+        (0..name_list.len())
+            .map(|i| format!("instr({col}, ?{}) > 0", start_idx + i))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    };
     let is_it = |t: &str| names.contains(base(t));
     // A pointer to it (one level): what field accesses go through.
     let points_to_it = |t: &str| {
@@ -1849,18 +1870,25 @@ pub fn type_users(
         t.ends_with('*') && !t.trim_end_matches('*').trim_end().ends_with('*') && is_it(t)
     };
     let mut truncated = false;
-    // Types with a member of it.
+    // Types with a member of it (pre-filtered in SQL before sorting so huge
+    // binaries don't sort millions of unrelated `type_members` rows).
     let mut members = Vec::new();
     {
-        let mut st = conn
-            .prepare(
-                "SELECT t.id, t.name, t.kind, m.kind, m.name, m.type, m.offset FROM type_members m
-                 JOIN types t ON t.id = m.type_id
-                 WHERE t.binary_id = ?1 AND m.kind IN ('field', 'static') ORDER BY t.name, m.idx",
-            )
-            .map_err(e)?;
+        let sql = format!(
+            "SELECT t.id, t.name, t.kind, m.kind, m.name, m.type, m.offset FROM type_members m
+             JOIN types t ON t.id = m.type_id
+             WHERE t.binary_id = ?1 AND m.kind IN ('field', 'static') AND ({})
+             ORDER BY t.name, m.idx",
+            instr_any("m.type", 2)
+        );
+        let mut st = conn.prepare(&sql).map_err(e)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + name_list.len());
+        bind.push(&binary_id);
+        for n in &name_list {
+            bind.push(n);
+        }
         let rows = st
-            .query_map([binary_id], |r| {
+            .query_map(bind.as_slice(), |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -1890,11 +1918,19 @@ pub fn type_users(
     let mut globals = Vec::new();
     let mut global_ptrs: BTreeSet<u64> = BTreeSet::new();
     {
-        let mut st = conn
-            .prepare("SELECT address, name, type FROM debug_globals WHERE binary_id = ?1 ORDER BY address")
-            .map_err(e)?;
+        let sql = format!(
+            "SELECT address, name, type FROM debug_globals
+             WHERE binary_id = ?1 AND ({}) ORDER BY address",
+            instr_any("type", 2)
+        );
+        let mut st = conn.prepare(&sql).map_err(e)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + name_list.len());
+        bind.push(&binary_id);
+        for n in &name_list {
+            bind.push(n);
+        }
         let rows = st
-            .query_map([binary_id], |r| {
+            .query_map(bind.as_slice(), |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
             })
             .map_err(e)?;
@@ -1921,50 +1957,73 @@ pub fn type_users(
         super::notes::user_name_sql("f"),
         super::funcs::label("f")
     );
-    let mut st = conn
-        .prepare(&format!(
-            "SELECT f.address, f.id, {label}, f.analysis FROM functions f
-             WHERE f.binary_id = ?1 AND f.analysis IS NOT NULL ORDER BY f.address"
-        ))
-        .map_err(e)?;
-    let rows: Vec<(i64, i64, String, String)> = st
-        .query_map([binary_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .map_err(e)?
-        .collect::<Result<_, _>>()
-        .map_err(e)?;
-    let ids: HashMap<u64, (i64, String)> = rows
-        .iter()
-        .map(|(a, i, n, _)| (*a as u64, (*i, n.clone())))
-        .collect();
-    let rec = recovered(conn, binary_id).ok();
-    // (function, parameter) and functions whose results point to it.
+    let mut ids: HashMap<u64, (i64, String)> = HashMap::default();
     let mut param_ptrs: crate::hmap::HashSet<(u64, u32)> = Default::default();
     let mut ret_ptrs: crate::hmap::HashSet<u64> = Default::default();
     let mut uses: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for (a, _, _, text) in &rows {
-        // (Cheap first: the name somewhere in what was stored.)
-        if !names.iter().any(|n| text.contains(n.as_str())) {
-            continue;
+    {
+        let sql = format!(
+            "SELECT f.address, f.id, {label}, f.analysis FROM functions f
+             WHERE f.binary_id = ?1 AND f.analysis IS NOT NULL AND ({})
+             ORDER BY f.address",
+            instr_any("f.analysis", 2)
+        );
+        let mut st = conn.prepare(&sql).map_err(e)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + name_list.len());
+        bind.push(&binary_id);
+        for n in &name_list {
+            bind.push(n);
         }
-        let a = *a as u64;
-        let (_, proto) = crate::decompile::analysis_from_json(text);
-        let Some(p) = proto else { continue };
-        for (k, q) in p.params.iter().enumerate() {
-            if is_it(&q.ty.text) {
-                if points_to_it(&q.ty.text) {
-                    param_ptrs.insert((a, k as u32));
+        let rows = st
+            .query_map(bind.as_slice(), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(e)?;
+        for row in rows {
+            let (a, fid, fname, text) = row.map_err(e)?;
+            let a = a as u64;
+            ids.insert(a, (fid, fname));
+            let (_, proto) = crate::decompile::analysis_from_json(&text);
+            let Some(p) = proto else { continue };
+            for (k, q) in p.params.iter().enumerate() {
+                if is_it(&q.ty.text) {
+                    if points_to_it(&q.ty.text) {
+                        param_ptrs.insert((a, k as u32));
+                    }
+                    let n = q.name.as_ref().map(|n| format!(" {n}")).unwrap_or_default();
+                    uses.entry(a).or_default().push(format!("parameter {} ({}{n})", k + 1, q.ty.text.trim()));
                 }
-                let n = q.name.as_ref().map(|n| format!(" {n}")).unwrap_or_default();
-                uses.entry(a).or_default().push(format!("parameter {} ({}{n})", k + 1, q.ty.text.trim()));
             }
-        }
-        if is_it(&p.ret.text) {
-            if points_to_it(&p.ret.text) {
-                ret_ptrs.insert(a);
+            if is_it(&p.ret.text) {
+                if points_to_it(&p.ret.text) {
+                    ret_ptrs.insert(a);
+                }
+                uses.entry(a).or_default().push(format!("result ({})", p.ret.text.trim()));
             }
-            uses.entry(a).or_default().push(format!("result ({})", p.ret.text.trim()));
         }
     }
+    // Only deserialize `recovered_structs` if its JSON mentions one of the
+    // target type names (avoids parsing 576k structs on every PDB/DWARF type click).
+    let rec_matches = {
+        let sql = format!(
+            "SELECT 1 FROM recovered_structs WHERE binary_id = ?1 AND ({}) LIMIT 1",
+            instr_any("data", 2)
+        );
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + name_list.len());
+        bind.push(&binary_id);
+        for n in &name_list {
+            bind.push(n);
+        }
+        conn.prepare(&sql)
+            .and_then(|mut st| st.query_row(bind.as_slice(), |_| Ok(true)))
+            .unwrap_or(false)
+    };
+    let rec = if rec_matches { recovered(conn, binary_id).ok() } else { None };
     if let Some(r) = &rec {
         for ((f, k), t) in &r.params {
             if is_it(t) && param_ptrs.insert((*f, *k)) {
@@ -1977,14 +2036,30 @@ pub fn type_users(
             }
         }
     }
-    let name_of = |g: &u64| ids.get(g).map(|x| x.1.clone()).unwrap_or_else(|| format!("sub_{g:x}"));
+    // Resolve function `(id, label)` on demand via the indexed `(binary_id, address)` key.
+    let lookup_sql = format!(
+        "SELECT f.id, {label} FROM functions f WHERE f.binary_id = ?1 AND f.address = ?2 LIMIT 1"
+    );
+    let mut lookup_st = conn.prepare(&lookup_sql).map_err(e)?;
+    let mut ensure_id = |ids: &mut HashMap<u64, (i64, String)>, addr: u64| -> String {
+        if !ids.contains_key(&addr)
+            && let Ok((fid, fname)) =
+                lookup_st.query_row(params![binary_id, addr as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        {
+            ids.insert(addr, (fid, fname));
+        }
+        ids.get(&addr)
+            .map(|x| x.1.clone())
+            .unwrap_or_else(|| format!("sub_{addr:x}"))
+    };
     let mut functions = Vec::new();
     for (a, how) in &uses {
         if functions.len() == MAX {
             truncated = true;
             break;
         }
-        functions.push(json!({ "function_id": ids.get(a).map(|x| x.0), "function": name_of(a),
+        let fname = ensure_id(&mut ids, *a);
+        functions.push(json!({ "function_id": ids.get(a).map(|x| x.0), "function": fname,
                                "address": format!("{a:x}"), "how": how }));
     }
     // Fields read and written through its pointers.
@@ -2008,12 +2083,18 @@ pub fn type_users(
     };
     let mut by_off: BTreeMap<i64, Vec<(u64, String, u8, u8)>> = BTreeMap::new();
     if !param_ptrs.is_empty() || !ret_ptrs.is_empty() || !global_ptrs.is_empty() {
-        for (a, _, _, text) in &rows {
-            if !text.contains("\"facts\"") {
-                continue;
-            }
-            let f = *a as u64;
-            let Some(facts) = crate::decompile::facts_from_json(text) else { continue };
+        let mut st = conn
+            .prepare(
+                "SELECT f.address, f.analysis FROM functions f
+                 WHERE f.binary_id = ?1 AND f.analysis IS NOT NULL AND instr(f.analysis, '\"facts\"') > 0
+                 ORDER BY f.address",
+            )
+            .map_err(e)?;
+        let mut iter = st.query([binary_id]).map_err(e)?;
+        while let Some(row) = iter.next().map_err(e)? {
+            let f = row.get::<_, i64>(0).map_err(e)? as u64;
+            let text: String = row.get(1).map_err(e)?;
+            let Some(facts) = crate::decompile::facts_from_json(&text) else { continue };
             for (p, off, width, flags) in &facts.ptrs.access {
                 if !p.derefs.is_empty() {
                     continue;
@@ -2021,17 +2102,23 @@ pub fn type_users(
                 let how = match &p.base {
                     Base::Param(k) if param_ptrs.contains(&(f, *k)) => format!("parameter {}", k + 1),
                     Base::Ret if ret_ptrs.contains(&f) => "its result".to_string(),
-                    Base::CallRet(g) if ret_ptrs.contains(g) => format!("what {} returns", name_of(g)),
+                    Base::CallRet(g) if ret_ptrs.contains(g) => {
+                        let gn = ensure_id(&mut ids, *g);
+                        format!("what {gn} returns")
+                    }
                     Base::CallArg(g, k) if param_ptrs.contains(&(*g, *k)) => {
-                        format!("argument {} to {}", k + 1, name_of(g))
+                        let gn = ensure_id(&mut ids, *g);
+                        format!("argument {} to {gn}", k + 1)
                     }
                     Base::Global(g) if global_ptrs.contains(g) => format!("global 0x{g:x}"),
                     _ => continue,
                 };
+                ensure_id(&mut ids, f);
                 by_off.entry(*off).or_default().push((f, how, *width, *flags));
             }
         }
     }
+    let name_of = |g: &u64| ids.get(g).map(|x| x.1.clone()).unwrap_or_else(|| format!("sub_{g:x}"));
     let mut refs_total = 0;
     let fields: Vec<serde_json::Value> = by_off
         .into_iter()

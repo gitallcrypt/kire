@@ -568,6 +568,15 @@ def check_measures(fs):
         "typed": mean(s.get("typed_score") for s in sc),
         "gotos_per_function": mean(s.get("gotos") for s in sc),
         "functions_with_gotos": sum(1 for s in sc if s.get("gotos")) / len(sc) if sc else None,
+        # SAILR's count: the gotos beyond the source's own (which a
+        # decompiler should keep), and the functions with any.
+        "source_gotos_per_function": mean(s.get("source_gotos") for s in sc),
+        "extra_gotos_per_function": mean(max(0, (s.get("gotos") or 0) - (s.get("source_gotos") or 0)) for s in sc),
+        # Those that jump into a block (an `if` arm, a loop's body) that
+        # doesn't hold them: worse to read than those that leave (942).
+        "gotos_into_per_function": mean(s.get("gotos_into") for s in sc),
+        "functions_with_extra_gotos": sum(1 for s in sc if (s.get("gotos") or 0) > (s.get("source_gotos") or 0))
+        / len(sc) if sc else None,
         "cfg_distance": mean(s["cfg_distance"][0] for s in sc if s.get("cfg_distance")),
         "cfg_distance_relative": mean(s["cfg_distance"][0] / max(1, s["cfg_distance"][1])
                                       for s in sc if s.get("cfg_distance")),
@@ -787,7 +796,9 @@ def table(report):
     cols = [("found", lambda e, n: e["found"] / n), ("ends", lambda e, n: None if e.get("ends_agree") is None
                                                        else e["ends_agree"] / max(1, e["found_as_functions"])),
             ("decomp", lambda e, n: e["decompiled"] / n), ("flow", lambda e, n: e.get("flow")),
-            ("goto/f", lambda e, n: e.get("gotos_per_function")), ("cfg ed", lambda e, n: e.get("cfg_distance")),
+            ("goto/f", lambda e, n: e.get("gotos_per_function")),
+            ("+goto/f", lambda e, n: e.get("extra_gotos_per_function")),
+            ("into/f", lambda e, n: e.get("gotos_into_per_function")), ("cfg ed", lambda e, n: e.get("cfg_distance")),
             ("consts", lambda e, n: e.get("constants")), ("strs", lambda e, n: e.get("strings")),
             ("ptype~", lambda e, n: e.get("param_types_close")), ("pname", lambda e, n: e.get("param_names")),
             ("ret~", lambda e, n: e.get("ret_close")), ("lslot", lambda e, n: e.get("locals_at_slot")),
@@ -795,7 +806,7 @@ def table(report):
                                                           e["recompile"]["own_compiled"] / n),
             ("agree", lambda e, n: (lambda r: r["own_agree"] / r["own_ran"] if r.get("own_ran") else None)(e.get("recompile") or {})),
             ("secs", lambda e, n: e.get("seconds"))]
-    floats = {"goto/f", "cfg ed", "secs"}
+    floats = {"goto/f", "+goto/f", "into/f", "cfg ed", "secs"}
     for prog, d in report.items():
         n = d["functions_with_source"]
         print(f"\n{prog} ({n} functions with source)")
