@@ -355,9 +355,17 @@ fn jump_table(
             .take(400)
             .map(|(a, i)| (*a, *i))
             .collect();
+        // (An `add`'s destination is `RegisterOrSP`, which had been
+        // passed over: clang's `adrp x24, table; add x24, x24, :lo12:`
+        // before the loop around FreeBSD AArch64 SQLite's
+        // `exprImpliesNotNull` left its table unread. Item 7,
+        // `KIRE_ARM64_TABLE_ADD_SP_OFF`.)
+        let add_sp = !crate::switches::on("KIRE_ARM64_TABLE_ADD_SP_OFF");
         for (k, (pc, ins)) in before.iter().enumerate() {
-            let Some(Operand::Register(_, r)) = ins.operands.first() else {
-                continue;
+            let r = match ins.operands.first() {
+                Some(Operand::Register(_, r)) => r,
+                Some(Operand::RegisterOrSP(_, r)) if add_sp && *r != 31 => r,
+                _ => continue,
             };
             if !seen.insert(*r) {
                 continue;
@@ -368,7 +376,8 @@ fn jump_table(
                 Opcode::ADD
                     if matches!(ins.operands[1], Operand::RegisterOrSP(_, x) | Operand::Register(_, x) if x == *r)
                         && before.get(k + 1).is_some_and(|(_, p)| {
-                            p.opcode == Opcode::ADRP && p.operands[0] == ins.operands[0]
+                            p.opcode == Opcode::ADRP
+                                && matches!(p.operands[0], Operand::Register(_, x) if x == *r)
                         }) =>
                 {
                     vec![&before[k + 1], &before[k]]
@@ -527,6 +536,9 @@ pub struct Lifter<'a> {
     #[allow(dead_code)]
     ctx: &'a Ctx<'a>,
     flags_by: FlagsBy,
+    /// Whether the next `fccmp` may be lifted: none of the conditions that
+    /// read its flags would read its fixed NZCV wrongly (see `fccmp_safe`).
+    pub fccmp_ok: bool,
 }
 
 fn width(s: SizeCode) -> u8 {
@@ -541,6 +553,7 @@ impl<'a> Lifter<'a> {
         Lifter {
             ctx,
             flags_by: FlagsBy::Other,
+            fccmp_ok: false,
         }
     }
 
@@ -756,6 +769,22 @@ impl<'a> Lifter<'a> {
             {
                 let v = if matches!(ops[1], Operand::SystemReg(0x5801)) { 0x8444_c004 } else { 4 };
                 self.write(&ops[0], Expr::c(v, 8), &mut out)?;
+            }
+            // The thread pointer, TPIDR_EL0 (s3_3_c13_c0_2; TPIDRRO_EL0 the
+            // same, read-only): `__builtin_thread_pointer()`, which both
+            // compilers build to the same `mrs`, its result the variable's.
+            // As `__asm` the C wrote the register behind the compiler's
+            // back, the variable left 0 and whatever the compiler kept in
+            // that register lost: FreeBSD AArch64 bzip2's
+            // `bzopen_or_bzdopen` (its inlined `isdigit`, thread-local
+            // `_ThreadRuneLocale`). Item 7, `KIRE_ARM64_SYSREGS_OFF`.
+            O::MRS
+                if matches!(ops[1], Operand::SystemReg(0x5e82 | 0x5e83))
+                    && matches!(ops[0], Operand::Register(..))
+                    && !crate::switches::on("KIRE_ARM64_SYSREGS_OFF") =>
+            {
+                let v = Expr::Call(Box::new(Callee::Named("__builtin_thread_pointer".into())), Vec::new());
+                self.write(&ops[0], v, &mut out)?;
             }
             // The floating-point control and status registers (the C
             // library's floating-point environment: `_ctrlfp`, `_statfp`):
@@ -1333,6 +1362,28 @@ impl<'a> Lifter<'a> {
                 });
             }
             O::RET | O::RETAA | O::RETAB => out.push(StmtKind::Return(None)),
+            // The compilers' trap, `__builtin_trap()`: clang's `brk #1`, gcc's
+            // `brk #0x3e8`, which doesn't come back (a pure virtual
+            // destructor's, FreeBSD AArch64 tinyxml2's `XMLNode::~XMLNode`:
+            // as `__breakpoint(1)` the C, its stand-in, returned). Other
+            // numbers (Windows' `__debugbreak`, `brk #0xf000`) as before.
+            // Item 7, `KIRE_ARM64_BRK_TRAP_OFF`.
+            O::BRK
+                if matches!(imm(&ops[0]), Some(1 | 0x3e8))
+                    && !crate::switches::on("KIRE_ARM64_BRK_TRAP_OFF") =>
+            {
+                out.push(StmtKind::Call {
+                    ret: None,
+                    ret2: None,
+                    callee: Callee::Named("__builtin_trap".into()),
+                    args: Vec::new(),
+                    clobbers: Vec::new(),
+                    arg_regs: Vec::new(),
+                    tail: false,
+                    hints: Default::default(),
+                });
+                out.push(StmtKind::NoReturn);
+            }
             O::BRK => {
                 out.push(StmtKind::Call {
                     ret: None,
@@ -1710,6 +1761,19 @@ impl<'a> Lifter<'a> {
                 let from = Self::op_width(&ops[1]);
                 let src = match &ops[1] {
                     Operand::Register(s, r) => self.reg(*r, width(*s), false),
+                    // (The integer in a floating-point register, scalar:
+                    // `scvtf d0, d0`, clang's for an integer loaded into
+                    // it; FreeBSD AArch64 SQLite's `absFunc`. Item 7.)
+                    // Its bits as an integer, as `fmov x0, d0` reads them,
+                    // not as the float the register mostly holds (else
+                    // `(double)*(double*)pMem`).
+                    Operand::SIMDRegister(_, r)
+                        if matches!(ops[0], Operand::SIMDRegister(..))
+                            && matches!(from, 4 | 8)
+                            && !crate::switches::on("KIRE_SCVTF_FP_OFF") =>
+                    {
+                        Expr::Bits(Box::new(Expr::reg(V0 + *r as u8)), from, false)
+                    }
                     _ => return None,
                 };
                 let src = if ins.opcode == O::UCVTF {
@@ -1726,6 +1790,28 @@ impl<'a> Lifter<'a> {
                 }
                 self.write(&ops[0], v, &mut out)?;
             }
+            // To an integer by a rounding of their own: rounded as `frint*`
+            // rounds (`__rnd_mode`, `__rnd_away`), then cut (`fcvtms x0,
+            // d0` is `(int64_t)floor(d0)`; FreeBSD AArch64 Lua's
+            // `math_floor`). Item 7.
+            O::FCVTMS | O::FCVTMU | O::FCVTPS | O::FCVTPU | O::FCVTNS | O::FCVTNU | O::FCVTAS | O::FCVTAU
+                if matches!(ops[0], Operand::Register(..))
+                    && matches!(Self::op_width(&ops[1]), 4 | 8)
+                    && !crate::switches::on("KIRE_ROUNDING_AS_ASM") =>
+            {
+                let from = Self::op_width(&ops[1]);
+                let a = self.read(&ops[1], from)?;
+                let f = if from == 4 { "f" } else { "" };
+                let call = |n: &str, args: Vec<Expr>| Expr::Call(Box::new(Callee::Named(format!("{n}{f}"))), args);
+                let mode = |m: u64| Expr::c(m, 4);
+                let r = match ins.opcode {
+                    O::FCVTNS | O::FCVTNU => call("__rnd_mode", vec![a, mode(0)]),
+                    O::FCVTMS | O::FCVTMU => call("__rnd_mode", vec![a, mode(1)]),
+                    O::FCVTPS | O::FCVTPU => call("__rnd_mode", vec![a, mode(2)]),
+                    _ => call("__rnd_away", vec![a]),
+                };
+                self.write(&ops[0], Expr::FloatToInt(Box::new(r), from, w0), &mut out)?;
+            }
             O::FCVTZS | O::FCVTZU => {
                 let from = Self::op_width(&ops[1]);
                 let mut a = self.read(&ops[1], from)?;
@@ -1736,6 +1822,39 @@ impl<'a> Lifter<'a> {
                     a = Expr::bin(BinOp::FMul, a, Expr::FConst((1u64 << fb) as f64, from), from);
                 }
                 self.write(&ops[0], Expr::FloatToInt(Box::new(a), from, w0), &mut out)?;
+            }
+            // flags = cond ? fcmp(a, b) : nzcv, as `ccmp`'s (clang 21:
+            // `fcmp d0, d1; fccmp d0, d2, #0, ge; b.mi` for `f >= LLONG_MIN
+            // && f < -LLONG_MIN`, FreeBSD AArch64 Lua's `math_ceil`). After
+            // a float compare a condition reads the carry as N != V (`mi`,
+            // `lt`, `ge`), Z and V as themselves; `hs`, `lo`, `hi` and `ls`
+            // read it as not C: where those follow and the NZCV given
+            // disagrees, it stays as it was (`fccmp_safe`). Item 7.
+            O::FCCMP | O::FCCMPE if self.fccmp_ok && !crate::switches::on("KIRE_FCCMP_OFF") => {
+                let Operand::ConditionCode(c) = ops[3] else {
+                    return None;
+                };
+                let a = self.read(&ops[0], w0)?;
+                let b = self.read(&ops[1], w0)?;
+                let nzcv = imm(&ops[2])?;
+                let cond = self.cond(c);
+                let (n, z, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 1 != 0);
+                let fixed = ((n != v) as u64) | ((z as u64) << 1) | ((n as u64) << 2) | ((v as u64) << 3);
+                let fixed = Expr::Flags(
+                    FlagOp::Fixed,
+                    Box::new(Expr::c(fixed, 1)),
+                    Box::new(Expr::c(0, 1)),
+                    w0,
+                );
+                self.flags_by = FlagsBy::FCmp;
+                out.push(StmtKind::Assign(
+                    Loc::Flags,
+                    Expr::Select(
+                        Box::new(cond),
+                        Box::new(Expr::Flags(FlagOp::FCmp, Box::new(a), Box::new(b), w0)),
+                        Box::new(fixed),
+                    ),
+                ));
             }
             O::FCMP | O::FCMPE => {
                 let a = self.read(&ops[0], w0)?;
@@ -2530,12 +2649,69 @@ fn asm(ins: &Instruction) -> StmtKind {
 }
 
 /// Lift the whole function to blocks.
+/// Whether the `fccmp` `ins` can be lifted, `next` the instructions after
+/// it in a straight line: the conditions that read its flags, up to the
+/// next instruction that sets them or leaves the straight line, are none
+/// of `hs`, `lo`, `hi`, `ls` (which, after a float compare, read the
+/// carry as not C), or its NZCV gives them the same answer (N != V is not
+/// C). Item 7.
+pub fn fccmp_safe(ins: &Instruction, next: &[Instruction]) -> bool {
+    let Some(nzcv) = ins.operands.get(2).and_then(imm) else {
+        return false;
+    };
+    let (n, c, v) = (nzcv & 8 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
+    if (n != v) == !c {
+        return true;
+    }
+    let carry_reader = |cc: u8| matches!(cc & 0xe, 2 | 8);
+    for nx in next.iter().take(16) {
+        let cond = match nx.opcode {
+            Opcode::Bcc(cc) => Some(cc),
+            _ => nx.operands.iter().find_map(|o| match o {
+                Operand::ConditionCode(cc) => Some(*cc),
+                _ => None,
+            }),
+        };
+        if cond.is_some_and(carry_reader) {
+            return false;
+        }
+        let sets = matches!(
+            nx.opcode,
+            Opcode::SUBS
+                | Opcode::ADDS
+                | Opcode::ANDS
+                | Opcode::BICS
+                | Opcode::ADCS
+                | Opcode::SBCS
+                | Opcode::FCMP
+                | Opcode::FCMPE
+        );
+        // (A call leaves the flags undefined; past a conditional branch
+        // the straight line goes on, the taken way isn't followed.)
+        if sets || matches!(nx.opcode, Opcode::B | Opcode::BR | Opcode::RET | Opcode::BL | Opcode::BLR) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
     let mut lifter = Lifter::new(ctx);
     let mut blocks = super::lift::Blocks::default();
     let addrs: Vec<u64> = d.insns.keys().copied().collect();
     for (k, &a) in addrs.iter().enumerate() {
         let ins = &d.insns[&a];
+        if matches!(ins.opcode, Opcode::FCCMP | Opcode::FCCMPE) {
+            let next: Vec<Instruction> = addrs
+                .iter()
+                .skip(k + 1)
+                .take(16)
+                .enumerate()
+                .take_while(|&(i, &x)| x == a + 4 * (i as u64 + 1))
+                .map(|(_, x)| d.insns[x])
+                .collect();
+            lifter.fccmp_ok = fccmp_safe(ins, &next);
+        }
         if blocks.starts_at(a, &d.leaders) {
             blocks.start(a, true);
         }

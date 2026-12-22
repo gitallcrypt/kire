@@ -2544,7 +2544,7 @@ fn resources(conn: &Connection, id: i64, p: &Params) -> ApiResult {
             "SELECT s.origin, s.text, CASE WHEN s.address IS NULL THEN NULL ELSE printf('%x', s.address) END AS address,
                     s.encoding, printf('%x', s.file_offset) AS file_offset
              FROM strings s WHERE {filter}
-             ORDER BY s.file_offset, s.id LIMIT ?4 OFFSET ?5"
+             ORDER BY s.file_offset, s.address LIMIT ?4 OFFSET ?5"
         ),
         &[&id, &q, &pat, &limit, &offset],
     )?;

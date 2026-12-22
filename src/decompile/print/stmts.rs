@@ -91,6 +91,37 @@ impl Printer<'_> {
             let (name, _) = self.lvalue(l);
             return format!("{name} = __as_vec({})", self.expr(e, 0));
         }
+        // A float or double register variable spilled as the whole
+        // register into a 16-byte vector slot (`str q2, [sp, #32]` of a
+        // `double d2`): its bytes in the low lane, as stores through memory
+        // do (`__vec_f64(d2)`); C assigns no double to an `__m128`
+        // (FreeBSD AArch64 SQLite's `memjrnlWrite`). Item 7,
+        // `KIRE_SCALAR_SPILL_OFF`.
+        if self.ctx.compilable.get()
+            && let Loc::Stack(o, 16) = l
+            && let Expr::Loc(v @ (Loc::Reg(_) | Loc::Web(..))) = match e {
+                Expr::Bits(x, 16, _) => &**x,
+                e => e,
+            }
+            && let Some(r) = v.reg_base()
+            && self.vector(r)
+            && self.slot_type(*o).is_none_or(|t| t.text.contains("__m128"))
+            && !crate::switches::on("KIRE_SCALAR_SPILL_OFF")
+        {
+            let n = match v {
+                Loc::Web(_, n) => *n,
+                _ => 0,
+            };
+            let f = match self.vector_width(r, n) {
+                4 => Some("__vec_f32"),
+                8 => Some("__vec_f64"),
+                _ => None,
+            };
+            if let Some(f) = f {
+                let (name, _) = self.lvalue(l);
+                return format!("{name} = {f}({})", self.lvalue(v).0);
+            }
+        }
         // (A pointer into a variable declared a float as wide, MSVC x86
         // reusing a PDB float's slot: into its bytes, `*(SDL_FRect**)&x =
         // rect` in x86 SDL3's `SDL_RenderTextureTiled`, which C doesn't
@@ -120,6 +151,43 @@ impl Printer<'_> {
         {
             let (name, _) = self.lvalue(l);
             return format!("*({}*)&{name} = {}", vt.text.trim(), self.expr(e, 2));
+        }
+        // A whole register's 16 bytes loaded into a variable that is a
+        // `double` or `float`: the low ones, which is all C keeps of them
+        // (`ldr q20, [sp, #0x28]` of `double rr[2]`: `d20 = rr[0]`, not
+        // `*(__m128*)&rr[0]` as an array's bits, which C doesn't assign;
+        // MSVC ARM64 SQLite's `sqlite3AtoF` once its locals were read).
+        // Change 958, `KIRE_WIDE_LOAD_LOW_OFF`.
+        if let Some(r) = l.reg_base()
+            && self.vector(r)
+            && matches!(e, Expr::Load(_, 16, _) | Expr::Loc(Loc::Stack(..)))
+            && let Some(size) = match self.c_type(&Expr::Loc(*l)) {
+                Some(t) => (t.kind == crate::decompile::proto::TKind::Float).then_some(t.size as u8),
+                None => Some(self.vector_width(r, if let Loc::Web(_, n) = l { *n } else { 0 })),
+            }
+            && matches!(size, 4 | 8)
+            && !crate::switches::on("KIRE_WIDE_LOAD_LOW_OFF")
+            && let Some(low) = match e {
+                Expr::Load(a, _, _) => Some(Expr::Load(a.clone(), size, true)),
+                // (A stack slot read whole or as wide as the variable, where
+                // it is an array of floats as wide (`rr[0]` read as 8 bytes,
+                // which `KIRE_STRUCT_TO_REG_BITS_OFF`'s rule wrote as the
+                // array's bits), so the value is the same.)
+                Expr::Loc(Loc::Stack(o, w))
+                    if (*w == 16 || *w == size)
+                        && self.slot_type(*o).or_else(|| self.c_type(e)).is_some_and(|t| {
+                            t.text.contains('[')
+                                && t.pointee.as_ref().is_some_and(|p| {
+                                    p.kind == crate::decompile::proto::TKind::Float && p.size == u32::from(size)
+                                })
+                        }) =>
+                {
+                    Some(Expr::Loc(Loc::Stack(*o, size)))
+                }
+                _ => None,
+            }
+        {
+            return format!("{} = {}", self.lvalue(l).0, self.expr(&low, 0));
         }
         // A struct parameter or stack variable copied whole into a
         // variable of another type (`movups xmm0, [rdx]` of a Win64
@@ -236,6 +304,17 @@ impl Printer<'_> {
                         return self.compound(&name, &Expr::trunc(me, *w), v);
                     }
                     // The rest kept.
+                    // (In a variable C takes for a pointer, which `&`
+                    // refuses: the low bytes written in place, a
+                    // parameter's register reused for a byte, `pChanged`
+                    // in gcc SQLite's `walTryBeginRead`. Change 962,
+                    // `KIRE_PTR_BITS_ANY_OFF`.)
+                    if self.ctx.compilable.get()
+                        && self.c_pointer(&me)
+                        && !crate::switches::on("KIRE_PTR_BITS_ANY_OFF")
+                    {
+                        return format!("*({}*)&{name} = {}", int_type(*w, false), self.expr(v, 15));
+                    }
                     return format!(
                         "{name} = {name} & {:#x} | ({}){}",
                         mask(m, dw),
@@ -1191,7 +1270,8 @@ impl Printer<'_> {
                             },
                             _ => false,
                         });
-                self.access_text(a, w, vf)
+                self.biased_index(a, w, vf)
+                    .or_else(|| self.access_text(a, w, vf))
                     .or_else(|| self.index(a, w, vf))
                     .or_else(|| self.struct_step_bytes(a, w, fl))
                     .unwrap_or_else(|| format!("*({}*){}", type_of(w, fl), self.expr(a, 15)))
@@ -1222,7 +1302,23 @@ impl Printer<'_> {
             }
         }
         // A scalar stored as 16 bytes (C that compiles only).
-        if w == 16
+        // (Through its widening to 16 bytes too, `Bits(load, 16)`: `ldr d0,
+        // [x0, #52]; str q0, [sp, #16]` into a slot whose address is
+        // taken, FreeBSD AArch64 SQLite's `windowCodeOp`, "assigning to
+        // '__m128' from 'double'". Item 7, `KIRE_SCALAR_SPILL_OFF`.)
+        let widened = match v {
+            Expr::Bits(x, 16, _)
+                if self.ctx.compilable.get()
+                    && x.width() < 16
+                    && !matches!(**x, Expr::Call(..) | Expr::Loc(_))
+                    && !crate::switches::on("KIRE_SCALAR_SPILL_OFF") =>
+            {
+                Some(&**x)
+            }
+            _ => None,
+        };
+        if let Some(v) = widened.or(Some(v))
+            && w == 16
             && self.ctx.compilable.get()
             && v.width() < 16
             && !matches!(v, Expr::Call(..) | Expr::Loc(_))
@@ -1359,13 +1455,21 @@ impl Printer<'_> {
         if !self.ctx.compilable.get() || crate::switches::on("KIRE_CALL_RESULT_INTO_VECTOR_OFF") {
             return None;
         }
-        let (q, n) = match r {
-            Loc::Reg(q) => (*q, 0),
-            Loc::Web(q, n) => (*q, *n),
+        match r {
+            Loc::Reg(q) | Loc::Web(q, _) => {
+                let n = if let Loc::Web(_, n) = r { *n } else { 0 };
+                if !self.vector(*q) || self.vector_width(*q, n) != 16 {
+                    return None;
+                }
+            }
+            // (A 16-byte stack variable, `__m128`, a vector register's
+            // spill: clang Lua's `math_modf`, `var_18 =
+            // luaL_checknumber(L, 1)`, "assigning to '__m128' from
+            // 'lua_Number'". Change 964, `KIRE_VEC_SLOT_SCALAR_OFF`.)
+            Loc::Stack(_, 16)
+                if !crate::switches::on("KIRE_VEC_SLOT_SCALAR_OFF")
+                    && self.c_type(&Expr::Loc(*r)).is_none_or(|t| t.text.trim() == "__m128") => {}
             _ => return None,
-        };
-        if !self.vector(q) || self.vector_width(q, n) != 16 {
-            return None;
         }
         match self.ctx.callee_proto(callee) {
             Some(p) => (p.ret.kind == crate::decompile::proto::TKind::Float).then_some(())
@@ -2369,6 +2473,11 @@ impl Printer<'_> {
             return;
         };
         let body_end = self.lines.len();
+        if body_end == body_start && body_start > 0 {
+            self.indent = self.indent.saturating_sub(1);
+            self.remove_lines(body_start - 1, body_start);
+            return;
+        }
         let r = self.try_regions[k].clone();
         self.indent = self.indent.saturating_sub(1);
         let mut finally: Vec<String> = Vec::new();

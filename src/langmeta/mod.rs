@@ -267,7 +267,110 @@ pub fn detect(obj: &Obj) -> LangInfo {
             "single-file apphost bundle (embedded .NET assemblies)".into(),
         ));
     }
+    detect_embedded_libraries(obj, &mut info.deps);
     info
+}
+
+/// Detect well-known statically linked C/C++ libraries from version banners,
+/// source paths, or RTTI namespaces in read-only data sections.
+fn detect_embedded_libraries(obj: &Obj, deps: &mut Vec<(String, String)>) {
+    let mut add = |name: &str, ver: String| {
+        if let Some(existing) = deps.iter_mut().find(|(n, _)| n == name) {
+            if existing.1.is_empty() && !ver.is_empty() {
+                existing.1 = ver;
+            }
+        } else {
+            deps.push((name.to_string(), ver));
+        }
+    };
+    let extract_ver = |slice: &[u8]| -> String {
+        let mut end = 0;
+        while end < slice.len() && end < 24 {
+            let b = slice[end];
+            if b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_' {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let s = String::from_utf8_lossy(&slice[..end]).trim_end_matches(['.', '-', '_']).to_string();
+        if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            s
+        } else {
+            String::new()
+        }
+    };
+    let mut found_openssl = false;
+    let mut found_zlib = false;
+    let mut found_curl = false;
+    let mut found_opentracing = false;
+    for sec in &obj.sections {
+        if !sec.contents || sec.code || sec.data.len() < 16 {
+            continue;
+        }
+        let data: &[u8] = &sec.data;
+        if !found_openssl {
+            if let Some(pos) = find_bytes(data, b"openssl-") {
+                let v = extract_ver(&data[pos + 8..]);
+                if !v.is_empty() {
+                    add("OpenSSL", v);
+                    found_openssl = true;
+                }
+            }
+            if !found_openssl
+                && let Some(pos) = find_bytes(data, b"OpenSSL ")
+            {
+                let v = extract_ver(&data[pos + 8..]);
+                if !v.is_empty() {
+                    add("OpenSSL", v);
+                    found_openssl = true;
+                }
+            }
+            if !found_openssl && find_bytes(data, b"OPENSSL_init_crypto").is_some() {
+                add("OpenSSL", String::new());
+                found_openssl = true;
+            }
+        }
+        if !found_zlib
+            && let Some(pos) = find_bytes(data, b"inflate ")
+            && data[pos..data.len().min(pos + 64)].windows(14).any(|w| w == b"Copyright 1995")
+        {
+            let v = extract_ver(&data[pos + 8..]);
+            add("zlib", v);
+            found_zlib = true;
+        }
+        if !found_curl
+            && let Some(pos) = find_bytes(data, b"libcurl/")
+        {
+            let v = extract_ver(&data[pos + 8..]);
+            if !v.is_empty() {
+                add("libcurl", v);
+                found_curl = true;
+            }
+        }
+        if !found_opentracing
+            && (find_bytes(data, b"opentracing@@").is_some()
+                || find_bytes(data, b"opentracing::").is_some())
+        {
+            let ver = if find_bytes(data, b"v2@opentracing@@").is_some()
+                || find_bytes(data, b"opentracing::v2::").is_some()
+            {
+                "v2".to_string()
+            } else if find_bytes(data, b"v3@opentracing@@").is_some()
+                || find_bytes(data, b"opentracing::v3::").is_some()
+            {
+                "v3".to_string()
+            } else {
+                String::new()
+            };
+            add("OpenTracing", ver);
+            found_opentracing = true;
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Detect a `.NET` Single-File apphost bundle by its 32-byte bundle signature

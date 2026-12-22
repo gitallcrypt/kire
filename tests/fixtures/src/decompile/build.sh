@@ -302,6 +302,33 @@
 #   inherit-rtti        x86-64 ELF (g++ -O2, with RTTI, stripped)
 #   inherit-g           x86-64 ELF (g++ -O2 -g -fno-rtti: the classes in the
 #                       debug information, their vtables found by symbol)
+# from fpa64.c (AArch64's fccmp, scvtf d, d and the rounding conversions;
+# item 7, change 946):
+#   fpa64               AArch64 ELF (clang -O2, lld, glibc's crt files)
+# from tlsa64.c and libtv.c (the thread pointer, `mrs x, tpidr_el0`; a
+# thread-local of a library read through its GOT slot, R_AARCH64_TLS_TPREL64;
+# a 32-bit variable widened by `ubfiz`; item 7, change 947):
+#   tlsa64, libtv.so    AArch64 ELF (clang -O2, lld, glibc's crt files)
+# from swloopa64.c (a switch in a loop, its table's address set by `adrp`
+# and `add` before the loop; item 7, change 948):
+#   swloopa64           AArch64 ELF (clang -O2, lld --no-relax, which keeps
+#                       the `adrp`)
+# from trapa64.c (`__builtin_trap()`, clang's `brk #1`; item 7, change 949):
+#   trapa64             AArch64 ELF (clang -O2, lld, glibc's crt files)
+# from deinta64.c (interleaved loads and stores, `ld2`, `ld4`, `st2`, of
+# clang's vectorized loops; item 7, change 950):
+#   deinta64            AArch64 ELF (clang -O2, lld, glibc's crt files)
+# from voidstep.c (a pointer at a member that is a union with no name,
+# declared `void*`, stepped by bytes; item 7, change 951):
+#   voidstep            x86-64 ELF (gcc -O2 -g)
+# from stackarr.c (stack arrays read with an index: through an address a few
+# elements below one, and two of an inlined function's; item 7, change 952):
+#   stackarr            x86-64 ELF (clang -O2 -g)
+#   stackarra64         AArch64 ELF (clang -O2 -g, lld, glibc's crt files;
+#                       its variables at `DW_OP_breg31 WSP+n`, change 952)
+# from poola64.s (constants in a literal pool after a function's code, as
+# MSVC keeps them for ARM64; item 7, change 954):
+#   poola64             AArch64 ELF (clang's assembler, lld, glibc's crt files)
 set -e
 cd "$(dirname "$0")"
 out=../../decompile
@@ -446,6 +473,8 @@ gcc -nostdlib -static -no-pie syscalls.s -o "$out/syscalls"
 gcc -O2 vaprint.c -o "$out/vaprint"
 clang -O2 -fno-stack-protector -fcf-protection=none retcopy.c -o "$out/retcopy"
 gcc -O2 -g -fno-stack-protector -fcf-protection=none voidret.c voidret-main.c -o "$out/voidret"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none voidstep.c -o "$out/voidstep"
+clang -O2 -g -fno-stack-protector -fcf-protection=none stackarr.c -o "$out/stackarr"
 g++ -O2 -fno-rtti -fcf-protection=none -s inherit.cpp -o "$out/inherit"
 g++ -O2 -fcf-protection=none -s inherit.cpp -o "$out/inherit-rtti"
 g++ -O2 -g -fno-rtti -fcf-protection=none inherit.cpp -o "$out/inherit-g"
@@ -588,3 +617,17 @@ g++ -O2 -g -fno-stack-protector -fcf-protection=none tname.cpp -o "$out/tname"
 # A seventh argument in the slot `push rax` made, the slot read back after
 # the call (change 784); stackargs.c's ARM build is arm/stackargs-arm.
 clang -O2 -s stackargs.c -o "$out/stackargs-stripped"
+# AArch64 by clang, linked by lld against the cross glibc's crt files and
+# libc (fpa64.c, tlsa64.c need no headers).
+L=/usr/aarch64-linux-gnu/lib
+a64="clang --target=aarch64-linux-gnu -fuse-ld=lld -O2"
+a64exe="-nostartfiles -nodefaultlibs -nostdinc $L/crt1.o $L/crti.o"
+a64end="$L/libc.so.6 $L/libc_nonshared.a $L/crtn.o -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1"
+$a64 $a64exe fpa64.c $a64end -o "$out/fpa64"
+$a64 -fPIC -shared -nostdlib -Wl,-soname,libtv.so libtv.c -o "$out/libtv.so"
+$a64 $a64exe tlsa64.c $a64end "$out/libtv.so" -o "$out/tlsa64"
+$a64 $a64exe swloopa64.c $a64end -Wl,--no-relax -o "$out/swloopa64"
+$a64 $a64exe trapa64.c $a64end -o "$out/trapa64"
+$a64 $a64exe deinta64.c $a64end -o "$out/deinta64"
+$a64 -g $a64exe stackarr.c $a64end -o "$out/stackarra64"
+clang --target=aarch64-linux-gnu -fuse-ld=lld -nostartfiles -nodefaultlibs $L/crt1.o $L/crti.o poola64.s $a64end -o "$out/poola64"

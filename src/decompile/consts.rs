@@ -483,5 +483,10 @@ mod tests {
         );
         assert_eq!(symbolic_ret("GetLastError", 183, 4, l), None);
         assert_eq!(symbolic_ret("strlen", 3, 8, l), None);
+        // Guard for decompile::stack_checks' stripped MinGW/MSVC SSP detector.
+        assert_eq!(
+            value_on("STATUS_STACK_BUFFER_OVERRUN", Platform::Windows),
+            Some(0xc000_0409)
+        );
     }
 }

@@ -1153,6 +1153,21 @@ pub(super) fn passed_structs(
     found.extend(copied);
     found.extend(escaping_objects(f, ctx, &env, &found));
     found.extend(walked_arrays(f));
+    // (Change 952, `KIRE_INDEXED_SLOT_HELD_OFF`: an indexed array where a
+    // one-element array was inferred,
+    // `int32_t var_388[1]` for FreeBSD AArch64 bzip2's `stackLo[100]`:
+    // the indexed one.)
+    let indexed = indexed_arrays(f, &vars, &used);
+    let grow = !crate::switches::on("KIRE_INDEXED_SLOT_HELD_OFF");
+    for (o, t) in indexed.iter().filter(|_| grow) {
+        if vars.get(o).is_some_and(|v| {
+            v.kind == crate::decompile::proto::TKind::Aggregate && v.size > 0 && v.size < t.size
+                && v.pointee.as_deref().is_some_and(|p| p.size == v.size)
+        }) {
+            vars.remove(o);
+        }
+    }
+    found.extend(indexed.iter().cloned());
     found.sort_by_key(|x| x.0);
     found.dedup_by(|a, b| a.0 == b.0 && a.1.text == b.1.text);
     for (o, t) in found {
@@ -1167,7 +1182,163 @@ pub(super) fn passed_structs(
             vars.insert(o, t);
         }
     }
+    // (And over a one-element array found there by another way, the
+    // indexed one.)
+    for (o, t) in indexed.into_iter().filter(|_| grow) {
+        let end = o + t.size as i64;
+        let small = vars.get(&o).is_some_and(|v| {
+            v.kind == crate::decompile::proto::TKind::Aggregate
+                && v.size < t.size
+                && v.pointee.as_deref().is_some_and(|p| p.size == v.size)
+        });
+        let clash = vars
+            .iter()
+            .any(|(s, v)| *s != o && *s < end && o < s + v.size.max(1) as i64)
+            || param_slots.keys().any(|s| (o..end).contains(s));
+        if small && !clash {
+            vars.insert(o, t);
+        }
+    }
     vars
+}
+
+/// The stack addresses read or written with an index that isn't a
+/// constant (`*(int32_t*)(&var_668 + i * 4)`), with the width.
+fn indexed_bases(f: &Func) -> std::collections::BTreeMap<i64, u8> {
+    // (Or through a register given the address, of one slot only: `x5 =
+    // &var_1f8; ... ((int32_t*)x5)[i]`, FreeBSD AArch64 bzip2's `stackHi`.
+    // Only where the array ends is taken from it: what else the register
+    // holds elsewhere doesn't matter.)
+    let mut held: HashMap<Loc, Option<i64>> = HashMap::default();
+    let held_on = !crate::switches::on("KIRE_INDEXED_SLOT_HELD_OFF");
+    for st in f.blocks.iter().flat_map(|b| &b.stmts).filter(|_| held_on) {
+        if let StmtKind::Assign(l @ (Loc::Reg(_) | Loc::Web(..)), Expr::StackAddr(o)) = &st.kind {
+            held.entry(*l)
+                .and_modify(|x| {
+                    if *x != Some(*o) {
+                        *x = None;
+                    }
+                })
+                .or_insert(Some(*o));
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    let mut see = |a: &Expr, w: u8| {
+        let Expr::Bin(BinOp::Add, b, i, _) = a else { return };
+        let o = match &**b {
+            Expr::StackAddr(o) => *o,
+            Expr::Loc(l) => match held.get(l) {
+                Some(Some(o)) => *o,
+                _ => return,
+            },
+            _ => return,
+        };
+        let scaled = match &**i {
+            Expr::Bin(BinOp::Mul, _, k, _) => matches!(**k, Expr::Const(k, _) if k == u64::from(w)),
+            Expr::Bin(BinOp::Shl, _, k, _) => matches!(**k, Expr::Const(k, _) if k < 4 && 1u64 << k == u64::from(w)),
+            Expr::Const(..) => false,
+            _ => w == 1,
+        };
+        if scaled {
+            out.entry(o).or_insert(w);
+        }
+    };
+    for st in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let StmtKind::Store(a, _, w) = &st.kind {
+            see(a, *w);
+        }
+        for e in st.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::Load(a, w, _) = x {
+                    see(a, *w);
+                }
+            });
+        }
+    }
+    out
+}
+
+/// An indexed base a few elements (1 to 4) below another, or below an
+/// array known already: where a loop from the k-th element reads the
+/// array (`ftab[rax - 3]`), not a variable of its own.
+pub(crate) fn biased_base(
+    o: i64,
+    w: u8,
+    bases: &std::collections::BTreeMap<i64, u8>,
+    arrays: &BTreeMap<i64, crate::decompile::proto::CType>,
+) -> Option<(i64, i64)> {
+    (1..=4i64).map(|k| (o + k * i64::from(w), k)).find(|(s, _)| {
+        bases.get(s) == Some(&w)
+            || arrays.get(s).is_some_and(|t| {
+                t.kind == crate::decompile::proto::TKind::Aggregate
+                    && t.pointee.as_deref().is_some_and(|p| p.size == u32::from(w))
+            })
+    })
+}
+
+/// Stack slots read and written with an index that isn't a constant
+/// (`((int32_t*)&var_668)[i]`): an array, from there to the next slot
+/// the code uses, not one number C may put anywhere (bzip2's
+/// `fallbackSort`, its inlined `fallbackQSort3`'s `stackLo[100]` and
+/// `stackHi[100]`: its stores went past one `int32_t`). Item 7,
+/// `KIRE_INDEXED_SLOT_ARRAYS_OFF`.
+fn indexed_arrays(
+    f: &Func,
+    vars: &BTreeMap<i64, crate::decompile::proto::CType>,
+    used: &std::collections::BTreeSet<i64>,
+) -> Vec<(i64, crate::decompile::proto::CType)> {
+    if crate::switches::on("KIRE_INDEXED_SLOT_ARRAYS_OFF") {
+        return Vec::new();
+    }
+    let bases = indexed_bases(f);
+    let grow = !crate::switches::on("KIRE_INDEXED_SLOT_HELD_OFF");
+    let biased: HashSet<i64> = bases
+        .iter()
+        .filter(|(o, w)| biased_base(**o, **w, &bases, vars).is_some())
+        .map(|(o, _)| *o)
+        .collect();
+    let mut out = Vec::new();
+    for (&o, &w) in &bases {
+        // (Inside a variable known: its own, but for a one-element array
+        // inferred at the very address, which the indexed one replaces.)
+        let one = |t: &crate::decompile::proto::CType| {
+            t.kind == crate::decompile::proto::TKind::Aggregate && t.pointee.as_deref().is_some_and(|p| p.size == t.size)
+        };
+        if biased.contains(&o)
+            || vars
+                .range(..=o)
+                .next_back()
+                .is_some_and(|(s, t)| o < s + t.size.max(1) as i64 && !(*s == o && one(t) && grow))
+        {
+            continue;
+        }
+        // (To the next slot the code uses, a variable known, or the
+        // return address; not another's base below its array.)
+        let next_used = used.range(o + 1..).find(|u| !biased.contains(u)).copied();
+        let next_var = vars.range(o + 1..).next().map(|(s, _)| *s);
+        let end = [next_used, next_var, (o < 0).then_some(0)].into_iter().flatten().min();
+        let Some(end) = end else { continue };
+        let n = (end - o) / i64::from(w);
+        if !(2..=0x1000).contains(&n) {
+            continue;
+        }
+        let elem = crate::decompile::proto::CType {
+            text: super::int_type(w, true),
+            size: u32::from(w),
+            kind: crate::decompile::proto::TKind::Int,
+            pointee: None,
+        };
+        out.push((
+            o,
+            crate::decompile::proto::CType {
+                text: format!("{}[{n}]", elem.text),
+                size: (n as u32) * u32::from(w),
+                kind: crate::decompile::proto::TKind::Aggregate,
+                pointee: Some(Box::new(elem)),
+            },
+        ));
+    }
+    out
 }
 
 /// Stack slots walked by a pointer (`p = &var_58; do ... while (p += 8 !=
@@ -3244,7 +3415,18 @@ impl Printer<'_> {
         if o >= crate::decompile::passes::STRUCT_LOCALS {
             let k = (o - crate::decompile::passes::STRUCT_LOCALS) / 0x40;
             return if k == 0 {
-                "result".into()
+                // (Not a name debug information gives a local: MSVC ARM64's
+                // `write_text_ansi_nolock` has its own `result`, read since
+                // change 957, and C two of one name, C2086.)
+                if self.f.vars.iter().any(|(v, i)| {
+                    matches!(v, crate::decompile::typing::Var::Stack(x) if *x < crate::decompile::passes::STRUCT_LOCALS)
+                        && i.name.as_deref() == Some("result")
+                }) && !crate::switches::on("KIRE_PDB_ARM64_LOCALS_OFF")
+                {
+                    "result_2".into()
+                } else {
+                    "result".into()
+                }
             } else {
                 format!("st{k}")
             };

@@ -126,6 +126,7 @@ pub enum Expr {
     Local(u16, String),
     Temp(String),
     Ref(Box<Expr>),
+    Out(Box<Expr>),
     Deref(Box<Expr>),
     Field(Box<Expr>, String),
     StaticField(String, String),
@@ -403,6 +404,12 @@ fn decompile_method_inner(
         &local_types,
     );
     super::deobf::deobfuscate_stmts(obj, asm, &mut stmts);
+    simplify_stmts(&mut stmts);
+    prune_unused_labels(&mut stmts);
+    if !qualify_name {
+        let cur_owner = sig::strip_generic_arity(&asm.short_type_name(method.owner_type)).to_string();
+        strip_same_owner_prefix(&mut stmts, &cur_owner);
+    }
 
     render_method(
         &sig_header,
@@ -419,6 +426,8 @@ pub fn decompile_assembly(obj: &Obj, asm: &Assembly) -> String {
     out.push_str("using System;\n");
     out.push_str("using System.Collections.Generic;\n");
     out.push_str("using System.IO;\n");
+    out.push_str("using System.Linq;\n");
+    out.push_str("using System.Runtime.CompilerServices;\n");
     out.push_str("using System.Runtime.InteropServices;\n");
     out.push_str("using System.Text;\n");
     out.push_str("using System.Threading;\n");
@@ -548,8 +557,11 @@ pub fn decompile_type(obj: &Obj, asm: &Assembly, td: &TypeDef) -> String {
         }
     } else {
         for f in asm.fields.get(fs..fe).into_iter().flatten() {
-            // Skip compiler-generated backing fields when a matching auto-property exists
-            if f.name.ends_with(">k__BackingField") {
+            // Skip compiler-generated backing fields and cached anonymous delegate fields
+            if f.name.ends_with(">k__BackingField")
+                || f.name.starts_with("CS$<>9__")
+                || f.name.contains("<>9__")
+            {
                 continue;
             }
             let fvis = field_visibility(f.flags);
@@ -651,6 +663,13 @@ pub fn decompile_type(obj: &Obj, asm: &Assembly, td: &TypeDef) -> String {
         // Methods
         let ms = td.method_start.saturating_sub(1) as usize;
         let me = td.method_end.saturating_sub(1).min(asm.methods.len() as u32) as usize;
+        let ctor_count = asm
+            .methods
+            .get(ms..me)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.name == ".ctor")
+            .count();
         for m in asm.methods.get(ms..me).into_iter().flatten() {
             if is_record
                 && matches!(
@@ -667,11 +686,24 @@ pub fn decompile_type(obj: &Obj, asm: &Assembly, td: &TypeDef) -> String {
             {
                 continue;
             }
-            if event_methods.contains(&m.token) || prop_methods.contains(&m.token) {
+            if event_methods.contains(&m.token)
+                || prop_methods.contains(&m.token)
+                || m.name.contains(">b__")
+            {
+                continue;
+            }
+            let dec = decompile_method_in_class(obj, asm, m);
+            // Omit compiler-synthesized empty public parameterless default constructor.
+            if ctor_count == 1
+                && m.name == ".ctor"
+                && m.signature.params.is_empty()
+                && (m.flags & 0x0007) == 0x0006
+                && dec.code.lines().count() <= 3
+                && dec.code.ends_with("{\n}\n")
+            {
                 continue;
             }
             let _ = writeln!(out);
-            let dec = decompile_method_in_class(obj, asm, m);
             for line in dec.code.lines() {
                 let _ = writeln!(out, "{indent}    {line}");
             }
@@ -1086,8 +1118,10 @@ pub(crate) fn lift_and_structure(
                 0x10 | 0xFE0B => {
                     if let Operand::Var(idx) = ins.operand {
                         let v = pop(&mut stack);
+                        let lhs = arg_expr(method, &param_names, idx);
+                        spill_stack_referencing(&mut stack, &mut stmts, &lhs, &mut tmp_counter, off);
                         stmts.push(Stmt::Assign {
-                            lhs: arg_expr(method, &param_names, idx),
+                            lhs,
                             rhs: v,
                             offset: off,
                         });
@@ -1112,9 +1146,11 @@ pub(crate) fn lift_and_structure(
                 0x0A..=0x0D => {
                     let idx = ins.opcode - 0x0A;
                     let v = pop(&mut stack);
-                    let rhs = coerce_bool_if_needed(v, body.locals.get(idx as usize));
+                    let rhs = coerce_literal_if_needed(asm, v, body.locals.get(idx as usize));
+                    let lhs = local_expr(&local_names, idx);
+                    spill_stack_referencing(&mut stack, &mut stmts, &lhs, &mut tmp_counter, off);
                     stmts.push(Stmt::Assign {
-                        lhs: local_expr(&local_names, idx),
+                        lhs,
                         rhs,
                         offset: off,
                     });
@@ -1122,9 +1158,11 @@ pub(crate) fn lift_and_structure(
                 0x13 | 0xFE0E => {
                     if let Operand::Var(idx) = ins.operand {
                         let v = pop(&mut stack);
-                        let rhs = coerce_bool_if_needed(v, body.locals.get(idx as usize));
+                        let rhs = coerce_literal_if_needed(asm, v, body.locals.get(idx as usize));
+                        let lhs = local_expr(&local_names, idx);
+                        spill_stack_referencing(&mut stack, &mut stmts, &lhs, &mut tmp_counter, off);
                         stmts.push(Stmt::Assign {
-                            lhs: local_expr(&local_names, idx),
+                            lhs,
                             rhs,
                             offset: off,
                         });
@@ -1196,7 +1234,8 @@ pub(crate) fn lift_and_structure(
                             proxy_newobj = is_new;
                         }
                         if proxy_newobj {
-                            let (owner, _, msig, _) = asm.resolve_method_token(tok);
+                            let (owner, _, msig, _) =
+                                asm.resolve_method_token_with_gen(tok, owner_gen, method_gen);
                             let argc = msig.as_ref().map(|s| s.params.len()).unwrap_or(0);
                             let args = pop_n(&mut stack, argc);
                             stack.push(Expr::NewObj { ty: owner, args });
@@ -1216,12 +1255,13 @@ pub(crate) fn lift_and_structure(
                 // newobj
                 0x73 => {
                     if let Operand::Token(tok) = ins.operand {
-                        let (owner, _, msig, gargs) = asm.resolve_method_token(tok);
+                        let (owner, _, msig, gargs) =
+                            asm.resolve_method_token_with_gen(tok, owner_gen, method_gen);
                         let argc = msig.as_ref().map(|s| s.params.len()).unwrap_or(0);
                         let mut args = pop_n(&mut stack, argc);
                         if let Some(ref s) = msig {
                             for (a, pt) in args.iter_mut().zip(s.params.iter()) {
-                                *a = coerce_bool_if_needed(a.clone(), Some(pt));
+                                *a = coerce_literal_if_needed(asm, a.clone(), Some(pt));
                             }
                         }
                         let ty = if gargs.is_empty() {
@@ -1231,7 +1271,7 @@ pub(crate) fn lift_and_structure(
                                 .iter()
                                 .map(|g| g.format_cs(asm, owner_gen, method_gen))
                                 .collect();
-                            format!("{}<{}>", sig::strip_generic_arity(&owner), gs.join(", "))
+                            sig::format_generic_type_name(&owner, &gs)
                         };
                         // Recognize delegate construction: `new Func<...>(target, ldftn ...)`
                         if args.len() == 2
@@ -1264,7 +1304,8 @@ pub(crate) fn lift_and_structure(
                     let val = if method.signature.ret.is_void() {
                         None
                     } else {
-                        Some(coerce_bool_if_needed(
+                        Some(coerce_literal_if_needed(
+                            asm,
                             pop(&mut stack),
                             Some(&method.signature.ret),
                         ))
@@ -1304,8 +1345,17 @@ pub(crate) fn lift_and_structure(
                 }
                 0x2E..=0x37 | 0x3B..=0x44 => {
                     if let Operand::Branch(t) = ins.operand {
-                        let b = pop(&mut stack);
-                        let a = pop(&mut stack);
+                        let mut b = pop(&mut stack);
+                        let mut a = pop(&mut stack);
+                        if matches!(b, Expr::Int(_))
+                            && let Some(ty) = expr_type_sig(&a, method, body)
+                        {
+                            b = coerce_literal_if_needed(asm, b, Some(ty));
+                        } else if matches!(a, Expr::Int(_))
+                            && let Some(ty) = expr_type_sig(&b, method, body)
+                        {
+                            a = coerce_literal_if_needed(asm, a, Some(ty));
+                        }
                         let op = match ins.opcode {
                             0x2E | 0x3B => BinOp::Eq,
                             0x2F | 0x3C | 0x34 | 0x41 => BinOp::Ge,
@@ -1362,7 +1412,10 @@ pub(crate) fn lift_and_structure(
                                 Some(TypeSig::ByRef(inner)) => Some(inner.as_ref()),
                                 _ => None,
                             };
-                            (Expr::Arg(idx, name), coerce_bool_if_needed(val, inner_ty))
+                            (
+                                Expr::Arg(idx, name),
+                                coerce_literal_if_needed(asm, val, inner_ty),
+                            )
                         }
                         other => (Expr::Deref(Box::new(other)), val),
                     };
@@ -1378,9 +1431,9 @@ pub(crate) fn lift_and_structure(
                 0x5A | 0xD8 | 0xD9 => binop(&mut stack, BinOp::Mul),
                 0x5B | 0x5C => binop(&mut stack, BinOp::Div),
                 0x5D | 0x5E => binop(&mut stack, BinOp::Rem),
-                0x5F => binop(&mut stack, BinOp::BitAnd),
-                0x60 => binop(&mut stack, BinOp::BitOr),
-                0x61 => binop(&mut stack, BinOp::BitXor),
+                0x5F => binop_typed(&mut stack, BinOp::BitAnd, asm, method, body),
+                0x60 => binop_typed(&mut stack, BinOp::BitOr, asm, method, body),
+                0x61 => binop_typed(&mut stack, BinOp::BitXor, asm, method, body),
                 0x62 => binop(&mut stack, BinOp::Shl),
                 0x63 | 0x64 => binop(&mut stack, BinOp::Shr),
                 0x65 => {
@@ -1414,14 +1467,14 @@ pub(crate) fn lift_and_structure(
                 // castclass / isinst / unbox / unbox.any
                 0x74 | 0x79 | 0xA5 => {
                     if let Operand::Token(tok) = ins.operand {
-                        let ty = asm.short_type_name(tok);
+                        let ty = asm.short_type_name_with_gen(tok, owner_gen, method_gen);
                         let v = pop(&mut stack);
                         stack.push(Expr::Cast(ty, Box::new(v)));
                     }
                 }
                 0x75 => {
                     if let Operand::Token(tok) = ins.operand {
-                        let ty = asm.short_type_name(tok);
+                        let ty = asm.short_type_name_with_gen(tok, owner_gen, method_gen);
                         let v = pop(&mut stack);
                         stack.push(Expr::As(Box::new(v), ty));
                     }
@@ -1441,6 +1494,7 @@ pub(crate) fn lift_and_structure(
                 0x7B => {
                     if let Operand::Token(tok) = ins.operand {
                         let (_, fname, _) = asm.resolve_field_token(tok);
+                        let fname = clean_backing_field(&fname);
                         let obj_e = pop(&mut stack);
                         stack.push(Expr::Field(Box::new(obj_e), fname));
                     }
@@ -1448,6 +1502,7 @@ pub(crate) fn lift_and_structure(
                 0x7C => {
                     if let Operand::Token(tok) = ins.operand {
                         let (_, fname, _) = asm.resolve_field_token(tok);
+                        let fname = clean_backing_field(&fname);
                         let obj_e = pop(&mut stack);
                         stack.push(Expr::Ref(Box::new(Expr::Field(Box::new(obj_e), fname))));
                     }
@@ -1455,7 +1510,8 @@ pub(crate) fn lift_and_structure(
                 0x7D => {
                     if let Operand::Token(tok) = ins.operand {
                         let (_, fname, ft) = asm.resolve_field_token(tok);
-                        let val = coerce_bool_if_needed(pop(&mut stack), ft.as_ref());
+                        let fname = clean_backing_field(&fname);
+                        let val = coerce_literal_if_needed(asm, pop(&mut stack), ft.as_ref());
                         let obj_e = pop(&mut stack);
                         stmts.push(Stmt::Assign {
                             lhs: Expr::Field(Box::new(obj_e), fname),
@@ -1466,20 +1522,23 @@ pub(crate) fn lift_and_structure(
                 }
                 0x7E => {
                     if let Operand::Token(tok) = ins.operand {
-                        let (owner, fname, _) = asm.resolve_field_token(tok);
+                        let (owner, fname, _) =
+                            asm.resolve_field_token_with_gen(tok, owner_gen, method_gen);
                         stack.push(Expr::StaticField(owner, fname));
                     }
                 }
                 0x7F => {
                     if let Operand::Token(tok) = ins.operand {
-                        let (owner, fname, _) = asm.resolve_field_token(tok);
+                        let (owner, fname, _) =
+                            asm.resolve_field_token_with_gen(tok, owner_gen, method_gen);
                         stack.push(Expr::Ref(Box::new(Expr::StaticField(owner, fname))));
                     }
                 }
                 0x80 => {
                     if let Operand::Token(tok) = ins.operand {
-                        let (owner, fname, ft) = asm.resolve_field_token(tok);
-                        let val = coerce_bool_if_needed(pop(&mut stack), ft.as_ref());
+                        let (owner, fname, ft) =
+                            asm.resolve_field_token_with_gen(tok, owner_gen, method_gen);
+                        let val = coerce_literal_if_needed(asm, pop(&mut stack), ft.as_ref());
                         stmts.push(Stmt::Assign {
                             lhs: Expr::StaticField(owner, fname),
                             rhs: val,
@@ -1490,7 +1549,7 @@ pub(crate) fn lift_and_structure(
                 // arrays
                 0x8D => {
                     if let Operand::Token(tok) = ins.operand {
-                        let ty = asm.short_type_name(tok);
+                        let ty = asm.short_type_name_with_gen(tok, owner_gen, method_gen);
                         let len = pop(&mut stack);
                         stack.push(Expr::NewArr {
                             elem_ty: ty,
@@ -1516,9 +1575,14 @@ pub(crate) fn lift_and_structure(
                     stack.push(Expr::Index(Box::new(arr), Box::new(idx)));
                 }
                 0x9B..=0xA2 | 0xA4 => {
-                    let val = pop(&mut stack);
+                    let mut val = pop(&mut stack);
                     let idx = pop(&mut stack);
                     let arr = pop(&mut stack);
+                    if let Some(TypeSig::SzArray(elem_ty) | TypeSig::Array(elem_ty, _)) =
+                        expr_type_sig(&arr, method, body)
+                    {
+                        val = coerce_literal_if_needed(asm, val, Some(elem_ty));
+                    }
                     stmts.push(Stmt::Assign {
                         lhs: Expr::Index(Box::new(arr), Box::new(idx)),
                         rhs: val,
@@ -1530,7 +1594,9 @@ pub(crate) fn lift_and_structure(
                     if let Operand::Token(tok) = ins.operand {
                         match tok.table() {
                             super::TBL_TYPE_DEF | super::TBL_TYPE_REF | super::TBL_TYPE_SPEC => {
-                                stack.push(Expr::TypeOf(asm.short_type_name(tok)));
+                                stack.push(Expr::TypeOf(
+                                    asm.short_type_name_with_gen(tok, owner_gen, method_gen),
+                                ));
                             }
                             super::TBL_FIELD => {
                                 stack.push(Expr::FieldToken(tok));
@@ -1591,7 +1657,7 @@ pub(crate) fn lift_and_structure(
                 // initobj
                 0xFE15 => {
                     if let Operand::Token(tok) = ins.operand {
-                        let ty = asm.short_type_name(tok);
+                        let ty = asm.short_type_name_with_gen(tok, owner_gen, method_gen);
                         let addr = pop(&mut stack);
                         let lhs = match addr {
                             Expr::Ref(inner) => *inner,
@@ -1611,7 +1677,9 @@ pub(crate) fn lift_and_structure(
                 }
                 0xFE1C => {
                     if let Operand::Token(tok) = ins.operand {
-                        stack.push(Expr::SizeOf(asm.short_type_name(tok)));
+                        stack.push(Expr::SizeOf(
+                            asm.short_type_name_with_gen(tok, owner_gen, method_gen),
+                        ));
                     }
                 }
                 // prefixes (unaligned, volatile, tail, readonly, no)
@@ -1677,13 +1745,17 @@ pub(crate) fn lift_and_structure(
         blocks: &blocks,
         eh_clauses: &body.eh_clauses,
         asm,
+        method,
+        body,
         catch_entry_var: &catch_entry_var,
         emitted: HashSet::new(),
     };
-    let mut stmts = structurer.structure_range(block_starts[0], body.code_size, None, None);
+    let mut stmts = structurer.structure_range(block_starts[0], body.code_size, None, None, None);
+    prune_unused_labels(&mut stmts);
 
     // 4. Clean up single-use stack temporaries (`if (c) s = a; else s = b;` -> `a ? b : c`, `&&`, `||`).
     simplify_stmts(&mut stmts);
+    prune_unused_labels(&mut stmts);
 
     (stmts, local_names, local_types)
 }
@@ -1704,12 +1776,121 @@ fn pop_n(stack: &mut Vec<Expr>, n: usize) -> Vec<Expr> {
 fn binop(stack: &mut Vec<Expr>, op: BinOp) {
     let b = pop(stack);
     let a = pop(stack);
+    // Simplify `((x == 0) == 0)` -> `x != 0` and `((x != 0) == 0)` -> `x == 0`.
+    if op == BinOp::Eq
+        && matches!(b, Expr::Int(0) | Expr::Bool(false))
+        && let Expr::Binary(inner_op @ (BinOp::Eq | BinOp::Ne), lhs, rhs) = a
+    {
+        let flipped = if inner_op == BinOp::Eq {
+            BinOp::Ne
+        } else {
+            BinOp::Eq
+        };
+        stack.push(Expr::Binary(flipped, lhs, rhs));
+        return;
+    }
+    stack.push(Expr::Binary(op, Box::new(a), Box::new(b)));
+}
+
+fn binop_typed(
+    stack: &mut Vec<Expr>,
+    op: BinOp,
+    asm: &Assembly,
+    method: &MethodDef,
+    body: &MethodBody,
+) {
+    let mut b = pop(stack);
+    let mut a = pop(stack);
+    if matches!(b, Expr::Int(_))
+        && let Some(ty) = expr_type_sig(&a, method, body)
+    {
+        b = coerce_literal_if_needed(asm, b, Some(ty));
+    } else if matches!(a, Expr::Int(_))
+        && let Some(ty) = expr_type_sig(&b, method, body)
+    {
+        a = coerce_literal_if_needed(asm, a, Some(ty));
+    }
     stack.push(Expr::Binary(op, Box::new(a), Box::new(b)));
 }
 
 fn cast_top(stack: &mut Vec<Expr>, ty: &str) {
     let v = pop(stack);
+    // `ldlen; conv.i4` -> `arr.Length` is already `int` in C#.
+    if ty == "int" && matches!(v, Expr::ArrayLen(_)) {
+        stack.push(v);
+        return;
+    }
     stack.push(Expr::Cast(ty.into(), Box::new(v)));
+}
+
+/// Strip `<Prop>k__BackingField` -> `Prop`.
+fn clean_backing_field(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix('<')
+        && let Some(prop) = rest.strip_suffix(">k__BackingField")
+        && !prop.is_empty()
+    {
+        return prop.to_string();
+    }
+    name.to_string()
+}
+
+/// Before overwriting `target` (`stloc`/`starg`), spill any pending stack entries
+/// that read `target` so lazy stack expressions keep the pre-overwrite value.
+fn spill_stack_referencing(
+    stack: &mut [Expr],
+    stmts: &mut Vec<Stmt>,
+    target: &Expr,
+    counter: &mut u32,
+    off: u32,
+) {
+    for slot in stack.iter_mut() {
+        if expr_mentions_target(slot, target) {
+            let tmp_name = format!("t{}", *counter);
+            *counter += 1;
+            let rhs = std::mem::replace(slot, Expr::Temp(tmp_name.clone()));
+            stmts.push(Stmt::Assign {
+                lhs: Expr::Temp(tmp_name),
+                rhs,
+                offset: off,
+            });
+        }
+    }
+}
+
+fn expr_mentions_target(e: &Expr, target: &Expr) -> bool {
+    if e == target {
+        return true;
+    }
+    match e {
+        Expr::Ref(x)
+        | Expr::Out(x)
+        | Expr::Deref(x)
+        | Expr::Field(x, _)
+        | Expr::ArrayLen(x)
+        | Expr::Unary(_, x)
+        | Expr::Cast(_, x)
+        | Expr::As(x, _)
+        | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. }
+        | Expr::Await(x)
+        | Expr::IsPattern(x, _, _) => expr_mentions_target(x, target),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            expr_mentions_target(a, target) || expr_mentions_target(b, target)
+        }
+        Expr::Ternary(c, a, b) => {
+            expr_mentions_target(c, target)
+                || expr_mentions_target(a, target)
+                || expr_mentions_target(b, target)
+        }
+        Expr::Call { target: t, args, .. } => {
+            t.as_deref().is_some_and(|x| expr_mentions_target(x, target))
+                || args.iter().any(|a| expr_mentions_target(a, target))
+        }
+        Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+            args.iter().any(|a| expr_mentions_target(a, target))
+        }
+        _ => false,
+    }
 }
 
 fn arg_expr(method: &MethodDef, names: &HashMap<u16, String>, idx: u16) -> Expr {
@@ -1739,15 +1920,33 @@ fn local_expr(names: &[String], idx: u16) -> Expr {
     Expr::Local(idx, name)
 }
 
-fn coerce_bool_if_needed(e: Expr, ty: Option<&TypeSig>) -> Expr {
-    if matches!(ty, Some(TypeSig::Boolean)) {
-        match e {
-            Expr::Int(0) => Expr::Bool(false),
-            Expr::Int(1) => Expr::Bool(true),
-            other => other,
+fn coerce_literal_if_needed(asm: &Assembly, e: Expr, ty: Option<&TypeSig>) -> Expr {
+    let Some(ty) = ty else {
+        return e;
+    };
+    match (ty, &e) {
+        (TypeSig::Boolean, Expr::Int(0)) => Expr::Bool(false),
+        (TypeSig::Boolean, Expr::Int(1)) => Expr::Bool(true),
+        (TypeSig::Char, Expr::Int(v)) if (0..=0xFFFF).contains(v) => {
+            char::from_u32(*v as u32).map(Expr::Char).unwrap_or(e)
         }
-    } else {
-        e
+        (TypeSig::U4, Expr::Int(v)) if *v < 0 => Expr::Raw(format!("{}u", *v as u32)),
+        (TypeSig::U8, Expr::Int(v)) if *v < 0 => Expr::Raw(format!("{}ul", *v as u64)),
+        (TypeSig::ValueType(tok) | TypeSig::Class(tok), Expr::Int(v)) => {
+            if let Some(ev) = asm.format_enum_value(*tok, *v) {
+                Expr::Raw(ev)
+            } else if asm.short_type_name(*tok) == "StringSplitOptions" {
+                match *v {
+                    0 => Expr::Raw("StringSplitOptions.None".into()),
+                    1 => Expr::Raw("StringSplitOptions.RemoveEmptyEntries".into()),
+                    2 => Expr::Raw("StringSplitOptions.TrimEntries".into()),
+                    other => Expr::Raw(format!("(StringSplitOptions){other}")),
+                }
+            } else {
+                e
+            }
+        }
+        _ => e,
     }
 }
 
@@ -1798,9 +1997,61 @@ fn is_int_type_sig(t: &TypeSig) -> bool {
     )
 }
 
+fn field_or_prop_sig_kind(asm: &Assembly, fname: &str) -> Option<bool> {
+    // Returns Some(true) for int/numeric, Some(false) for reference type, None if unknown/bool.
+    if matches!(fname, "Count" | "Length" | "Capacity") {
+        return Some(true);
+    }
+    let mut saw_int = false;
+    let mut saw_ref = false;
+    let mut saw_other = false;
+    for f in &asm.fields {
+        if f.name == fname
+            && let Some(ref ts) = f.field_type
+        {
+            if is_int_type_sig(ts) {
+                saw_int = true;
+            } else if is_ref_type_sig(ts) {
+                saw_ref = true;
+            } else {
+                saw_other = true;
+            }
+        }
+    }
+    for p in &asm.properties {
+        if p.name == fname
+            && let Some((_, ts, _)) = sig::parse_property_sig(&p.signature)
+        {
+            if is_int_type_sig(&ts) {
+                saw_int = true;
+            } else if is_ref_type_sig(&ts) {
+                saw_ref = true;
+            } else {
+                saw_other = true;
+            }
+        }
+    }
+    if saw_int && !saw_ref && !saw_other {
+        Some(true)
+    } else if saw_ref && !saw_int && !saw_other {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn make_true_cond_typed(v: Expr, asm: &Assembly, method: &MethodDef, body: &MethodBody) -> Expr {
     if matches!(v, Expr::ArrayLen(_)) {
         return Expr::Binary(BinOp::Ne, Box::new(v), Box::new(Expr::Int(0)));
+    }
+    if let Expr::Field(_, ref fname) = v
+        && let Some(is_int) = field_or_prop_sig_kind(asm, fname)
+    {
+        return Expr::Binary(
+            BinOp::Ne,
+            Box::new(v),
+            Box::new(if is_int { Expr::Int(0) } else { Expr::Null }),
+        );
     }
     if let Expr::StaticField(ref owner, ref fname) = v
         && let Some(f) = asm.fields.iter().find(|f| {
@@ -1831,6 +2082,15 @@ fn make_true_cond_typed(v: Expr, asm: &Assembly, method: &MethodDef, body: &Meth
 fn make_false_cond_typed(v: Expr, asm: &Assembly, method: &MethodDef, body: &MethodBody) -> Expr {
     if matches!(v, Expr::ArrayLen(_)) {
         return Expr::Binary(BinOp::Eq, Box::new(v), Box::new(Expr::Int(0)));
+    }
+    if let Expr::Field(_, ref fname) = v
+        && let Some(is_int) = field_or_prop_sig_kind(asm, fname)
+    {
+        return Expr::Binary(
+            BinOp::Eq,
+            Box::new(v),
+            Box::new(if is_int { Expr::Int(0) } else { Expr::Null }),
+        );
     }
     if let Expr::StaticField(ref owner, ref fname) = v
         && let Some(f) = asm.fields.iter().find(|f| {
@@ -1922,13 +2182,21 @@ fn lift_call(
     stmts: &mut Vec<Stmt>,
     off: u32,
 ) {
-    let (owner, name, msig, gargs) = asm.resolve_method_token(tok);
+    let (owner, name, msig, gargs) = asm.resolve_method_token_with_gen(tok, owner_gen, method_gen);
     let has_this = msig.as_ref().is_some_and(|s| s.has_this);
     let argc = msig.as_ref().map(|s| s.params.len()).unwrap_or(0);
     let mut args = pop_n(stack, argc);
     if let Some(ref s) = msig {
-        for (a, pt) in args.iter_mut().zip(s.params.iter()) {
-            *a = coerce_bool_if_needed(a.clone(), Some(pt));
+        let total_params = s.params.len();
+        for (pi, (a, pt)) in args.iter_mut().zip(s.params.iter()).enumerate() {
+            if matches!(pt, TypeSig::ByRef(_))
+                && asm.method_param_is_out(tok, pi, total_params)
+                && let Expr::Ref(inner) = a.clone()
+            {
+                *a = Expr::Out(inner);
+            } else {
+                *a = coerce_literal_if_needed(asm, a.clone(), Some(pt));
+            }
         }
     }
     let target = if has_this {
@@ -1981,7 +2249,7 @@ fn lift_call(
     if has_this
         && let Some(ref recv) = target
     {
-        if name == "get_Item" && args.len() == 1 {
+        if (name == "get_Item" || (name == "get_Chars" && owner == "string")) && args.len() == 1 {
             stack.push(Expr::Index(recv.clone(), Box::new(args.remove(0))));
             return;
         }
@@ -2035,6 +2303,26 @@ fn lift_call(
         return;
     }
 
+    // Value-type constructor call (`ldloca v0; call Guid::.ctor(...)`) -> `v0 = new Guid(...)`.
+    if name == ".ctor" && target.as_deref().is_some_and(|t| !matches!(t, Expr::This)) {
+        let lhs = *target.unwrap();
+        let ty = if gargs.is_empty() {
+            owner
+        } else {
+            let gs: Vec<String> = gargs
+                .iter()
+                .map(|g| g.format_cs(asm, owner_gen, method_gen))
+                .collect();
+            sig::format_generic_type_name(&owner, &gs)
+        };
+        stmts.push(Stmt::Assign {
+            lhs,
+            rhs: Expr::NewObj { ty, args },
+            offset: off,
+        });
+        return;
+    }
+
     let generic_args: Vec<String> = gargs
         .iter()
         .map(|g| g.format_cs(asm, owner_gen, method_gen))
@@ -2066,6 +2354,8 @@ struct Structurer<'a> {
     blocks: &'a BTreeMap<u32, BasicBlock>,
     eh_clauses: &'a [EhClause],
     asm: &'a Assembly,
+    method: &'a MethodDef,
+    body: &'a MethodBody,
     catch_entry_var: &'a HashMap<u32, String>,
     emitted: HashSet<u32>,
 }
@@ -2077,6 +2367,7 @@ impl<'a> Structurer<'a> {
         stop: u32,
         loop_break: Option<u32>,
         loop_continue: Option<u32>,
+        try_cont: Option<u32>,
     ) -> Vec<Stmt> {
         let mut out = Vec::new();
         let mut cur = start;
@@ -2116,37 +2407,9 @@ impl<'a> Structurer<'a> {
 
                 // Avoid infinite recursion if this exact try was already emitted.
                 if !self.emitted.contains(&cur) {
-                    let try_body = self.structure_range(cur, try_end, loop_break, loop_continue);
-                    let mut catches = Vec::new();
-                    let mut finally_body = Vec::new();
-                    let mut fault_body = Vec::new();
-                    for eh in &group {
-                        let h_start = eh.handler_offset;
-                        let h_end = eh.handler_offset + eh.handler_length;
-                        let h_stmts =
-                            self.structure_range(h_start, h_end, loop_break, loop_continue);
-                        match eh.kind {
-                            EhKind::Catch => {
-                                let ty = self.asm.short_type_name(Token(eh.class_token_or_filter));
-                                let var = self.catch_entry_var.get(&h_start).cloned();
-                                catches.push((ty, var, None, h_stmts));
-                            }
-                            EhKind::Filter => {
-                                let var = self.catch_entry_var.get(&h_start).cloned();
-                                let (ty, when_expr) = self.extract_filter_clause(
-                                    eh.class_token_or_filter,
-                                    h_start,
-                                );
-                                catches.push((ty, var, when_expr, h_stmts));
-                            }
-                            EhKind::Finally => finally_body = h_stmts,
-                            EhKind::Fault => fault_body = h_stmts,
-                        }
-                    }
-                    // After a `try`/`catch`/`finally`, execution continues at the `try`
-                    // block's `leave` target when it jumps past `region_end` (e.g. a
-                    // `using` inside an `if` arm whose `leave` skips the sibling arm at
-                    // `region_end`) and all catch handlers agree or terminate.
+                    // Determine the continuation after the `try`/`catch`/`finally` BEFORE
+                    // structuring the handlers so `Term::Leave(t)` inside `try`/`catch`
+                    // knows whether `t` is the normal continuation or an early-return block.
                     let leave_target = self
                         .blocks
                         .range(cur..try_end)
@@ -2168,6 +2431,52 @@ impl<'a> Structurer<'a> {
                                     _ => false,
                                 })
                         });
+                    let next_after = if catches_agree {
+                        leave_target.unwrap_or(region_end)
+                    } else {
+                        region_end
+                    };
+                    let inner_try_cont = Some(next_after);
+
+                    out.push(Stmt::Label(cur));
+                    let try_body = self.structure_range(
+                        cur,
+                        try_end,
+                        loop_break,
+                        loop_continue,
+                        inner_try_cont,
+                    );
+                    let mut catches = Vec::new();
+                    let mut finally_body = Vec::new();
+                    let mut fault_body = Vec::new();
+                    for eh in &group {
+                        let h_start = eh.handler_offset;
+                        let h_end = eh.handler_offset + eh.handler_length;
+                        let h_stmts = self.structure_range(
+                            h_start,
+                            h_end,
+                            loop_break,
+                            loop_continue,
+                            inner_try_cont,
+                        );
+                        match eh.kind {
+                            EhKind::Catch => {
+                                let ty = self.asm.short_type_name(Token(eh.class_token_or_filter));
+                                let var = self.catch_entry_var.get(&h_start).cloned();
+                                catches.push((ty, var, None, h_stmts));
+                            }
+                            EhKind::Filter => {
+                                let var = self.catch_entry_var.get(&h_start).cloned();
+                                let (ty, when_expr) = self.extract_filter_clause(
+                                    eh.class_token_or_filter,
+                                    h_start,
+                                );
+                                catches.push((ty, var, when_expr, h_stmts));
+                            }
+                            EhKind::Finally => finally_body = h_stmts,
+                            EhKind::Fault => fault_body = h_stmts,
+                        }
+                    }
                     out.push(Stmt::Try {
                         body: try_body,
                         catches,
@@ -2175,11 +2484,7 @@ impl<'a> Structurer<'a> {
                         fault_body,
                         offset: cur,
                     });
-                    cur = if catches_agree {
-                        leave_target.unwrap_or(region_end)
-                    } else {
-                        region_end
-                    };
+                    cur = next_after;
                     continue;
                 }
             }
@@ -2222,12 +2527,18 @@ impl<'a> Structurer<'a> {
                 && false_target >= cond_bb.end
                 && false_target <= stop
             {
+                out.push(Stmt::Label(cur));
                 // Emit any loop-init statements from `bb` before the `while`!
                 out.extend(bb.stmts.clone());
                 // Mark cond_bb emitted and structure body `[bb.end, cond_off)`.
                 self.emitted.insert(cond_off);
-                let mut body_stmts =
-                    self.structure_range(bb.end, cond_off, Some(false_target), Some(cond_off));
+                let mut body_stmts = self.structure_range(
+                    bb.end,
+                    cond_off,
+                    Some(false_target),
+                    Some(cond_off),
+                    try_cont,
+                );
                 // If `cond_bb` had setup statements before the branch, append them to body or inline.
                 let mut loop_cond = cond.clone();
                 if cond_bb.stmts.len() == 1
@@ -2267,9 +2578,10 @@ impl<'a> Structurer<'a> {
                 } else {
                     (cond.clone(), bb.end, stop)
                 };
+                out.push(Stmt::Label(cur));
                 out.extend(bb.stmts.clone());
                 let body_stmts =
-                    self.structure_range(body_start, exit, Some(exit), Some(cur));
+                    self.structure_range(body_start, exit, Some(exit), Some(cur), try_cont);
                 out.push(Stmt::While {
                     cond: loop_cond,
                     body: body_stmts,
@@ -2279,6 +2591,137 @@ impl<'a> Structurer<'a> {
                 continue;
             }
 
+            // Detect single-block `do { ... } while (cond);` loop:
+            // `bb` branches back to `cur` on one arm and exits forward on the other.
+            if let Term::Branch {
+                ref cond,
+                true_target,
+                false_target,
+                offset: b_off,
+            } = bb.term
+                && ((true_target == cur && false_target >= bb.end && false_target <= stop)
+                    || (false_target == cur && true_target >= bb.end && true_target <= stop))
+            {
+                let (loop_cond, exit) = if true_target == cur {
+                    (cond.clone(), false_target)
+                } else {
+                    (cond.clone().negate(), true_target)
+                };
+                out.push(Stmt::Label(cur));
+                out.push(Stmt::DoWhile {
+                    body: bb.stmts.clone(),
+                    cond: loop_cond,
+                    offset: b_off,
+                });
+                cur = exit;
+                continue;
+            }
+
+            // Detect multi-block `do { ... } while (cond);` loop:
+            // a later un-emitted block `tail_off` in `(cur, stop)` branches back to `cur`
+            // and exits at `exit >= tail.end`.
+            if let Some((tail_off, loop_cond, exit, b_off)) =
+                self.find_dowhile_tail(cur, bb.end, stop)
+                && !self.emitted.contains(&tail_off)
+            {
+                let tail_stmts = self
+                    .blocks
+                    .get(&tail_off)
+                    .map(|b| b.stmts.clone())
+                    .unwrap_or_default();
+                self.emitted.insert(tail_off);
+                let mut body_stmts = bb.stmts.clone();
+                match &bb.term {
+                    Term::Fallthrough(next) | Term::Goto(next) if *next < tail_off => {
+                        body_stmts.extend(self.structure_range(
+                            *next,
+                            tail_off,
+                            Some(exit),
+                            Some(tail_off),
+                            try_cont,
+                        ));
+                    }
+                    Term::Branch {
+                        cond,
+                        true_target,
+                        false_target,
+                        offset,
+                    } => {
+                        let merge = self.find_merge(*true_target, *false_target, tail_off);
+                        if *true_target == merge {
+                            let then_body = self.structure_range(
+                                *false_target,
+                                merge,
+                                Some(exit),
+                                Some(tail_off),
+                                try_cont,
+                            );
+                            body_stmts.push(Stmt::If {
+                                cond: cond.clone().negate(),
+                                then_body,
+                                else_body: Vec::new(),
+                                offset: *offset,
+                            });
+                        } else if *false_target == merge {
+                            let then_body = self.structure_range(
+                                *true_target,
+                                merge,
+                                Some(exit),
+                                Some(tail_off),
+                                try_cont,
+                            );
+                            body_stmts.push(Stmt::If {
+                                cond: cond.clone(),
+                                then_body,
+                                else_body: Vec::new(),
+                                offset: *offset,
+                            });
+                        } else {
+                            let then_body = self.structure_range(
+                                *true_target,
+                                merge,
+                                Some(exit),
+                                Some(tail_off),
+                                try_cont,
+                            );
+                            let else_body = self.structure_range(
+                                *false_target,
+                                merge,
+                                Some(exit),
+                                Some(tail_off),
+                                try_cont,
+                            );
+                            body_stmts.push(Stmt::If {
+                                cond: cond.clone(),
+                                then_body,
+                                else_body,
+                                offset: *offset,
+                            });
+                        }
+                        if merge < tail_off {
+                            body_stmts.extend(self.structure_range(
+                                merge,
+                                tail_off,
+                                Some(exit),
+                                Some(tail_off),
+                                try_cont,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                body_stmts.extend(tail_stmts);
+                out.push(Stmt::Label(cur));
+                out.push(Stmt::DoWhile {
+                    body: body_stmts,
+                    cond: loop_cond,
+                    offset: b_off,
+                });
+                cur = exit;
+                continue;
+            }
+
+            out.push(Stmt::Label(cur));
             out.extend(bb.stmts.clone());
 
             match &bb.term {
@@ -2311,7 +2754,16 @@ impl<'a> Structurer<'a> {
                     }
                 }
                 Term::Leave(t) => {
-                    if *t >= stop || Some(*t) == loop_break {
+                    if Some(*t) == loop_break {
+                        out.push(Stmt::Break { offset: bb.end });
+                        break;
+                    }
+                    if *t >= stop {
+                        if Some(*t) != try_cont
+                            && let Some(inlined) = self.inline_terminal(*t)
+                        {
+                            out.extend(inlined);
+                        }
                         break;
                     }
                     cur = *t;
@@ -2341,13 +2793,15 @@ impl<'a> Structurer<'a> {
                 } => {
                     // Check for `do { ... } while (cond);` back-edge to earlier block? Handled via goto if not structured above.
                     let merge = self.find_merge(*true_target, *false_target, stop);
-                    if *true_target == merge {
+                    if *true_target == merge && Some(*true_target) != loop_break {
                         // `if (!cond) { false_branch }`
-                        let then_body = self.structure_range(
+                        let then_body = self.structure_branch_arm(
                             *false_target,
                             merge,
                             loop_break,
                             loop_continue,
+                            try_cont,
+                            *offset,
                         );
                         out.push(Stmt::If {
                             cond: cond.clone().negate(),
@@ -2355,12 +2809,14 @@ impl<'a> Structurer<'a> {
                             else_body: Vec::new(),
                             offset: *offset,
                         });
-                    } else if *false_target == merge {
-                        let then_body = self.structure_range(
+                    } else if *false_target == merge && Some(*false_target) != loop_break {
+                        let then_body = self.structure_branch_arm(
                             *true_target,
                             merge,
                             loop_break,
                             loop_continue,
+                            try_cont,
+                            *offset,
                         );
                         out.push(Stmt::If {
                             cond: cond.clone(),
@@ -2368,18 +2824,40 @@ impl<'a> Structurer<'a> {
                             else_body: Vec::new(),
                             offset: *offset,
                         });
+                    } else if Some(*true_target) == loop_break {
+                        out.push(Stmt::If {
+                            cond: cond.clone(),
+                            then_body: vec![Stmt::Break { offset: *offset }],
+                            else_body: Vec::new(),
+                            offset: *offset,
+                        });
+                        cur = *false_target;
+                        continue;
+                    } else if Some(*false_target) == loop_break {
+                        out.push(Stmt::If {
+                            cond: cond.clone().negate(),
+                            then_body: vec![Stmt::Break { offset: *offset }],
+                            else_body: Vec::new(),
+                            offset: *offset,
+                        });
+                        cur = *true_target;
+                        continue;
                     } else {
-                        let then_body = self.structure_range(
+                        let then_body = self.structure_branch_arm(
                             *true_target,
                             merge,
                             loop_break,
                             loop_continue,
+                            try_cont,
+                            *offset,
                         );
-                        let else_body = self.structure_range(
+                        let else_body = self.structure_branch_arm(
                             *false_target,
                             merge,
                             loop_break,
                             loop_continue,
+                            try_cont,
+                            *offset,
                         );
                         out.push(Stmt::If {
                             cond: cond.clone(),
@@ -2404,11 +2882,36 @@ impl<'a> Structurer<'a> {
                         .filter(|&t| t <= stop)
                         .collect();
                     let exit = self.find_switch_exit(&all_targets, stop);
+                    // Normalize `switch (x - K)` by shifting case labels by `+ K`,
+                    // and format enum case labels (`Color.Red`, `(Color)3`, ...).
+                    let (sw_expr, label_shift) = match expr {
+                        Expr::Binary(BinOp::Sub, inner, k) if matches!(k.as_ref(), Expr::Int(_)) => {
+                            let Expr::Int(shift) = k.as_ref() else { unreachable!() };
+                            ((**inner).clone(), *shift)
+                        }
+                        Expr::Binary(BinOp::Add, inner, k) if matches!(k.as_ref(), Expr::Int(_)) => {
+                            let Expr::Int(shift) = k.as_ref() else { unreachable!() };
+                            ((**inner).clone(), -*shift)
+                        }
+                        _ => (expr.clone(), 0),
+                    };
+                    let enum_tok = match expr_type_sig(&sw_expr, self.method, self.body) {
+                        Some(TypeSig::ValueType(tok) | TypeSig::Class(tok))
+                            if self.asm.is_enum_type(*tok) =>
+                        {
+                            Some(*tok)
+                        }
+                        _ => None,
+                    };
                     // Group case values by target offset.
                     let mut by_target: BTreeMap<u32, Vec<String>> = BTreeMap::new();
                     for (i, &t) in targets.iter().enumerate() {
                         if t != *default_target {
-                            by_target.entry(t).or_default().push(i.to_string());
+                            let val = i as i64 + label_shift;
+                            let lbl = enum_tok
+                                .and_then(|tok| self.asm.format_enum_value(tok, val))
+                                .unwrap_or_else(|| val.to_string());
+                            by_target.entry(t).or_default().push(lbl);
                         }
                     }
                     let sorted_starts: Vec<u32> = by_target
@@ -2429,7 +2932,8 @@ impl<'a> Structurer<'a> {
                     let mut cases = Vec::new();
                     for (&t, labels) in &by_target {
                         let bound = next_bound(t);
-                        let body = self.structure_range(t, bound, Some(exit), loop_continue);
+                        let body =
+                            self.structure_range(t, bound, Some(exit), loop_continue, try_cont);
                         cases.push((labels.clone(), body));
                     }
                     let default = if let Some(dbb) = self.blocks.get(default_target)
@@ -2441,18 +2945,30 @@ impl<'a> Structurer<'a> {
                             Vec::new()
                         } else if real_def < exit && !self.emitted.contains(&real_def) {
                             let bound = next_bound(real_def);
-                            self.structure_range(real_def, bound, Some(exit), loop_continue)
+                            self.structure_range(
+                                real_def,
+                                bound,
+                                Some(exit),
+                                loop_continue,
+                                try_cont,
+                            )
                         } else {
                             self.inline_terminal(real_def).unwrap_or_default()
                         }
                     } else if *default_target < exit {
                         let bound = next_bound(*default_target);
-                        self.structure_range(*default_target, bound, Some(exit), loop_continue)
+                        self.structure_range(
+                            *default_target,
+                            bound,
+                            Some(exit),
+                            loop_continue,
+                            try_cont,
+                        )
                     } else {
                         Vec::new()
                     };
                     out.push(Stmt::Switch {
-                        expr: expr.clone(),
+                        expr: sw_expr,
                         cases,
                         default,
                         offset: *offset,
@@ -2496,6 +3012,88 @@ impl<'a> Structurer<'a> {
         (catch_ty, cond_expr)
     }
 
+    fn structure_branch_arm(
+        &mut self,
+        target: u32,
+        merge: u32,
+        loop_break: Option<u32>,
+        loop_continue: Option<u32>,
+        try_cont: Option<u32>,
+        offset: u32,
+    ) -> Vec<Stmt> {
+        if Some(target) == loop_break {
+            return vec![Stmt::Break { offset }];
+        }
+        if Some(target) == loop_continue {
+            return vec![Stmt::Continue { offset }];
+        }
+        if target >= merge {
+            if let Some(inlined) = self.inline_terminal(target) {
+                return inlined;
+            }
+            // Small fallthrough/goto trampoline block outside `[start, merge)` (e.g.
+            // short-circuit `||` pushing `1` and falling through to the join block).
+            if let Some(bb) = self.blocks.get(&target)
+                && bb.stmts.len() <= 2
+                && let Term::Fallthrough(next) | Term::Goto(next) = bb.term
+            {
+                let mut v = bb.stmts.clone();
+                if let Some(inlined) = self.inline_terminal(next) {
+                    v.extend(inlined);
+                } else {
+                    v.push(Stmt::Goto {
+                        target: next,
+                        offset: bb.end,
+                    });
+                }
+                return v;
+            }
+            // Small branch-to-terminal block outside `[start, merge)` (e.g. Roslyn
+            // string-switch leaf `if (s == "alpha") return 1; else break;` placed after
+            // sibling switch cases).
+            if let Some(bb) = self.blocks.get(&target)
+                && bb.stmts.len() <= 2
+                && let Term::Branch {
+                    ref cond,
+                    true_target,
+                    false_target,
+                    offset: b_off,
+                } = bb.term
+            {
+                let resolve_leaf = |mut t: u32| -> Option<Vec<Stmt>> {
+                    // Follow a 0-statement `Goto(next)` trampoline (e.g. Roslyn switch `br.s exit`).
+                    if let Some(tbb) = self.blocks.get(&t)
+                        && tbb.stmts.is_empty()
+                        && let Term::Goto(next) = tbb.term
+                    {
+                        t = next;
+                    }
+                    if Some(t) == loop_break {
+                        Some(vec![Stmt::Break { offset: b_off }])
+                    } else if Some(t) == loop_continue {
+                        Some(vec![Stmt::Continue { offset: b_off }])
+                    } else {
+                        self.inline_terminal(t)
+                    }
+                };
+                if let (Some(tb), Some(fb)) =
+                    (resolve_leaf(true_target), resolve_leaf(false_target))
+                {
+                    let mut v = bb.stmts.clone();
+                    v.push(Stmt::If {
+                        cond: cond.clone(),
+                        then_body: tb,
+                        else_body: fb,
+                        offset: b_off,
+                    });
+                    return v;
+                }
+            }
+            return vec![Stmt::Goto { target, offset }];
+        }
+        self.structure_range(target, merge, loop_break, loop_continue, try_cont)
+    }
+
     fn inline_terminal(&self, target: u32) -> Option<Vec<Stmt>> {
         let bb = self.blocks.get(&target)?;
         if bb.stmts.len() > 1 {
@@ -2535,6 +3133,26 @@ impl<'a> Structurer<'a> {
         false
     }
 
+    fn find_dowhile_tail(&self, header: u32, from: u32, stop: u32) -> Option<(u32, Expr, u32, u32)> {
+        for (&off, bb) in self.blocks.range(from..stop).rev() {
+            if let Term::Branch {
+                ref cond,
+                true_target,
+                false_target,
+                offset,
+            } = bb.term
+            {
+                if true_target == header && false_target >= bb.end && false_target <= stop {
+                    return Some((off, cond.clone(), false_target, offset));
+                }
+                if false_target == header && true_target >= bb.end && true_target <= stop {
+                    return Some((off, cond.clone().negate(), true_target, offset));
+                }
+            }
+        }
+        None
+    }
+
     fn find_merge(&self, a: u32, b: u32, stop: u32) -> u32 {
         if a == b {
             return a.min(stop);
@@ -2550,11 +3168,12 @@ impl<'a> Structurer<'a> {
     }
 
     fn find_switch_exit(&self, targets: &BTreeSet<u32>, stop: u32) -> u32 {
+        let max_target = targets.iter().copied().max().unwrap_or(0);
         let mut exit_candidates: HashMap<u32, usize> = HashMap::new();
         for &t in targets {
             if let Some(bb) = self.blocks.get(&t) {
                 for s in bb.succs() {
-                    if s <= stop && !targets.contains(&s) {
+                    if s > max_target && s <= stop && !targets.contains(&s) {
                         *exit_candidates.entry(s).or_default() += 1;
                     }
                 }
@@ -2586,6 +3205,267 @@ impl<'a> Structurer<'a> {
             }
         }
         seen
+    }
+}
+
+/// Remove every `Stmt::Label` that is not targeted by any `Stmt::Goto` in `stmts`.
+fn prune_unused_labels(stmts: &mut Vec<Stmt>) {
+    fn collect_gotos(stmts: &[Stmt], used: &mut HashSet<u32>) {
+        for s in stmts {
+            match s {
+                Stmt::Goto { target, .. } => {
+                    used.insert(*target);
+                }
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_gotos(then_body, used);
+                    collect_gotos(else_body, used);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::ForEach { body, .. }
+                | Stmt::Using { body, .. }
+                | Stmt::Lock { body, .. } => collect_gotos(body, used),
+                Stmt::Switch { cases, default, .. } => {
+                    for (_, b) in cases {
+                        collect_gotos(b, used);
+                    }
+                    collect_gotos(default, used);
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    ..
+                } => {
+                    collect_gotos(body, used);
+                    for (_, _, _, cb) in catches {
+                        collect_gotos(cb, used);
+                    }
+                    collect_gotos(finally_body, used);
+                    collect_gotos(fault_body, used);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn strip(stmts: &mut Vec<Stmt>, used: &HashSet<u32>) {
+        stmts.retain(|s| !matches!(s, Stmt::Label(offset) if !used.contains(offset)));
+        for s in stmts.iter_mut() {
+            match s {
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    strip(then_body, used);
+                    strip(else_body, used);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::ForEach { body, .. }
+                | Stmt::Using { body, .. }
+                | Stmt::Lock { body, .. } => strip(body, used),
+                Stmt::Switch { cases, default, .. } => {
+                    for (_, b) in cases {
+                        strip(b, used);
+                    }
+                    strip(default, used);
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    ..
+                } => {
+                    strip(body, used);
+                    for (_, _, _, cb) in catches {
+                        strip(cb, used);
+                    }
+                    strip(finally_body, used);
+                    strip(fault_body, used);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut used = HashSet::new();
+    collect_gotos(stmts, &mut used);
+    strip(stmts, &used);
+}
+
+/// Remove redundant `CurrentClass.` prefix on static calls inside `CurrentClass`.
+fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
+    if owner.is_empty() {
+        return;
+    }
+    fn walk_expr(e: &mut Expr, cur_owner: &str) {
+        match e {
+            Expr::Call {
+                target,
+                owner,
+                args,
+                is_static,
+                ..
+            } => {
+                if *is_static && owner == cur_owner {
+                    owner.clear();
+                }
+                if let Some(t) = target {
+                    walk_expr(t, cur_owner);
+                }
+                for a in args {
+                    walk_expr(a, cur_owner);
+                }
+            }
+            Expr::Ref(x)
+            | Expr::Out(x)
+            | Expr::Deref(x)
+            | Expr::Field(x, _)
+            | Expr::ArrayLen(x)
+            | Expr::Unary(_, x)
+            | Expr::Cast(_, x)
+            | Expr::As(x, _)
+            | Expr::Is(x, _)
+            | Expr::NewArr { len: x, .. }
+            | Expr::Await(x)
+            | Expr::IsPattern(x, _, _) => walk_expr(x, cur_owner),
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                walk_expr(a, cur_owner);
+                walk_expr(b, cur_owner);
+            }
+            Expr::Ternary(c, a, b) => {
+                walk_expr(c, cur_owner);
+                walk_expr(a, cur_owner);
+                walk_expr(b, cur_owner);
+            }
+            Expr::NullCondCall { target, args, .. } => {
+                walk_expr(target, cur_owner);
+                for a in args {
+                    walk_expr(a, cur_owner);
+                }
+            }
+            Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+                for a in args {
+                    walk_expr(a, cur_owner);
+                }
+            }
+            Expr::ObjInit { args, inits, .. } => {
+                for a in args {
+                    walk_expr(a, cur_owner);
+                }
+                for (_, v) in inits {
+                    walk_expr(v, cur_owner);
+                }
+            }
+            Expr::CollInit { args, elems, .. } => {
+                for a in args {
+                    walk_expr(a, cur_owner);
+                }
+                for el in elems {
+                    walk_expr(el, cur_owner);
+                }
+            }
+            Expr::Lambda { expr, body, .. } => {
+                if let Some(ex) = expr {
+                    walk_expr(ex, cur_owner);
+                }
+                strip_same_owner_prefix(body, cur_owner);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Assign { lhs, rhs, .. } => {
+                walk_expr(lhs, owner);
+                walk_expr(rhs, owner);
+            }
+            Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+                walk_expr(expr, owner);
+            }
+            Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
+                walk_expr(e, owner);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                walk_expr(cond, owner);
+                strip_same_owner_prefix(then_body, owner);
+                strip_same_owner_prefix(else_body, owner);
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+                walk_expr(cond, owner);
+                strip_same_owner_prefix(body, owner);
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    strip_same_owner_prefix(std::slice::from_mut(i.as_mut()), owner);
+                }
+                walk_expr(cond, owner);
+                if let Some(st) = step {
+                    strip_same_owner_prefix(std::slice::from_mut(st.as_mut()), owner);
+                }
+                strip_same_owner_prefix(body, owner);
+            }
+            Stmt::ForEach { iterable, body, .. } => {
+                walk_expr(iterable, owner);
+                strip_same_owner_prefix(body, owner);
+            }
+            Stmt::Using { resource, body, .. } => {
+                walk_expr(resource, owner);
+                strip_same_owner_prefix(body, owner);
+            }
+            Stmt::Lock { obj, body, .. } => {
+                walk_expr(obj, owner);
+                strip_same_owner_prefix(body, owner);
+            }
+            Stmt::Switch {
+                expr,
+                cases,
+                default,
+                ..
+            } => {
+                walk_expr(expr, owner);
+                for (_, b) in cases {
+                    strip_same_owner_prefix(b, owner);
+                }
+                strip_same_owner_prefix(default, owner);
+            }
+            Stmt::Try {
+                body,
+                catches,
+                finally_body,
+                fault_body,
+                ..
+            } => {
+                strip_same_owner_prefix(body, owner);
+                for (_, _, _, cb) in catches {
+                    strip_same_owner_prefix(cb, owner);
+                }
+                strip_same_owner_prefix(finally_body, owner);
+                strip_same_owner_prefix(fault_body, owner);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2702,6 +3582,234 @@ fn simplify_stmts(stmts: &mut Vec<Stmt>) {
         }
     }
 
+    // Collapse multi-assignment `if (c) { s0 = a; s1 = b; } else { s0 = a; s1 = d; }`
+    // (common when two ternaries share a stack spill) into `s0 = a; s1 = c ? b : d;`.
+    let mut k = 0;
+    while k < stmts.len() {
+        let replacement = if let Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            offset,
+        } = &stmts[k]
+            && then_body.len() >= 2
+            && then_body.len() == else_body.len()
+            && then_body.iter().zip(else_body.iter()).all(|(a, b)| {
+                matches!(
+                    (a, b),
+                    (
+                        Stmt::Assign { lhs: l1, .. },
+                        Stmt::Assign { lhs: l2, .. }
+                    ) if l1 == l2 && matches!(l1, Expr::Temp(_) | Expr::Local(_, _))
+                )
+            }) {
+            let mut folded = Vec::with_capacity(then_body.len());
+            for (a, b) in then_body.iter().zip(else_body.iter()) {
+                let (
+                    Stmt::Assign { lhs: l1, rhs: r1, .. },
+                    Stmt::Assign { rhs: r2, .. },
+                ) = (a, b)
+                else {
+                    unreachable!()
+                };
+                let rhs = if r1 == r2 {
+                    r1.clone()
+                } else {
+                    Expr::Ternary(
+                        Box::new(cond.clone()),
+                        Box::new(r1.clone()),
+                        Box::new(r2.clone()),
+                    )
+                };
+                folded.push(Stmt::Assign {
+                    lhs: l1.clone(),
+                    rhs,
+                    offset: *offset,
+                });
+            }
+            Some(folded)
+        } else {
+            None
+        };
+        if let Some(folded) = replacement {
+            let n = folded.len();
+            stmts.splice(k..=k, folded);
+            k += n;
+        } else {
+            k += 1;
+        }
+    }
+
+    // Collapse `if (c1) { if (c2) { body } }` (no else) -> `if (c1 && c2) { body }`,
+    // then `if (c) { s = val; goto L; } s = rhs; L:` -> `s = (c || rhs)` / `(!c && rhs)` / `(c ? val : rhs)`.
+    for s in stmts.iter_mut() {
+        while let Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } = s
+            && else_body.is_empty()
+            && then_body.len() == 1
+            && matches!(&then_body[0], Stmt::If { else_body: eb, .. } if eb.is_empty())
+        {
+            let Stmt::If {
+                cond: inner_c,
+                then_body: inner_b,
+                ..
+            } = then_body.remove(0)
+            else {
+                unreachable!()
+            };
+            let outer_c = std::mem::replace(cond, Expr::Bool(true));
+            *cond = Expr::Binary(BinOp::LogAnd, Box::new(outer_c), Box::new(inner_c));
+            *then_body = inner_b;
+        }
+    }
+    let mut j = 0;
+    while j + 2 < stmts.len() {
+        let collapsed = if let Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            offset,
+        } = &stmts[j]
+            && else_body.is_empty()
+            && then_body.len() == 2
+            && let Stmt::Assign {
+                lhs: l1,
+                rhs: r1,
+                ..
+            } = &then_body[0]
+            && let Stmt::Goto { target: tgt, .. } = &then_body[1]
+            && let Stmt::Assign {
+                lhs: l2,
+                rhs: r2,
+                ..
+            } = &stmts[j + 1]
+            && l1 == l2
+            && matches!(&stmts[j + 2], Stmt::Label(lbl) if lbl == tgt)
+        {
+            let is_bool_like = |e: &Expr| {
+                matches!(
+                    e,
+                    Expr::Bool(_)
+                        | Expr::Binary(
+                            BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge
+                                | BinOp::LogAnd
+                                | BinOp::LogOr,
+                            _,
+                            _
+                        )
+                        | Expr::Unary(UnOp::LogNot, _)
+                        | Expr::Is(_, _)
+                )
+            };
+            let rhs = match r1 {
+                Expr::Bool(true) | Expr::Int(1) if is_bool_like(r2) => {
+                    Expr::Binary(BinOp::LogOr, Box::new(cond.clone()), Box::new(r2.clone()))
+                }
+                Expr::Bool(false) | Expr::Int(0) if is_bool_like(r2) => Expr::Binary(
+                    BinOp::LogAnd,
+                    Box::new(cond.clone().negate()),
+                    Box::new(r2.clone()),
+                ),
+                _ => Expr::Ternary(
+                    Box::new(cond.clone()),
+                    Box::new(r1.clone()),
+                    Box::new(r2.clone()),
+                ),
+            };
+            Some(Stmt::Assign {
+                lhs: l1.clone(),
+                rhs,
+                offset: *offset,
+            })
+        } else {
+            None
+        };
+        if let Some(new_stmt) = collapsed {
+            stmts.remove(j + 1);
+            stmts[j] = new_stmt;
+        } else {
+            j += 1;
+        }
+    }
+
+    // Drop redundant self-assignments (`x = x;`).
+    stmts.retain(|s| !matches!(s, Stmt::Assign { lhs, rhs, .. } if lhs == rhs));
+
+    // Fold `v = x; x = v + 1;` (common Roslyn post-increment copy in iterators) -> `x = x + 1;` (`x++`).
+    let mut p = 0;
+    while p + 1 < stmts.len() {
+        let folded = if let (
+            Stmt::Assign {
+                lhs: Expr::Local(_, tmp_n),
+                rhs: src,
+                ..
+            },
+            Stmt::Assign {
+                lhs: dst,
+                rhs: Expr::Binary(op @ (BinOp::Add | BinOp::Sub), b_lhs, b_rhs),
+                offset,
+            },
+        ) = (&stmts[p], &stmts[p + 1])
+            && dst == src
+            && matches!(b_lhs.as_ref(), Expr::Local(_, n) if n == tmp_n)
+            && matches!(b_rhs.as_ref(), Expr::Int(1))
+        {
+            Some(Stmt::Assign {
+                lhs: dst.clone(),
+                rhs: Expr::Binary(*op, Box::new(src.clone()), b_rhs.clone()),
+                offset: *offset,
+            })
+        } else {
+            None
+        };
+        if let Some(new_st) = folded {
+            stmts.remove(p + 1);
+            stmts[p] = new_st;
+        } else {
+            p += 1;
+        }
+    }
+
+    // Fold `v = expr; return v;` -> `return expr;` when `v` is a local.
+    let mut r = 0;
+    while r + 1 < stmts.len() {
+        let ret_fold = if let (
+            Stmt::Assign {
+                lhs: Expr::Local(_, vname),
+                rhs,
+                offset,
+            },
+            Stmt::Return {
+                val: Some(Expr::Local(_, rname)),
+                ..
+            },
+        ) = (&stmts[r], &stmts[r + 1])
+            && vname == rname
+        {
+            Some(Stmt::Return {
+                val: Some(rhs.clone()),
+                offset: *offset,
+            })
+        } else {
+            None
+        };
+        if let Some(new_ret) = ret_fold {
+            stmts.remove(r + 1);
+            stmts[r] = new_ret;
+        } else {
+            r += 1;
+        }
+    }
+
     // Promote `i = init; while (cond) { ...; i = i + 1; }` -> `for (i = init; cond; i++) { ... }`
     let mut i = 0;
     while i + 1 < stmts.len() {
@@ -2774,7 +3882,7 @@ fn simplify_stmts(stmts: &mut Vec<Stmt>) {
 fn count_temp_uses_expr(e: &Expr, name: &str) -> usize {
     match e {
         Expr::Temp(n) if n == name => 1,
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) => count_temp_uses_expr(x, name),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => {
@@ -2831,7 +3939,7 @@ fn replace_temp_expr(e: &mut Expr, name: &str, val: &Expr) {
         return;
     }
     match e {
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) => replace_temp_expr(x, name, val),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => {
@@ -2980,7 +4088,10 @@ fn find_hoisted_locals(stmts: &[Stmt]) -> Vec<String> {
     let mut nested_assigned = Vec::new();
     let mut nested_set = HashSet::new();
     let mut read_after = HashSet::new();
+    let mut ref_locals = Vec::new();
+    let mut ref_set = HashSet::new();
     for s in stmts {
+        collect_ref_locals_stmt(s, &top_assigned, &mut ref_locals, &mut ref_set);
         match s {
             Stmt::Assign {
                 lhs: Expr::Local(_, name),
@@ -3003,10 +4114,206 @@ fn find_hoisted_locals(stmts: &[Stmt]) -> Vec<String> {
             }
         }
     }
-    nested_assigned
+    let mut result: Vec<String> = nested_assigned
         .into_iter()
         .filter(|n| !top_assigned.contains(n) && read_after.contains(n))
-        .collect()
+        .collect();
+    for n in ref_locals {
+        if !result.contains(&n) {
+            result.push(n);
+        }
+    }
+    result
+}
+
+fn collect_ref_locals_stmt(
+    s: &Stmt,
+    already: &HashSet<String>,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match s {
+        Stmt::Assign { lhs, rhs, .. } => {
+            collect_ref_locals_expr(lhs, already, out, seen);
+            collect_ref_locals_expr(rhs, already, out, seen);
+        }
+        Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+            collect_ref_locals_expr(expr, already, out, seen);
+        }
+        Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
+            collect_ref_locals_expr(e, already, out, seen);
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_ref_locals_expr(cond, already, out, seen);
+            for x in then_body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+            for x in else_body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+            collect_ref_locals_expr(cond, already, out, seen);
+            for x in body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_ref_locals_stmt(i, already, out, seen);
+            }
+            collect_ref_locals_expr(cond, already, out, seen);
+            if let Some(st) = step {
+                collect_ref_locals_stmt(st, already, out, seen);
+            }
+            for x in body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        Stmt::ForEach { iterable, body, .. } => {
+            collect_ref_locals_expr(iterable, already, out, seen);
+            for x in body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        Stmt::Using { resource, body, .. } => {
+            collect_ref_locals_expr(resource, already, out, seen);
+            for x in body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        Stmt::Lock { obj, body, .. } => {
+            collect_ref_locals_expr(obj, already, out, seen);
+            for x in body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        Stmt::Switch {
+            expr,
+            cases,
+            default,
+            ..
+        } => {
+            collect_ref_locals_expr(expr, already, out, seen);
+            for (_, b) in cases {
+                for x in b {
+                    collect_ref_locals_stmt(x, already, out, seen);
+                }
+            }
+            for x in default {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        Stmt::Try {
+            body,
+            catches,
+            finally_body,
+            fault_body,
+            ..
+        } => {
+            for x in body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+            for (_, _, _, cb) in catches {
+                for x in cb {
+                    collect_ref_locals_stmt(x, already, out, seen);
+                }
+            }
+            for x in finally_body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+            for x in fault_body {
+                collect_ref_locals_stmt(x, already, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_ref_locals_expr(
+    e: &Expr,
+    already: &HashSet<String>,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match e {
+        Expr::Ref(inner) | Expr::Out(inner) => {
+            if let Expr::Local(_, n) = inner.as_ref()
+                && !already.contains(n)
+                && seen.insert(n.clone())
+            {
+                out.push(n.clone());
+            } else {
+                collect_ref_locals_expr(inner, already, out, seen);
+            }
+        }
+        Expr::Deref(x)
+        | Expr::Field(x, _)
+        | Expr::ArrayLen(x)
+        | Expr::Unary(_, x)
+        | Expr::Cast(_, x)
+        | Expr::As(x, _)
+        | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. }
+        | Expr::Await(x)
+        | Expr::IsPattern(x, _, _) => collect_ref_locals_expr(x, already, out, seen),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            collect_ref_locals_expr(a, already, out, seen);
+            collect_ref_locals_expr(b, already, out, seen);
+        }
+        Expr::Ternary(c, a, b) => {
+            collect_ref_locals_expr(c, already, out, seen);
+            collect_ref_locals_expr(a, already, out, seen);
+            collect_ref_locals_expr(b, already, out, seen);
+        }
+        Expr::Call { target, args, .. } => {
+            if let Some(t) = target {
+                collect_ref_locals_expr(t, already, out, seen);
+            }
+            for a in args {
+                collect_ref_locals_expr(a, already, out, seen);
+            }
+        }
+        Expr::NullCondCall { target, args, .. } => {
+            collect_ref_locals_expr(target, already, out, seen);
+            for a in args {
+                collect_ref_locals_expr(a, already, out, seen);
+            }
+        }
+        Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+            for a in args {
+                collect_ref_locals_expr(a, already, out, seen);
+            }
+        }
+        Expr::ObjInit { args, inits, .. } => {
+            for a in args {
+                collect_ref_locals_expr(a, already, out, seen);
+            }
+            for (_, v) in inits {
+                collect_ref_locals_expr(v, already, out, seen);
+            }
+        }
+        Expr::CollInit { args, elems, .. } => {
+            for a in args {
+                collect_ref_locals_expr(a, already, out, seen);
+            }
+            for el in elems {
+                collect_ref_locals_expr(el, already, out, seen);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_local_writes_stmt(s: &Stmt, out: &mut Vec<String>, seen: &mut HashSet<String>) {
@@ -3086,8 +4393,99 @@ fn collect_local_reads_stmt(s: &Stmt, out: &mut HashSet<String>) {
         Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
             collect_local_reads_expr(e, out)
         }
-        Stmt::If { cond, .. } | Stmt::While { cond, .. } | Stmt::DoWhile { cond, .. } => {
-            collect_local_reads_expr(cond, out)
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_local_reads_expr(cond, out);
+            for x in then_body {
+                collect_local_reads_stmt(x, out);
+            }
+            for x in else_body {
+                collect_local_reads_stmt(x, out);
+            }
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+            collect_local_reads_expr(cond, out);
+            for x in body {
+                collect_local_reads_stmt(x, out);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_local_reads_stmt(i, out);
+            }
+            collect_local_reads_expr(cond, out);
+            if let Some(st) = step {
+                collect_local_reads_stmt(st, out);
+            }
+            for x in body {
+                collect_local_reads_stmt(x, out);
+            }
+        }
+        Stmt::ForEach { iterable, body, .. } => {
+            collect_local_reads_expr(iterable, out);
+            for x in body {
+                collect_local_reads_stmt(x, out);
+            }
+        }
+        Stmt::Using { resource, body, .. } => {
+            collect_local_reads_expr(resource, out);
+            for x in body {
+                collect_local_reads_stmt(x, out);
+            }
+        }
+        Stmt::Lock { obj, body, .. } => {
+            collect_local_reads_expr(obj, out);
+            for x in body {
+                collect_local_reads_stmt(x, out);
+            }
+        }
+        Stmt::Switch {
+            expr,
+            cases,
+            default,
+            ..
+        } => {
+            collect_local_reads_expr(expr, out);
+            for (_, b) in cases {
+                for x in b {
+                    collect_local_reads_stmt(x, out);
+                }
+            }
+            for x in default {
+                collect_local_reads_stmt(x, out);
+            }
+        }
+        Stmt::Try {
+            body,
+            catches,
+            finally_body,
+            fault_body,
+            ..
+        } => {
+            for x in body {
+                collect_local_reads_stmt(x, out);
+            }
+            for (_, _, _, cb) in catches {
+                for x in cb {
+                    collect_local_reads_stmt(x, out);
+                }
+            }
+            for x in finally_body {
+                collect_local_reads_stmt(x, out);
+            }
+            for x in fault_body {
+                collect_local_reads_stmt(x, out);
+            }
         }
         _ => {}
     }
@@ -3098,7 +4496,7 @@ fn collect_local_reads_expr(e: &Expr, out: &mut HashSet<String>) {
         Expr::Local(_, n) => {
             out.insert(n.clone());
         }
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) => collect_local_reads_expr(x, out),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => {
@@ -3151,6 +4549,7 @@ impl Printer {
     }
 
     fn print_stmts(&mut self, stmts: &[Stmt], depth: usize) {
+        let saved_declared = self.declared_locals.clone();
         let ind = Self::indent(depth);
         for s in stmts {
             match s {
@@ -3385,6 +4784,7 @@ impl Printer {
                 }
             }
         }
+        self.declared_locals = saved_declared;
     }
 
     fn print_else_if(&mut self, s: &Stmt, depth: usize) {
@@ -3478,6 +4878,7 @@ pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
         Expr::This => "this".into(),
         Expr::Arg(_, n) | Expr::Local(_, n) | Expr::Temp(n) => n.clone(),
         Expr::Ref(inner) => format!("ref {}", format_expr(inner, 0)),
+        Expr::Out(inner) => format!("out {}", format_expr(inner, 0)),
         Expr::Deref(inner) => format!("*{}", format_expr(inner, 14)),
         Expr::Field(obj, f) => {
             if matches!(obj.as_ref(), Expr::This) {
@@ -3554,6 +4955,46 @@ pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
                 format!("<{}>", generic_args.join(", "))
             };
             let arg_str: Vec<String> = args.iter().map(|a| format_expr(a, 0)).collect();
+            if !*is_static
+                && let Some(t) = target
+                && name == "Invoke"
+                && (owner.starts_with("Func")
+                    || owner.starts_with("Action")
+                    || owner.starts_with("Predicate")
+                    || owner.starts_with("Comparison")
+                    || owner.starts_with("Converter"))
+            {
+                return format!("{}({})", format_expr(t, 15), arg_str.join(", "));
+            }
+            if *is_static
+                && owner == "Enumerable"
+                && !args.is_empty()
+                && matches!(
+                    name.as_str(),
+                    "Where"
+                        | "Select"
+                        | "SelectMany"
+                        | "Sum"
+                        | "Count"
+                        | "Any"
+                        | "All"
+                        | "First"
+                        | "FirstOrDefault"
+                        | "Single"
+                        | "SingleOrDefault"
+                        | "ToArray"
+                        | "ToList"
+                        | "OrderBy"
+                        | "OrderByDescending"
+                        | "Distinct"
+                        | "Take"
+                        | "Skip"
+                )
+            {
+                let seq = format_expr(&args[0], 15);
+                let rest: Vec<String> = args[1..].iter().map(|a| format_expr(a, 0)).collect();
+                return format!("{seq}.{name}({})", rest.join(", "));
+            }
             let recv = if *is_static {
                 if owner.is_empty() {
                     String::new()
@@ -3571,7 +5012,14 @@ pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
             let arg_str: Vec<String> = args.iter().map(|a| format_expr(a, 0)).collect();
             format!("new {ty}({})", arg_str.join(", "))
         }
-        Expr::NewArr { elem_ty, len } => format!("new {elem_ty}[{}]", format_expr(len, 0)),
+        Expr::NewArr { elem_ty, len } => {
+            let l = format_expr(len, 0);
+            if let Some(pos) = elem_ty.find('[') {
+                format!("new {}[{l}]{}", &elem_ty[..pos], &elem_ty[pos..])
+            } else {
+                format!("new {elem_ty}[{l}]")
+            }
+        }
         Expr::ArrayInit { elem_ty, elems } => {
             let es: Vec<String> = elems.iter().map(|x| format_expr(x, 0)).collect();
             format!("new {elem_ty}[] {{ {} }}", es.join(", "))
@@ -3691,5 +5139,134 @@ pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
             }
         }
         Expr::Raw(s) => s.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jagged_array_linq_out_and_backing_field_formatting() {
+        assert_eq!(clean_backing_field("<Name>k__BackingField"), "Name");
+        assert_eq!(clean_backing_field("_value"), "_value");
+
+        let jagged = Expr::NewArr {
+            elem_ty: "int[]".into(),
+            len: Box::new(Expr::Int(2)),
+        };
+        assert_eq!(format_expr(&jagged, 0), "new int[2][]");
+
+        let out_arg = Expr::Out(Box::new(Expr::Local(0, "v0".into())));
+        assert_eq!(format_expr(&out_arg, 0), "out v0");
+
+        let linq = Expr::Call {
+            target: None,
+            owner: "Enumerable".into(),
+            name: "Where".into(),
+            generic_args: vec!["int".into()],
+            args: vec![
+                Expr::Arg(0, "nums".into()),
+                Expr::Lambda {
+                    params: vec!["x".into()],
+                    body: Vec::new(),
+                    expr: Some(Box::new(Expr::Binary(
+                        BinOp::Gt,
+                        Box::new(Expr::Temp("x".into())),
+                        Box::new(Expr::Int(2)),
+                    ))),
+                },
+            ],
+            is_static: true,
+        };
+        assert_eq!(format_expr(&linq, 0), "nums.Where(x => x > 2)");
+
+        let invoke = Expr::Call {
+            target: Some(Box::new(Expr::Arg(1, "fn".into()))),
+            owner: "Func<int, int>".into(),
+            name: "Invoke".into(),
+            generic_args: Vec::new(),
+            args: vec![Expr::Arg(0, "x".into())],
+            is_static: false,
+        };
+        assert_eq!(format_expr(&invoke, 0), "fn(x)");
+    }
+
+    #[test]
+    fn stale_local_spill_preserves_pre_overwrite_value() {
+        let v0 = Expr::Local(0, "v0".into());
+        let mut stack = vec![
+            Expr::Call {
+                target: Some(Box::new(v0.clone())),
+                owner: "int".into(),
+                name: "ToString".into(),
+                generic_args: Vec::new(),
+                args: Vec::new(),
+                is_static: false,
+            },
+            Expr::Str(",".into()),
+        ];
+        let mut stmts = Vec::new();
+        let mut counter = 0u32;
+        spill_stack_referencing(&mut stack, &mut stmts, &v0, &mut counter, 0x10);
+        assert_eq!(stmts.len(), 1);
+        assert_eq!(stack[0], Expr::Temp("t0".into()));
+        assert_eq!(stack[1], Expr::Str(",".into()));
+    }
+
+    #[test]
+    fn printer_scopes_declared_locals_across_sibling_branches() {
+        let stmts = vec![Stmt::If {
+            cond: Expr::Arg(0, "flag".into()),
+            then_body: vec![Stmt::Assign {
+                lhs: Expr::Local(1, "v1".into()),
+                rhs: Expr::Int(1),
+                offset: 0,
+            }],
+            else_body: vec![Stmt::Assign {
+                lhs: Expr::Local(1, "v1".into()),
+                rhs: Expr::Int(2),
+                offset: 4,
+            }],
+            offset: 0,
+        }];
+        let rendered = render_method(
+            "void Test(bool flag)",
+            &stmts,
+            &["v0".into(), "v1".into()],
+            &["int".into(), "int".into()],
+            0,
+        );
+        assert!(
+            rendered.code.contains("int v1 = 1;"),
+            "then branch should declare v1:\n{}",
+            rendered.code
+        );
+        assert!(
+            rendered.code.contains("int v1 = 2;"),
+            "else branch should also declare v1 (not leak from then):\n{}",
+            rendered.code
+        );
+    }
+
+    #[test]
+    fn prune_unused_labels_keeps_only_goto_targets() {
+        let mut stmts = vec![
+            Stmt::Label(0x00),
+            Stmt::Goto {
+                target: 0x10,
+                offset: 0x02,
+            },
+            Stmt::Label(0x08),
+            Stmt::Label(0x10),
+            Stmt::Return {
+                val: None,
+                offset: 0x10,
+            },
+        ];
+        prune_unused_labels(&mut stmts);
+        assert!(stmts.contains(&Stmt::Label(0x10)));
+        assert!(!stmts.contains(&Stmt::Label(0x00)));
+        assert!(!stmts.contains(&Stmt::Label(0x08)));
     }
 }

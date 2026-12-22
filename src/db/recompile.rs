@@ -2121,6 +2121,28 @@ fn cast_pops_note(src: &str) -> Vec<(u64, u32)> {
     out
 }
 
+/// The identifiers C that compiles names a symbol by: its own, and for a
+/// C++ global's mangled name its demangled name's too
+/// (`tinyxml2__XMLDocument___errorNames` for
+/// `_ZN8tinyxml211XMLDocument11_errorNamesE`), which its object's undefined
+/// symbol is; that had been left to no address (FreeBSD AArch64
+/// tinyxml2's `ErrorIDToName` read the table from 0). Not a function's,
+/// whose C name comes with the functions. Item 7,
+/// `KIRE_MANIFEST_DEMANGLED_OFF`.
+fn c_names(n: &str) -> Vec<String> {
+    let mut v = vec![crate::decompile::emit::ident(n)];
+    if n.starts_with("_Z") && !crate::switches::on("KIRE_MANIFEST_DEMANGLED_OFF") {
+        let d = crate::symbols::demangle(n);
+        if d != n && !d.contains('(') {
+            let c = crate::decompile::emit::ident(&d);
+            if !v.contains(&c) {
+                v.push(c);
+            }
+        }
+    }
+    v
+}
+
 /// `--objects DIR`: each function's object file and the C it was compiled
 /// from (`DIR/<address>.o`, `.c`), and `manifest.json`: the binary, each
 /// function (address, size, name, the C name its object defines) and the
@@ -2195,9 +2217,9 @@ fn keep_objects(
         // (Not section names; GCC's `.refptr.x` pointers, which C that
         // compiles names, yes.)
         if !n.is_empty() && (!n.starts_with('.') || n.starts_with(".refptr.")) {
-            symbols
-                .entry(crate::decompile::emit::ident(n))
-                .or_insert(*a);
+            for c in c_names(n) {
+                symbols.entry(c).or_insert(*a);
+            }
         }
     }
     // (What C that compiles names an address nothing else names from:
@@ -2636,6 +2658,17 @@ pub fn recompile(
                 .map_err(|e| (500, e.to_string()))?;
             all.extend(rows.flatten().map(|(a, n)| (a as u64, n)));
         }
+        // (The debug information's names for global variables where no
+        // symbol has them, as C that compiles names them: MinGW's static
+        // locals. Change 963, `KIRE_DWARF_LOCAL_STATICS_OFF`.)
+        if !crate::switches::on("KIRE_DWARF_LOCAL_STATICS_OFF") {
+            let have: std::collections::HashSet<(u64, String)> = all.iter().cloned().collect();
+            for (a, n, _) in super::decls::debug_global_names(conn, binary_id).map_err(|m| (500, m))? {
+                if !have.contains(&(a, n.clone())) {
+                    all.push((a, n));
+                }
+            }
+        }
         // The other decompiler's names for addresses (`dword_4040`,
         // `DAT_00104040`, its functions'), which its C refers to.
         if let Some(x) = external {
@@ -3028,6 +3061,17 @@ fn binary_arch(conn: &Connection, binary_id: i64) -> Arch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpp_globals_demangled_name_is_a_c_name() {
+        assert_eq!(
+            c_names("_ZN8tinyxml211XMLDocument11_errorNamesE"),
+            vec!["_ZN8tinyxml211XMLDocument11_errorNamesE", "tinyxml2__XMLDocument___errorNames"]
+        );
+        // (A function's, with its parameters, not: the functions name it.)
+        assert_eq!(c_names("_ZN1n4nameEi"), vec!["_ZN1n4nameEi"]);
+        assert_eq!(c_names("gPass"), vec!["gPass"]);
+    }
 
     #[test]
     fn thiscall_members_left_as_they_are() {

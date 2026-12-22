@@ -64,7 +64,7 @@ pub fn sse_scalar(name: &str) -> bool {
 const OPS: &[&str] = &[
     "qmovun", "rshrn", "qmovn", "addlv", "addw", "subw", "addl", "subl", "rev16", "rev32", "rev64", "addv", "maxv", "minv", "ceqz",
     "cgtz", "cgez", "cltz", "clez", "shrn", "movn", "movl", "shll", "mull", "mlal", "mlsl", "padd",
-    "trn1", "trn2", "zip1", "zip2", "uzp1", "uzp2", "ld1", "st1", "get", "set", "dup", "mov",
+    "trn1", "trn2", "zip1", "zip2", "uzp1", "uzp2", "ld1", "st1", "ld2", "ld3", "ld4", "st2", "st3", "st4", "get", "set", "dup", "mov",
     "cvt", "bsl", "ceq", "cgt", "cge", "clt", "cle", "add", "sub", "mul", "div", "and", "eor",
     "orr", "bic", "orn", "mvn", "neg", "abs", "cnt", "max", "min", "fma", "shr", "shl", "sra",
     "ext",
@@ -289,6 +289,39 @@ pub fn helper(name: &str) -> Option<String> {
             ),
             _ => return None,
         },
+        // Interleaved (`ld4 {v16.4s-v19.4s}, [x13]`, which clang's
+        // vectorized loops use: FreeBSD AArch64 SQLite's
+        // `sqlite3FkOldmask`): `vld4q_u32(p, k)` the k-th of the four,
+        // every fourth element from the k-th; `vst4q_u32(p, a, b, c, d)`
+        // stores them so. They had no definition: declared `int64_t`, the
+        // C didn't compile ("assigning to '__m128' from 'int64_t'"). Item
+        // 7, `KIRE_NEON_INTERLEAVED_OFF`.
+        "ld2" | "ld3" | "ld4" if mid.is_empty() && !crate::switches::on("KIRE_NEON_INTERLEAVED_OFF") => {
+            let k: usize = op[2..].parse().ok()?;
+            format!(
+                "static __inline __m128 {f}(const void *p, int64_t k) {{ {ty} r[16 / sizeof({ty})] = {{0}}; for (int i = 0; i < {n}; i++) __vcp(&r[i], (const char *)p + (i * {k} + k) * sizeof({ty}), sizeof({ty})); return __vmk(r, {}); }}\n#define {name}(p, k) {f}((const void *)(p), k)",
+                full / 8
+            )
+        }
+        "st2" | "st3" | "st4" if mid.is_empty() && !crate::switches::on("KIRE_NEON_INTERLEAVED_OFF") => {
+            let k: usize = op[2..].parse().ok()?;
+            let names = ["A", "B", "C", "D"];
+            let params: Vec<String> = names[..k].iter().map(|v| format!("__m128 {v}")).collect();
+            let args: Vec<String> = names[..k].iter().map(|v| format!("__nv({})", v.to_lowercase())).collect();
+            let mut body = String::new();
+            for (j, v) in names[..k].iter().enumerate() {
+                let l = v.to_lowercase();
+                body.push_str(&format!(
+                    "{{ {ty} {l}[16 / sizeof({ty})]; __vcp({l}, &{v}, 16); for (int i = 0; i < {n}; i++) __vcp((char *)p + (i * {k} + {j}) * sizeof({ty}), &{l}[i], sizeof({ty})); }} "
+                ));
+            }
+            format!(
+                "static __inline void {f}(void *p, {}) {{ {body}}}\n#define {name}(p, {}) {f}((void *)(p), {})",
+                params.join(", "),
+                names[..k].iter().map(|v| v.to_lowercase()).collect::<Vec<_>>().join(", "),
+                args.join(", ")
+            )
+        }
         "st1" => match mid {
             [] => format!(
                 "static __inline void {f}(void *p, __m128 X) {{ __vcp(p, &X, {}); }}\n#define {name}(p, v) {f}((void *)(p), __nv(v))",
@@ -1614,6 +1647,13 @@ int main(void) {
             "vaddlvq_u8",
             "vcvtq_f32_s32",
             "vld1q_u8",
+            "vld2q_u8",
+            "vld3q_u16",
+            "vld4q_u32",
+            "vld2_u8",
+            "vst2q_u8",
+            "vst3q_u8",
+            "vst4q_u32",
             "vld1q_dup_u32",
             "vld1q_lane_u16",
             "vst1q_u8",

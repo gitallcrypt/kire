@@ -358,7 +358,7 @@ fn fold_expr(
 ) {
     // Bottom-up recursion.
     match e {
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) | Expr::NullCond(x, _)
         | Expr::IsPattern(x, _, _) => fold_expr(obj, asm, x, const_arrays),
@@ -1164,7 +1164,7 @@ fn stmt_mentions_var(s: &Stmt, name: &str) -> bool {
 fn expr_mentions_var(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Local(_, n) | Expr::Temp(n) => n == name,
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) | Expr::NullCond(x, _)
         | Expr::IsPattern(x, _, _) => expr_mentions_var(x, name),

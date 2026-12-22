@@ -7273,8 +7273,17 @@ fn constant_reads(f: &mut passes::Func, ctx: &Ctx) -> bool {
         // `*(double*)((char*)&sqlite3VdbeIntValue + 120)`, the recompiled
         // copy read its own code's bytes. Change 611,
         // `KIRE_A32_POOL_FLOATS_OFF`.)
-        if (fl && (w == 4 || w == 8) || w == 8)
-            && ctx.arm32
+        // (AArch64 too: MSVC keeps its constants after a function's code,
+        // `ldr d0, [pc, #80]`, ARM64 Lua's `luaopen_coroutine` read
+        // `*(double*)((char*)&luaopen_coroutine + 80)` for 504.0; a 4-byte
+        // number as well, never an address there. Change 954,
+        // `KIRE_A64_POOL_CONSTS_OFF`.)
+        let a64 = !ctx.x86
+            && !ctx.arm32
+            && ctx.mips.is_none()
+            && !crate::switches::on("KIRE_A64_POOL_CONSTS_OFF");
+        if (fl && (w == 4 || w == 8) || w == 8 || a64 && w == 4)
+            && (ctx.arm32 || a64)
             && (ctx.inside)(g).is_some()
             && (ctx.name_at)(g).is_none()
             && !crate::switches::on("KIRE_A32_POOL_FLOATS_OFF")
@@ -7288,8 +7297,15 @@ fn constant_reads(f: &mut passes::Func, ctx: &Ctx) -> bool {
                 bytes[..w as usize].iter().rev().fold(0u64, |v, b| v << 8 | *b as u64)
             };
             // (And a 64-bit number, `ldrd` from the pool: computeYMD's
-            // divisor.)
+            // divisor. On AArch64 not one that is an address in the
+            // binary: a pointer, which the loader moves.)
             if !fl {
+                if a64
+                    && w == 8
+                    && ((ctx.code_from)(v, 1).is_some() || (ctx.inside)(v).is_some() || (ctx.rodata)(v, 1).is_some())
+                {
+                    return None;
+                }
                 return Some(Expr::Const(v, w));
             }
             let x = if w == 8 { f64::from_bits(v) } else { f32::from_bits(v as u32) as f64 };
@@ -7497,10 +7513,49 @@ fn drop_canary(f: &mut passes::Func, ctx: &Ctx) -> bool {
     }
     let mut changed = false;
     for b in &mut f.blocks {
+        // Track registers holding a cookie expression (`eax = __security_cookie ^ &var_4`)
+        // when MSVC stores the same register into two `/GS` + EH3 cookie slots
+        // (`var_18 = eax; var_30 = eax;`) so propagation didn't inline it.
+        let mut cookie_regs: crate::hmap::HashSet<u8> = Default::default();
+        let mut guard_ptr_regs: crate::hmap::HashSet<u8> = Default::default();
         for s in &mut b.stmts {
+            let is_cookie_val = |e: &Expr, regs: &crate::hmap::HashSet<u8>, ptr_regs: &crate::hmap::HashSet<u8>| -> bool {
+                (guard(e) && (checked || msvc_cookie(e)))
+                    || matches!(e, Expr::Loc(Loc::Reg(r)) if regs.contains(r))
+                    || (checked && matches!(
+                        e,
+                        Expr::Load(a, _, _) if matches!(
+                            &**a,
+                            Expr::Loc(Loc::Reg(r)) if ptr_regs.contains(r)
+                        ) || matches!(
+                            &**a,
+                            Expr::Load(g, _, _) if matches!(&**g, Expr::Global(_) | Expr::Const(..))
+                        )
+                    ))
+            };
+            match &s.kind {
+                StmtKind::Assign(Loc::Reg(r), e) if guard(e) && (checked || msvc_cookie(e)) => {
+                    cookie_regs.insert(*r);
+                    guard_ptr_regs.remove(r);
+                    continue;
+                }
+                StmtKind::Assign(Loc::Reg(r), Expr::Load(a, _, _))
+                    if checked && matches!(**a, Expr::Global(_) | Expr::Const(..)) =>
+                {
+                    guard_ptr_regs.insert(*r);
+                    cookie_regs.remove(r);
+                    continue;
+                }
+                StmtKind::Assign(Loc::Reg(r), _) => {
+                    cookie_regs.remove(r);
+                    guard_ptr_regs.remove(r);
+                    continue;
+                }
+                _ => {}
+            }
             let o = match &s.kind {
-                StmtKind::Assign(Loc::Stack(o, _), e) if guard(e) && (checked || msvc_cookie(e)) => *o,
-                StmtKind::Store(Expr::StackAddr(o), e, _) if guard(e) && (checked || msvc_cookie(e)) => *o,
+                StmtKind::Assign(Loc::Stack(o, _), e) if is_cookie_val(e, &cookie_regs, &guard_ptr_regs) => *o,
+                StmtKind::Store(Expr::StackAddr(o), e, _) if is_cookie_val(e, &cookie_regs, &guard_ptr_regs) => *o,
                 _ => continue,
             };
             if !read.contains(&o) && (checked || !addressed.contains(&o)) {
@@ -7533,14 +7588,36 @@ fn stack_checks(f: &mut passes::Func, ctx: &Ctx) -> bool {
                 .starts_with(what)
         })
     };
+    // Stripped statically-linked MinGW `libssp` `__stack_chk_fail` (or MSVC
+    // `__report_gsfailure`): invokes `__fastfail` (`int 0x29`) and terminates
+    // with `STATUS_STACK_BUFFER_OVERRUN` (`0xc0000409`).
+    let overrun_bytes = consts::value_on("STATUS_STACK_BUFFER_OVERRUN", consts::Platform::Windows)
+        .map(|v| (v as u32).to_le_bytes());
+    let is_stripped_ssp_fail = |c: &Callee| -> bool {
+        let Callee::Addr(t) = c else { return false };
+        let Some(overrun) = overrun_bytes else {
+            return false;
+        };
+        if !ctx.pe {
+            return false;
+        }
+        let Some(bytes) = (ctx.code_from)(*t, 96) else {
+            return false;
+        };
+        bytes.windows(2).any(|w| w == [0xcd, 0x29]) && bytes.windows(4).any(|w| w == overrun)
+    };
     // Blocks that only report a smashed stack.
     let fails: Vec<u64> = f
         .blocks
         .iter()
         .filter(|b| {
-            b.stmts
-                .iter()
-                .any(|s| matches!(&s.kind, StmtKind::Call { callee, .. } if is(callee, "stack_chk_fail")))
+            b.stmts.iter().any(|s| {
+                matches!(
+                    &s.kind,
+                    StmtKind::Call { callee, .. }
+                        if is(callee, "stack_chk_fail") || is_stripped_ssp_fail(callee)
+                )
+            })
         })
         .map(|b| b.start)
         .collect();

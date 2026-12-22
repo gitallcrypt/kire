@@ -3037,6 +3037,218 @@ fn aarch64_carries_run() {
 }
 
 #[test]
+fn aarch64_float_compares_and_roundings_run() {
+    // fpa64.c (item 7): `fccmp` (a float compare only where a condition
+    // holds, the NZCV given else), `scvtf d0, d0` (the integer in a float
+    // register) and the rounding conversions `fcvtms`, `fcvtps`,
+    // `fcvtns`, `fcvtas`, which clang 21 emits for FreeBSD on AArch64 and
+    // were left as `__asm`. Run in the emulator, as lifted; checked
+    // against the architecture's definitions.
+    let p = Project::new("run-fp-a64");
+    p.run(&["add", "--no-deps", "--no-code", &fx("decompile/fpa64")]);
+    for (args, want) in [
+        (vec!["between", "5.0", "0.0", "9.0"], "= 1 (0x1)"),
+        (vec!["between", "10.0", "0.0", "9.0"], "= 0 (0x0)"),
+        (vec!["between", "--", "-1.0", "0.0", "9.0"], "= 0 (0x0)"),
+        (vec!["above", "10.0", "0.0", "9.0"], "= 1 (0x1)"),
+        (vec!["above", "5.0", "0.0", "9.0"], "= 0 (0x0)"),
+        (vec!["above", "--", "-1.0", "0.0", "9.0"], "= 0 (0x0)"),
+        (vec!["tofloat", "--", "-7"], "float -7"),
+        (vec!["down", "--", "-2.5"], "= -3 "),
+        (vec!["up", "--", "-2.5"], "= -2 "),
+        (vec!["up", "2.25"], "= 3 (0x3)"),
+        (vec!["even", "2.5"], "= 2 (0x2)"),
+        (vec!["even", "--", "-3.5"], "= -4 "),
+        (vec!["away", "2.5"], "= 3 (0x3)"),
+        (vec!["away", "--", "-2.5"], "= -3 "),
+    ] {
+        let mut a = vec!["run", "fpa64"];
+        a.extend(args);
+        assert_has(&p.run(&a), want);
+    }
+    // As C: no `__asm` left for them.
+    let q = Project::new("fp-a64-c");
+    q.run(&["add", "--no-deps", &fx("decompile/fpa64")]);
+    let c = q.run(&["export-c", "fpa64"]);
+    for f in ["between", "above", "tofloat", "down", "up", "even", "away"] {
+        let body = c.split(&format!("/* kire: {f} */")).nth(1).unwrap_or("");
+        let body = &body[..body.find("\n}").unwrap_or(body.len())];
+        assert!(!body.contains("__asm"), "{f}: {body}");
+    }
+    assert_has(&c, "(int64_t)__rnd_mode(a1, 1)");
+}
+
+#[test]
+fn aarch64_thread_pointer_and_masked_widening() {
+    // tlsa64.c (item 7, change 947): `mrs x, tpidr_el0` is
+    // `__builtin_thread_pointer()`, a value the C keeps in its variable;
+    // as `__asm` it wrote the register behind the compiler's back and left
+    // the variable 0 (FreeBSD AArch64 bzip2's `bzopen_or_bzdopen`). A
+    // thread-local's GOT slot (R_AARCH64_TLS_TPREL64) holds its offset
+    // from the thread pointer, not its address: read, not named. And a
+    // 32-bit variable masked and shifted (`ubfiz`) is widened before the
+    // shift (FreeBSD AArch64 Lua's `luaH_free`).
+    let p = Project::new("tls-a64");
+    p.run(&["add", &fx("decompile/tlsa64")]);
+    assert_has(&p.run(&["run", "tlsa64", "own", "3"]), "own(3) = ");
+    let spec = r#"{"buffers": {"p": {"size": 4}}, "calls": [{"function": "scaled", "args": [3, {"buffer": "p"}]}]}"#;
+    let out = p.run(&["run", "tlsa64", "--spec", spec]);
+    assert_has(&out, "= 128 (0x80)");
+    assert_has(&out, "+0000  08 00 00 00");
+    let c = p.run(&["export-c", "tlsa64"]);
+    for f in ["bump", "own"] {
+        let body = c.split(&format!("/* kire: {f} */")).nth(1).unwrap_or("");
+        let body = &body[..body.find("\n}").unwrap_or(body.len())];
+        assert!(!body.contains("__asm"), "{f}: {body}");
+        assert!(body.contains("__builtin_thread_pointer()"), "{f}: {body}");
+        assert!(!body.contains("= tv_count;"), "{f}: {body}");
+    }
+    assert_has(&c, "return (uint64_t)((uint32_t)w8 & 0xffffffff) << 4;");
+}
+
+#[test]
+fn aarch64_switch_table_set_before_its_loop() {
+    // swloopa64.c (item 7, change 948): clang sets the jump table's
+    // address once, before the loop around the switch, with `adrp` and
+    // `add` (an `add`'s destination may be the stack pointer, which had
+    // been passed over): the table read, not a computed call (FreeBSD
+    // AArch64 SQLite's `exprImpliesNotNull`).
+    let p = Project::new("swloop-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/swloopa64")]);
+    let c = p.run(&["export-c", "swloopa64"]);
+    let body = c.split("/* kire: walk */").nth(1).unwrap_or("");
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    assert!(body.contains("switch ("), "{body}");
+    assert!(body.contains("case 35:"), "{body}");
+    assert!(!body.contains("(*)()"), "{body}");
+    let spec = r#"{"buffers": {"n": {"size": 16, "hex": "1f"}}, "calls": [{"function": "walk", "args": [{"buffer": "n"}, 5]}]}"#;
+    assert_has(&p.run(&["run", "swloopa64", "--spec", spec]), "= 10 (0xa)");
+}
+
+#[test]
+fn aarch64_trap_does_not_return() {
+    // trapa64.c (item 7, change 949): clang's `brk #1` (gcc's is
+    // `brk #0x3e8`) is `__builtin_trap()`, which doesn't come back; as
+    // `__breakpoint(1)` the C went on (FreeBSD AArch64 tinyxml2's pure
+    // virtual `XMLNode::~XMLNode` returned where the binary traps).
+    let p = Project::new("trap-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/trapa64")]);
+    let c = p.run(&["export-c", "trapa64"]);
+    let body = c.split("/* kire: checked */").nth(1).unwrap_or("");
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    assert!(body.contains("__builtin_trap();"), "{body}");
+    assert!(!body.contains("__breakpoint"), "{body}");
+    assert_has(&p.run(&["run", "trapa64", "checked", "--", "-3"]), "traps (`__builtin_trap()`)");
+    assert_has(&p.run(&["run", "trapa64", "checked", "4"]), "= 8 (0x8)");
+}
+
+#[test]
+fn aarch64_interleaved_loads_run_and_are_defined() {
+    // deinta64.c (item 7, change 950): clang's vectorized loops over pairs
+    // and quads load and store interleaved (`ld2`, `ld4`, `st2`): run in
+    // the emulator, and in C that compiles each defined (`vld4q_u32(p, k)`
+    // every fourth element from the k-th); they had no definition, the C
+    // didn't compile (FreeBSD AArch64 SQLite's `sqlite3FkOldmask`).
+    let p = Project::new("deint-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/deinta64")]);
+    let input = "0100000002000000030000000400000005000000060000000700000008000000090000000a0000000b0000000c0000000d0000000e0000000f00000010000000";
+    let spec = format!(r#"{{"buffers": {{"o": {{"size": 32}}, "i": {{"size": 64, "hex": "{input}"}}}}, "calls": [{{"function": "pairsum", "args": [{{"buffer": "o"}}, {{"buffer": "i"}}, 8]}}]}}"#);
+    let out = p.run(&["run", "deinta64", "--spec", &spec]);
+    assert_has(&out, "+0000  03 00 00 00 07 00 00 00 0b 00 00 00 0f 00 00 00");
+    assert_has(&out, "+0010  13 00 00 00 17 00 00 00 1b 00 00 00 1f 00 00 00");
+    let spec = format!(r#"{{"buffers": {{"i": {{"size": 64, "hex": "{input}"}}}}, "calls": [{{"function": "quadmix", "args": [{{"buffer": "i"}}, 4]}}]}}"#);
+    assert_has(&p.run(&["run", "deinta64", "--spec", &spec]), "= 29 (0x1d)");
+    let c = p.run(&["export-c", "deinta64"]);
+    for f in ["vld2q_u32", "vld4q_u32", "vst2q_u32"] {
+        assert_has(&c, &format!("#define {f}("));
+    }
+}
+
+#[test]
+fn a_pointer_to_a_union_with_no_name_steps_by_bytes() {
+    // voidstep.c (item 7, change 951): `&l->a[0].u`, a union with no name,
+    // is declared `void*`; its steps are bytes (`(char*)rdi + 24`), not
+    // elements of the union (`rdi += 3`, 3 bytes in C; `rcx = rdi + 3 *
+    // rax` for 24 * rax): SQLite's
+    // `wherePathMatchSubqueryOB` and `sqlite3SrcListDelete` read past
+    // their items.
+    let p = Project::new("voidstep");
+    p.run(&["add", "--no-deps", &fx("decompile/voidstep")]);
+    let c = p.run(&["export-c", "voidstep"]);
+    let body = c.split("/* kire: sumu */").nth(1).unwrap_or("");
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    assert!(body.contains("void* rdi;"), "{body}");
+    assert!(body.contains("rdi = (char*)rdi + 24;"), "{body}");
+    assert!(body.contains("rcx = (char*)rdi + (rax + rax * 2) * 8;"), "{body}");
+    // (The readable view steps a `void*` by bytes as GNU C does.)
+    let d = objdump(&["--decompile", &fx("decompile/voidstep")]);
+    let body = d.split("sumu(").nth(1).unwrap_or("");
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    assert!(body.contains("rdi += 24;"), "{body}");
+    assert!(body.contains("rcx = rdi + (rax + rax * 2) * 8;"), "{body}");
+    assert!(!body.contains("rdi += 3;"), "{body}");
+}
+
+#[test]
+fn stack_arrays_read_with_an_index() {
+    // stackarr.c (item 7, change 952): a running sum over `ftab` read
+    // through an address three elements below it is `ftab[rax_2 - 3]`,
+    // not a variable of its own (`((int32_t*)&var_444)[rax_2]`); the
+    // inlined sort's `stackLo[32]` and `stackHi[32]`, written with an
+    // index, are arrays, not one `int32_t` each C may put anywhere
+    // (bzip2's `fallbackSort` wrote past them).
+    let p = Project::new("stackarr");
+    p.run(&["add", "--no-deps", &fx("decompile/stackarr")]);
+    let c = p.run(&["export-c", "stackarr"]);
+    let body = c.split("/* kire: sortsum */").nth(1).unwrap_or("");
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    for t in [
+        "int32_t var_538[32];",
+        "int32_t var_4b8[32];",
+        "r12d += ftab[rax_2 - 3];",
+        "ftab[rax_2 - 1] = r12d;",
+        "var_538[0] = m - 1;",
+    ] {
+        assert!(body.contains(t), "{t}: {body}");
+    }
+    assert!(!body.contains("((int32_t*)&var_"), "{body}");
+}
+
+#[test]
+fn aarch64_variables_from_the_stack_pointer_named() {
+    // stackarr.c for AArch64 (item 7, change 952): clang's debug
+    // information gives the function's variables from the stack pointer
+    // after the prologue (`DW_OP_breg31 WSP+12`), not the frame base:
+    // `int ftab[257]`, not `int32_t var_544[256]` (FreeBSD AArch64
+    // bzip2's `fallbackSort`, its `ftab` and `ftabCopy`).
+    let p = Project::new("stackarr-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/stackarra64")]);
+    let c = p.run(&["export-c", "stackarra64"]);
+    let body = c.split("/* kire: sortsum */").nth(1).unwrap_or("");
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    assert!(body.contains("int ftab[257];"), "{body}");
+    assert!(body.contains("w8_2 = ftab[0];"), "{body}");
+}
+
+#[test]
+fn aarch64_literal_pool_constants_are_their_values() {
+    // poola64.s (item 7, change 954): constants kept after a function's
+    // code, as MSVC does for ARM64 (`ldr d1, 1f`), are the constants
+    // (`57.29577951308232`, the division by 10 its multiplier gives), not
+    // a read of the function's own bytes, which in C is the recompiled
+    // code's (`*(double*)((char*)&degrees + 16)`: ARM64 Lua's
+    // `luaopen_coroutine` gave `luaL_checkversion_` its own instructions
+    // for 504.0).
+    let p = Project::new("pool-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/poola64")]);
+    let c = p.run(&["export-c", "poola64"]);
+    assert_has(&c, "return a1 * 57.29577951308232;");
+    assert_has(&c, "return (uint64_t)a1 / 10;");
+    assert!(!c.contains("(char*)&degrees"), "{c}");
+    assert_has(&p.run(&["run", "poola64", "tenth", "12345"]), "= 1234 (0x4d2)");
+}
+
+#[test]
 fn aarch64_vectors_run() {
     // veca64.c (change 364): the crypto instructions (AES rounds, SHA-1
     // and SHA-256, the 64-bit polynomial multiply) and saturating narrowing
@@ -8270,7 +8482,8 @@ fn shared_line_repeated_not_the_tail() {
     // tail every way comes to: the line repeated, the tail written once
     // (it had been repeated in three arms, each with its own return).
     let out = objdump(&["--decompile=sub_405e72", &fx("decompile/pushes32.exe")]);
-    assert_eq!(out.matches("result = -1;").count(), 1, "{out}");
+    assert_eq!(out.matches("return -1;").count(), 1, "{out}");
+    assert_eq!(out.matches("esi->f_4 = var_8;").count(), 1, "{out}");
     assert!(!out.contains("goto "), "{out}");
 }
 

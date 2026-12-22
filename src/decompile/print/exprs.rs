@@ -1005,15 +1005,20 @@ impl Printer<'_> {
             }
             // Bits of a pointer, or a number that happens to be an
             // address: as numbers.
+            // (C that compiles: any operand C takes for a pointer, a
+            // parameter's register reused for a byte, `pChanged =
+            // pChanged & 0xffffffffffffff00 | (uint8_t)(r14d >= edx_2)` in
+            // gcc SQLite's `walTryBeginRead`, which C refused, `int *` and
+            // a number. Change 962, `KIRE_PTR_BITS_ANY_OFF`.)
             Expr::Bin(op @ (BinOp::And | BinOp::Or | BinOp::Xor), a, b, _)
-                if [a, b]
-                    .iter()
-                    .any(|x| matches!(***x, Expr::Global(_)) || self.pointer_bits(x)) =>
+                if [a, b].iter().any(|x| {
+                    matches!(***x, Expr::Global(_)) || self.pointer_bits(x) || self.any_ptr_bits(x)
+                }) =>
             {
                 let p = op.precedence();
                 let side = |x: &Expr, q: u8| match x {
                     Expr::Global(g) => format!("{g:#x}"),
-                    x if self.pointer_bits(x) => format!("(intptr_t){}", self.expr(x, 15)),
+                    x if self.pointer_bits(x) || self.any_ptr_bits(x) => format!("(intptr_t){}", self.expr(x, 15)),
                     x => self.expr(x, q),
                 };
                 (
@@ -1244,6 +1249,21 @@ impl Printer<'_> {
                         return (format!("*({t}*)&{}", self.expr(a, 15)), 15);
                     }
                     return self.expr_p(a);
+                }
+                // C that compiles: a 16-byte vector slot read as its low
+                // 4 or 8 bytes (a register spilled whole, `ldr q0, [sp,
+                // #32]` then `str d0`): its low lane, `__lo_f64(var_90)`;
+                // C assigns no `__m128` to a double (FreeBSD AArch64
+                // SQLite's `memjrnlWrite`). Item 7, `KIRE_SCALAR_SPILL_OFF`.
+                if self.ctx.compilable.get()
+                    && *fl
+                    && matches!(*w, 4 | 8)
+                    && let Expr::Loc(Loc::Stack(o, 16)) = &**a
+                    && self.slot_type(*o).is_none_or(|t| t.text.contains("__m128"))
+                    && !crate::switches::on("KIRE_SCALAR_SPILL_OFF")
+                {
+                    let f = if *w == 8 { "__lo_f64" } else { "__lo_f32" };
+                    return (format!("{f}({})", self.expr(a, 0)), 16);
                 }
                 // A value that is floating point already.
                 if *fl
@@ -1557,7 +1577,22 @@ impl Printer<'_> {
                 let Callee::Named(n) = &**c else { unreachable!() };
                 (format!("{n}({}, {})", arg(&args[0]), arg(&args[1])), 16)
             }
-            Expr::Call(c, args) => (self.call_text(c, args), 16),
+            // (A call inside an expression: its result is used, as one
+            // assigned is. Through SQLite's `aSyscall[0].pCurrent`,
+            // declared `void (*)(void)` and first holding the local
+            // `posixOpen`: `if (osOpen("/dev/null", 0, m) < 0)` had been
+            // `(*aSyscall[0].pCurrent)() < 0`, its arguments dropped and a
+            // `void` compared, C that doesn't compile. Change 962,
+            // `KIRE_CALL_IN_EXPR_USED_OFF`.)
+            Expr::Call(c, args) => {
+                let prev = self.result_used.get();
+                if !crate::switches::on("KIRE_CALL_IN_EXPR_USED_OFF") {
+                    self.result_used.set(true);
+                }
+                let t = self.call_text(c, args);
+                self.result_used.set(prev);
+                (t, 16)
+            }
             Expr::Unknown(s) => (format!("__unknown(\"{}\")", escape(s)), 16),
             Expr::Literal(s) => (s.clone(), 16),
         }
@@ -1813,6 +1848,9 @@ impl Printer<'_> {
         // C that compiles: through a `void*` as the width read.
         if self.ctx.compilable.get() && self.void_pointer(a) {
             return (format!("*({}*){}", type_of(*w, *fl), self.expr(a, 15)), 15);
+        }
+        if let Some(s) = self.biased_index(a, *w, *fl) {
+            return (s, 16);
         }
         if let Some(s) = self.access_text(a, *w, *fl) {
             // (`*p` binds less tightly than a member after it: `(*argv)->flags`,
@@ -2169,10 +2207,25 @@ impl Printer<'_> {
                         // (Only where C's arithmetic in 32 bits can overflow:
                         // not `dl * 2` of an 8-bit `dl`, nor a product with a
                         // 64-bit variable, which C widens anyway.)
-                        let width_of = |x: &Expr| match *x {
+                        let var_width = |x: &Expr| match *x {
                             Expr::Loc(Loc::Reg(r)) if !self.vector(r) => Some(self.declared_width(r, 0)),
                             Expr::Loc(Loc::Web(r, n)) if !self.vector(r) => Some(self.declared_width(r, n)),
                             _ => None,
+                        };
+                        // (Or such a variable masked by a constant of 32
+                        // bits, which C still computes in 32: `ubfiz x2, x8,
+                        // #4, #32` of a 32-bit `w8` read 64 bits wide
+                        // elsewhere, `(w8 & 0xffffffff) << 4`; FreeBSD
+                        // AArch64 Lua's `luaH_free`. Item 7,
+                        // `KIRE_MASKED_VAR_WIDEN_OFF`.)
+                        let width_of = |x: &Expr| match x {
+                            Expr::Bin(BinOp::And | BinOp::Or | BinOp::Xor, v, c, _)
+                                if !crate::switches::on("KIRE_MASKED_VAR_WIDEN_OFF")
+                                    && matches!(**c, Expr::Const(k, _) if k <= 0xffff_ffff) =>
+                            {
+                                var_width(v)
+                            }
+                            _ => var_width(x),
                         };
                         match width_of(a) {
                             Some(dw) if dw < 8 => {
@@ -2959,6 +3012,48 @@ impl Printer<'_> {
         (format!("({}){}", int_type(*t, true), inner), 15)
     }
 
+    /// An address a few elements below a stack array plus an index, read
+    /// or written: the array (`ftab[rax - 3]`, not
+    /// `((int32_t*)&var_4e4)[rax]` or `(&var_668[97])[rax]`, a variable of
+    /// its own C may put anywhere, or the end of the array below: bzip2's
+    /// `fallbackSort` wrote past them). Item 7, `KIRE_BELOW_ARRAY_INDEX_OFF`.
+    pub(super) fn biased_index(&self, a: &Expr, w: u8, fl: bool) -> Option<String> {
+        let Expr::Bin(BinOp::Add, base, _, _) = a else { return None };
+        let Expr::StackAddr(o) = **base else { return None };
+        // (Not a variable's own start, an array indexed from its first
+        // element (`apOld[i]`, not `apNew[i - 4]` for the array after it).)
+        if crate::switches::on("KIRE_BELOW_ARRAY_INDEX_OFF")
+            || self.direct_slots.contains(&o)
+            || self.stack_vars.contains_key(&o)
+            || crate::decompile::typing::Types::stack_var(self, o).is_some_and(|(s, _)| s == o)
+            // (Nor more than one element before the end of another
+            // variable the debug information gives: clang OpenSSL's
+            // `ossl_gf_mul` reads `(&aa[1])[j]` for `j` up to 2, all inside
+            // `uint64_t aa[4]`, which had been written `bbb[j - 3]` for the
+            // array after it, an index C doesn't allow, and clang then
+            // ordered those reads apart from the writes to `aa`. From the
+            // last element on, the array after it is still meant:
+            // FreeBSD bzip2's `fallbackSort` reads `(&ftabCopy[255])[sp]`
+            // for its `stackLo[sp - 1]`. Change 961,
+            // `KIRE_BELOW_ARRAY_INSIDE_OFF`.)
+            || (!crate::switches::on("KIRE_BELOW_ARRAY_INSIDE_OFF")
+                && crate::decompile::typing::Types::stack_var(self, o).is_some_and(|(s, t)| {
+                    s + i64::from(t.size) - o > i64::from(w)
+                        && self
+                            .var_info(crate::decompile::typing::Var::Stack(s))
+                            .is_some_and(|v| v.debug && v.name.is_some())
+                }))
+        {
+            return None;
+        }
+        let (start, k) = super::vars::biased_base(o, w, &Default::default(), &self.stack_vars)?;
+        self.biasing.set(true);
+        let r = self.index(a, w, fl);
+        self.biasing.set(false);
+        let name = self.slot_name(start);
+        r.filter(|t| t.starts_with(&format!("{name}[")) && t.ends_with(&format!(" - {k}]")))
+    }
+
     /// `base + i * size` read with that size: `base[i]`, with `base` cast
     /// to a pointer to the element type unless it is a named array.
     pub(super) fn index(&self, a: &Expr, w: u8, fl: bool) -> Option<String> {
@@ -3056,6 +3151,17 @@ impl Printer<'_> {
                 }
             }
         };
+        if self.biasing.get()
+            && let Expr::StackAddr(o) = *base
+            && let Some((start, k)) = super::vars::biased_base(o, w, &Default::default(), &self.stack_vars)
+            && self.stack_vars.get(&start).and_then(|t| t.pointee.as_deref()).is_some_and(|p| {
+                (p.kind == crate::decompile::proto::TKind::Float) == fl
+            })
+            && !self.direct_slots.contains(&o)
+        {
+            let idx = if idx.contains(' ') { format!("({idx})") } else { idx };
+            return Some(format!("{}[{idx} - {k}]", self.slot_name(start)));
+        }
         if let Expr::Global(g) = *base
             && (self.ctx.string_at)(g).is_none()
             && let Some(n) = (self.ctx.name_at)(g)

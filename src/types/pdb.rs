@@ -615,10 +615,15 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
             _ => {}
         }
     }
-    let arm64 = matches!(
+    let is_arm64 = matches!(
         pdb.debug_information().and_then(|d| d.machine_type()),
         Ok(pdb2::MachineType::Arm64)
-    ) && !crate::switches::on("KIRE_PDB_ARM64_STRUCT_REGS_OFF");
+    );
+    let arm64 = is_arm64 && !crate::switches::on("KIRE_PDB_ARM64_STRUCT_REGS_OFF");
+    // (ARM64's locals are `S_LOCAL`s with a range relative to sp or x29,
+    // `S_DEFRANGE_REGISTER_REL`, not `S_REGREL32`s as x64's: read too,
+    // change 957, `KIRE_PDB_ARM64_LOCALS_OFF`.)
+    let arm64_locals = is_arm64 && !crate::switches::on("KIRE_PDB_ARM64_LOCALS_OFF");
     let cx = Cx {
         finder: &finder,
         sizes: &sizes,
@@ -649,12 +654,14 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
         // the S_LOCAL being read.
         let mut locals: Vec<ProtoLocal> = Vec::new();
         let mut framed: Vec<(i64, String, CType)> = Vec::new();
+        let mut a64: Vec<ProtoLocal> = Vec::new();
         let mut frame_base: Option<Base> = None;
         let mut pending: Option<(String, TypeIndex)> = None;
         let finish = |cur: &mut Option<(u64, Proto, pdb2::SymbolIndex)>,
                       local_params: &mut Vec<String>,
                       regrel: &mut Vec<String>,
                       locals: &mut Vec<ProtoLocal>,
+                      a64: &mut Vec<ProtoLocal>,
                       framed: &mut Vec<(i64, String, CType)>,
                       frame_base: Option<Base>,
                       out: &mut Vec<(u64, Proto)>| {
@@ -664,6 +671,36 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                     mine.push(b.local(o, n, t));
                 }
             }
+            // (ARM64's locals from sp or x29, read since change 957: not
+            // where another local of another type is, one place two
+            // variables use in turn (MSVC ARM64 SQLite's `resolveExprStep`:
+            // its `FuncDef* pDef` and the `double r` of the inlined
+            // `exprProbability`, which the frame's locals gave before):
+            // the others kept as they were, and those left to the code.)
+            let rel = std::mem::take(a64);
+            // (Types that hold the same bits the same way, `lua_Integer
+            // n` and `size_t l` in Lua's `luaB_tonumber`, aren't a clash:
+            // the first is kept.)
+            let alike = |a: &CType, b: &CType| {
+                let class = |t: &CType| match t.kind {
+                    TKind::Int | TKind::Uint => 0,
+                    TKind::Float => 1,
+                    TKind::Pointer => 2,
+                    _ => 3,
+                };
+                a.text == b.text || (a.size == b.size && class(a) == class(b) && class(a) < 3)
+            };
+            let clash = |l: &ProtoLocal, among: &[ProtoLocal]| {
+                among.iter().any(|m| {
+                    m.offset == l.offset && m.from_fp == l.from_fp && m.after_prologue == l.after_prologue && !alike(&m.ty, &l.ty)
+                })
+            };
+            let kept: Vec<ProtoLocal> = rel
+                .iter()
+                .filter(|l| !clash(l, &mine) && !clash(l, &rel))
+                .cloned()
+                .collect();
+            mine.extend(kept);
             if let Some((a, mut p, _)) = cur.take() {
                 for l in mine {
                     if !p
@@ -720,6 +757,7 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                     &mut local_params,
                     &mut regrel,
                     &mut locals,
+                    &mut a64,
                     &mut framed,
                     frame_base,
                     &mut out,
@@ -732,6 +770,7 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                         &mut local_params,
                         &mut regrel,
                         &mut locals,
+                        &mut a64,
                         &mut framed,
                         frame_base,
                         &mut out,
@@ -774,6 +813,22 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                         framed.push((offset as i64, name, cx.ctype(ty, ptr, 0)));
                     }
                 }
+                Ok(pdb2::SymbolData::DefRangeRegisterRelative(d)) if cur.is_some() && arm64_locals => {
+                    // CV_ARM64_SP (81), CV_ARM64_FP (79, x29); the whole
+                    // variable (not one member of a struct kept apart).
+                    let b = match d.base_register.0 {
+                        81 => Some(Base::Sp),
+                        79 => Some(Base::Fp),
+                        _ => None,
+                    };
+                    if let Some(b) = b
+                        && d.spilled_udt_member == 0
+                        && d.offset_parent == 0
+                        && let Some((name, ty)) = pending.take()
+                    {
+                        a64.push(b.local(i64::from(d.offset_base_pointer), name, cx.ctype(ty, ptr, 0)));
+                    }
+                }
                 Ok(pdb2::SymbolData::RegisterRelative(r)) if cur.is_some() => {
                     let name = r.name.to_string().into_owned();
                     // CV_REG_ESP, CV_AMD64_RSP; CV_REG_EBP.
@@ -799,6 +854,7 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
             &mut local_params,
             &mut regrel,
             &mut locals,
+            &mut a64,
             &mut framed,
             frame_base,
             &mut out,

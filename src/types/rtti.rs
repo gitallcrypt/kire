@@ -110,15 +110,27 @@ pub(crate) fn msvc_name(td: &str) -> Option<(Kind, String)> {
             .strip_prefix("class ")
             .or_else(|| d.strip_prefix("struct "))
             .unwrap_or(d);
+        let d = d.replace("`anonymous namespace'", "anonymous_namespace");
         if !d.contains('`') {
-            return Some((kind, d.to_string()));
+            return Some((kind, d));
         }
     }
     // Plain names: Dog@zoo@@ -> zoo::Dog.
     let body = td[4..].strip_suffix("@@")?;
-    let mut parts: Vec<&str> = body.split('@').collect();
+    let mut parts: Vec<&str> = body.split('@').filter(|p| !p.is_empty()).collect();
     parts.reverse();
-    Some((kind, parts.join("::")))
+    let joined = parts
+        .into_iter()
+        .map(|p| {
+            if p.starts_with("?A0x") {
+                "anonymous_namespace"
+            } else {
+                p
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("::");
+    Some((kind, joined))
 }
 
 /// A Complete Object Locator: the class (its type descriptor), where in

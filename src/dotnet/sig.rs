@@ -184,8 +184,8 @@ impl TypeSig {
             }
             TypeSig::GenericInst { def, args, .. } => {
                 let raw = asm.short_type_name(*def);
-                let base = strip_generic_arity(&raw);
                 // System.Nullable<T> -> T?
+                let base = strip_generic_arity(&raw);
                 if (base == "Nullable" || base == "System.Nullable") && args.len() == 1 {
                     return format!(
                         "{}?",
@@ -196,7 +196,7 @@ impl TypeSig {
                     .iter()
                     .map(|a| a.format_cs(asm, type_gen_params, method_gen_params))
                     .collect();
-                format!("{base}<{}>", formatted_args.join(", "))
+                format_generic_type_name(&raw, &formatted_args)
             }
             TypeSig::Var(idx) => type_gen_params
                 .get(*idx as usize)
@@ -304,6 +304,50 @@ pub fn strip_generic_arity(name: &str) -> &str {
         Some(idx) if name[idx + 1..].chars().all(|c| c.is_ascii_digit()) => &name[..idx],
         _ => name,
     }
+}
+
+/// Format a CLI generic type name (including nested types like ``Outer`1.Inner``)
+/// with its formatted type arguments: ``Outer`1.Inner`` + `["T"]` -> `Outer<T>.Inner`.
+pub fn format_generic_type_name(raw: &str, formatted_args: &[String]) -> String {
+    if formatted_args.is_empty() {
+        return raw
+            .split('.')
+            .map(strip_generic_arity)
+            .collect::<Vec<_>>()
+            .join(".");
+    }
+    let mut idx = 0usize;
+    let mut segs: Vec<String> = Vec::new();
+    for seg in raw.split('.') {
+        if let Some((name, arity_str)) = seg.rsplit_once('`')
+            && !arity_str.is_empty()
+            && arity_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(arity) = arity_str.parse::<usize>()
+        {
+            if arity > 0 && idx + arity <= formatted_args.len() {
+                segs.push(format!(
+                    "{name}<{}>",
+                    formatted_args[idx..idx + arity].join(", ")
+                ));
+                idx += arity;
+            } else {
+                segs.push(name.to_string());
+            }
+        } else {
+            segs.push(seg.to_string());
+        }
+    }
+    if idx < formatted_args.len() {
+        let rest = formatted_args[idx..].join(", ");
+        if let Some(last) = segs.last_mut() {
+            last.push('<');
+            last.push_str(&rest);
+            last.push('>');
+        } else {
+            segs.push(format!("<{rest}>"));
+        }
+    }
+    segs.join(".")
 }
 
 /// Decoded method signature (MethodDef, MemberRef, StandAloneSig).
@@ -500,4 +544,29 @@ pub fn parse_method_spec_sig(blob: &[u8]) -> Option<Vec<TypeSig>> {
         args.push(parse_type_sig(blob, &mut pos, 0)?);
     }
     Some(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_generic_type_formatting() {
+        assert_eq!(strip_generic_arity("List`1"), "List");
+        assert_eq!(
+            format_generic_type_name("List`1", &["string".into()]),
+            "List<string>"
+        );
+        assert_eq!(
+            format_generic_type_name(
+                "System.Collections.Concurrent.ConcurrentStack`1.Node",
+                &["T".into()]
+            ),
+            "System.Collections.Concurrent.ConcurrentStack<T>.Node"
+        );
+        assert_eq!(
+            format_generic_type_name("Outer`1.Inner`2", &["K".into(), "V".into(), "W".into()]),
+            "Outer<K>.Inner<V, W>"
+        );
+    }
 }

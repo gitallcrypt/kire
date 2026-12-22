@@ -2102,7 +2102,11 @@ class Machine:
             uc.reg_write(UC_X86_REG_RSP, sp + 8)
             uc.reg_write(UC_X86_REG_RIP, struct.unpack("<Q", uc.mem_read(sp, 8))[0])
             return
-        if name in ("_guard_dispatch_icall", "_guard_dispatch_icall_nop") and self.x86:
+        # (A second dispatch thunk in a stripped copy, named after its
+        # address too, `_guard_dispatch_icall_14002c510`: Kire names each
+        # `jmp [__guard_dispatch_icall_fptr]` so since change 959.)
+        if self.x86 and (name in ("_guard_dispatch_icall", "_guard_dispatch_icall_nop")
+                         or re.fullmatch(r"_guard_dispatch_icall_[0-9a-f]+", name or "")):
             uc.reg_write(UC_X86_REG_RIP, uc.reg_read(UC_X86_REG_RAX))
             return
         # GCC's `.cold` part of a function (jumped to, not called): part of

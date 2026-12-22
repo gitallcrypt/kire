@@ -1782,7 +1782,7 @@ fn pe(obj: &Obj, out: &mut Vec<Fact>) {
     } else if has("msvcrt.dll") {
         out.push(fact(
             rt,
-            "msvcrt.dll (the system's C runtime: MinGW, or old Visual C++)",
+            "msvcrt.dll (Windows system C runtime: inbox Windows, MinGW, or old Visual C++)",
             true,
             "imports msvcrt.dll",
         ));

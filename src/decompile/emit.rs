@@ -1508,7 +1508,7 @@ fn types_c(
             && env.typedefs.get(n).is_none_or(|t| t.text == *n)
             && named.insert(n.clone())
         {
-            let _ = writeln!(out, "typedef int32_t {};", sanitize(n, odd));
+            let _ = writeln!(out, "typedef {} {};", enum_int(env, n), sanitize(n, odd));
         }
     }
     // Typedefs and structs, each after what it needs: the typedefs it
@@ -1524,6 +1524,31 @@ fn types_c(
         e.need(n, 0);
     }
     e.out
+}
+
+/// The integer an enum is declared as: one of its size (UCRT's `enum
+/// class locale_status : unsigned char` is one byte, and as `int32_t` it
+/// moved every field after it in `__crt_cached_ptd_host`), unsigned
+/// unless an enumerator is negative; four bytes stay `int32_t`
+/// (`KIRE_ENUM_SIZE_OFF`: all `int32_t` as before).
+fn enum_int(env: &TypeEnv, n: &str) -> &'static str {
+    let size = env.enums.get(n).copied().unwrap_or(4);
+    if crate::switches::on("KIRE_ENUM_SIZE_OFF") {
+        return "int32_t";
+    }
+    let signed = env
+        .enumerators
+        .get(n)
+        .is_some_and(|m| m.iter().any(|(_, v)| *v < 0));
+    match (size, signed) {
+        (1, false) => "uint8_t",
+        (1, true) => "int8_t",
+        (2, false) => "uint16_t",
+        (2, true) => "int16_t",
+        (8, false) => "uint64_t",
+        (8, true) => "int64_t",
+        _ => "int32_t",
+    }
 }
 
 struct Emit<'a> {
@@ -1774,10 +1799,34 @@ fn seq_text(
             "unsigned int"
         }
     };
+    // (Each unit's bits as one type as wide as they reach: `unsigned
+    // char` for a byte's (MSVC gives an `unsigned int` bit field four
+    // bytes, packed or not: UCRT's `__crt_lowio_handle_data`, whose
+    // `unicode : 1` flags share a byte, was 0x40 bytes, not 0x38, and
+    // x86's `__acrt_lowio_destroy_handle_array` stepped through its array
+    // by the wrong size). Change 959, `KIRE_BIT_UNIT_TYPE_OFF`.)
+    let mut reach: HashMap<u32, u32> = HashMap::default();
+    for f in fields {
+        if let Some((bo, bits)) = f.bits {
+            let e = reach.entry(f.offset).or_insert(0);
+            *e = (*e).max(bo + bits);
+        }
+    }
+    let unit_type = |unit: u32, n: u32| -> &'static str {
+        if crate::switches::on("KIRE_BIT_UNIT_TYPE_OFF") {
+            return bit_type(n);
+        }
+        match reach.get(&unit).copied().unwrap_or(n) {
+            0..=8 => "unsigned char",
+            9..=16 => "unsigned short",
+            _ => bit_type(n),
+        }
+    };
     for f in fields {
         if let Some((bo, bits)) = f.bits {
             // A bit field: in the unit at its offset.
             let unit = f.offset;
+            let bit_type = |n: u32| unit_type(unit, n);
             match bit_at {
                 Some((u, next)) if u == unit && bo >= next => {
                     if bo > next {
@@ -3937,6 +3986,26 @@ mod tests {
         assert_eq!(lambda_names("no lambdas"), "no lambdas");
     }
 
+    /// An enum declared as an integer of its size: UCRT's one-byte
+    /// `locale_status` as `uint8_t`, not `int32_t`, which moved the
+    /// fields after it (change 956).
+    #[test]
+    fn an_enum_declared_by_its_size() {
+        let mut env = TypeEnv::default();
+        env.enums.insert("__crt_cached_ptd_host__locale_status".into(), 1);
+        env.enums.insert("small".into(), 1);
+        env.enumerators.insert("small".into(), vec![("NEG".into(), -1), ("POS".into(), 1)]);
+        env.enums.insert("wide".into(), 2);
+        env.enums.insert("plain".into(), 4);
+        env.enums.insert("big".into(), 8);
+        assert_eq!(enum_int(&env, "__crt_cached_ptd_host__locale_status"), "uint8_t");
+        assert_eq!(enum_int(&env, "small"), "int8_t");
+        assert_eq!(enum_int(&env, "wide"), "uint16_t");
+        assert_eq!(enum_int(&env, "plain"), "int32_t");
+        assert_eq!(enum_int(&env, "big"), "uint64_t");
+        assert_eq!(enum_int(&env, "unknown"), "int32_t");
+    }
+
     /// The arguments each call passes, nested calls, strings and all
     /// (change 501).
     #[test]
@@ -4368,7 +4437,9 @@ int64_t g(void)
             incomplete: false,
         };
         let t = record_text("struct info", &r, &Renames::default());
-        assert!(t.contains("unsigned int orphan : 1;"), "{t}");
+        // (A byte's bits as `unsigned char`: MSVC gives `unsigned int`'s
+        // four bytes, change 959.)
+        assert!(t.contains("unsigned char orphan : 1;"), "{t}");
         assert!(
             t.ends_with("} __attribute__((packed, aligned(8), gcc_struct));\n"),
             "{t}"
@@ -4415,8 +4486,8 @@ int64_t g(void)
             "int x;",
             "int y;",
             "long z;",
-            "unsigned int a : 4;",
-            "unsigned int b : 4;",
+            "unsigned char a : 4;",
+            "unsigned char b : 4;",
         ] {
             assert!(t.contains(m), "{m} missing:\n{t}");
         }

@@ -4267,6 +4267,22 @@ impl<'a> Lifter<'a> {
                             tail: true,
                             hints: Default::default(),
                         });
+                    } else if self.bits == 64
+                        && let Callee::Ptr(Expr::Loc(Loc::Reg(RAX))) = follow_thunks(self.ctx, tgt, self.bits)
+                    {
+                        // A jump to Control Flow Guard's dispatch: the tail
+                        // call through rax (change 958).
+                        let (clobbers, arg_regs) = call_regs(self.conv);
+                        out.push(StmtKind::Call {
+                            ret: Some(Loc::Reg(RAX)),
+                            ret2: None,
+                            callee: Callee::Ptr(Expr::reg(RAX)),
+                            args: Vec::new(),
+                            clobbers,
+                            arg_regs,
+                            tail: true,
+                            hints: Default::default(),
+                        });
                     } else {
                         out.push(StmtKind::Jump(tgt));
                     }
@@ -5574,6 +5590,11 @@ impl<'a> Lifter<'a> {
             OpKind::Memory => {
                 let a = self.addr(ins);
                 if let Expr::Global(slot) = a {
+                    // (x64: `call [__guard_dispatch_icall_fptr]`, the call
+                    // through rax, change 958.)
+                    if self.bits == 64 && guard_dispatch_slot(self.ctx, slot) {
+                        return Callee::Ptr(Expr::reg(RAX));
+                    }
                     // One of the binary's functions, through its GOT slot.
                     if let Some(t) = super::code_in_slot(self.ctx, slot) {
                         return follow_thunks(self.ctx, t, self.bits);
@@ -5791,6 +5812,12 @@ fn sse_intrinsic(m: Mnemonic) -> Option<(&'static str, VecForm)> {
 
 /// A call to a thunk that only jumps on (MSVC's incremental linking
 /// table, `jmp [__imp_X]` stubs): a call to where it jumps.
+/// Control Flow Guard's dispatch pointer, `__guard_dispatch_icall_fptr`
+/// (the load configuration's).
+fn guard_dispatch_slot(ctx: &Ctx, slot: u64) -> bool {
+    ctx.guard_ptrs.is_some_and(|(_, d)| d != 0 && d == slot) && !crate::switches::on("KIRE_GUARD_THUNK_OFF")
+}
+
 pub(crate) fn follow_thunks(ctx: &Ctx, mut t: u64, bits: u32) -> Callee {
     for _ in 0..4 {
         let Some(code) = (ctx.code_from)(t, 6) else {
@@ -5815,6 +5842,15 @@ pub(crate) fn follow_thunks(ctx: &Ctx, mut t: u64, bits: u32) -> Callee {
                 } else {
                     v as u64
                 };
+                // (x64: Control Flow Guard's dispatch, `jmp
+                // [__guard_dispatch_icall_fptr]`, `_guard_dispatch_icall`,
+                // which the C runtime calls and jumps to directly (its
+                // `__acrt_AreFileApisANSI`): the call through rax it stands
+                // for, not one to `_guard_dispatch_icall_nop` whose target
+                // and result were lost. Change 958, `KIRE_GUARD_THUNK_OFF`.)
+                if bits == 64 && guard_dispatch_slot(ctx, slot) {
+                    return Callee::Ptr(Expr::reg(RAX));
+                }
                 // A stub to one of the binary's functions: that function.
                 if let Some(target) = super::code_in_slot(ctx, slot) {
                     t = target;
@@ -7144,7 +7180,19 @@ pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(
             call_seen = true;
             in_prologue = false;
         }
-        if bits == 32 && is_call {
+        // Control Flow Guard check (`call DWORD PTR [___guard_check_icall_fptr]`):
+        // passes the target in ecx and neither consumes nor cleans up the stack
+        // arguments already pushed for the indirect call that follows it.
+        let is_cfg_check = bits == 32
+            && is_call
+            && !crate::switches::on("KIRE_GUARD_CALLS_KEPT")
+            && ins.op0_kind() == OpKind::Memory
+            && ins.memory_base() == Register::None
+            && ins.memory_index() == Register::None
+            && ctx
+                .guard_ptrs
+                .is_some_and(|(check, _)| check != 0 && ins.memory_displacement64() == check);
+        if bits == 32 && is_call && !is_cfg_check {
             let next = addrs.get(k + 1).and_then(|n| d.insns.get(n));
             // (The instructions after that, for a run of pops.)
             let after: Vec<&Instruction> = (k + 2..k + 6)

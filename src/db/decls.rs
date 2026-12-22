@@ -368,19 +368,7 @@ fn own_debug_env(conn: &Connection, binary_id: i64) -> Result<Arc<TypeEnv>, Stri
     env.unit_defs = std::sync::Arc::new(unit_defs(&types, &files));
     // Global variables.
     {
-        let mut st = conn
-            .prepare("SELECT address, name, type FROM debug_globals WHERE binary_id = ?1")
-            .map_err(e)?;
-        let rows = st
-            .query_map([binary_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(e)?;
-        let globals: Vec<(u64, String, String)> = rows.flatten().collect();
+        let globals = debug_global_names(conn, binary_id)?;
         env.add_globals(&globals, abi);
     }
     let env = Arc::new(env);
@@ -2218,4 +2206,64 @@ pub fn type_users_text(v: &serde_json::Value) -> String {
         out.push_str("  (more than shown)\n");
     }
     out
+}
+
+/// The debug information's global variables, as C that compiles names
+/// them: address, name, type.
+/// (A function's static, which the debug information names `a` or
+/// `nextage`: named as its symbol is, `a.61` (gcc) or `sweepgen.nextage`
+/// (clang), as C that compiles declares it and as before the debug
+/// information gave its type. Without a symbol of the name (MinGW's): a
+/// name two of them have taken apart by the address, `a_14009c3e0`, and
+/// added to the names the side-by-side run looks up (`recompile`). Change
+/// 963, `KIRE_DWARF_LOCAL_STATICS_OFF`.)
+pub(crate) fn debug_global_names(conn: &Connection, binary_id: i64) -> Result<Vec<(u64, String, String)>, String> {
+    let mut st = conn
+        .prepare("SELECT address, name, type FROM debug_globals WHERE binary_id = ?1")
+        .map_err(e)?;
+    let rows = st
+        .query_map([binary_id], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .map_err(e)?;
+    let mut globals: Vec<(u64, String, String)> = rows.flatten().collect();
+    if crate::switches::on("KIRE_DWARF_LOCAL_STATICS_OFF") {
+        return Ok(globals);
+    }
+    let mut st = conn
+        .prepare("SELECT address, name FROM symbols WHERE binary_id = ?1 AND address IS NOT NULL")
+        .map_err(e)?;
+    let mut at: HashMap<u64, Vec<String>> = HashMap::default();
+    for (a, n) in st
+        .query_map([binary_id], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))
+        .map_err(e)?
+        .flatten()
+    {
+        at.entry(a).or_default().push(n);
+    }
+    let mut unnamed: Vec<usize> = Vec::new();
+    for (i, (a, n, _)) in globals.iter_mut().enumerate() {
+        let names = at.get(a).map(|v| v.as_slice()).unwrap_or(&[]);
+        if names.iter().any(|s| s == n) {
+            continue;
+        }
+        let local = names.iter().find(|s| {
+            s.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('.') && r[1..].bytes().all(|b| b.is_ascii_digit()))
+                || s.strip_suffix(n.as_str()).is_some_and(|r| r.ends_with('.') && r.len() > 1)
+        });
+        match local {
+            Some(s) => *n = s.clone(),
+            None => unnamed.push(i),
+        }
+    }
+    let mut count: HashMap<String, usize> = HashMap::default();
+    for (_, n, _) in &globals {
+        *count.entry(n.clone()).or_default() += 1;
+    }
+    let symbol_names: HashSet<&str> = at.values().flatten().map(|s| s.as_str()).collect();
+    for i in unnamed {
+        let (a, n, _) = &mut globals[i];
+        if count.get(n.as_str()).is_some_and(|c| *c > 1) || symbol_names.contains(n.as_str()) {
+            *n = format!("{n}_{a:x}");
+        }
+    }
+    Ok(globals)
 }

@@ -349,6 +349,17 @@ pub fn find_with(
             .enumerate()
             .map(|(i, f)| (f.address, i))
             .collect();
+        // Name ReadyToRun (R2R) native compiled methods from READYTORUN_HEADER.
+        for &(rva, mtok) in &asm.r2r_entry_points {
+            let va = asm.image_base + rva as u64;
+            if let Some(&idx) = idx_by_va.get(&va)
+                && out.list[idx].name.is_none()
+                && let Some(m) = asm.method_by_tok(mtok)
+            {
+                out.list[idx].name = Some(format!("{} [R2R]", asm.method_qualified_name(m)));
+                out.list[idx].name_rank = 3;
+            }
+        }
         for m in &asm.methods {
             if m.rva == 0 {
                 continue;
@@ -3865,6 +3876,7 @@ fn name_msvc_helpers(obj: &Obj, list: &mut [Function]) -> Option<(u64, u64)> {
         ("__dtol3", pat("f6 05 ?? ?? ?? ?? 20 75 15 c5 fa 7e c0 62 f1 fd 08 7a c0 c5 f9 7e c0 c4 e3 79 16 c2 01 c3")),
         ("__dtoul3", pat("83 c4 f8 f2 0f 11 04 24 8b 54 24 04 83 c4 08 81 fa 00 00 e0 41 73 07 f2 0f 2c c0 33 d2 c3 81 fa 00 00 f0 43")),
     ];
+    let guard = crate::types::guard_pointers(obj);
     for f in list.iter_mut() {
         if f.name.is_some() || f.import.is_some() {
             continue;
@@ -3875,7 +3887,22 @@ fn name_msvc_helpers(obj: &Obj, list: &mut [Function]) -> Option<(u64, u64)> {
         let code = &sec.data[(f.address - sec.vma) as usize..];
         let code = &code[..code.len().min(64)];
         let name = match obj.arch {
-            Arch::X86_64 => x64.iter().find(|(_, p)| matches(code, p)).map(|(n, _)| *n),
+            Arch::X86_64 => x64.iter().find(|(_, p)| matches(code, p)).map(|(n, _)| *n).or_else(|| {
+                // (`jmp [__guard_dispatch_icall_fptr]`, the load
+                // configuration's dispatch pointer: `_guard_dispatch_icall`,
+                // named without a PDB as with one, so the C runtime's
+                // calls to it read as the calls through rax they are, in
+                // stripped copies as with the PDB. Change 959,
+                // `KIRE_GUARD_THUNK_OFF`.)
+                let (_, dispatch) = guard?;
+                (dispatch != 0
+                    && code.len() >= 6
+                    && code[0] == 0xff
+                    && code[1] == 0x25
+                    && (f.address as i64 + 6 + i32::from_le_bytes([code[2], code[3], code[4], code[5]]) as i64) as u64 == dispatch
+                    && !crate::switches::on("KIRE_GUARD_THUNK_OFF"))
+                .then_some("_guard_dispatch_icall")
+            }),
             Arch::X86 => x86.iter().find(|(_, p)| matches(code, p)).map(|(n, _)| *n),
             Arch::Aarch64 => {
                 // __chkstk: ldr x17, [x18, #16]; subs x16, sp, x15, lsl #4;

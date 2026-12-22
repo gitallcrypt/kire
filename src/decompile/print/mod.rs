@@ -115,6 +115,11 @@ pub struct Printer<'a> {
     stack_vars: BTreeMap<i64, super::proto::CType>,
     /// Where stack arrays walked by a pointer end (`walked_arrays`).
     walked_ends: HashSet<i64>,
+    /// Stack slots read or written as a variable (not only through an
+    /// address): not a base below an array (`vars::biased_base`).
+    direct_slots: HashSet<i64>,
+    /// `index` asked for an array below which its base is (`biased_index`).
+    biasing: std::cell::Cell<bool>,
     /// Stack slots read whole somewhere (their offset and width).
     read_slots: HashSet<(i64, u8)>,
     /// The types declared (debug information, the project's declarations).
@@ -591,8 +596,10 @@ fn constant(v: u64, w: u8) -> String {
     // A negative number that is no bit pattern: as one (`-1001000`, Lua's
     // `LUA_REGISTRYINDEX`, not `0xfff0b9d8`); a mask stays in hex
     // (`0xffffff00`, `0xffefffff`: what it clears is a run of bits, or
-    // two). Change 531, `KIRE_NEGATIVE_HEX`.
-    if s < 0 && s > -0x8000_0000 && !crate::switches::on("KIRE_NEGATIVE_HEX") {
+    // two), as do Windows HRESULT (`0x8xxxxxxx`) and NTSTATUS (`0xcxxxxxxx`)
+    // error codes. Change 531, `KIRE_NEGATIVE_HEX`.
+    let is_win_status = w == 4 && matches!((v as u32) >> 28, 0x8 | 0xc | 0xe);
+    if s < 0 && s > -0x8000_0000 && !is_win_status && !crate::switches::on("KIRE_NEGATIVE_HEX") {
         let cleared = !v & mask(u64::MAX, w);
         let low = cleared & cleared.wrapping_neg();
         let run = cleared.wrapping_add(low) & cleared == 0;
@@ -954,6 +961,17 @@ impl<'a> Printer<'a> {
                 .iter()
                 .map(|(o, t)| o + t.size as i64)
                 .collect(),
+            biasing: Default::default(),
+            direct_slots: f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .flat_map(|st| st.defs().into_iter().chain(st.uses()))
+                .filter_map(|l| match l {
+                    Loc::Stack(s, _) => Some(s),
+                    _ => None,
+                })
+                .collect(),
             read_slots: {
                 let mut r = HashSet::default();
                 for b in &f.blocks {
@@ -1216,6 +1234,12 @@ impl<'a> Printer<'a> {
             })
     }
 
+    /// C that compiles: an operand C takes for a pointer, whose bits an
+    /// `&`, `|` or `^` takes (change 962, `KIRE_PTR_BITS_ANY_OFF`).
+    fn any_ptr_bits(&self, e: &Expr) -> bool {
+        self.ctx.compilable.get() && !crate::switches::on("KIRE_PTR_BITS_ANY_OFF") && self.c_pointer(e)
+    }
+
     /// A pointer to a struct only declared (not `void*`).
     fn opaque_pointer(&self, e: &Expr) -> bool {
         let Some(t) = super::typing::expr_type(self, e) else {
@@ -1240,6 +1264,15 @@ impl<'a> Printer<'a> {
             return None;
         }
         let mut p = t.pointee.as_deref()?.clone();
+        // A struct or union with no name: its pointer is declared `void*`
+        // (`declare`), so stepped and offset by bytes, not by its elements
+        // (`r14 += 6` stepped `&a[0].fg`, a 4-byte struct of bit fields, by
+        // 6 bytes in C where the binary steps 24: SQLite's
+        // `wherePathMatchSubqueryOB` read past its items).
+        // Item 7, `KIRE_VOID_STEP_ELEMS`.
+        if p.text.contains("{...}") && !crate::switches::on("KIRE_VOID_STEP_ELEMS") {
+            return None;
+        }
         if p.size == 0
             && let Some(r) = self.env.record_of(&p)
         {
@@ -2210,6 +2243,7 @@ impl Printer<'_> {
     pub(super) fn slot_type(&self, o: i64) -> Option<super::proto::CType> {
         self.var_info(super::typing::Var::Stack(o))
             .and_then(|v| v.ty.clone())
+            .filter(|t| !self.grown_array(o, t))
             .or_else(|| self.stack_vars.get(&o).cloned())
             .or_else(|| self.inferred.borrow().get(&super::typing::Var::Stack(o)).cloned())
             .or_else(|| {
@@ -2217,6 +2251,23 @@ impl Printer<'_> {
                     .get(&o)
                     .and_then(|i| self.param_decl(*i))
                     .map(|d| d.1.clone())
+            })
+    }
+
+    /// A one-element array the typing inferred for a slot (not debug
+    /// information's), where an array read with an index was found
+    /// longer (`int32_t var_388[1]` for FreeBSD AArch64 bzip2's
+    /// `stackLo[100]`): the longer one. Item 7,
+    /// `KIRE_INDEXED_SLOT_HELD_OFF`.
+    fn grown_array(&self, o: i64, t: &super::proto::CType) -> bool {
+        !crate::switches::on("KIRE_INDEXED_SLOT_HELD_OFF")
+            && t.kind == super::proto::TKind::Aggregate
+            && t.pointee.as_deref().is_some_and(|p| p.size == t.size)
+            && !self.var_info(super::typing::Var::Stack(o)).is_some_and(|i| i.debug)
+            && self.stack_vars.get(&o).is_some_and(|g| {
+                g.kind == super::proto::TKind::Aggregate
+                    && g.size > t.size
+                    && g.pointee.as_deref().is_some_and(|p| p.size == t.size)
             })
     }
 
@@ -2236,6 +2287,7 @@ impl Printer<'_> {
                     .and_then(|i| i.ty.clone())
                 && v.text != t.text
                 && v.size > 0
+                && !self.grown_array(*start, &v)
             {
                 // (Past the declared variable's end, in the struct found
                 // there but not in it: another of the PDB's locals at those

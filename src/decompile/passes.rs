@@ -817,6 +817,17 @@ pub fn stack(f: &mut Func) {
             break;
         }
     }
+    // (Where the frame pointer is, where the unwind information didn't
+    // say (x64's does): one place it is set to, for locals the debug
+    // information gives from it (MSVC ARM64's x29). Change 957,
+    // `KIRE_PDB_ARM64_LOCALS_OFF`.)
+    if f.fp_offset.is_none()
+        && let Some(&(_, _, o)) = fp_sets.first()
+        && fp_sets.iter().all(|x| x.2 == o)
+        && !crate::switches::on("KIRE_PDB_ARM64_LOCALS_OFF")
+    {
+        f.fp_offset = Some(o);
+    }
     if fp_merged && let Some(r) = fp {
         for (b, si, o) in fp_sets {
             f.blocks[b].stmts[si].kind = StmtKind::Assign(r, Expr::StackAddr(o));
@@ -1543,6 +1554,21 @@ pub fn never_returns(f: &Func, gone: &dyn Fn(u64) -> bool) -> bool {
             .iter()
             .filter(|s| !matches!(s.kind, StmtKind::Nop))
             .collect();
+        // `RaiseException(0xE06D7363, ...)` (`_CxxThrowException`) or any call
+        // with `EXCEPTION_NONCONTINUABLE` (`flags & 1 != 0`) never returns,
+        // even when the compiler emits a dead epilogue `ret` after it.
+        if real.iter().any(|s| {
+            matches!(
+                &s.kind,
+                StmtKind::Call { callee: Callee::Named(n), args, .. }
+                    if n.trim_start_matches('_').split('@').next() == Some("RaiseException")
+                        && (matches!(args.first(), Some(Expr::Const(c, _)) if (*c as u32) == 0xe06d_7363)
+                            || matches!(args.get(1), Some(Expr::Const(fl, _)) if fl & 1 != 0))
+            )
+        }) {
+            ends_in_call = true;
+            continue;
+        }
         match real.last().map(|s| &s.kind) {
             // (A jump to a function that doesn't return, its `.cold` part
             // calling `abort`: Lua's `luaD_throw`, stripped, `jmp

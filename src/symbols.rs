@@ -973,6 +973,29 @@ pub fn got_info(obj: &Obj) -> GotInfo {
     };
     let versions = dyn_versions(obj);
     for (offset, r) in relocs {
+        // (A thread-local variable's slot holds its offset from the thread
+        // pointer, or its module's number, not its address: read as the
+        // slot it is, not as `&_ThreadRuneLocale`; FreeBSD AArch64
+        // bzip2's `bzopen_or_bzdopen`, whose inlined `isdigit` reads
+        // `*(tpidr_el0 + offset)`. Item 7, `KIRE_TLS_SLOT_NAMED`.)
+        if let object::RelocationFlags::Elf { r_type } = r.flags()
+            && {
+                use object::elf::*;
+                matches!(
+                    (obj.arch, r_type),
+                    (
+                        crate::model::Arch::X86_64,
+                        R_X86_64_DTPMOD64 | R_X86_64_DTPOFF64 | R_X86_64_TPOFF64 | R_X86_64_TLSDESC
+                    ) | (
+                        crate::model::Arch::Aarch64,
+                        R_AARCH64_TLS_DTPMOD | R_AARCH64_TLS_DTPREL | R_AARCH64_TLS_TPREL | R_AARCH64_TLSDESC
+                    )
+                )
+            }
+            && !crate::switches::on("KIRE_TLS_SLOT_NAMED")
+        {
+            continue;
+        }
         match r.target() {
             object::RelocationTarget::Symbol(idx) if idx.0 != 0 => {
                 if let Ok(sym) = dynsyms.symbol_by_index(idx) {

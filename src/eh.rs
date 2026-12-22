@@ -2556,17 +2556,32 @@ fn cxx32(
     while mem.bytes(h, 1)? == [0x90] && h < stub + 8 {
         h += 1;
     }
-    let b = mem.bytes(h, 10)?;
-    if b[0] != 0xb8 || b[5] != 0xe9 {
-        return None;
+    // Plain stub: `mov eax, FuncInfo; jmp __CxxFrameHandler3` (`b8 <fi> e9 <rel>`).
+    // With `/GS`, MSVC emits one or two `@__security_check_cookie@4` checks
+    // (`mov edx, [esp+8]; lea eax, [edx+0xc]; ...`) before `b8 <fi> e9 <rel>`.
+    let mut found = None;
+    let scan = mem.bytes(h, 56).or_else(|| mem.bytes(h, 10))?;
+    let max_off = if scan.starts_with(&[0x8b, 0x54, 0x24, 0x08]) {
+        scan.len().saturating_sub(10)
+    } else {
+        0
+    };
+    for off in 0..=max_off {
+        let b = &scan[off..off + 10];
+        if b[0] == 0xb8 && b[5] == 0xe9 {
+            let fi = u32::from_le_bytes([b[1], b[2], b[3], b[4]]) as u64;
+            if let Some(magic) = mem.u32(fi)
+                && FH3_MAGIC.contains(&magic)
+            {
+                let target = (h + off as u64 + 10)
+                    .wrapping_add(i32::from_le_bytes([b[6], b[7], b[8], b[9]]) as i64 as u64)
+                    & 0xffff_ffff;
+                found = Some((fi, target));
+                break;
+            }
+        }
     }
-    let fi = u32::from_le_bytes([b[1], b[2], b[3], b[4]]) as u64;
-    let target = (h + 10).wrapping_add(i32::from_le_bytes([b[6], b[7], b[8], b[9]]) as i64 as u64)
-        & 0xffff_ffff;
-    let magic = mem.u32(fi)?;
-    if !FH3_MAGIC.contains(&magic) {
-        return None;
-    }
+    let (fi, target) = found?;
     let max_state = t.i32(fi + 4)?.clamp(0, 10_000) as u64;
     let unwind_map = mem.u32(fi + 8)? as u64;
     let n_try = mem.u32(fi + 12)?.min(1000) as u64;

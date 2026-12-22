@@ -231,6 +231,36 @@ fn unit_types(
             continue;
         }
         let _ = top;
+        let mut local_static = false;
+        // (A variable inside a function's body: kept too, for a static
+        // one (`DW_OP_addr`, which the globals below take alone): Lua's
+        // `static const lu_byte nextage[]` in `sweepgen` was declared
+        // `extern int64_t sweepgen_nextage;` and indexed, C that doesn't
+        // compile. Change 963, `KIRE_DWARF_LOCAL_STATICS_OFF`.)
+        if !keep
+            && tag == dw::DW_TAG_variable
+            && matches!(parent, Some(None))
+            && !crate::switches::on("KIRE_DWARF_LOCAL_STATICS_OFF")
+        {
+            keep = true;
+            local_static = true;
+        }
+        // (And the types without a name such a variable may have inside
+        // the function, clang's `const lu_byte[7]` after `nextage`: an
+        // array, `const` or `volatile` of a type kept, never a name of
+        // the function's own that another function's type of that name
+        // would meet.)
+        if !keep
+            && matches!(
+                tag,
+                dw::DW_TAG_array_type | dw::DW_TAG_const_type | dw::DW_TAG_volatile_type | dw::DW_TAG_pointer_type
+            )
+            && matches!(parent, Some(None))
+            && !e.attrs().iter().any(|a| a.name() == dw::DW_AT_name)
+            && !crate::switches::on("KIRE_DWARF_LOCAL_STATICS_OFF")
+        {
+            keep = true;
+        }
         if !keep {
             stack.push((depth, None));
             continue;
@@ -309,6 +339,11 @@ fn unit_types(
                 }
                 _ => {}
             }
+        }
+        // (Only a static one, at an address.)
+        if local_static && n.addr.is_none_or(|a| a == 0) {
+            stack.push((depth, None));
+            continue;
         }
         let idx = nodes.len();
         if let Some(p) = parent_idx {
@@ -855,6 +890,8 @@ struct PDie {
     parent: Option<usize>,
     /// DW_AT_location that is DW_OP_fbreg N alone: N.
     fbreg: Option<i64>,
+    /// DW_AT_location that is DW_OP_bregR N alone: (R, N).
+    breg: Option<(u16, i64)>,
     /// DW_AT_frame_base: None, Some(None) for DW_OP_call_frame_cfa,
     /// Some(Some(r)) for DW_OP_reg r.
     frame_base: Option<Option<u16>>,
@@ -891,6 +928,17 @@ fn expr_bytes(v: &AttributeValue<Reader>) -> Option<Vec<u8>> {
         return None;
     };
     gimli::Reader::to_slice(&e.0).ok().map(|s| s.to_vec())
+}
+
+/// `DW_OP_bregR N` and nothing after it: (R, N).
+fn breg_of(b: &[u8]) -> Option<(u16, i64)> {
+    let r = *b.first()?;
+    if !(0x70..=0x8f).contains(&r) {
+        return None;
+    }
+    let mut c = b.to_vec();
+    c[0] = 0x91;
+    fbreg_of(&c).map(|n| (u16::from(r - 0x70), n))
 }
 
 /// `DW_OP_fbreg N` and nothing after it: N.
@@ -942,10 +990,13 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
             fp: Some((5, -4)),
             sp: Some(4),
         },
+        // (Its stack pointer, register 31: a variable at `DW_OP_breg31
+        // WSP+1092`, clang's for FreeBSD, from the stack pointer after the
+        // prologue. Item 7, `KIRE_A64_DWARF_SP_LOCALS_OFF`.)
         object::Architecture::Aarch64 => Frame {
             cfa: 0,
             fp: None,
-            sp: None,
+            sp: (!crate::switches::on("KIRE_A64_DWARF_SP_LOCALS_OFF")).then_some(31),
         },
         _ => Frame {
             cfa: 0,
@@ -1082,6 +1133,7 @@ fn unit_dies(
                 dw::DW_AT_location => {
                     d.located = true;
                     d.fbreg = expr_bytes(&v).and_then(|b| fbreg_of(&b));
+                    d.breg = expr_bytes(&v).and_then(|b| breg_of(&b));
                     if tag == dw::DW_TAG_formal_parameter {
                         let enc = unit.encoding();
                         if let AttributeValue::Exprloc(e) = &v {
@@ -1647,19 +1699,23 @@ impl PCx<'_> {
     /// The function's local variables kept on the stack (in it and its
     /// lexical blocks, not in functions inlined into it).
     fn locals(&self, f: usize, frame: Frame) -> Vec<crate::decompile::proto::ProtoLocal> {
-        let Some(base) = self.chain(f).iter().find_map(|d| d.frame_base) else {
-            return Vec::new();
-        };
         // (From the stack pointer on entry; or after the prologue, where
-        // the frame base is the stack pointer itself.)
-        let (base, after_prologue) = match base {
-            None => (frame.cfa, false),
+        // the frame base is the stack pointer itself. None: no frame base
+        // the variables' `DW_OP_fbreg` can be read from; those at
+        // `DW_OP_breg` of the stack pointer still are.)
+        let based = self.chain(f).iter().find_map(|d| d.frame_base).and_then(|base| match base {
+            None => Some((frame.cfa, false)),
             Some(r) => match frame.fp {
-                Some((fp, off)) if fp == r => (off, false),
-                _ if frame.sp == Some(r) => (0, true),
-                _ => return Vec::new(),
+                Some((fp, off)) if fp == r => Some((off, false)),
+                _ if frame.sp == Some(r) => Some((0, true)),
+                _ => None,
             },
-        };
+        });
+        let sp_breg = frame.sp.is_some() && frame.fp.is_none();
+        if based.is_none() && !sp_breg {
+            return Vec::new();
+        }
+        let (base, after_prologue) = based.unwrap_or((0, true));
         let mut out: Vec<crate::decompile::proto::ProtoLocal> = Vec::new();
         let mut work = vec![f];
         while let Some(o) = work.pop() {
@@ -1674,7 +1730,14 @@ impl PCx<'_> {
                     // double's slot.)
                     dw::DW_TAG_lexical_block if !after_prologue => work.push(c),
                     dw::DW_TAG_variable => {
-                        let Some(at) = x.fbreg else { continue };
+                        // (Or from the stack pointer after the prologue,
+                        // `DW_OP_breg31 WSP+1092`: the function's own only,
+                        // as above.)
+                        let (at, after_prologue, base) = match (x.fbreg, x.breg) {
+                            (Some(at), _) if based.is_some() => (at, after_prologue, base),
+                            (_, Some((r, at))) if sp_breg && frame.sp == Some(r) && o == f => (at, true, 0),
+                            _ => continue,
+                        };
                         let chain = self.chain(c);
                         let Some(name) = chain.iter().find_map(|y| y.name.clone()) else {
                             continue;

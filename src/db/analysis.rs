@@ -767,6 +767,42 @@ pub fn compute_tags(tx: &Transaction) -> rusqlite::Result<usize> {
             }
         }
     };
+    // Compiler / CRT error-handling and security-cookie barriers: these call
+    // `IsDebuggerPresent`, `TerminateProcess`, `MessageBoxW`, etc. on fatal
+    // errors, and almost every function in an MSVC `/GS` binary calls them.
+    // Keep their own direct tags, but don't propagate those tags upward to
+    // every caller in the binary.
+    let is_crt_barrier = |raw: &str| -> bool {
+        let n = api_base(raw);
+        let n = n.strip_prefix("guess_").unwrap_or(n);
+        matches!(
+            n,
+            "security_check_cookie"
+                | "report_gsfailure"
+                | "report_rangecheckfailure"
+                | "report_securityfailure"
+                | "report_securityfailureEx"
+                | "scrt_fastfail"
+                | "fastfail"
+                | "abort"
+                | "terminate"
+                | "std_terminate"
+                | "invoke_watson"
+                | "invalid_parameter"
+                | "invalid_parameter_noinfo"
+                | "invalid_parameter_noinfo_noreturn"
+                | "wassert"
+                | "assert"
+                | "acrt_report_runtime_error"
+                | "CrtDbgReport"
+                | "CrtDbgReportW"
+                | "CrtDbgReportV"
+                | "CrtDbgReportWV"
+        ) || n.starts_with("report_gsfailure")
+            || n.starts_with("security_check_cookie")
+            || n.starts_with("CrtDbgReport")
+    };
+    let mut crt_barriers: HashSet<i64> = HashSet::default();
     // The APIs themselves.
     let mut api: Tags = HashMap::default();
     {
@@ -777,6 +813,9 @@ pub fn compute_tags(tx: &Transaction) -> rusqlite::Result<usize> {
         let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
             let (id, name) = row?;
+            if is_crt_barrier(&name) {
+                crt_barriers.insert(id);
+            }
             for t in m.tags(&name) {
                 note(&mut api, id, t, &[api_base(&name).to_string()]);
             }
@@ -854,6 +893,26 @@ pub fn compute_tags(tx: &Transaction) -> rusqlite::Result<usize> {
                 }
             }
         }
+        // Also treat unnamed stripped CRT abort/GS-failure helpers as barriers:
+        // functions that directly call both `IsDebuggerPresent` and
+        // `TerminateProcess`, or `noreturn` functions directly calling
+        // `TerminateProcess`.
+        let noreturn_ids: HashSet<i64> = tx
+            .prepare("SELECT id FROM functions WHERE analysis LIKE '%\"noreturn\":true%'")?
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .flatten()
+            .collect();
+        for (&fid, tags) in &direct {
+            let has_term = tags
+                .get("process-kill")
+                .is_some_and(|v| v.iter().any(|a| a == "TerminateProcess"));
+            let has_dbg = tags
+                .get("anti-debug")
+                .is_some_and(|v| v.iter().any(|a| a == "IsDebuggerPresent"));
+            if has_term && (has_dbg || noreturn_ids.contains(&fid)) {
+                crt_barriers.insert(fid);
+            }
+        }
     }
     // Up the call graph, per tag: what reaches them.
     let mut reached: Tags = HashMap::default();
@@ -872,6 +931,9 @@ pub fn compute_tags(tx: &Transaction) -> rusqlite::Result<usize> {
             }
         }
         while let Some(f) = queue.pop_front() {
+            if crt_barriers.contains(&f) {
+                continue;
+            }
             let apis: Vec<String> = direct
                 .get(&f)
                 .and_then(|t| t.get(tag))

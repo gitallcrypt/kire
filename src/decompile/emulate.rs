@@ -524,6 +524,7 @@ const STUBS: &[&str] = &[
     "exit",
     "_exit",
     "abort",
+    "__builtin_trap",
     "__stack_chk_fail",
     "__assert_fail",
     "dladdr",
@@ -8068,6 +8069,17 @@ impl<'a> Machine<'a> {
             .decode(&mut r)
             .map_err(|_| format!("runs into bytes that aren't an instruction at 0x{pc:x}"))?;
         let next = pc + 4;
+        // (`fccmp`: lifted where the conditions after it read its flags
+        // alike either way, as the decompiler's; item 7.)
+        if matches!(ins.opcode, Opcode::FCCMP | Opcode::FCCMPE) {
+            let mut after = Vec::new();
+            for i in 1..=16u64 {
+                let Ok(b) = self.read(pc + 4 * i, 4) else { break };
+                let Ok(x) = InstDecoder::default().decode(&mut U8Reader::new(&b)) else { break };
+                after.push(x);
+            }
+            lifter.fccmp_ok = super::arm64::fccmp_safe(&ins, &after);
+        }
         // Linux's system calls, as on x86 (`syscall_as`).
         if ins.opcode == Opcode::SVC {
             self.syscall(pc)?;
@@ -10327,6 +10339,8 @@ impl<'a> Machine<'a> {
                 return Err(String::new());
             }
             "abort" => return Err("calls abort()".into()),
+            // (x86's `ud2`, AArch64's `brk #1` and `brk #0x3e8`; change 949.)
+            "__builtin_trap" => return Err("traps (`__builtin_trap()`)".into()),
             "__stack_chk_fail" => return Err("fails its stack protector check".into()),
             "__assert_fail" => {
                 let a = self.arg_int(&mut r)?;
@@ -10977,6 +10991,8 @@ impl<'a> Machine<'a> {
                     // `swl`, `swr`: the bytes from the address to the word's
                     // end or start, as the byte order puts them).
                     "__builtin_thread_pointer" | "__rdhwr29" if self.mips.is_some() => V::I(self.fs_base),
+                    // (AArch64's TPIDR_EL0 the same block; item 7.)
+                    "__builtin_thread_pointer" if self.arm => V::I(self.fs_base),
                     n if self.mips.is_some() && n.starts_with("__cfc1_") => {
                         let idx = n.strip_prefix("__cfc1_").and_then(|s| s.parse::<usize>().ok()).unwrap_or(31) & 31;
                         V::I(self.mips_fcsr[idx] as u64)

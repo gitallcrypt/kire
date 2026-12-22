@@ -236,6 +236,37 @@ impl Printer<'_> {
                 return format!("{n}({})", text.join(", "));
             }
         }
+        // C that compiles: a 16-byte stack variable, `__m128`, given
+        // where the prototype takes a `double` or `float`: its low lane
+        // (clang Lua's `math_modf`, `ceil(var_18)`, "passing '__m128' to
+        // parameter of incompatible type 'double'"). Change 964,
+        // `KIRE_VEC_SLOT_SCALAR_OFF`.
+        if self.ctx.compilable.get()
+            && !crate::switches::on("KIRE_VEC_SLOT_SCALAR_OFF")
+            && let Some(p) = self.ctx.callee_proto(c)
+        {
+            let lane = |i: usize, a: &Expr| -> Option<String> {
+                let t = &p.params.get(i)?.ty;
+                if t.kind != crate::decompile::proto::TKind::Float || !matches!(t.size, 4 | 8) {
+                    return None;
+                }
+                let Expr::Loc(l @ Loc::Stack(_, 16)) = a else { return None };
+                self.c_type(&Expr::Loc(*l))
+                    .is_none_or(|t| t.text.trim() == "__m128")
+                    .then(|| format!("{}({})", if t.size == 8 { "__lo_f64" } else { "__lo_f32" }, self.expr(a, 0)))
+            };
+            let lanes: Vec<Option<String>> = args.iter().enumerate().map(|(i, a)| lane(i, a)).collect();
+            if lanes.iter().any(|l| l.is_some())
+                && let Some(name) = self.call_text(c, &[]).strip_suffix("()").map(str::to_string)
+            {
+                let text: Vec<String> = args
+                    .iter()
+                    .zip(lanes)
+                    .map(|(a, l)| l.unwrap_or_else(|| self.expr(a, 16)))
+                    .collect();
+                return format!("{name}({})", text.join(", "));
+            }
+        }
         // C that compiles: a `double` given where the callee takes a
         // whole vector register (AArch64's `long double`, `floats16`):
         // made one, `__vec_f64(x)` (change 625: AArch64 libm's
@@ -387,7 +418,18 @@ impl Printer<'_> {
             && (n > args.len() || (self.result_used.get() && t[..i].trim() == "void"))
         {
             let text = self.go_strings(args);
-            return format!("((int64_t (*)()){})({})", self.ptr_operand(e), text.join(", "));
+            // (Returning what the function the slot first holds returns,
+            // as the rule after this does: SQLite's `osRmdir(z) < 0` in
+            // `dotlockUnlock`, `rmdir`'s int, not an `int64_t` whose upper
+            // half the comparison reads. Change 962,
+            // `KIRE_FNPTR_CAST_RET_OFF`.)
+            let ret = self
+                .ctx
+                .init_proto(e)
+                .and_then(|p| scalar_c(&p.ret))
+                .filter(|_| !crate::switches::on("KIRE_FNPTR_CAST_RET_OFF"))
+                .unwrap_or("int64_t");
+            return format!("(({ret} (*)()){})({})", self.ptr_operand(e), text.join(", "));
         }
         // C that compiles: through a pointer in writable data that first
         // holds an import (SQLite's `aSyscall[4].pCurrent`, declared `void
@@ -1699,12 +1741,13 @@ impl Printer<'_> {
                 if !crate::decompile::typing::expr_type(self, e)
                     .is_some_and(|t| t.kind == crate::decompile::proto::TKind::Pointer) =>
             {
+                let default_ret = if self.f.full <= 4 { "int32_t" } else { "int64_t" };
                 let ret = self
                     .ctx
                     .init_proto(e)
                     .and_then(|p| scalar_c(&p.ret))
                     .filter(|_| !crate::switches::on("KIRE_READABLE_SLOT_RET_OFF"))
-                    .unwrap_or("int64_t");
+                    .unwrap_or(default_ret);
                 format!("(({ret} (*)()){})", self.ptr_operand(e))
             }
             // (Through a field declared `void (*)()`, a function stored

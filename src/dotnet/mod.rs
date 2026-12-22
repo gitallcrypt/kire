@@ -293,6 +293,8 @@ pub struct Assembly {
     pub method_by_token: HashMap<Token, usize>,
     /// Optional local variable names from a companion Portable PDB (`MethodDef row -> slot -> name`).
     pub local_names: pdb::LocalNamesByMethod,
+    /// ReadyToRun (R2R) native method entrypoints `(native_rva, method_def_token)`.
+    pub r2r_entry_points: Vec<(u32, Token)>,
 }
 
 impl Assembly {
@@ -425,6 +427,17 @@ impl Assembly {
 
     /// Full qualified name of a `TypeDef`, `TypeRef`, or `TypeSpec`.
     pub fn full_type_name(&self, tok: Token) -> String {
+        self.full_type_name_with_gen(tok, &[], &[])
+    }
+
+    /// Full qualified name of a `TypeDef`, `TypeRef`, or `TypeSpec`, substituting
+    /// enclosing type/method generic parameter names into `TypeSpec` signatures.
+    pub fn full_type_name_with_gen(
+        &self,
+        tok: Token,
+        type_gen: &[String],
+        method_gen: &[String],
+    ) -> String {
         match tok.table() {
             TBL_TYPE_DEF => {
                 let Some(td) = self.type_def(tok) else {
@@ -455,7 +468,7 @@ impl Assembly {
                 if let Some(blob) = tok.row().checked_sub(1).and_then(|i| self.type_specs.get(i as usize)) {
                     let mut pos = 0;
                     if let Some(ts) = sig::parse_type_sig(blob, &mut pos, 0) {
-                        return ts.format_cs(self, &[], &[]);
+                        return ts.format_cs(self, type_gen, method_gen);
                     }
                 }
                 format!("TypeSpec_{:06x}", tok.row())
@@ -466,7 +479,17 @@ impl Assembly {
 
     /// Short C#-friendly type name (omits common `System.` namespace prefixes).
     pub fn short_type_name(&self, tok: Token) -> String {
-        let full = self.full_type_name(tok);
+        self.short_type_name_with_gen(tok, &[], &[])
+    }
+
+    /// Short C#-friendly type name with generic parameter substitution for `TypeSpec`.
+    pub fn short_type_name_with_gen(
+        &self,
+        tok: Token,
+        type_gen: &[String],
+        method_gen: &[String],
+    ) -> String {
+        let full = self.full_type_name_with_gen(tok, type_gen, method_gen);
         match full.as_str() {
             "System.Void" => return "void".into(),
             "System.Boolean" => return "bool".into(),
@@ -560,11 +583,21 @@ impl Assembly {
         &self,
         tok: Token,
     ) -> (String, String, Option<MethodSig>, Vec<TypeSig>) {
+        self.resolve_method_token_with_gen(tok, &[], &[])
+    }
+
+    /// Resolve a method token with enclosing type/method generic parameter names.
+    pub fn resolve_method_token_with_gen(
+        &self,
+        tok: Token,
+        type_gen: &[String],
+        method_gen: &[String],
+    ) -> (String, String, Option<MethodSig>, Vec<TypeSig>) {
         match tok.table() {
             TBL_METHOD_DEF => {
                 if let Some(m) = self.method_by_tok(tok) {
                     (
-                        self.short_type_name(m.owner_type),
+                        self.short_type_name_with_gen(m.owner_type, type_gen, method_gen),
                         m.name.clone(),
                         Some(m.signature.clone()),
                         Vec::new(),
@@ -577,11 +610,11 @@ impl Assembly {
                 if let Some(mr) = tok.row().checked_sub(1).and_then(|i| self.member_refs.get(i as usize)) {
                     let owner = match mr.class.table() {
                         TBL_TYPE_DEF | TBL_TYPE_REF | TBL_TYPE_SPEC => {
-                            self.short_type_name(mr.class)
+                            self.short_type_name_with_gen(mr.class, type_gen, method_gen)
                         }
                         TBL_METHOD_DEF => self
                             .method_by_tok(mr.class)
-                            .map(|m| self.short_type_name(m.owner_type))
+                            .map(|m| self.short_type_name_with_gen(m.owner_type, type_gen, method_gen))
                             .unwrap_or_default(),
                         TBL_MODULE_REF => mr
                             .class
@@ -600,7 +633,8 @@ impl Assembly {
             }
             TBL_METHOD_SPEC => {
                 if let Some(ms) = tok.row().checked_sub(1).and_then(|i| self.method_specs.get(i as usize)) {
-                    let (owner, name, msig, _) = self.resolve_method_token(ms.method);
+                    let (owner, name, msig, _) =
+                        self.resolve_method_token_with_gen(ms.method, type_gen, method_gen);
                     let args = sig::parse_method_spec_sig(&ms.instantiation).unwrap_or_default();
                     (owner, name, msig, args)
                 } else {
@@ -613,11 +647,21 @@ impl Assembly {
 
     /// Resolve a `FieldDef` or `MemberRef` (field) token to `(owner_short, name, field_type)`.
     pub fn resolve_field_token(&self, tok: Token) -> (String, String, Option<TypeSig>) {
+        self.resolve_field_token_with_gen(tok, &[], &[])
+    }
+
+    /// Resolve a field token with enclosing type/method generic parameter names.
+    pub fn resolve_field_token_with_gen(
+        &self,
+        tok: Token,
+        type_gen: &[String],
+        method_gen: &[String],
+    ) -> (String, String, Option<TypeSig>) {
         match tok.table() {
             TBL_FIELD => {
                 if let Some(f) = self.field_def(tok) {
                     (
-                        self.short_type_name(f.owner_type),
+                        self.short_type_name_with_gen(f.owner_type, type_gen, method_gen),
                         f.name.clone(),
                         f.field_type.clone(),
                     )
@@ -627,7 +671,7 @@ impl Assembly {
             }
             TBL_MEMBER_REF => {
                 if let Some(mr) = tok.row().checked_sub(1).and_then(|i| self.member_refs.get(i as usize)) {
-                    let owner = self.short_type_name(mr.class);
+                    let owner = self.short_type_name_with_gen(mr.class, type_gen, method_gen);
                     let ft = sig::parse_field_sig(&mr.signature);
                     (owner, mr.name.clone(), ft)
                 } else {
@@ -641,6 +685,112 @@ impl Assembly {
     /// Look up the constant value attached to a Field, Param, or Property.
     pub fn constant_for(&self, parent: Token) -> Option<&ConstantDef> {
         self.constants.iter().find(|c| c.parent == parent)
+    }
+
+    /// Decode an integer `ConstantDef` as `i64`.
+    pub fn constant_as_i64(c: &ConstantDef) -> Option<i64> {
+        let b = &c.value;
+        match c.elem_type {
+            0x04 => Some(b.first().copied().unwrap_or(0) as i8 as i64),
+            0x05 => Some(b.first().copied().unwrap_or(0) as i64),
+            0x06 => Some(b.get(..2).map(|x| i16::from_le_bytes([x[0], x[1]])).unwrap_or(0) as i64),
+            0x07 => Some(b.get(..2).map(|x| u16::from_le_bytes([x[0], x[1]])).unwrap_or(0) as i64),
+            0x08 => Some(b.get(..4).map(|x| i32::from_le_bytes([x[0], x[1], x[2], x[3]])).unwrap_or(0) as i64),
+            0x09 => Some(b.get(..4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).unwrap_or(0) as i64),
+            0x0A => Some(b.get(..8).map(|x| i64::from_le_bytes(x.try_into().unwrap_or([0; 8]))).unwrap_or(0)),
+            0x0B => Some(b.get(..8).map(|x| u64::from_le_bytes(x.try_into().unwrap_or([0; 8]))).unwrap_or(0) as i64),
+            _ => None,
+        }
+    }
+
+    /// True if `tok` is a `TypeDef` defining a C# `enum` (extends `System.Enum`).
+    pub fn is_enum_type(&self, tok: Token) -> bool {
+        if tok.table() != TBL_TYPE_DEF {
+            return false;
+        }
+        self.type_def(tok)
+            .is_some_and(|td| self.full_type_name(td.extends) == "System.Enum")
+    }
+
+    /// Format an integer value as a C# enum expression (e.g. `Color.Red`,
+    /// `Perms.Read | Perms.Write`, or `(Color)99`), if `tok` is a known enum.
+    pub fn format_enum_value(&self, tok: Token, val: i64) -> Option<String> {
+        if !self.is_enum_type(tok) {
+            return None;
+        }
+        let td = self.type_def(tok)?;
+        let tname = self.short_type_name(tok);
+        let mut members: Vec<(&str, i64)> = Vec::new();
+        let fstart = td.field_start.saturating_sub(1) as usize;
+        let fend = (td.field_end.saturating_sub(1) as usize).min(self.fields.len());
+        for f in self.fields.get(fstart..fend).unwrap_or(&[]) {
+            if (f.flags & 0x0040) != 0
+                && let Some(c) = self.constant_for(f.token)
+                && let Some(v) = Self::constant_as_i64(c)
+            {
+                if v == val {
+                    return Some(format!("{tname}.{}", f.name));
+                }
+                if v != 0 {
+                    members.push((f.name.as_str(), v));
+                }
+            }
+        }
+        if val != 0 {
+            let mut rem = val as u64;
+            let mut parts: Vec<String> = Vec::new();
+            for &(mname, mv) in &members {
+                let mu = mv as u64;
+                if mu != 0 && (rem & mu) == mu {
+                    parts.push(format!("{tname}.{mname}"));
+                    rem &= !mu;
+                }
+            }
+            if rem == 0 && !parts.is_empty() {
+                return Some(parts.join(" | "));
+            }
+        }
+        Some(format!("({tname}){val}"))
+    }
+
+    /// True if parameter `param_idx` (0-based, excluding `this`) of `tok` is an `out` parameter.
+    pub fn method_param_is_out(&self, tok: Token, param_idx: usize, total_params: usize) -> bool {
+        let base_tok = if tok.table() == TBL_METHOD_SPEC {
+            tok.row()
+                .checked_sub(1)
+                .and_then(|i| self.method_specs.get(i as usize))
+                .map(|ms| ms.method)
+                .unwrap_or(tok)
+        } else {
+            tok
+        };
+        if base_tok.table() == TBL_METHOD_DEF
+            && let Some(m) = self.method_by_tok(base_tok)
+        {
+            let seq = (param_idx + 1) as u16;
+            let start = m.param_start.saturating_sub(1) as usize;
+            let end = (m.param_end.saturating_sub(1) as usize).min(self.params.len());
+            if let Some(slice) = self.params.get(start..end) {
+                for p in slice {
+                    if p.sequence == seq {
+                        // ParamAttributes::Out (0x0002) without In (0x0001)
+                        return (p.flags & 0x0002) != 0 && (p.flags & 0x0001) == 0;
+                    }
+                }
+            }
+            return false;
+        }
+        // External MemberRef: standard .NET `Try*` convention (`TryParse`, `TryGetValue`, ...)
+        if base_tok.table() == TBL_MEMBER_REF
+            && param_idx + 1 == total_params
+            && let Some(mr) = base_tok
+                .row()
+                .checked_sub(1)
+                .and_then(|i| self.member_refs.get(i as usize))
+        {
+            return mr.name.starts_with("Try");
+        }
+        false
     }
 
     /// Format a `ConstantDef` as a C# literal.
@@ -810,6 +960,7 @@ pub fn parse(obj: &Obj) -> Option<Assembly> {
         entry_point_token,
     )?;
     asm.local_names = pdb::load_companion_local_names(&obj.path);
+    asm.r2r_entry_points = parse_r2r_entry_points(obj, image_base, cor20);
     Some(asm)
 }
 
@@ -1520,5 +1671,128 @@ fn parse_tables(
         method_by_va,
         method_by_token,
         local_names: HashMap::new(),
+        r2r_entry_points: Vec::new(),
     })
+}
+
+/// Decode ReadyToRun (R2R) native `MethodDef` entrypoints from `IMAGE_COR20_HEADER.ManagedNativeHeader`.
+/// Returns `(native_rva, MethodDef token)` pairs.
+fn parse_r2r_entry_points(obj: &Obj, image_base: u64, cor20: &[u8]) -> Vec<(u32, Token)> {
+    let mut out = Vec::new();
+    if cor20.len() < 72 {
+        return out;
+    }
+    let mnh_rva = u32::from_le_bytes([cor20[64], cor20[65], cor20[66], cor20[67]]);
+    if mnh_rva == 0 {
+        return out;
+    }
+    let Some(rtr) = rva_slice_with_base(obj, image_base, mnh_rva) else {
+        return out;
+    };
+    if rtr.len() < 16 || &rtr[0..4] != b"RTR\0" {
+        return out;
+    }
+    let n_sec = u32::from_le_bytes([rtr[12], rtr[13], rtr[14], rtr[15]]) as usize;
+    let mut rf_sec: Option<(u32, usize)> = None;
+    let mut ep_sec: Option<(u32, usize)> = None;
+    for i in 0..n_sec.min(64) {
+        let o = 16 + i * 12;
+        if o + 12 > rtr.len() {
+            break;
+        }
+        let sec_type = u32::from_le_bytes([rtr[o], rtr[o + 1], rtr[o + 2], rtr[o + 3]]);
+        let sec_rva = u32::from_le_bytes([rtr[o + 4], rtr[o + 5], rtr[o + 6], rtr[o + 7]]);
+        let sec_sz = u32::from_le_bytes([rtr[o + 8], rtr[o + 9], rtr[o + 10], rtr[o + 11]]) as usize;
+        match sec_type {
+            102 => rf_sec = Some((sec_rva, sec_sz)), // READYTORUN_SECTION_RUNTIME_FUNCTIONS
+            103 => ep_sec = Some((sec_rva, sec_sz)), // READYTORUN_SECTION_METHODDEF_ENTRYPOINTS
+            _ => {}
+        }
+    }
+    let (Some((rf_rva, rf_sz)), Some((ep_rva, ep_sz))) = (rf_sec, ep_sec) else {
+        return out;
+    };
+    let (Some(rf_buf), Some(ep_buf)) = (
+        rva_slice_with_base(obj, image_base, rf_rva),
+        rva_slice_with_base(obj, image_base, ep_rva),
+    ) else {
+        return out;
+    };
+    let rf_buf = &rf_buf[..rf_sz.min(rf_buf.len())];
+    let ep_buf = &ep_buf[..ep_sz.min(ep_buf.len())];
+    let rf_count = rf_buf.len() / 12;
+
+    fn read_r2r_varint(buf: &[u8], pos: usize) -> Option<(u32, usize)> {
+        let b0 = *buf.get(pos)?;
+        if (b0 & 1) == 0 {
+            Some(((b0 >> 1) as u32, pos + 1))
+        } else if (b0 & 2) == 0 {
+            let b1 = *buf.get(pos + 1)? as u32;
+            Some((((b0 >> 2) as u32) | (b1 << 6), pos + 2))
+        } else if (b0 & 4) == 0 {
+            let b1 = *buf.get(pos + 1)? as u32;
+            let b2 = *buf.get(pos + 2)? as u32;
+            Some((((b0 >> 3) as u32) | (b1 << 5) | (b2 << 13), pos + 3))
+        } else if (b0 & 8) == 0 {
+            let b1 = *buf.get(pos + 1)? as u32;
+            let b2 = *buf.get(pos + 2)? as u32;
+            let b3 = *buf.get(pos + 3)? as u32;
+            Some((((b0 >> 4) as u32) | (b1 << 4) | (b2 << 12) | (b3 << 20), pos + 4))
+        } else {
+            let b = buf.get(pos + 1..pos + 5)?;
+            Some((u32::from_le_bytes([b[0], b[1], b[2], b[3]]), pos + 5))
+        }
+    }
+
+    let Some((hdr, p0)) = read_r2r_varint(ep_buf, 0) else {
+        return out;
+    };
+    let esz = 1usize << (hdr & 3);
+    let count = (hdr >> 2) as usize;
+    if esz > 4 || count > 500_000 {
+        return out;
+    }
+    for idx in 0..count {
+        let blk = idx / 16;
+        let boff_pos = p0 + blk * esz;
+        let Some(slice) = ep_buf.get(boff_pos..boff_pos + esz) else {
+            break;
+        };
+        let mut b_off = 0usize;
+        for (k, &byte) in slice.iter().enumerate() {
+            b_off |= (byte as usize) << (k * 8);
+        }
+        let mut cur = b_off;
+        let mut ok = true;
+        for _ in 0..(idx % 16) {
+            if let Some((_, next)) = read_r2r_varint(ep_buf, cur) {
+                cur = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let Some((delta, _)) = read_r2r_varint(ep_buf, cur) else {
+            continue;
+        };
+        if delta == 0 {
+            continue;
+        }
+        let Some((ep_val, _)) = read_r2r_varint(ep_buf, cur + delta as usize) else {
+            continue;
+        };
+        let rf_idx = (ep_val >> 1) as usize;
+        if rf_idx < rf_count {
+            let r = rf_idx * 12;
+            let begin_rva = u32::from_le_bytes([rf_buf[r], rf_buf[r + 1], rf_buf[r + 2], rf_buf[r + 3]]);
+            if begin_rva != 0 {
+                let mtok = Token(((TBL_METHOD_DEF as u32) << 24) | ((idx as u32) + 1));
+                out.push((begin_rva, mtok));
+            }
+        }
+    }
+    out
 }

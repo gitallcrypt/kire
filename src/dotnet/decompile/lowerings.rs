@@ -93,7 +93,11 @@ fn recover_in_block(
     recover_foreach(stmts, local_names, local_types);
     recover_using(stmts, local_names, local_types);
     recover_array_initializers(obj, asm, stmts);
+    for s in stmts.iter_mut() {
+        rewrite_stmt_exprs(obj, asm, s, lambda_depth);
+    }
     recover_object_and_collection_initializers(stmts);
+    recover_cached_delegates_and_closures(stmts);
     recover_interpolated_string_handler(stmts);
     recover_null_ops_and_is_pattern(stmts);
     recover_string_switch(stmts);
@@ -298,11 +302,19 @@ fn extract_movenext_loop(
     }
     if let Some(Stmt::Assign {
         lhs: Expr::Local(_, vname),
-        rhs: Expr::Field(obj, fname),
+        rhs,
         ..
     }) = body.first()
+        && let Some((obj, fname)) = match rhs {
+            Expr::Field(obj, fname) => Some((obj.as_ref(), fname.as_str())),
+            Expr::Cast(_, inner) => match inner.as_ref() {
+                Expr::Field(obj, fname) => Some((obj.as_ref(), fname.as_str())),
+                _ => None,
+            },
+            _ => None,
+        }
         && fname == "Current"
-        && matches!(obj.as_ref(), Expr::Local(_, n) if n == ename)
+        && matches!(obj, Expr::Local(_, n) if n == ename)
     {
         let ty = local_names
             .iter()
@@ -378,15 +390,25 @@ fn is_dispose_finally(finally_body: &[Stmt], var_name: &str) -> bool {
             return true;
         }
         if let Stmt::If {
+            cond,
             then_body,
             else_body,
             ..
         } = &finally_body[0]
             && else_body.is_empty()
             && then_body.len() == 1
-            && check_call(&then_body[0])
         {
-            return true;
+            if check_call(&then_body[0]) {
+                return true;
+            }
+            // `if (r is IDisposable d) { d.Dispose(); }`
+            if let Expr::IsPattern(inner, ty, dname) = cond
+                && ty.ends_with("IDisposable")
+                && expr_mentions_local(inner, var_name)
+                && is_dispose_finally(then_body, dname)
+            {
+                return true;
+            }
         }
     }
     // `var d = r as IDisposable; if (d != null) d.Dispose();`
@@ -407,7 +429,7 @@ fn is_dispose_finally(finally_body: &[Stmt], var_name: &str) -> bool {
 fn expr_mentions_local(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Local(_, n) => n == name,
-        Expr::Cast(_, inner) | Expr::As(inner, _) | Expr::Ref(inner) => {
+        Expr::Cast(_, inner) | Expr::As(inner, _) | Expr::Ref(inner) | Expr::Out(inner) => {
             expr_mentions_local(inner, name)
         }
         _ => false,
@@ -466,12 +488,234 @@ fn recover_string_switch(stmts: &mut Vec<Stmt>) {
         i += 1;
     }
 
-    // 2. Linear `if (s == "a") ... else if (s == "b") ... else if (s == "c") ...` (3+ arms)
+    // 2. Legacy csc.exe Dictionary<string, int> string switch:
+    //    if (s != null) {
+    //        if (dict == null) { var d = new Dictionary<string, int>(N); d.Add("a", 0); ...; dict = d; }
+    //        if (dict.TryGetValue(s, out idx)) { switch (idx) { case 0: ... } }
+    //    }
+    for s in stmts.iter_mut() {
+        if let Some(sw) = try_dict_string_switch(s).or_else(|| try_length_char_string_switch(s)) {
+            *s = sw;
+        }
+    }
+
+    // 3. Linear `if (s == "a") ... else if (s == "b") ... else if (s == "c") ...` (3+ arms)
     for s in stmts.iter_mut() {
         if let Some(sw) = try_linear_string_switch(s) {
             *s = sw;
         }
     }
+}
+
+fn try_dict_string_switch(stmt: &Stmt) -> Option<Stmt> {
+    let Stmt::If {
+        cond: Expr::Binary(BinOp::Ne, str_lhs, null_rhs),
+        then_body,
+        else_body,
+        offset,
+    } = stmt
+    else {
+        return None;
+    };
+    if !matches!(null_rhs.as_ref(), Expr::Null) || !else_body.is_empty() || then_body.len() != 2 {
+        return None;
+    }
+    // First stmt: `if (dictField == null) { var d = new Dictionary<string, int>(N); d.Add("k", i); ...; dictField = d; }`
+    let Stmt::If {
+        cond: Expr::Binary(BinOp::Eq, dict_lhs, dnull),
+        then_body: init_body,
+        else_body: init_else,
+        ..
+    } = &then_body[0]
+    else {
+        return None;
+    };
+    if !matches!(dnull.as_ref(), Expr::Null) || !init_else.is_empty() {
+        return None;
+    }
+    let mut map: crate::hmap::HashMap<String, String> = Default::default();
+    for st in init_body {
+        if let Stmt::Expr {
+            expr:
+                Expr::Call {
+                    name,
+                    args,
+                    ..
+                },
+            ..
+        } = st
+            && name == "Add"
+            && args.len() == 2
+            && let (Expr::Str(k), Expr::Int(idx)) = (&args[0], &args[1])
+        {
+            map.insert(idx.to_string(), format!("{k:?}"));
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    // Second stmt: `if (dictField.TryGetValue(s, out idx)) { switch (idx) { ... } }`
+    let Stmt::If {
+        cond:
+            Expr::Call {
+                target: Some(dict_call_obj),
+                name,
+                args,
+                ..
+            },
+        then_body: sw_body,
+        else_body: sw_else,
+        ..
+    } = &then_body[1]
+    else {
+        return None;
+    };
+    if name != "TryGetValue"
+        || args.len() != 2
+        || dict_call_obj.as_ref() != dict_lhs.as_ref()
+        || !sw_else.is_empty()
+        || sw_body.len() != 1
+    {
+        return None;
+    }
+    let Stmt::Switch {
+        cases,
+        default,
+        ..
+    } = &sw_body[0]
+    else {
+        return None;
+    };
+    let mut new_cases = Vec::with_capacity(cases.len());
+    for (labels, body) in cases {
+        let mut new_labels = Vec::with_capacity(labels.len());
+        for l in labels {
+            new_labels.push(map.get(l)?.clone());
+        }
+        new_cases.push((new_labels, body.clone()));
+    }
+    Some(Stmt::Switch {
+        expr: (**str_lhs).clone(),
+        cases: new_cases,
+        default: default.clone(),
+        offset: *offset,
+    })
+}
+
+/// Roslyn length + first-char string switch:
+/// `if (s != null) { v0 = s.Length; switch (v0) { case N: ... if (s == "alpha") { ... } ... } }`
+fn try_length_char_string_switch(stmt: &Stmt) -> Option<Stmt> {
+    let Stmt::If {
+        cond: Expr::Binary(BinOp::Ne, str_lhs, null_rhs),
+        then_body,
+        else_body,
+        offset,
+    } = stmt
+    else {
+        return None;
+    };
+    if !matches!(null_rhs.as_ref(), Expr::Null) || !else_body.is_empty() || then_body.len() != 2 {
+        return None;
+    }
+    let Stmt::Assign {
+        lhs: Expr::Local(_, len_var),
+        rhs: Expr::Field(len_obj, len_field),
+        ..
+    } = &then_body[0]
+    else {
+        return None;
+    };
+    if len_field != "Length" || len_obj.as_ref() != str_lhs.as_ref() {
+        return None;
+    }
+    let Stmt::Switch {
+        expr: Expr::Local(_, sw_var),
+        cases,
+        default,
+        ..
+    } = &then_body[1]
+    else {
+        return None;
+    };
+    if sw_var != len_var || !default.is_empty() || cases.is_empty() {
+        return None;
+    }
+
+    fn collect_arms(
+        stmts: &[Stmt],
+        str_expr: &Expr,
+        out: &mut Vec<(Vec<String>, Vec<Stmt>)>,
+    ) -> bool {
+        let mut i = 0;
+        while i < stmts.len() {
+            match &stmts[i] {
+                Stmt::Break { .. } => {
+                    i += 1;
+                }
+                // `v1 = s[0];` — first-char dispatch local
+                Stmt::Assign {
+                    lhs: Expr::Local(_, _),
+                    rhs: Expr::Index(obj, idx),
+                    ..
+                } if obj.as_ref() == str_expr && matches!(idx.as_ref(), Expr::Int(0)) => {
+                    i += 1;
+                }
+                // `if (s == "lit") { body } [else { break; }]`
+                Stmt::If {
+                    cond: Expr::Binary(BinOp::Eq, a, b),
+                    then_body,
+                    else_body,
+                    ..
+                } if a.as_ref() == str_expr && matches!(b.as_ref(), Expr::Str(_)) => {
+                    let Expr::Str(lit) = b.as_ref() else {
+                        unreachable!()
+                    };
+                    if !else_body.is_empty()
+                        && !else_body.iter().all(|e| matches!(e, Stmt::Break { .. }))
+                    {
+                        return false;
+                    }
+                    out.push((vec![format!("{lit:?}")], then_body.clone()));
+                    i += 1;
+                }
+                // `if (v1 == 'a') { ... } else if (v1 == 'd') { ... }`
+                Stmt::If {
+                    cond: Expr::Binary(BinOp::Eq, a, b),
+                    then_body,
+                    else_body,
+                    ..
+                } if matches!(a.as_ref(), Expr::Local(_, _))
+                    && matches!(b.as_ref(), Expr::Char(_) | Expr::Int(_)) =>
+                {
+                    if !collect_arms(then_body, str_expr, out) {
+                        return false;
+                    }
+                    if !else_body.is_empty() && !collect_arms(else_body, str_expr, out) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    let mut str_cases = Vec::new();
+    for (_, cbody) in cases {
+        if !collect_arms(cbody, str_lhs, &mut str_cases) {
+            return false.then_some(()).and(None);
+        }
+    }
+    if str_cases.len() < 2 {
+        return None;
+    }
+    Some(Stmt::Switch {
+        expr: (**str_lhs).clone(),
+        cases: str_cases,
+        default: Vec::new(),
+        offset: *offset,
+    })
 }
 
 fn collect_string_if_cases(
@@ -617,7 +861,7 @@ fn rewrite_stmt_exprs(obj: &Obj, asm: &Assembly, s: &mut Stmt, depth: usize) {
 fn rewrite_expr(obj: &Obj, asm: &Assembly, e: &mut Expr, depth: usize) {
     // Recurse into sub-expressions first.
     match e {
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) => rewrite_expr(obj, asm, x, depth),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => {
@@ -645,7 +889,7 @@ fn rewrite_expr(obj: &Obj, asm: &Assembly, e: &mut Expr, depth: usize) {
         _ => {}
     }
 
-    // 1. `string.Concat(a, b, c)` -> `a + b + c`
+    // 1. `string.Concat(a, b, c)` OR `string.Concat(new string[] { a, b, c })` -> `a + b + c`
     if let Expr::Call {
         owner,
         name,
@@ -655,15 +899,26 @@ fn rewrite_expr(obj: &Obj, asm: &Assembly, e: &mut Expr, depth: usize) {
     } = e
         && (owner == "string" || owner == "String")
         && name == "Concat"
-        && args.len() >= 2
     {
-        let mut iter = args.drain(..);
-        let mut acc = iter.next().unwrap();
-        for next in iter {
-            acc = Expr::Binary(BinOp::Add, Box::new(acc), Box::new(next));
+        let parts: Option<Vec<Expr>> = if args.len() >= 2 {
+            Some(std::mem::take(args))
+        } else if args.len() == 1
+            && let Expr::ArrayInit { elems, .. } = &mut args[0]
+            && elems.len() >= 2
+        {
+            Some(std::mem::take(elems))
+        } else {
+            None
+        };
+        if let Some(parts) = parts {
+            let mut iter = parts.into_iter();
+            let mut acc = iter.next().unwrap();
+            for next in iter {
+                acc = Expr::Binary(BinOp::Add, Box::new(acc), Box::new(next));
+            }
+            *e = acc;
+            return;
         }
-        *e = acc;
-        return;
     }
 
     // 1b. `string.Format("a={0}, b={1}", x, y)` -> `$"a={x}, b={y}"`
@@ -786,7 +1041,7 @@ fn strip_display_this_expr(e: &mut Expr) {
         return;
     }
     match e {
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) => strip_display_this_expr(x),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => {
@@ -1059,7 +1314,7 @@ fn rewrite_sm_expr(e: &mut Expr) {
         return;
     }
     match e {
-        Expr::Ref(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
+        Expr::Ref(x) | Expr::Out(x) | Expr::Deref(x) | Expr::Field(x, _) | Expr::ArrayLen(x)
         | Expr::Unary(_, x) | Expr::Cast(_, x) | Expr::As(x, _) | Expr::Is(x, _)
         | Expr::NewArr { len: x, .. } | Expr::Await(x) => rewrite_sm_expr(x),
         Expr::Index(a, b) | Expr::Binary(_, a, b) => {
@@ -1128,60 +1383,70 @@ fn transform_async_stmts(stmts: &mut Vec<Stmt>) {
         *stmts = inner;
     }
 
-    // 2. Flatten state-dispatch `if (v3 == 0) { ... <>u__... } else { <start_body> }`
+    // 2. Flatten nested state-dispatch `if (v == 0) { ... <>u__... } else { <start_body> }`,
+    //    `if (v == 1) { goto IL_...; } else { <start_body> }`,
     //    AND `switch (state) { case 0: ... case 1: ... default: <start_body> }`
-    let mut flattened = Vec::new();
-    for s in stmts.drain(..) {
-        if let Stmt::If {
-            then_body,
-            else_body,
-            ..
-        } = &s
-            && !else_body.is_empty()
-            && then_body.iter().any(|ts| {
-                matches!(
-                    ts,
-                    Stmt::Assign {
-                        lhs: Expr::Field(_, f),
-                        ..
-                    } if f.starts_with("<>1__") || f.starts_with("<>u__")
-                )
-            })
-        {
-            flattened.extend(else_body.clone());
-        } else if let Stmt::Switch {
-            cases, default, ..
-        } = &s
-            && cases.iter().any(|(_, cb)| {
-                cb.iter().any(|cs| {
+    let mut flattened: Vec<Stmt> = std::mem::take(stmts);
+    for _ in 0..16 {
+        let mut next = Vec::new();
+        let mut changed = false;
+        for s in flattened {
+            if let Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } = &s
+                && !else_body.is_empty()
+                && (then_body.iter().any(|ts| {
                     matches!(
-                        cs,
+                        ts,
                         Stmt::Assign {
                             lhs: Expr::Field(_, f),
                             ..
                         } if f.starts_with("<>1__") || f.starts_with("<>u__")
                     )
+                }) || (then_body.len() == 1 && matches!(then_body[0], Stmt::Goto { .. })))
+            {
+                next.extend(else_body.clone());
+                changed = true;
+            } else if let Stmt::Switch {
+                cases, default, ..
+            } = &s
+                && cases.iter().any(|(_, cb)| {
+                    cb.iter().any(|cs| {
+                        matches!(
+                            cs,
+                            Stmt::Assign {
+                                lhs: Expr::Field(_, f),
+                                ..
+                            } if f.starts_with("<>1__") || f.starts_with("<>u__")
+                        )
+                    })
                 })
-            })
-        {
-            // Keep default (initial entry) plus any user statements after state-resume blocks.
-            flattened.extend(default.clone());
-            for (_, cb) in cases {
-                for cs in cb {
-                    if !matches!(
-                        cs,
-                        Stmt::Assign {
-                            lhs: Expr::Field(_, f),
-                            ..
-                        } if f.starts_with("<>1__") || f.starts_with("<>u__")
-                    ) && !matches!(cs, Stmt::Break { .. })
-                    {
-                        flattened.push(cs.clone());
+            {
+                next.extend(default.clone());
+                for (_, cb) in cases {
+                    for cs in cb {
+                        if !matches!(
+                            cs,
+                            Stmt::Assign {
+                                lhs: Expr::Field(_, f),
+                                ..
+                            } if f.starts_with("<>1__") || f.starts_with("<>u__")
+                        ) && !matches!(cs, Stmt::Break { .. })
+                        {
+                            next.push(cs.clone());
+                        }
                     }
                 }
+                changed = true;
+            } else {
+                next.push(s);
             }
-        } else {
-            flattened.push(s);
+        }
+        flattened = next;
+        if !changed {
+            break;
         }
     }
 
@@ -1190,8 +1455,37 @@ fn transform_async_stmts(stmts: &mut Vec<Stmt>) {
     let mut awaiter_expr: std::collections::HashMap<String, Expr> =
         std::collections::HashMap::new();
     let mut out = Vec::new();
-    for mut s in flattened {
+    let mut idx = 0;
+    while idx < flattened.len() {
+        let mut s = flattened[idx].clone();
+        idx += 1;
         match &s {
+            // `awaitable = expr; awaiter = awaitable.GetAwaiter();` (value-type awaitable like `Task.Yield()`)
+            Stmt::Assign {
+                lhs: Expr::Local(_, aw_name),
+                rhs: aw_expr,
+                ..
+            } if idx < flattened.len()
+                && matches!(
+                    &flattened[idx],
+                    Stmt::Assign {
+                        lhs: Expr::Local(_, _),
+                        rhs: Expr::Call { target: Some(t), name, args, .. },
+                        ..
+                    } if name == "GetAwaiter" && args.is_empty()
+                        && matches!(t.as_ref(), Expr::Local(_, n) if n == aw_name)
+                ) =>
+            {
+                if let Stmt::Assign {
+                    lhs: Expr::Local(_, aname),
+                    ..
+                } = &flattened[idx]
+                {
+                    awaiter_expr.insert(aname.clone(), aw_expr.clone());
+                }
+                idx += 1;
+                continue;
+            }
             // `awaiter = expr.GetAwaiter();`
             Stmt::Assign {
                 lhs: Expr::Local(_, aname),
@@ -1226,8 +1520,24 @@ fn transform_async_stmts(stmts: &mut Vec<Stmt>) {
                 lhs: Expr::Field(_, fname),
                 ..
             } if fname.starts_with("<>1__") || fname.starts_with("<>u__") => continue,
-            // Drop `if (!awaiter.IsCompleted) { ... AwaitUnsafeOnCompleted ... }`
-            Stmt::If { cond, .. } if expr_mentions_call(cond, "IsCompleted") => continue,
+            // Drop `if (!awaiter.IsCompleted) { ... AwaitUnsafeOnCompleted ... }` (keeping `else_body`)
+            // OR `if (awaiter.IsCompleted) { <continuation> } else { ... AwaitUnsafeOnCompleted ... }` (keeping `then_body`).
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } if expr_mentions_call(cond, "IsCompleted") => {
+                let keep = if matches!(cond, Expr::Unary(UnOp::LogNot, _)) {
+                    else_body
+                } else {
+                    then_body
+                };
+                for es in keep.iter().rev() {
+                    flattened.insert(idx, es.clone());
+                }
+                continue;
+            }
             // `builder.SetResult(val)` -> `return val;`
             Stmt::Expr {
                 expr: Expr::Call { name, args, .. },
@@ -1469,6 +1779,7 @@ fn recover_object_and_collection_initializers(stmts: &mut Vec<Stmt>) {
                 ..
             } = &stmts[k]
                 && obj.as_ref() == &lhs
+                && !expr_contains(rhs, &lhs)
             {
                 inits.push((prop.clone(), rhs.clone()));
                 k += 1;
@@ -1520,6 +1831,446 @@ fn recover_object_and_collection_initializers(stmts: &mut Vec<Stmt>) {
             };
         }
         i += 1;
+    }
+}
+
+fn expr_contains(haystack: &Expr, needle: &Expr) -> bool {
+    if haystack == needle {
+        return true;
+    }
+    match haystack {
+        Expr::Ref(x)
+        | Expr::Out(x)
+        | Expr::Deref(x)
+        | Expr::Field(x, _)
+        | Expr::ArrayLen(x)
+        | Expr::Unary(_, x)
+        | Expr::Cast(_, x)
+        | Expr::As(x, _)
+        | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. }
+        | Expr::Await(x)
+        | Expr::IsPattern(x, _, _) => expr_contains(x, needle),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            expr_contains(a, needle) || expr_contains(b, needle)
+        }
+        Expr::Ternary(c, a, b) => {
+            expr_contains(c, needle) || expr_contains(a, needle) || expr_contains(b, needle)
+        }
+        Expr::Call { target, args, .. } => {
+            target.as_deref().is_some_and(|t| expr_contains(t, needle))
+                || args.iter().any(|a| expr_contains(a, needle))
+        }
+        Expr::NullCondCall { target, args, .. } => {
+            expr_contains(target, needle) || args.iter().any(|a| expr_contains(a, needle))
+        }
+        Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+            args.iter().any(|a| expr_contains(a, needle))
+        }
+        Expr::ObjInit { args, inits, .. } => {
+            args.iter().any(|a| expr_contains(a, needle))
+                || inits.iter().any(|(_, v)| expr_contains(v, needle))
+        }
+        Expr::CollInit { args, elems, .. } => {
+            args.iter().any(|a| expr_contains(a, needle))
+                || elems.iter().any(|e| expr_contains(e, needle))
+        }
+        _ => false,
+    }
+}
+
+/// Collapse compiler-generated cached delegate fields (`CS$<>9__CachedAnonymousMethodDelegate*`
+/// and Roslyn `<>9__*`) and dead `<>c__DisplayClass*` closure allocations.
+fn recover_cached_delegates_and_closures(stmts: &mut Vec<Stmt>) {
+    // 1. `if (CacheField == null) { CacheField = lambda; }` -> replace reads of CacheField with lambda.
+    let mut i = 0;
+    while i < stmts.len() {
+        let cached = if let Stmt::If {
+            cond: Expr::Binary(BinOp::Eq, field_lhs, null_rhs),
+            then_body,
+            else_body,
+            ..
+        } = &stmts[i]
+            && matches!(null_rhs.as_ref(), Expr::Null)
+            && else_body.is_empty()
+            && matches!(
+                field_lhs.as_ref(),
+                Expr::StaticField(_, fname)
+                    if fname.starts_with("CS$<>9__") || fname.contains("<>9__")
+            )
+            && then_body.len() == 1
+            && let Stmt::Assign {
+                lhs,
+                rhs: lambda @ Expr::Lambda { .. },
+                ..
+            } = &then_body[0]
+            && lhs == field_lhs.as_ref()
+        {
+            Some((field_lhs.as_ref().clone(), lambda.clone()))
+        } else {
+            None
+        };
+        if let Some((field_expr, lambda_expr)) = cached {
+            stmts.remove(i);
+            for st in stmts.iter_mut().skip(i) {
+                replace_expr_in_stmt(st, &field_expr, &lambda_expr);
+            }
+            continue;
+        }
+        // 1b. Roslyn `<>c.<>9__*` cached lambda pattern:
+        //     `dup0 = Owner.<>c.<>9__X; ... s = dup0; if (!dup0) { dup1 = <lambda>; Owner.<>c.<>9__X = dup1; s = dup1; }`
+        if let Stmt::Assign {
+            lhs: Expr::Temp(dup_name),
+            rhs: Expr::StaticField(_, fname),
+            ..
+        } = &stmts[i]
+            && fname.contains("<>9__")
+        {
+            // Look ahead for `if (!dup_name) { dup1 = lambda; cacheField = dup1; target = dup1; }`
+            let mut found_if: Option<(usize, Expr, Expr)> = None;
+            let end = stmts.len().min(i + 6);
+            for (k, st) in stmts.iter().enumerate().take(end).skip(i + 1) {
+                if let Stmt::If {
+                    cond: Expr::Unary(UnOp::LogNot, inner),
+                    then_body,
+                    else_body,
+                    ..
+                } = st
+                    && matches!(inner.as_ref(), Expr::Temp(n) if n == dup_name)
+                    && else_body.is_empty()
+                    && then_body.len() == 3
+                    && let Stmt::Assign {
+                        lhs: Expr::Temp(d1),
+                        rhs: lambda @ Expr::Lambda { .. },
+                        ..
+                    } = &then_body[0]
+                    && let Stmt::Assign {
+                        lhs: Expr::StaticField(_, cf),
+                        rhs: Expr::Temp(d2),
+                        ..
+                    } = &then_body[1]
+                    && cf == fname
+                    && d2 == d1
+                    && let Stmt::Assign {
+                        lhs: target_var,
+                        rhs: Expr::Temp(d3),
+                        ..
+                    } = &then_body[2]
+                    && d3 == d1
+                {
+                    found_if = Some((k, target_var.clone(), lambda.clone()));
+                    break;
+                }
+            }
+            if let Some((if_idx, target_var, lambda_expr)) = found_if {
+                let dup_expr = Expr::Temp(dup_name.clone());
+                // Remove the `if (!dup0) { ... }`
+                stmts.remove(if_idx);
+                // Remove any `target_var = dup0;` between `i` and `if_idx`
+                let mut m = if_idx;
+                while m > i + 1 {
+                    m -= 1;
+                    if matches!(&stmts[m], Stmt::Assign { lhs, rhs, .. } if lhs == &target_var && rhs == &dup_expr) {
+                        stmts.remove(m);
+                    }
+                }
+                // Remove `dup0 = Owner.<>c.<>9__X;`
+                stmts.remove(i);
+                // Replace `target_var` with `lambda_expr` in subsequent statements
+                for st in stmts.iter_mut().skip(i) {
+                    replace_expr_in_stmt(st, &target_var, &lambda_expr);
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Dead `<>c__DisplayClass*` allocations:
+    //    `v = new ...<>c__DisplayClass... { f1 = e1, ... };` where `v` is never read again.
+    //    Emit `var f1 = e1;` for captured locals (skipping `param = param` parameter captures).
+    let mut j = 0;
+    while j < stmts.len() {
+        let closure = match &stmts[j] {
+            Stmt::Assign {
+                lhs: lhs @ Expr::Local(_, _),
+                rhs: Expr::ObjInit { ty, inits, .. },
+                offset,
+            } if ty.contains("<>c__DisplayClass") => Some((lhs.clone(), inits.clone(), *offset)),
+            Stmt::Assign {
+                lhs: lhs @ Expr::Local(_, _),
+                rhs: Expr::NewObj { ty, .. },
+                offset,
+            } if ty.contains("<>c__DisplayClass") => Some((lhs.clone(), Vec::new(), *offset)),
+            _ => None,
+        };
+        if let Some((lhs, inits, off)) = closure
+            && !stmts[j + 1..].iter().any(|st| stmt_contains_expr(st, &lhs))
+        {
+            let mut hoisted = Vec::new();
+            for (fname, val) in inits {
+                if matches!(&val, Expr::Arg(_, pname) if pname == &fname) {
+                    continue;
+                }
+                hoisted.push(Stmt::Assign {
+                    lhs: Expr::Temp(fname),
+                    rhs: val,
+                    offset: off,
+                });
+            }
+            let n = hoisted.len();
+            stmts.splice(j..=j, hoisted);
+            j += n;
+            continue;
+        }
+        j += 1;
+    }
+}
+
+fn stmt_contains_expr(s: &Stmt, needle: &Expr) -> bool {
+    match s {
+        Stmt::Assign { lhs, rhs, .. } => expr_contains(lhs, needle) || expr_contains(rhs, needle),
+        Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => expr_contains(expr, needle),
+        Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
+            expr_contains(e, needle)
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_contains(cond, needle)
+                || then_body.iter().any(|x| stmt_contains_expr(x, needle))
+                || else_body.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+            expr_contains(cond, needle) || body.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            init.as_deref().is_some_and(|x| stmt_contains_expr(x, needle))
+                || expr_contains(cond, needle)
+                || step.as_deref().is_some_and(|x| stmt_contains_expr(x, needle))
+                || body.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        Stmt::ForEach { iterable, body, .. } => {
+            expr_contains(iterable, needle) || body.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        Stmt::Using { resource, body, .. } => {
+            expr_contains(resource, needle) || body.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        Stmt::Lock { obj, body, .. } => {
+            expr_contains(obj, needle) || body.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        Stmt::Switch {
+            expr,
+            cases,
+            default,
+            ..
+        } => {
+            expr_contains(expr, needle)
+                || cases
+                    .iter()
+                    .any(|(_, b)| b.iter().any(|x| stmt_contains_expr(x, needle)))
+                || default.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        Stmt::Try {
+            body,
+            catches,
+            finally_body,
+            fault_body,
+            ..
+        } => {
+            body.iter().any(|x| stmt_contains_expr(x, needle))
+                || catches
+                    .iter()
+                    .any(|(_, _, _, cb)| cb.iter().any(|x| stmt_contains_expr(x, needle)))
+                || finally_body.iter().any(|x| stmt_contains_expr(x, needle))
+                || fault_body.iter().any(|x| stmt_contains_expr(x, needle))
+        }
+        _ => false,
+    }
+}
+
+fn replace_expr_in_stmt(s: &mut Stmt, target: &Expr, repl: &Expr) {
+    match s {
+        Stmt::Assign { lhs, rhs, .. } => {
+            replace_expr_in_expr(lhs, target, repl);
+            replace_expr_in_expr(rhs, target, repl);
+        }
+        Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+            replace_expr_in_expr(expr, target, repl);
+        }
+        Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
+            replace_expr_in_expr(e, target, repl);
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            replace_expr_in_expr(cond, target, repl);
+            for x in then_body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+            for x in else_body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+            replace_expr_in_expr(cond, target, repl);
+            for x in body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(x) = init {
+                replace_expr_in_stmt(x, target, repl);
+            }
+            replace_expr_in_expr(cond, target, repl);
+            if let Some(x) = step {
+                replace_expr_in_stmt(x, target, repl);
+            }
+            for x in body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        Stmt::ForEach { iterable, body, .. } => {
+            replace_expr_in_expr(iterable, target, repl);
+            for x in body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        Stmt::Using { resource, body, .. } => {
+            replace_expr_in_expr(resource, target, repl);
+            for x in body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        Stmt::Lock { obj, body, .. } => {
+            replace_expr_in_expr(obj, target, repl);
+            for x in body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        Stmt::Switch {
+            expr,
+            cases,
+            default,
+            ..
+        } => {
+            replace_expr_in_expr(expr, target, repl);
+            for (_, b) in cases {
+                for x in b {
+                    replace_expr_in_stmt(x, target, repl);
+                }
+            }
+            for x in default {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        Stmt::Try {
+            body,
+            catches,
+            finally_body,
+            fault_body,
+            ..
+        } => {
+            for x in body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+            for (_, _, _, cb) in catches {
+                for x in cb {
+                    replace_expr_in_stmt(x, target, repl);
+                }
+            }
+            for x in finally_body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+            for x in fault_body {
+                replace_expr_in_stmt(x, target, repl);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn replace_expr_in_expr(e: &mut Expr, target: &Expr, repl: &Expr) {
+    if e == target {
+        *e = repl.clone();
+        return;
+    }
+    match e {
+        Expr::Ref(x)
+        | Expr::Out(x)
+        | Expr::Deref(x)
+        | Expr::Field(x, _)
+        | Expr::ArrayLen(x)
+        | Expr::Unary(_, x)
+        | Expr::Cast(_, x)
+        | Expr::As(x, _)
+        | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. }
+        | Expr::Await(x)
+        | Expr::IsPattern(x, _, _) => replace_expr_in_expr(x, target, repl),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            replace_expr_in_expr(a, target, repl);
+            replace_expr_in_expr(b, target, repl);
+        }
+        Expr::Ternary(c, a, b) => {
+            replace_expr_in_expr(c, target, repl);
+            replace_expr_in_expr(a, target, repl);
+            replace_expr_in_expr(b, target, repl);
+        }
+        Expr::Call { target: t, args, .. } => {
+            if let Some(recv) = t {
+                replace_expr_in_expr(recv, target, repl);
+            }
+            for a in args {
+                replace_expr_in_expr(a, target, repl);
+            }
+        }
+        Expr::NullCondCall { target: t, args, .. } => {
+            replace_expr_in_expr(t, target, repl);
+            for a in args {
+                replace_expr_in_expr(a, target, repl);
+            }
+        }
+        Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+            for a in args {
+                replace_expr_in_expr(a, target, repl);
+            }
+        }
+        Expr::ObjInit { args, inits, .. } => {
+            for a in args {
+                replace_expr_in_expr(a, target, repl);
+            }
+            for (_, v) in inits {
+                replace_expr_in_expr(v, target, repl);
+            }
+        }
+        Expr::CollInit { args, elems, .. } => {
+            for a in args {
+                replace_expr_in_expr(a, target, repl);
+            }
+            for el in elems {
+                replace_expr_in_expr(el, target, repl);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1889,6 +2640,178 @@ fn replace_get_result_expr(e: &mut Expr, awaiters: &std::collections::HashMap<St
 }
 
 fn transform_iterator_stmts(stmts: &mut Vec<Stmt>) {
+    // 0. Unwrap outer `try { ... } fault { this.System.IDisposable.Dispose(); }` wrapper
+    //    emitted by Roslyn for iterators with `using`/`try-finally` blocks.
+    let mut unwrapped_fault = None;
+    for s in stmts.iter() {
+        if let Stmt::Try {
+            body,
+            catches,
+            finally_body,
+            fault_body,
+            ..
+        } = s
+            && catches.is_empty()
+            && finally_body.is_empty()
+            && fault_body.iter().any(|fs| {
+                matches!(
+                    fs,
+                    Stmt::Expr {
+                        expr: Expr::Call { name, .. },
+                        ..
+                    } if name == "Dispose" || name.ends_with(".Dispose")
+                )
+            })
+        {
+            unwrapped_fault = Some(body.clone());
+            break;
+        }
+    }
+    if let Some(inner) = unwrapped_fault {
+        *stmts = inner;
+    }
+
+    // Unwrap top-level state-machine dispatch:
+    //   `int v = this.<>1__state; switch (v) { case 0: <init>; ... }`
+    let mut state_var: Option<String> = None;
+    let mut unwrapped = Vec::new();
+    for s in stmts.drain(..) {
+        match &s {
+            Stmt::Assign {
+                lhs: Expr::Local(_, vname),
+                rhs: Expr::Field(_, fname),
+                ..
+            } if fname == "<>1__state" => {
+                state_var = Some(vname.clone());
+                continue;
+            }
+            Stmt::Assign {
+                lhs: Expr::Field(_, fname),
+                ..
+            } if fname == "<>1__state" => continue,
+            Stmt::Expr {
+                expr: Expr::Call { name, .. },
+                ..
+            } if name.starts_with("<>m__Finally") => continue,
+            Stmt::Switch {
+                expr: Expr::Local(_, sw_var),
+                cases,
+                ..
+            } if state_var.as_deref() == Some(sw_var.as_str()) => {
+                if let Some((_, init_body)) =
+                    cases.iter().find(|(lbls, _)| lbls.iter().any(|l| l == "0"))
+                {
+                    for st in init_body {
+                        if !matches!(st, Stmt::Break { .. })
+                            && !matches!(
+                                st,
+                                Stmt::Assign {
+                                    lhs: Expr::Field(_, f),
+                                    ..
+                                } if f == "<>1__state"
+                            )
+                        {
+                            unwrapped.push(st.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            // Roslyn 2-state iterator dispatch:
+            //   `if (v0 == 0) { <init> } else if (v0 == 1) { IL_step: <step> } else { return false; }`
+            Stmt::If {
+                cond: Expr::Binary(BinOp::Eq, lhs, rhs),
+                then_body,
+                else_body,
+                ..
+            } if state_var.is_some()
+                && matches!(lhs.as_ref(), Expr::Local(_, n) if state_var.as_deref() == Some(n.as_str()))
+                && matches!(rhs.as_ref(), Expr::Int(0)) =>
+            {
+                for st in then_body {
+                    if !matches!(
+                        st,
+                        Stmt::Assign {
+                            lhs: Expr::Field(_, f),
+                            ..
+                        } if f == "<>1__state"
+                    ) {
+                        unwrapped.push(st.clone());
+                    }
+                }
+                // Preserve any labeled resume-step block from `else if (v0 == 1)` so we
+                // can fold `if (cond) { body; goto L; }` into `while (cond) { body; step; }` below.
+                if let Some(Stmt::If {
+                    then_body: resume_body,
+                    ..
+                }) = else_body.first()
+                    && resume_body.iter().any(|st| matches!(st, Stmt::Label(_)))
+                {
+                    for st in resume_body {
+                        if !matches!(
+                            st,
+                            Stmt::Assign {
+                                lhs: Expr::Field(_, f),
+                                ..
+                            } if f == "<>1__state"
+                        ) {
+                            unwrapped.push(st.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => unwrapped.push(s),
+        }
+    }
+    // Fold `[init...], Label(L), step..., If { cond, then_body: [..., Goto(L)], else_body: [] }`
+    // into `[init...], While { cond, body: [..., step...] }`.
+    let mut folded = Vec::new();
+    let mut u = 0;
+    while u < unwrapped.len() {
+        if let Stmt::Label(lbl) = unwrapped[u] {
+            // Find following `If { cond, then_body: [..., Goto(lbl)], else_body: [] }`
+            let mut if_pos = None;
+            let end = unwrapped.len().min(u + 6);
+            for (p, st) in unwrapped.iter().enumerate().take(end).skip(u + 1) {
+                if let Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } = st
+                    && else_body.is_empty()
+                    && matches!(then_body.last(), Some(Stmt::Goto { target, .. }) if *target == lbl)
+                {
+                    if_pos = Some(p);
+                    break;
+                }
+            }
+            if let Some(p) = if_pos {
+                let step_stmts = unwrapped[u + 1..p].to_vec();
+                if let Stmt::If {
+                    cond,
+                    mut then_body,
+                    offset,
+                    ..
+                } = unwrapped[p].clone()
+                {
+                    then_body.pop(); // remove `goto L;`
+                    then_body.extend(step_stmts);
+                    folded.push(Stmt::While {
+                        cond,
+                        body: then_body,
+                        offset,
+                    });
+                    u = p + 1;
+                    continue;
+                }
+            }
+        }
+        folded.push(unwrapped[u].clone());
+        u += 1;
+    }
+    *stmts = folded;
+
     let mut out = Vec::new();
     let mut i = 0;
     while i < stmts.len() {
@@ -1914,6 +2837,11 @@ fn transform_iterator_stmts(stmts: &mut Vec<Stmt>) {
                     } if f == "<>1__state" => i += 1,
                     Stmt::Return {
                         val: Some(Expr::Bool(true) | Expr::Int(1)),
+                        ..
+                    }
+                    | Stmt::Assign {
+                        lhs: Expr::Local(_, _),
+                        rhs: Expr::Bool(true) | Expr::Int(1),
                         ..
                     } => {
                         i += 1;
@@ -1943,7 +2871,21 @@ fn transform_iterator_stmts(stmts: &mut Vec<Stmt>) {
                 transform_iterator_stmts(then_body);
                 transform_iterator_stmts(else_body);
             }
-            Stmt::While { body, .. }
+            Stmt::While {
+                cond,
+                body,
+                offset,
+            } => {
+                transform_iterator_stmts(body);
+                if body.len() == 1 && matches!(body[0], Stmt::YieldReturn { .. }) {
+                    s = Stmt::If {
+                        cond: cond.clone(),
+                        then_body: body.clone(),
+                        else_body: Vec::new(),
+                        offset: *offset,
+                    };
+                }
+            }
             | Stmt::For { body, .. }
             | Stmt::ForEach { body, .. }
             | Stmt::Using { body, .. } => transform_iterator_stmts(body),
