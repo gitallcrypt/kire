@@ -99,6 +99,30 @@ impl Printer<'_> {
     }
 
     fn call_text_plain(&self, c: &Callee, args: &[Expr]) -> String {
+        // (C that compiles: a compare's mask, `x > y ? -1 : 0`, given to a
+        // vector operation: eight bytes of it, not the four of the `int`
+        // it is in C, which left the upper half 0: `_mm_and_pd(..., 1.0)`
+        // was 0 always. Change 970, `KIRE_MASK_ARG_INT`.)
+        let mask = |a: &Expr| -> bool {
+            let a = match a {
+                Expr::Bits(x, 8, _) => x,
+                a => a,
+            };
+            matches!(a, Expr::Select(_, y, n)
+                if [y, n].iter().all(|k| matches!(***k, Expr::Const(..)))
+                    && [y, n].iter().any(|k| matches!(***k, Expr::Const(v, 8) if (v as i64) < 0)))
+        };
+        if self.ctx.compilable.get()
+            && matches!(c, Callee::Named(n) if n.starts_with("_mm_"))
+            && args.iter().any(mask)
+            && !crate::switches::on("KIRE_MASK_ARG_INT")
+        {
+            let v: Vec<Expr> = args
+                .iter()
+                .map(|a| if mask(a) { Expr::Literal(format!("(int64_t){}", self.expr(a, 16))) } else { a.clone() })
+                .collect();
+            return self.call_text_plain(c, &v);
+        }
         if let Some(v) = self.struct_args_through_ptr(c, args) {
             return self.call_text(c, &v);
         }

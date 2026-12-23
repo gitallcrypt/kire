@@ -321,6 +321,10 @@ unsigned __int64 __readfsqword(unsigned long);
 #define __builtin_fabsf(x) ((x) < 0 ? -(x) : (x))
 double sqrt(double);
 #define __builtin_sqrt(x) sqrt(x)
+double floor(double);
+double ceil(double);
+#define __builtin_floor(x) floor(x)
+#define __builtin_ceil(x) ceil(x)
 #define __builtin_bswap16(x) _byteswap_ushort(x)
 #define __builtin_bswap32(x) _byteswap_ulong(x)
 #define __builtin_bswap64(x) _byteswap_uint64(x)

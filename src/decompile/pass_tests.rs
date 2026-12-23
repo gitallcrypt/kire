@@ -58,6 +58,8 @@ impl Func {
             held_pads: Vec::new(),
             eh32_sp_slot: None,
             fp_offset: None,
+            struct_args: Default::default(),
+            stack_structs: Default::default(),
             decoded: Vec::new(),
             folded_away: Default::default(),
             entry_seeds: Default::default(),

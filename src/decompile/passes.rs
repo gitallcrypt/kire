@@ -119,6 +119,13 @@ pub struct Func {
     pub caller_names: Vec<(u32, String)>,
     /// The return type, when inferred (no prototype).
     pub ret_decl: Option<super::proto::CType>,
+    /// x86-64 System V: calls passing a struct over 16 bytes by value, by
+    /// the call's address: where each is from the stack pointer on entry to
+    /// the callee, and its size. Change 968.
+    pub struct_args: HashMap<u64, Vec<(i64, u32)>>,
+    /// The stack bytes (start, end) of structs passed by value there, the
+    /// function's own and those it passes on (`stack` finds them).
+    pub stack_structs: Vec<(i64, i64)>,
     /// Names and types people gave the variables.
     pub vars: HashMap<super::typing::Var, super::typing::VarInfo>,
     /// The binary is big-endian (MIPS): a 64-bit number in a pair of
@@ -890,6 +897,39 @@ pub fn stack(f: &mut Func) {
         }
     }
     let meet = |o: i64, w: u8, o2: i64, w2: u8| o2 < o + w as i64 && o < o2 + w2 as i64;
+    // Structs passed by value on the stack (x86-64 System V), the function's
+    // own and those it passes on: one object each, read and written at any
+    // width by copies that overlap, and read whole by the callee, so no
+    // slot in one is a variable of its own (the stores that made
+    // `checkp(in.c)`'s argument had been dropped as never read). Change 968,
+    // `KIRE_X64_STACK_STRUCT_ARGS_OFF`.
+    let mut own: Vec<(i64, i64)> = Vec::new();
+    let mut whole: Vec<(i64, i64)> = Vec::new();
+    if f.conv == Conv::SysV && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF") {
+        if let Some(p) = &f.proto {
+            let (ints, floats) = super::arg_reg_lists(f.conv);
+            for (o, pp) in p.stack_structs(f.conv, &ints, &floats).into_iter().zip(&p.params) {
+                own.extend(o.map(|o| (o, o + i64::from(pp.ty.size))));
+            }
+        }
+        for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+            if let StmtKind::Call { hints, tail, .. } = &s.kind
+                && let Some(sp) = hints.sp
+                && let Some(v) = s.addrs.iter().find_map(|a| f.struct_args.get(a))
+            {
+                let ra = if *tail { 0 } else { 8 };
+                whole.extend(v.iter().map(|&(o, n)| (sp + o - ra, sp + o - ra + i64::from(n))));
+            }
+        }
+    }
+    // (One of its own of up to 16 bytes that no call is passed in place:
+    // its eight bytes are variables where nothing overlaps them, as those
+    // of one passed in registers are, `drop(b)` for a `b` kept in r13 and
+    // r12 over a call. Change 969.)
+    f.stack_structs = whole.iter().chain(&own).copied().collect();
+    own.retain(|&(a, b)| b - a > 16 || whole.iter().any(|&(c, d)| a < d && c < b));
+    whole.extend(own);
+    let in_struct = |o: i64, w: u8| whole.iter().any(|&(a, b)| o < b && a < o + i64::from(w));
     // Slots that share bytes stay in memory when any of them is read (the
     // read may see the other's write); written only, each is its own.
     let overlaps = |o: i64, w: u8, access: &BTreeMap<i64, BTreeSet<u8>>| {
@@ -910,7 +950,7 @@ pub fn stack(f: &mut Func) {
     let mut var: HashMap<(i64, u8), bool> = HashMap::default();
     for (&o, ws) in &access {
         for &w in ws {
-            var.insert((o, w), !f.frame_shared && !overlaps(o, w, &access));
+            var.insert((o, w), !f.frame_shared && !in_struct(o, w) && !overlaps(o, w, &access));
         }
     }
     // (A slot used at more than one width from one offset, nothing else
@@ -3282,6 +3322,13 @@ pub fn split_stack_arg_copies(f: &mut Func) {
                 let b = &f.blocks[bi];
                 let StmtKind::Assign(x @ Loc::Reg(_), e) = &b.stmts[i].kind else { return None };
                 let a = src(e)?;
+                // (Not a struct's bytes, which aren't arguments of their
+                // own: gcc copies one, calls a function it knows leaves the
+                // register alone, and copies it again from there. Change
+                // 968.)
+                if f.stack_structs.iter().any(|&(s, t)| s < a + 16 && a < t) {
+                    return None;
+                }
                 // The store, with nothing in between calling, changing the
                 // register or writing the 16 bytes read (other stack slots,
                 // the other arguments set up: fine; memory through a
@@ -5020,8 +5067,11 @@ pub fn call_args(
                         // MSVC x86 SDL3's `SDL_GUIDToString(guid, ...)` had
                         // been passed `__unknown("/* struct */")`. Change
                         // 638, `KIRE_X86_STACK_STRUCT_ARGS_OFF`.)
-                        None if conv == Conv::Cdecl32
+                        // (x86-64 System V, over 16 bytes: the same. Change
+                        // 968, `KIRE_X64_STACK_STRUCT_ARGS_OFF`.)
+                        None if (conv == Conv::Cdecl32
                             && !crate::switches::on("KIRE_X86_STACK_STRUCT_ARGS_OFF")
+                            || conv == Conv::SysV && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF"))
                             && let Some(Some(o)) = stack_structs.get(pi)
                             && let Some(sp) = sp =>
                         {
@@ -6659,6 +6709,24 @@ fn proto_params(f: &mut Func, p: &super::proto::Proto) {
     };
     let stack_structs = p.stack_structs(f.conv, &int_regs, &float_regs);
     for (i, (pp, l)) in p.params.iter().zip(locs).enumerate() {
+        // A struct copied to the stack on x86-64 (System V, over 16
+        // bytes): the parameter where it is, all of it, whatever width it
+        // is read at (gcc copies 28 bytes with two overlapping `movdqu`)
+        // and where its address is taken. It had been left out of the
+        // parameters and its bytes read as `arg_8`, `arg_14`, nothing had
+        // set. Change 968, `KIRE_X64_STACK_STRUCT_ARGS_OFF`.
+        if l.is_none()
+            && f.conv == Conv::SysV
+            && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF")
+            && let Some(Some(o)) = stack_structs.get(i)
+        {
+            params.push((Loc::Stack(*o, 16), f.full));
+            decls.push(Some((
+                pp.name.clone().unwrap_or_else(|| format!("a{}", i + 1)),
+                pp.ty.clone(),
+            )));
+            continue;
+        }
         // A struct copied to the stack (32-bit x86, over 8 bytes): its
         // bytes in a slot of its own, which the stack's words are read
         // from (`guid.data[4]`; MSVC x86 SDL3's `CreateMappingString` had

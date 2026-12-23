@@ -893,23 +893,26 @@ pub fn compute_tags(tx: &Transaction) -> rusqlite::Result<usize> {
                 }
             }
         }
-        // Also treat unnamed stripped CRT abort/GS-failure helpers as barriers:
-        // functions that directly call both `IsDebuggerPresent` and
-        // `TerminateProcess`, or `noreturn` functions directly calling
-        // `TerminateProcess`.
-        let noreturn_ids: HashSet<i64> = tx
-            .prepare("SELECT id FROM functions WHERE analysis LIKE '%\"noreturn\":true%'")?
-            .query_map([], |r| r.get::<_, i64>(0))?
-            .flatten()
-            .collect();
+    }
+    // Also treat unnamed stripped CRT abort/GS-failure helpers as barriers:
+    // functions that directly call both `IsDebuggerPresent` and
+    // `TerminateProcess`, or `noreturn` functions directly calling
+    // `TerminateProcess`. (Once, when `direct` is whole, and the analysis
+    // read for the few it matters to: for each API function, a search
+    // through every function's analysis took OpenSSL's `add` from 36 s to
+    // 112 s. Change 966.)
+    {
+        let mut noreturn = tx.prepare(
+            "SELECT COALESCE(analysis LIKE '%\"noreturn\":true%', 0) FROM functions WHERE id = ?1",
+        )?;
         for (&fid, tags) in &direct {
-            let has_term = tags
-                .get("process-kill")
-                .is_some_and(|v| v.iter().any(|a| a == "TerminateProcess"));
-            let has_dbg = tags
-                .get("anti-debug")
-                .is_some_and(|v| v.iter().any(|a| a == "IsDebuggerPresent"));
-            if has_term && (has_dbg || noreturn_ids.contains(&fid)) {
+            let calls = |tag: &str, name: &str| {
+                tags.get(tag).is_some_and(|v| v.iter().any(|a| a == name))
+            };
+            if calls("process-kill", "TerminateProcess")
+                && (calls("anti-debug", "IsDebuggerPresent")
+                    || noreturn.query_row([fid], |r| r.get::<_, bool>(0))?)
+            {
                 crt_barriers.insert(fid);
             }
         }

@@ -1104,8 +1104,9 @@ pub(super) fn passed_structs(
         for s in &b.stmts {
             if let StmtKind::Call { callee, args, .. } = &s.kind {
                 look(callee, args);
-                if struct_args
-                    && f.conv == crate::decompile::Conv::Cdecl32
+                if (struct_args && f.conv == crate::decompile::Conv::Cdecl32
+                    || f.conv == crate::decompile::Conv::SysV
+                        && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF"))
                     && let Some(p) = ctx.callee_proto(callee)
                 {
                     for (a, pp) in args.iter().zip(&p.params) {
@@ -1150,6 +1151,11 @@ pub(super) fn passed_structs(
         }
     }
     found.extend(rets);
+    // (Two calls' structs in one place: the larger, which holds both;
+    // `var_88` a `params7` then passed as a 40-byte `params`. Change 968.)
+    copied.sort_by_key(|(o, t)| (*o, std::cmp::Reverse(t.size)));
+    copied.dedup_by_key(|x| x.0);
+    let larger: Vec<(i64, u32)> = copied.iter().map(|(o, t)| (*o, t.size)).collect();
     found.extend(copied);
     found.extend(escaping_objects(f, ctx, &env, &found));
     found.extend(walked_arrays(f));
@@ -1168,6 +1174,7 @@ pub(super) fn passed_structs(
         }
     }
     found.extend(indexed.iter().cloned());
+    found.retain(|(o, t)| !larger.iter().any(|(at, n)| at == o && t.size < *n));
     found.sort_by_key(|x| x.0);
     found.dedup_by(|a, b| a.0 == b.0 && a.1.text == b.1.text);
     for (o, t) in found {

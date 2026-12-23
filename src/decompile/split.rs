@@ -2053,13 +2053,96 @@ pub fn errno_registers(f: &mut Func, name: &dyn Fn(&Callee) -> Option<String>) {
 }
 
 
+/// The stack arguments of a call that is a jump, stored where the
+/// function's own came: the value stored passed as it is, `res(l, t, a, b,
+/// r)`, not put in the parameter there first, `e = r; res(l, t, a, b, e)`,
+/// which for a wider value isn't the parameter at all (a pointer put in an
+/// `enum`: its upper half gone; Lua's `luaT_trybinTM` for Windows). Where
+/// nothing between the store and the jump reads the slot or changes what
+/// the value is made of. Change 970, `KIRE_TAIL_STACK_ARGS_KEPT`.
+pub fn tail_stack_args(f: &mut Func) {
+    if crate::switches::on("KIRE_TAIL_STACK_ARGS_KEPT") {
+        return;
+    }
+    // (Registers, parameters and constants: nothing memory or a call can
+    // change.)
+    fn plain(e: &Expr) -> bool {
+        let mut ok = true;
+        e.walk(&mut |x| {
+            ok &= matches!(
+                x,
+                Expr::Loc(Loc::Reg(_) | Loc::Web(..))
+                    | Expr::Param(..)
+                    | Expr::Const(..)
+                    | Expr::Global(_)
+                    | Expr::Trunc(..)
+                    | Expr::Zext(..)
+                    | Expr::Sext(..)
+            )
+        });
+        ok
+    }
+    fn touches(e: &Expr, o: i64, w: u8) -> bool {
+        let mut hit = false;
+        e.walk(&mut |x| match x {
+            Expr::StackAddr(a) => hit |= *a < o + i64::from(w) && *a > o - 16,
+            Expr::Loc(Loc::Stack(a, n)) => hit |= *a < o + i64::from(w) && o < *a + i64::from(*n),
+            _ => {}
+        });
+        hit
+    }
+    for b in &mut f.blocks {
+        let Some(at) = b.stmts.iter().position(|s| matches!(s.kind, StmtKind::Call { tail: true, .. })) else {
+            continue;
+        };
+        let StmtKind::Call { args, .. } = &b.stmts[at].kind else { continue };
+        let slots: Vec<(usize, i64, u8)> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(k, a)| match a {
+                Expr::Loc(Loc::Stack(o, w)) if (0..0x1_0000).contains(o) => Some((k, *o, *w)),
+                _ => None,
+            })
+            .collect();
+        for (k, o, w) in slots {
+            let Some(from) = b.stmts[..at].iter().rposition(|s| {
+                matches!(&s.kind, StmtKind::Store(Expr::StackAddr(a), _, n) if (*a, *n) == (o, w))
+                    || matches!(&s.kind, StmtKind::Assign(Loc::Stack(a, n), _) if (*a, *n) == (o, w))
+            }) else {
+                continue;
+            };
+            let (StmtKind::Store(_, v, _) | StmtKind::Assign(_, v)) = &b.stmts[from].kind else { continue };
+            let v = v.clone();
+            if !plain(&v) || v.width() != w {
+                continue;
+            }
+            let mut read = Vec::new();
+            v.reads(&mut read);
+            let clear = b.stmts[from + 1..at].iter().all(|s| {
+                !matches!(s.kind, StmtKind::Call { .. } | StmtKind::Asm { .. })
+                    && !s.defs().iter().any(|d| read.contains(d))
+                    && !s.exprs().iter().any(|e| touches(e, o, w))
+            });
+            let StmtKind::Call { args, .. } = &mut b.stmts[at].kind else { continue };
+            // (The slot in no other argument.)
+            if !clear || args.iter().enumerate().any(|(j, a)| j != k && touches(a, o, w)) {
+                continue;
+            }
+            args[k] = v;
+            b.stmts[from].kind = StmtKind::Nop;
+        }
+    }
+}
+
 /// The readable view: gcc's `floor` for SSE2 written out (`t =
 /// (double)(int64_t)x; _mm_or_pd(t - _mm_and_pd(t > x ? -1 : 0, 1.0),
 /// _mm_andnot_pd(0x7fffffffffffffff, x))`, inside its `fabs(x) < 2^52`
 /// test): `floor(x)`; `ceil(x)` with `t + (t < x)`. The truncation and its
 /// use in one block, neither `t` nor `x` given another value between.
-/// Change 549, `KIRE_FLOOR_IDIOM_OFF`.
-pub fn floor_idioms(f: &mut Func) {
+/// Change 549, `KIRE_FLOOR_IDIOM_OFF`. In C that compiles `__builtin_floor`
+/// and `__builtin_ceil`, which gcc writes out the same way again (change
+/// 970, `KIRE_FLOOR_COMPILABLE_OFF`).
+pub fn floor_idioms(f: &mut Func, builtin: bool) {
     if crate::switches::on("KIRE_FLOOR_IDIOM_OFF") {
         return;
     }
@@ -2099,7 +2182,7 @@ pub fn floor_idioms(f: &mut Func) {
             _ => None,
         }
     }
-    fn rewrite(e: &Expr, known: &HashMap<Loc, Expr>) -> Option<Expr> {
+    fn rewrite(e: &Expr, known: &HashMap<Loc, Expr>, builtin: bool) -> Option<Expr> {
         let [p, q] = named(e, "_mm_or_pd")? else { return None };
         // (Either way round.)
         let (step, sign) = if named(q, "_mm_andnot_pd").is_some() { (p, q) } else { (q, p) };
@@ -2129,8 +2212,8 @@ pub fn floor_idioms(f: &mut Func) {
             return None;
         }
         let name = match (op, order(c, t, x)?) {
-            (BinOp::FSub, true) => "floor",
-            (BinOp::FAdd, false) => "ceil",
+            (BinOp::FSub, true) => ["floor", "__builtin_floor"][usize::from(builtin)],
+            (BinOp::FAdd, false) => ["ceil", "__builtin_ceil"][usize::from(builtin)],
             _ => return None,
         };
         // (The double the call gives, seen as the bits it is when the
@@ -2148,7 +2231,7 @@ pub fn floor_idioms(f: &mut Func) {
         let mut at: HashMap<Loc, usize> = HashMap::default();
         for si in 0..b.stmts.len() {
             let mut hit = false;
-            b.stmts[si].map_exprs(&mut |e| match rewrite(&e, &known) {
+            b.stmts[si].map_exprs(&mut |e| match rewrite(&e, &known, builtin) {
                 Some(n) => {
                     hit = true;
                     n

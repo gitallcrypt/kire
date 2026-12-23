@@ -753,6 +753,17 @@ impl Printer<'_> {
             {
                 return format!("{name} = {}", self.expr(e, 2));
             }
+            // (Through a cast to a signed type of this width: to the
+            // unsigned one, `*(uint32_t*)(r9 - 4) >>= 32 - n`; gdtoa's
+            // `__set_ones_D2A` made 0xffffffff of 0xffffffff >> 30.
+            // Change 970, `KIRE_SHIFT_STORE_SIGNED`.)
+            if matches!(op, BinOp::Shr | BinOp::UDiv | BinOp::URem)
+                && let Some(rest) = name.strip_prefix("*(int")
+                && rest.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with("_t*)")
+                && !crate::switches::on("KIRE_SHIFT_STORE_SIGNED")
+            {
+                return format!("*(uint{rest} {}= {}", op.symbol(), self.expr(b, 2));
+            }
             // An integer operand cut to the width the arithmetic is done
             // at, of `+ - * & | ^`: without the cast, the result being cut
             // anyway (`a1->f_34 += a2`, not `+= (int8_t)a2`; change 517).
@@ -1976,6 +1987,20 @@ impl Printer<'_> {
                             if *o > crate::decompile::passes::STRUCT_LOCALS =>
                         {
                             format!("{} = {call};", self.slot_name(*o))
+                        }
+                        // (One of its two registers read after: the struct
+                        // still, `st1 = mk(3, 0)`, not its first half as a
+                        // number, which C doesn't assign a struct to. Change
+                        // 968, `KIRE_STRUCT_RESULT_HALF_OFF`.)
+                        (Some(Loc::Stack(o, _)), None) | (None, Some(Loc::Stack(o, _)))
+                            if *o > crate::decompile::passes::STRUCT_LOCALS
+                                && !crate::switches::on("KIRE_STRUCT_RESULT_HALF_OFF")
+                                && let Some((at, t)) = crate::decompile::typing::Types::stack_var(self, *o)
+                                && let Some(p) = self.ctx.callee_proto(callee)
+                                && t.kind == crate::decompile::proto::TKind::Aggregate
+                                && t.text == p.ret.text =>
+                        {
+                            format!("{} = {call};", self.slot_name(at))
                         }
                         // Two results: `{a, b} = f(x)` (C that compiles: the
                         // one type they come in, taken apart, `pair_type`).

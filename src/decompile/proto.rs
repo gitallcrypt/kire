@@ -413,11 +413,25 @@ impl Proto {
         self.place(conv, int_regs, float_regs).1
     }
 
-    /// 32-bit x86: for each struct over 8 bytes passed by value, its
+    /// 32-bit x86: for each struct over 8 bytes passed by value (x86-64
+    /// System V: over 16, or of 9 to 16 with too few registers left,
+    /// changes 968 and 969), its
     /// stack offset (as `Loc::Stack` counts them: from the stack pointer on
     /// entry), where `locations` has none.
     pub fn stack_structs(&self, conv: Conv, int_regs: &[u8], float_regs: &[u8]) -> Vec<Option<i64>> {
         self.place(conv, int_regs, float_regs).2
+    }
+
+    /// x86-64 System V: does struct parameter `i`, of 9 to 16 bytes, fit
+    /// in the `ints` and `floats` registers left?
+    fn fits_registers(&self, i: usize, ints: usize, floats: usize) -> bool {
+        match self.param_parts.get(i).filter(|v| !v.is_empty()) {
+            Some(parts) => {
+                let nint = parts.iter().filter(|t| !t.is_float()).count();
+                nint <= ints && parts.len() - nint <= floats
+            }
+            None => ints >= 2,
+        }
     }
 
     fn place(
@@ -602,9 +616,26 @@ impl Proto {
                             ni += 1;
                             Some(Loc::Reg(int_regs[ni - 1]))
                         } else {
+                            if conv == Conv::SysV {
+                                structs_out[i] = Some(stack);
+                            }
                             stack += (size + 7) / 8 * 8;
                             None
                         }
+                    } else if p.ty.kind == TKind::Aggregate
+                        && size > 8
+                        && conv == Conv::SysV
+                        && !self.fits_registers(i, int_regs.len().saturating_sub(ni), float_regs.len().min(8).saturating_sub(nf))
+                        && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF")
+                    {
+                        // (Two eight bytes and too few registers left: all
+                        // of it on the stack, as a larger one: `f(st, a, b,
+                        // c)` with a pointer and three structs of 16. It
+                        // had been its first eight bytes, as a number.
+                        // Change 969.)
+                        structs_out[i] = Some(stack);
+                        stack += (size + 7) / 8 * 8;
+                        None
                     } else if let Some(parts) = self.param_parts.get(i).filter(|v| !v.is_empty()) {
                         // Each eight bytes in an integer or a vector
                         // register; all on the stack if they don't fit.

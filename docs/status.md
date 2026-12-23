@@ -1,6 +1,6 @@
 # What works and what doesn't yet
 
-An honest map for a first-time user (as of 2026.12.19; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
+An honest map for a first-time user (as of 2026.12.22; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
 
 ## Latest measures
 
@@ -8,11 +8,11 @@ How the measures are made: [Measuring](measuring.md). "Behave the same" counts t
 
 | Measure | Value |
 |---|---|
-| The corpus (zlib, bzip2, xz, Lua, SQLite, tinyxml2, BusyBox, curl, OpenSSL, ripgrep; gcc, clang, MinGW, FreeBSD, 32-bit ARM, AArch64, MIPS), c933 (symbols only c874) | decompiled C compiles for 99.5% of functions with debug information (57,692 of 57,969), 99.4% with symbols only, 99.7% stripped (57,335 of 57,508); of those run, 99.5% (25,128 of 25,265), 99.1% (21,639 of 21,832) and 99.2% (25,047 of 25,240) behave the same; stripped copies find 99.7% of the named functions (89,336 of 89,610) and 3,013 more; the readable view 46.3 marks per 100 lines stripped |
-| The hold-out set (jq, zstd, nginx, fd; never tuned on), c934 | stripped: 98.3% compile (5,562 of 5,656), 98.0% behave the same (5,291 of 5,399); 100% of the named functions found (9,828) |
-| MSVC builds without their PDB (the corpus's programs with cl 14.50 for x86, x64 and ARM64, and SDL3 as released), c934 | 99.7% compile (41,441 of 41,566), 98.7% behave the same (19,105 of 19,351); 99.2% of the PDB's functions found; the readable view 58.9 marks per 100 lines; at c513: the programs' own functions 97.3% (32-bit x86 95.0% at c504), the statically linked C library's 96.7%, the compiler's funclets 99.6% |
+| The corpus (zlib, bzip2, xz, Lua, SQLite, tinyxml2, BusyBox, curl, OpenSSL, ripgrep; gcc, clang, MinGW, FreeBSD, 32-bit ARM, AArch64, MIPS), c970 (symbols only c874) | decompiled C compiles for 99.6% of functions with debug information (60,368 of 60,612), 99.4% with symbols only, 99.7% stripped (59,969 of 60,153); of those run, 99.7% (27,701 of 27,789), 99.1% (21,639 of 21,832) and 99.3% (27,596 of 27,780) behave the same; stripped copies find 99.7% of the named functions (91,966 of 92,240) and 3,257 more; the readable view 47.3 marks per 100 lines stripped |
+| The hold-out set (jq, zstd, nginx, fd; never tuned on), c969 | 98.3% compile, with debug information (5,553 of 5,651; 95.2% at c964) and stripped (5,562 of 5,656); of those run, 98.1% (4,544 of 4,631) and 98.0% (5,291 of 5,399) behave the same (functions taking or returning structs by value aren't run: 920 functions not run with debug information, most for that); 100% of the named functions found (9,828) |
+| MSVC builds without their PDB (the corpus's programs with cl 14.50 for x86, x64 and ARM64, and SDL3 as released), c969 | 99.7% compile (41,443 of 41,566), 98.8% behave the same (19,110 of 19,351); 99.2% of the PDB's functions found; the readable view 58.8 marks per 100 lines; at c513: the programs' own functions 97.3% (32-bit x86 95.0% at c504), the statically linked C library's 96.7%, the compiler's funclets 99.6% |
 | Library code told from the program's own without the PDB (MSVC builds of tinyxml2 and Lua x86, SDL3 x86 and x64, against their PDBs), c509 | 98.6-99.5% of the library functions found (by signature sets and where they lie), 0.04-0.9% of the program's functions taken for library code (most of them compiler-made destructors or UCRT code the PDB's folders count as the program's) |
-| MSVC builds with their PDB, c934 | 99.4% compile (41,757 of 42,005; 90.5% at c572): the programs' own functions 99.7%, the statically linked C runtime's 98.8% (36.2% at c855), the compiler's 100%; 95.3% behave the same (17,754 of 18,624) |
+| MSVC builds with their PDB, c969 | 99.4% compile (41,768 of 42,005; 90.5% at c572): the programs' own functions 99.7%, the statically linked C runtime's 98.8% (36.2% at c855), the compiler's 100%; 98.0% behave the same (18,385 of 18,764; 95.3% at c934) |
 | Against IDA 9.3 and Ghidra 12.2 (2026-11-06; five programs kept apart from tuning, gcc, clang and MSVC, 19,803 functions) | on the symbols-only copies Kire's C compiles for 81.6% of functions (IDA 60.4%, Ghidra 40.4%) and has the right parameter types for 58% (36%, 40%); IDA finds more functions in stripped MSVC binaries (86% against 54%) and writes control flow closer to the source |
 
 ## File formats

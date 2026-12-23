@@ -56,7 +56,7 @@ import zlib
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
-from unicorn import (UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_ARCH_X86, UC_HOOK_BLOCK, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_PROT, UC_HOOK_MEM_FETCH_UNMAPPED,
+from unicorn import (UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_ARCH_X86, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_PROT, UC_HOOK_MEM_FETCH_UNMAPPED,
                      UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_UNMAPPED, UC_MODE_32, UC_MODE_64, UC_PROT_ALL, UC_PROT_READ,
                      UC_PROT_WRITE, UC_HOOK_MEM_WRITE, Uc, UcError)
 from unicorn.x86_const import (UC_X86_REG_FS_BASE, UC_X86_REG_GS_BASE, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_X86_REG_RCX,
@@ -147,6 +147,10 @@ from unicorn import x86_const as X86  # noqa: E402
 X32_SCRATCH = [X86.UC_X86_REG_EAX, X86.UC_X86_REG_EBX, X86.UC_X86_REG_ECX, X86.UC_X86_REG_EDX,
                X86.UC_X86_REG_ESI, X86.UC_X86_REG_EDI, X86.UC_X86_REG_EBP]
 X32_CALL_CLOBBERS = [X86.UC_X86_REG_EAX, X86.UC_X86_REG_ECX, X86.UC_X86_REG_EDX]
+# The registers by their number in an instruction.
+X86_NUMBERED = {w: [getattr(X86, "UC_X86_REG_" + n) for n in names.split()] for w, names in (
+    (64, "RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15"),
+    (32, "EAX ECX EDX EBX ESP EBP ESI EDI"))}
 X87 = [getattr(X86, f"UC_X86_REG_FP{i}") for i in range(8)]
 # The C runtime's DLLs: their functions cdecl; every other DLL's stdcall.
 CRT_DLLS = re.compile(r"^(msvcr\w*|msvcp\w*|ucrtbase\w*|vcruntime\w*|api-ms-win-crt-\w*|libgcc\w*|libwinpthread\w*)\.dll$")
@@ -1828,7 +1832,8 @@ class Machine:
                 sp = uc.reg_read(X86.UC_X86_REG_ESP)
                 ptr = struct.unpack("<I", uc.mem_read(sp + 4 + xsize, 4))[0]
             else:
-                ptr = uc.reg_read(self.int_regs[0])
+                # (Windows x64: by its place, the second argument.)
+                ptr = uc.reg_read(self.int_regs[1 if self.win and not self.arm else 0])
             seed = zlib.crc32(repr((name, self.order(), "out")).encode())
             big = getattr(self, "big", False)
             e = ">" if big else "<"
@@ -1980,7 +1985,26 @@ class Machine:
             n = self.names.get(at - self.image.base)
             if n:
                 out = n
-        return out
+        return self.import_jumped_to(at) or out
+
+    def import_jumped_to(self, at):
+        """The import `at` jumps to, when all it does is jump through the
+        import table (`jmp [rip+x]`, x86-64 Windows; 32-bit x86's address
+        as it is), else None: MinGW's `write` is the import `_write`, by
+        which decompiled code calls it, and with its prototype, and a
+        second `fprintf` (the header's own is a function too), named after
+        its address, is `fprintf`. Change 970, DIFFTEST_IMPORT_THUNK_NAMED:
+        by the thunk's name, as before."""
+        h = self.heads.get(at) or b""
+        if len(h) < 6 or h[:2] != b"\xff\x25" or os.environ.get("DIFFTEST_IMPORT_THUNK_NAMED"):
+            return None
+        disp = struct.unpack("<i", h[2:6])[0]
+        slot = disp & 0xFFFF_FFFF if self.x32 else at + 6 + disp
+        try:
+            to = int.from_bytes(self.uc.mem_read(slot, 4 if self.x32 else 8), "little")
+        except UcError:
+            return None
+        return self.image.stub_names.get(to)
 
     def order(self):
         # A call's place among the calls, the ones a compiler adds or
@@ -3123,6 +3147,47 @@ def fault_kind(x):
     return "elsewhere"
 
 
+def scans_no_bit(m, f, run_at, inputs, params, ret, conv):
+    """Does the binary's function run a `bsr` or `bsf` of a register that is
+    0, with nothing testing for that after it (`je`, `jne`, `cmove`,
+    `cmovne` in the next bytes)? The binary run again, looked at one
+    instruction at a time: only where the two differ.
+    DIFFTEST_BIT_SCAN_COMPARED: never, as before."""
+    if not m.x86 or os.environ.get("DIFFTEST_BIT_SCAN_COMPARED"):
+        return False
+    start, size = m.image.base + f["address"], f.get("size") or 0
+    code = bytes(m.uc.mem_read(start, size)) if size else b""
+    if not re.search(rb"\x0f[\xbc\xbd]", code):
+        return False
+    regs = X86_NUMBERED[32 if m.x32 else 64]
+    found = []
+
+    def look(uc, at, n, _):
+        c = code[at - start:at - start + n]
+        i = rex = 0
+        while i < len(c) and c[i] == 0x66:
+            i += 1
+        if i < len(c) and not m.x32 and 0x40 <= c[i] <= 0x4F:
+            rex, i = c[i], i + 1
+        if c[i:i + 2] not in (b"\x0f\xbc", b"\x0f\xbd") or i + 2 >= len(c) or c[i + 2] < 0xC0:
+            return
+        v = uc.reg_read(regs[(c[i + 2] & 7) | (rex & 1) << 3])
+        if v & (MASK if rex & 8 else 0xFFFF_FFFF):
+            return
+        after = code[at - start + n:at - start + n + 12]
+        if not re.search(rb"[\x74\x75]|\x0f[\x44\x45\x84\x85]", after):
+            found.append(at)
+
+    h = m.uc.hook_add(UC_HOOK_CODE, look, begin=start, end=start + size - 1)
+    m.uc.ctl_flush_tb()
+    try:
+        m.run(run_at, inputs, params, ret, conv, binary=True)
+    finally:
+        m.uc.hook_del(h)
+        m.uc.ctl_flush_tb()
+    return bool(found)
+
+
 def test_function(m, man_dir, f, symbols, trials, seed):
     """Run one function both ways: (verdict, details)."""
     # Kept as assembly (kire's `export-c --asm`: the C would hold an
@@ -3166,6 +3231,11 @@ def test_function(m, man_dir, f, symbols, trials, seed):
         return "skipped", "its object file doesn't define it"
     if len(placed.data) > OBJ_SIZE:
         return "skipped", "too big"
+    # (`void abort(void) { abort(); }`: a jump to the import of its own
+    # name, which C has no way to say: this calls itself. Change 970.)
+    jumps_to = m.import_jumped_to(m.image.base + f["address"]) if m.x86 else None
+    if jumps_to and jumps_to.lstrip("_") == f["name"].lstrip("_").split("@")[0]:
+        return "skipped", "a jump to the import of its own name"
     m.placed = placed
     m.protos = {n: p for n, p in unit.protos.items()}
     m.in_memory = dict(unit.in_memory)
@@ -3276,6 +3346,13 @@ def test_function(m, man_dir, f, symbols, trials, seed):
                 if d:
                     where = d[0] - m.image.base if d[0] < OBJ_BASE else d[0]
                     diff = f"memory at {where:#x}: binary {d[1]:#x}, recompiled {d[2]:#x}"
+            # (`bsr` or `bsf` of 0 leaves its result as it was, which C has
+            # as undefined, `__builtin_clz(0)`: gdtoa's `__b2d_D2A` given a
+            # number of all zeros; no verdict. Change 970.)
+            if diff is not None and scans_no_bit(m, f, run_at, inputs, params, ret, conv):
+                ran -= 1
+                why["a bit scan of 0"] = why.get("a bit scan of 0", 0) + 1
+                continue
             if diff is None:
                 agreed += 1
             elif first is None:

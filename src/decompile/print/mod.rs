@@ -915,11 +915,30 @@ impl<'a> Printer<'a> {
                 {
                     stack_vars.insert(*o, p.ret.clone());
                 }
+                // (Only its second half read: the variable is the whole
+                // struct still, `st1.u`, not an `int64_t st1` of its last
+                // eight bytes given a struct through an `__int128`. Change
+                // 969, `KIRE_STRUCT_RESULT_HALF_OFF`.)
+                if let StmtKind::Call {
+                    ret: None,
+                    ret2: Some(Loc::Stack(o, _)),
+                    callee,
+                    ..
+                } = &st.kind
+                    && *o > super::passes::STRUCT_LOCALS + 8
+                    && !crate::switches::on("KIRE_STRUCT_RESULT_HALF_OFF")
+                    && let Some(p) = ctx.callee_proto(callee)
+                    && p.ret.kind == super::proto::TKind::Aggregate
+                {
+                    stack_vars.insert(*o - 8, p.ret.clone());
+                }
             }
         }
-        // Structs passed in registers: their slots typed.
+        // Structs passed in registers: their slots typed. (And one passed
+        // on the stack, x86-64 System V: `c.h`, not an `arg_10` nothing
+        // sets. Change 968.)
         for (o, i) in &param_slots {
-            if *o >= super::passes::STRUCT_PARAMS
+            if (*o >= super::passes::STRUCT_PARAMS || f.stack_structs.iter().any(|(s, _)| s == o))
                 && let Some(Some((_, t))) = f.param_decls.get(*i as usize)
                 && t.kind == super::proto::TKind::Aggregate
             {

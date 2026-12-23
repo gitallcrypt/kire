@@ -567,6 +567,11 @@ gcc -O2 -g -fno-stack-protector -fcf-protection=none arrptr.c -o "$out/arrptr"
 clang -O2 -g -fPIE -pie -fno-stack-protector -fcf-protection=none ownslot.c ownslot2.c -o "$out/ownslot"
 # A struct result through a function pointer, stored into its member (change 732).
 clang -O2 -g -fno-stack-protector -fcf-protection=none structret.c -o "$out/structret"
+# `floor` written out, shifts in place; MinGW's arguments (change 970).
+gcc -O2 -g -fno-inline floorshift.c -lm -Wl,--build-id=none -o "$out/floorshift"
+x86_64-w64-mingw32-gcc -O2 -g -fno-inline -nostdlib -e main mingwargs.c -o "$out/mingwargs.exe"
+# Structs over 16 bytes passed on x86-64's stack (change 968).
+gcc -O2 -g -fno-inline stackstruct.c -Wl,--build-id=none -o "$out/stackstruct"
 # Variables pointing to a struct only declared (change 733): opaquevar2.c without -g.
 clang -O2 -g -fno-stack-protector -fcf-protection=none -c opaquevar.c -o "$out/opaquevar.o"
 clang -O2 -fno-stack-protector -fcf-protection=none -c opaquevar2.c -o "$out/opaquevar2.o"

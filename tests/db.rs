@@ -11492,3 +11492,81 @@ fn kernel_driver_warbird_decrypted() {
         "= 118 (0x76)",
     );
 }
+
+#[test]
+fn a_struct_passed_on_the_stack_is_the_parameter() {
+    // stackstruct.c (changes 968 and 969): `check(in.c)`, 28 bytes of a 40-byte
+    // struct, both passed on x86-64's stack: the structs were left out of
+    // the parameters (their bytes `arg_8`, which nothing set) and passed
+    // as `__unknown("/* struct */")`.
+    let p = Project::new("stackstruct");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/stackstruct")]);
+    let c = p.run(&["export-c", "stackstruct"]);
+    assert_has(&c, "inner adjust(inner c, size_t src, size_t dict)\n{");
+    assert_has(&c, "size_t run(outer* out, outer in, size_t n)\n{");
+    assert_has(&c, "c.c = ecx > edi ? edi : ecx;");
+    assert_has(&c, "result = check(var_");
+    assert_has(&c, " = *(__m128*)&in;");
+    // A struct in two registers of which one is read after, and one
+    // passed straight on.
+    assert_has(&c, "st1 = mk(3);");
+    assert_has(&c, "return use2(mk2(");
+    // Change 969: one of 16 bytes with too few registers left, passed on
+    // from its own variable, and made where the function's own came for a
+    // call that is a jump.
+    assert_has(&c, "val h1(void* st, val in, val a, val b)\n{");
+    assert_has(&c, "st1 = mk(kindof(b));\n        drop(a);\n        drop(b);");
+    assert_has(&c, "q.n = st1.n;\n    return h1(st, st3, st2, q);");
+    let (ok, out, err) = p.try_run_env(
+        &["export-c", "stackstruct"],
+        &[("KIRE_X64_STACK_STRUCT_ARGS_OFF", "1"), ("KIRE_STRUCT_RESULT_HALF_OFF", "1")],
+    );
+    assert!(ok, "{err}");
+    assert!(out.contains("check(__unknown(\"/* struct */\"))"), "{out}");
+    assert!(out.contains("*(int64_t*)&st1 = mk(3);"), "{out}");
+}
+
+#[test]
+fn floor_and_shifts_in_place_in_c_that_compiles() {
+    // floorshift.c (change 970): gcc's `floor` written out had its
+    // compare's mask as an `int`, four bytes of eight, so `floor(-2.5)`
+    // was -2; and `*(int32_t*)p >>= n` shifted a sign in.
+    let p = Project::new("floorshift");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/floorshift")]);
+    let c = p.run(&["export-c", "floorshift"]);
+    assert_has(&c, "xmm0 = __vec_f64(__builtin_floor(x));");
+    assert_has(&c, "xmm0 = __vec_f64(__builtin_ceil(x));");
+    assert_has(&c, "*(uint32_t*)(p + i * 4 + 3) >>= ");
+    assert_has(&c, "*(uint16_t*)(p + i) >>= 3;");
+    assert_has(&c, "*(int32_t*)(p + 40) >>= ");
+    // Written out, the mask is eight bytes.
+    let (ok, out, err) = p.try_run_env(&["export-c", "floorshift"], &[("KIRE_FLOOR_COMPILABLE_OFF", "1")]);
+    assert!(ok, "{err}");
+    assert_has(&out, "_mm_and_pd((int64_t)(!(xmm1 <= x) ? -1 : 0), 1.0)");
+    let (ok, out, err) = p.try_run_env(&["export-c", "floorshift"], &[("KIRE_SHIFT_STORE_SIGNED", "1")]);
+    assert!(ok, "{err}");
+    assert_has(&out, "*(int32_t*)(p + i * 4 + 3) >>= ");
+}
+
+#[test]
+fn mingw_main_structs_and_tail_arguments() {
+    // mingwargs.c (change 970): gcc's own call of `__main` left out; a
+    // struct that starts with '5' and a NUL is no string; a pointer passed
+    // where an enum parameter's stack slot was isn't put in the enum.
+    // (`--all`: with no start-up code of its own, all of it looks like it.)
+    let p = Project::new("mingwargs");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/mingwargs.exe")]);
+    let c = p.run(&["export-c", "--all", "mingwargs.exe"]);
+    assert_has(&c, "the call of __main (it runs the constructors) left out");
+    assert!(!c.contains("    __main();"), "{c}");
+    assert_has(&c, "use(s, e, &f, &x)");
+    assert_has(&c, "res(l, rax, a, b, r);");
+    let (ok, out, err) = p.try_run_env(
+        &["export-c", "--all", "mingwargs.exe"],
+        &[("KIRE_MINGW_MAIN_KEPT", "1"), ("KIRE_STRUCT_AS_STRING", "1"), ("KIRE_TAIL_STACK_ARGS_KEPT", "1")],
+    );
+    assert!(ok, "{err}");
+    assert_has(&out, "    __main();");
+    assert_has(&out, "use(s, e, \"5\", &x)");
+    assert_has(&out, "e = r;\n    res(l, rax, a, b, e);");
+}

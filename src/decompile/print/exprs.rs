@@ -241,6 +241,14 @@ impl Printer<'_> {
         // Go's strings have a length, not a NUL (see `go_strings`).
         if self.f.conv != crate::decompile::Conv::GoAmd64
             && !self.no_string.get()
+            // (Not a variable of a struct type, whose first bytes happen to
+            // be a character and a NUL: gdtoa's `static FPI fpi = { 53,
+            // ...}` was passed as `"5"`; more than three characters are
+            // no accident, whatever type was made out. Change 970,
+            // `KIRE_STRUCT_AS_STRING`.)
+            && (crate::switches::on("KIRE_STRUCT_AS_STRING")
+                || !self.env.global_at(a).is_some_and(|(start, _, t)| start == a && self.env.record_of(t).is_some())
+                || (self.ctx.string_at)(a).is_some_and(|(s, _)| s.chars().count() > 3))
             && let Some((s, wide)) = (self.ctx.string_at)(a)
             // (Not the NUL ending the string before it, a pointer to which
             // the code steps on from before it reads: `""` there is
@@ -261,6 +269,16 @@ impl Printer<'_> {
             if (self.ctx.is_code)(a) {
                 return n;
             }
+            // (The linker's mark for where a section starts, on the first
+            // variable in it: the variable, `&fpi`.)
+            let n = match self.env.global_at(a) {
+                Some((start, v, _))
+                    if start == a && matches!(n.trim_matches('_'), "data_start" | "bss_start" | "rdata_start" | "edata") =>
+                {
+                    v.to_string()
+                }
+                _ => n,
+            };
             self.note_data(&n, a);
             // An array is its first element's address: `aliases + i` steps
             // by elements, `&aliases + i` by the whole array (curl's
@@ -1444,6 +1462,18 @@ impl Printer<'_> {
                 if let Callee::Named(n) = &**c
                     && let Some(t) = n.strip_prefix(crate::decompile::passes::STRUCT_ARG) =>
             {
+                // (What another function returned, passed on: the call,
+                // `use2(mk2(a, b), 5)`. Change 968,
+                // `KIRE_STRUCT_RESULT_HALF_OFF`.)
+                if let [x @ Expr::Call(callee, _)] = args.as_slice()
+                    && !crate::switches::on("KIRE_STRUCT_RESULT_HALF_OFF")
+                    && self
+                        .ctx
+                        .callee_proto(callee)
+                        .is_some_and(|p| p.ret.text == t && p.ret_parts.is_empty())
+                {
+                    return self.expr_p(x);
+                }
                 // A struct passed in registers: the variable whose bytes
                 // they hold, or the bytes as the struct.
                 use crate::decompile::typing::Types;

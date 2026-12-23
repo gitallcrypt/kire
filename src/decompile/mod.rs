@@ -1381,6 +1381,34 @@ pub(crate) struct SumOut {
     pub open_call: bool,
 }
 
+/// x86-64 System V: the structs each call passes by value on the stack
+/// (`Func::struct_args`), once the jumps that are calls are known (`return
+/// h1(st, copy(v), get(v, p), none())`, the last struct where the
+/// function's own came. Change 969).
+fn stack_struct_args(f: &mut passes::Func, ctx: &Ctx) {
+    if f.conv != Conv::SysV || crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF") {
+        return;
+    }
+    let (ints, floats) = arg_reg_lists(f.conv);
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let ir::StmtKind::Call { callee, .. } = &s.kind
+            && let Some(&a) = s.addrs.first()
+            && let Some(p) = ctx.callee_proto(callee)
+            && p.params.iter().any(|x| x.ty.kind == proto::TKind::Aggregate && x.ty.size > 8)
+        {
+            let v: Vec<(i64, u32)> = p
+                .stack_structs(f.conv, &ints, &floats)
+                .into_iter()
+                .zip(&p.params)
+                .filter_map(|(o, x)| Some((o?, x.ty.size)))
+                .collect();
+            if !v.is_empty() {
+                f.struct_args.insert(a, v);
+            }
+        }
+    }
+}
+
 /// The function at `start` lifted, its stack worked out: kept (in the
 /// analysis) while what it is lifted with is the same.
 pub(crate) fn lifted(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Option<(passes::Func, u32)> {
@@ -1392,6 +1420,7 @@ pub(crate) fn lifted(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Option<(pas
         return None;
     }
     unflatten::unflatten(&mut f);
+    stack_struct_args(&mut f, ctx);
     passes::stack(&mut f);
     passes::split_stack_arg_copies(&mut f);
     f.simplify_all();
@@ -6983,6 +7012,8 @@ fn prepare_with(
             }
         }),
         fp_offset: None,
+        struct_args: Default::default(),
+        stack_structs: Default::default(),
         decoded: Vec::new(),
         folded_away: Default::default(),
         entry_seeds: entries
@@ -7186,6 +7217,9 @@ fn prepare_with(
                 }
             }
         }
+    }
+    if !raw {
+        mingw_main_call(&mut f, ctx);
     }
     if !raw && stack_checks(&mut f, ctx) {
         f.link();
@@ -7567,6 +7601,70 @@ fn drop_canary(f: &mut passes::Func, ctx: &Ctx) -> bool {
     changed
 }
 
+/// GCC for Windows (MinGW, Cygwin) calls `__main` first in every `main` it
+/// compiles, to run the constructors: not in the source, and compiled
+/// again it would be there twice. Left out (the header says so). Change
+/// 970, `KIRE_MINGW_MAIN_KEPT`.
+fn mingw_main_call(f: &mut passes::Func, ctx: &Ctx) {
+    use ir::{Callee, StmtKind};
+    if !ctx.pe || crate::switches::on("KIRE_MINGW_MAIN_KEPT") {
+        return;
+    }
+    // (32-bit x86's names have one more underscore.)
+    let extra = if f.full == 4 && ctx.x86 { "_" } else { "" };
+    let Some(first) = f.blocks.first_mut() else { return };
+    if (ctx.name_at)(first.start).as_deref() != Some(&format!("{extra}main")) {
+        return;
+    }
+    let runs_them = |c: &Callee| {
+        let n = match c {
+            Callee::Named(n) => Some(n.clone()),
+            Callee::Addr(t) => (ctx.name_at)(*t),
+            Callee::Ptr(_) => None,
+        };
+        n.as_deref() == Some(&format!("{extra}__main"))
+    };
+    let mut hit = false;
+    for s in &mut first.stmts {
+        if let StmtKind::Call { callee, tail: false, .. } = &s.kind
+            && runs_them(callee)
+        {
+            s.kind = StmtKind::Nop;
+            hit = true;
+        }
+    }
+    if hit {
+        f.notes.push("the call of __main (it runs the constructors) left out: added by the compiler".into());
+    }
+}
+
+/// Is this (the start of a function's code) the report of a smashed stack:
+/// `__fastfail` (`int 0x29`) and the status `overrun`, before its first
+/// `ret`, `jmp` or `int3`? What lies after belongs to the next function:
+/// MSVC x86's `__security_check_cookie` has `__report_gsfailure` after it,
+/// and each branch to an epilogue calling it had been left out as a check
+/// (SDL3's `_qsort` lost `if (num >= 2)` and the loop's end, `if (--stkptr
+/// < 0) return`). Change 967.
+fn reports_overrun(code: &[u8], bits: u8, overrun: [u8; 4]) -> bool {
+    use iced_x86::{Code, Decoder, DecoderOptions, FlowControl};
+    let mut d = Decoder::new(u32::from(bits), code, DecoderOptions::NONE);
+    let (mut fast, mut status) = (false, false);
+    while d.can_decode() {
+        let at = d.position();
+        let ins = d.decode();
+        if ins.is_invalid()
+            || ins.code() == Code::Int3
+            || matches!(ins.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch)
+        {
+            break;
+        }
+        let own = &code[at..d.position()];
+        fast |= own == [0xcd, 0x29];
+        status |= own.windows(4).any(|w| w == overrun);
+    }
+    fast && status
+}
+
 /// The checks compilers add against stack overflows, which the source
 /// doesn't have: the stack protector's (`if (canary != fs:0x28)
 /// __stack_chk_fail();`, GCC and Clang) and MSVC's /GS
@@ -7604,7 +7702,7 @@ fn stack_checks(f: &mut passes::Func, ctx: &Ctx) -> bool {
         let Some(bytes) = (ctx.code_from)(*t, 96) else {
             return false;
         };
-        bytes.windows(2).any(|w| w == [0xcd, 0x29]) && bytes.windows(4).any(|w| w == overrun)
+        reports_overrun(&bytes, f.full * 8, overrun)
     };
     // Blocks that only report a smashed stack.
     let fails: Vec<u64> = f
@@ -7958,6 +8056,7 @@ pub(crate) fn final_ir(
     if unflatten::unflatten(&mut f) {
         dump(&f, "unflattened");
     }
+    stack_struct_args(&mut f, ctx);
     passes::stack(&mut f);
     passes::split_stack_arg_copies(&mut f);
     dump(&f, "stack");
@@ -8263,8 +8362,13 @@ pub(crate) fn final_ir(
     split::coalesce(&mut f);
     split::spill_pairs(&mut f);
     split::drop_self_copies(&mut f);
-    if !ctx.compilable.get() {
-        split::floor_idioms(&mut f);
+    split::tail_stack_args(&mut f);
+    if ctx.compilable.get() {
+        if !crate::switches::on("KIRE_FLOOR_COMPILABLE_OFF") {
+            split::floor_idioms(&mut f, true);
+        }
+    } else {
+        split::floor_idioms(&mut f, false);
         split::errno_registers(&mut f, &|c| match c {
             ir::Callee::Named(n) => Some(n.clone()),
             ir::Callee::Addr(a) => (ctx.name_at)(*a),
@@ -12589,5 +12693,22 @@ mod chunk_entry_tests {
             })
             .expect("spawn 1MB thread");
         handle.join().expect("thread finished without stack overflow");
+    }
+}
+
+#[cfg(test)]
+mod overrun_tests {
+    /// The report itself, and MSVC x86's `__security_check_cookie`, the
+    /// report only in what lies after its `ret`.
+    #[test]
+    fn overrun_report_ends_with_its_function() {
+        let status = 0xc000_0409u32.to_le_bytes();
+        // push 2; pop ecx; int 0x29; push 0xc0000409; call +0
+        let report: &[u8] = &[0x6a, 2, 0x59, 0xcd, 0x29, 0x68, 9, 4, 0, 0xc0, 0xe8, 0, 0, 0, 0];
+        assert!(super::reports_overrun(report, 32, status));
+        // cmp ecx, [0x101ef180]; jne +1; ret; jmp +0
+        let mut check = vec![0x3b, 0x0d, 0x80, 0xf1, 0x1e, 0x10, 0x75, 1, 0xc3, 0xe9, 0, 0, 0, 0];
+        check.extend_from_slice(report);
+        assert!(!super::reports_overrun(&check, 32, status));
     }
 }
