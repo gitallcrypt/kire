@@ -151,10 +151,7 @@ pub fn serve(
     }
 
     let server = Arc::new(server);
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .clamp(2, 8);
+    let threads = crate::decompile::analysis::cores().clamp(2, 8);
     let mut handles = Vec::new();
     let state = Arc::new(State {
         project: project.to_path_buf(),

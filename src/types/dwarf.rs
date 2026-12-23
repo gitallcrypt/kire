@@ -892,6 +892,10 @@ struct PDie {
     fbreg: Option<i64>,
     /// DW_AT_location that is DW_OP_bregR N alone: (R, N).
     breg: Option<(u16, i64)>,
+    /// `fbreg` and `breg` are from a list of places by address, all that
+    /// are memory the same (`tin` at RSP+4 in most of the function, a
+    /// constant in the rest).
+    listed: bool,
     /// DW_AT_frame_base: None, Some(None) for DW_OP_call_frame_cfa,
     /// Some(Some(r)) for DW_OP_reg r.
     frame_base: Option<Option<u16>>,
@@ -908,6 +912,18 @@ struct PDie {
     /// prototype says (clang changed it: a parameter nothing reads
     /// dropped, the rest moving up).
     nocall: bool,
+    /// The register a parameter is in where its location starts (from this
+    /// address on; 0: everywhere).
+    entry_reg: Option<(u64, u16)>,
+}
+
+/// The register of a location that is one (`DW_OP_reg5`).
+fn reg_of(e: gimli::Expression<Reader>, enc: gimli::Encoding) -> Option<u16> {
+    let mut ops = e.operations(enc);
+    match (ops.next(), ops.next()) {
+        (Ok(Some(gimli::Operation::Register { register })), Ok(None)) => Some(register.0),
+        _ => None,
+    }
 }
 
 /// An expression that reads a parameter of the caller's
@@ -1015,7 +1031,16 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
         };
         unit_dies(&dwarf, &unit, &mut dies, &mut funcs);
     }
-    let cx = PCx { dies: &dies, ptr };
+    // (Unix's; Windows x64 has its own order.)
+    let int_regs: &[u16] = match arch {
+        object::Architecture::X86_64 if !matches!(file.format(), object::BinaryFormat::Pe) => {
+            &[5, 4, 1, 2, 8, 9]
+        }
+        object::Architecture::Aarch64 => &[0, 1, 2, 3, 4, 5, 6, 7],
+        object::Architecture::Arm => &[0, 1, 2, 3],
+        _ => &[],
+    };
+    let cx = PCx { dies: &dies, ptr, int_regs };
     let mut out = Vec::new();
     for (f, rust) in funcs {
         if let Some(mut p) = cx.proto(f) {
@@ -1134,14 +1159,35 @@ fn unit_dies(
                     d.located = true;
                     d.fbreg = expr_bytes(&v).and_then(|b| fbreg_of(&b));
                     d.breg = expr_bytes(&v).and_then(|b| breg_of(&b));
+                    if tag == dw::DW_TAG_variable
+                        && let Ok(Some(o)) = dwarf.attr_locations_offset(unit, v.clone())
+                        && let Ok(mut list) = dwarf.locations(unit, o)
+                    {
+                        let mut places = Vec::new();
+                        while let Ok(Some(l)) = list.next() {
+                            let b = gimli::Reader::to_slice(&l.data.0).map(|b| b.to_vec()).unwrap_or_default();
+                            let at = (fbreg_of(&b), breg_of(&b));
+                            if at != (None, None) && !places.contains(&at) {
+                                places.push(at);
+                            }
+                        }
+                        if let [(fb, r)] = places[..] {
+                            (d.fbreg, d.breg, d.listed) = (fb, r, true);
+                        }
+                    }
                     if tag == dw::DW_TAG_formal_parameter {
                         let enc = unit.encoding();
                         if let AttributeValue::Exprloc(e) = &v {
                             d.not_passed |= refers_to_caller(e.clone(), enc);
+                            d.entry_reg = reg_of(e.clone(), enc).map(|r| (0, r));
                         } else if let Ok(Some(o)) = dwarf.attr_locations_offset(unit, v.clone())
                             && let Ok(mut list) = dwarf.locations(unit, o)
                         {
+                            let mut first = true;
                             while let Ok(Some(l)) = list.next() {
+                                if std::mem::take(&mut first) {
+                                    d.entry_reg = reg_of(l.data.clone(), enc).map(|r| (l.range.begin, r));
+                                }
                                 if refers_to_caller(l.data, enc) {
                                     d.not_passed = true;
                                     break;
@@ -1197,9 +1243,60 @@ fn unit_dies(
 struct PCx<'a> {
     dies: &'a HashMap<usize, PDie>,
     ptr: u32,
+    /// The registers integers and pointers are passed in, by DWARF's
+    /// numbers; none where this isn't known.
+    int_regs: &'a [u16],
 }
 
 impl PCx<'_> {
+    /// The parameters of `list` (function `f`'s own entry's) the code isn't
+    /// passed although nothing else says so: clang leaves a parameter
+    /// nothing reads out of a `static` function and the rest move up,
+    /// OpenSSL's `general_allocate_prompt(ui, prompt, ...)` with `prompt` in
+    /// rdi. Those with no location, where the registers the others start in
+    /// aren't what the whole list says and are what the list without them
+    /// says. Change 972, `KIRE_DROPPED_PARAMS_OFF`.
+    fn dropped(&self, f: usize, list: &[usize]) -> Vec<usize> {
+        let formal: Vec<usize> = list
+            .iter()
+            .copied()
+            .filter(|c| self.dies.get(c).is_some_and(|d| d.tag == dw::DW_TAG_formal_parameter.0))
+            .collect();
+        let gone: Vec<usize> = formal.iter().copied().filter(|c| !self.dies[c].located).collect();
+        let Some(start) = self.dies.get(&f).and_then(|d| d.low_pc) else { return Vec::new() };
+        if gone.is_empty() || self.int_regs.is_empty() || crate::switches::on("KIRE_DROPPED_PARAMS_OFF") {
+            return Vec::new();
+        }
+        // Each parameter's register were `list` all that is passed; how many
+        // of the known ones say so, and whether none says otherwise.
+        let fits = |list: &[usize]| -> Option<(usize, bool)> {
+            let (mut next, mut known, mut all) = (0, 0, true);
+            for c in list {
+                let ty = self.chain(*c).iter().find_map(|x| x.ty).map(|t| self.ctype(t, 0))?;
+                match ty.kind {
+                    TKind::Float => continue,
+                    TKind::Aggregate => return None,
+                    _ if ty.size > self.ptr => return None,
+                    _ => {}
+                }
+                let r = self.int_regs.get(next).copied();
+                next += 1;
+                if let Some((at, got)) = self.dies[c].entry_reg
+                    && (at == 0 || at == start)
+                {
+                    known += 1;
+                    all &= Some(got) == r;
+                }
+            }
+            Some((known, all))
+        };
+        let rest: Vec<usize> = formal.iter().copied().filter(|c| !gone.contains(c)).collect();
+        match (fits(&formal), fits(&rest)) {
+            (Some((_, false)), Some((1.., true))) => gone,
+            _ => Vec::new(),
+        }
+    }
+
     /// Follow DW_AT_abstract_origin / DW_AT_specification.
     fn chain(&self, off: usize) -> Vec<&PDie> {
         let mut v = Vec::new();
@@ -1255,10 +1352,11 @@ impl PCx<'_> {
         {
             return None;
         }
+        let dropped = if concrete { self.dropped(f, &list) } else { Vec::new() };
         // The same for clang's: a function it changed (DW_CC_nocall) with
         // a parameter nothing reads before one that is passed (dropped,
         // the rest moved up: `cw_out_do_write` without `flush_all`).
-        if concrete && chain.first().is_some_and(|d| d.nocall) {
+        if concrete && dropped.is_empty() && chain.first().is_some_and(|d| d.nocall) {
             let located: Vec<bool> = list
                 .iter()
                 .filter_map(|c| self.dies.get(c))
@@ -1283,6 +1381,9 @@ impl PCx<'_> {
             ret_struct: false,
         };
         for c in list {
+            if dropped.contains(&c) {
+                continue;
+            }
             let d = &self.dies[&c];
             if d.tag == dw::DW_TAG_unspecified_parameters.0 {
                 p.variadic = true;
@@ -1736,6 +1837,8 @@ impl PCx<'_> {
                         let (at, after_prologue, base) = match (x.fbreg, x.breg) {
                             (Some(at), _) if based.is_some() => (at, after_prologue, base),
                             (_, Some((r, at))) if sp_breg && frame.sp == Some(r) && o == f => (at, true, 0),
+                            // (x86's without a frame pointer.)
+                            (_, Some((r, at))) if x.listed && after_prologue && frame.sp == Some(r) => (at, true, base),
                             _ => continue,
                         };
                         let chain = self.chain(c);
@@ -1746,6 +1849,23 @@ impl PCx<'_> {
                             continue;
                         };
                         let offset = base + at;
+                        // Its place from a list: an array or a struct only
+                        // (clang OpenSSL's `DES_xcbc_encrypt` had `tin[2]`
+                        // as two `int`s, and passed the first's address). A
+                        // single value's slot is often another's too.
+                        // Change 972, `KIRE_LISTED_LOCALS_OFF`.
+                        if x.listed {
+                            let ty = self.ctype(t, 0);
+                            let end = offset + i64::from(ty.size);
+                            if ty.kind != TKind::Aggregate
+                                || ty.size <= self.ptr
+                                    && !ty.text.contains('[')
+                                || crate::switches::on("KIRE_LISTED_LOCALS_OFF")
+                                || out.iter().any(|l| l.offset < end && offset < l.offset + i64::from(l.ty.size.max(1)))
+                            {
+                                continue;
+                            }
+                        }
                         // A slot reused by another scope: the first keeps it.
                         if out.iter().any(|l| l.offset == offset) {
                             continue;
@@ -1963,25 +2083,37 @@ impl PCx<'_> {
             },
             dw::DW_TAG_array_type => {
                 let elem = inner(self);
-                let mut n = 1u64;
-                let mut dims = String::new();
-                for c in &d.children {
-                    if let Some(x) = self.dies.get(c) {
-                        match x.count {
-                            Some(k) => {
-                                n *= k;
-                                dims.push_str(&format!("[{k}]"));
-                            }
-                            None => dims.push_str("[]"),
-                        }
+                let dims: Vec<Option<u64>> =
+                    d.children.iter().filter_map(|c| self.dies.get(c)).map(|x| x.count).collect();
+                let text = |dims: &[Option<u64>]| {
+                    let dims: String = dims
+                        .iter()
+                        .map(|k| k.map_or("[]".to_string(), |k| format!("[{k}]")))
+                        .collect();
+                    format!("{}{dims}", elem.text)
+                };
+                // An array of arrays: its elements are the rows
+                // (`char buf[5][256]`: `buf[4]`, not `&buf[1024]`, which is
+                // the row 1,024 in C: OpenSSL's `rotate_index`). Change 972,
+                // `KIRE_ARRAY_OF_ARRAYS_FLAT`: its elements the scalars.
+                let mut ty = elem.clone();
+                let mut from = dims.len();
+                let flat = crate::switches::on("KIRE_ARRAY_OF_ARRAYS_FLAT");
+                loop {
+                    let to = from;
+                    from = if flat { 0 } else { from.saturating_sub(1) };
+                    let n: u64 = dims[from..to].iter().flatten().product();
+                    ty = CType {
+                        text: text(&dims[from..]),
+                        size: (ty.size as u64 * n) as u32,
+                        kind: TKind::Aggregate,
+                        pointee: Some(Box::new(ty)),
+                    };
+                    if from == 0 {
+                        break;
                     }
                 }
-                CType {
-                    text: format!("{}{dims}", elem.text),
-                    size: (elem.size as u64 * n) as u32,
-                    kind: TKind::Aggregate,
-                    pointee: Some(Box::new(elem)),
-                }
+                ty
             }
             dw::DW_TAG_subroutine_type => CType {
                 text: "void ()".into(),

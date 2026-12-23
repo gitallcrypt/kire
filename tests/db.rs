@@ -9,6 +9,16 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
+/// Spawn `kire` with `KIRE_THREADS` capped (unless already set) so parallel
+/// `cargo test` runs don't oversubscribe cores by N*N threads.
+fn kire_cmd() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+    if std::env::var_os("KIRE_THREADS").is_none() {
+        c.env("KIRE_THREADS", "2");
+    }
+    c
+}
+
 /// A fresh scratch directory with an empty `sysroot` inside.
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("kire-db-{}-{name}", std::process::id()));
@@ -36,7 +46,7 @@ impl Project {
 
     /// `try_run` with environment variables set (a switch).
     fn try_run_env(&self, args: &[&str], env: &[(&str, &str)]) -> (bool, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .arg("db")
             .arg(&self.db)
             .args(args)
@@ -574,12 +584,12 @@ fn arm_functions_reached_through_pointers_made_from_the_pc() {
         ("arm/armpic-thumb", ["000005d0", "000005d8", "000005e0"]),
         ("arm/armpic-arm", ["0000060c", "00000618", "00000624"]),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(["--functions", &fx(file)])
             .output()
             .unwrap();
         let fns = String::from_utf8_lossy(&out.stdout);
-        let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let off = kire_cmd()
             .args(["--functions", &fx(file)])
             .env("KIRE_ARM_PC_ADD_REF_OFF", "1")
             .env("KIRE_ARM_GAPS_OFF", "1")
@@ -799,7 +809,7 @@ fn msvc_helpers_named_by_their_code() {
     // the stack probe named from their code (change 427); with
     // KIRE_MSVC_HELPERS_OFF, not.
     let run = |off: bool| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args(["--functions", &fx("decompile/pushes32.exe")]);
         if off {
             // (And the MSVC signature sets, which name them too: change
@@ -822,7 +832,7 @@ fn msvc_helpers_named_by_their_code() {
         assert!(line(&off, a).ends_with(&format!(" sub_{}", a.trim_start_matches('0'))), "{off}");
     }
     let dec = |off: bool| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args(["--decompile=0x4084b6", "--no-debug-files", &fx("decompile/pushes32.exe")]);
         if off {
             c.env("KIRE_MSVC_HELPERS_OFF", "1").env("KIRE_MSVC_SIGS_OFF", "1");
@@ -1131,7 +1141,7 @@ fn projects_from_version_1_are_upgraded() {
 #[test]
 fn functions_option() {
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(args)
             .output()
             .expect("run kire");
@@ -1301,7 +1311,7 @@ fn os2_self_extractor_run_to_the_end_when_at_hand() {
     for x in [&p, &q] {
         x.run(&["add", "--no-deps", &path]);
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .arg("db")
         .arg(&p.db)
         .args(["unpack", "rar250p.exe"])
@@ -1971,7 +1981,7 @@ fn unreadable_files_say_what_they_are() {
     ] {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(["-h", path.to_str().unwrap()])
             .output()
             .expect("run kire");
@@ -1987,7 +1997,7 @@ fn objdump(args: &[&str]) -> String {
 }
 
 fn objdump_env(args: &[&str], env: &[(&str, &str)]) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kire"));
+    let mut cmd = kire_cmd();
     cmd.args(args);
     for (k, v) in env {
         cmd.env(k, v);
@@ -2205,7 +2215,7 @@ fn symbol_server(root: PathBuf) -> String {
 /// kire with the given arguments, without proxy settings (the test
 /// server is local); returns (stdout, stderr).
 fn objdump_noproxy(args: &[&str]) -> (String, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kire"));
+    let mut cmd = kire_cmd();
     for v in [
         "ALL_PROXY",
         "all_proxy",
@@ -2303,7 +2313,7 @@ fn symbol_servers() {
 
     // `db add` too.
     let sp = format!("srv*{cache3}*{plain_url}");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kire"));
+    let mut cmd = kire_cmd();
     for v in [
         "ALL_PROXY",
         "all_proxy",
@@ -2346,7 +2356,7 @@ fn debuginfod_servers() {
     let tool = p.dir.join("tool").to_string_lossy().into_owned();
     let cache = p.dir.join("cache");
     let run = |extra: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut cmd = kire_cmd();
         for v in [
             "ALL_PROXY",
             "all_proxy",
@@ -3966,7 +3976,7 @@ fn db_switch_sets_a_jump_table() {
         &rso(&["switch", "jumpfar"]),
         "No jump tables of jumpfar are given",
     );
-    let bad = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let bad = kire_cmd()
         .args([
             "db",
             db.to_str().unwrap(),
@@ -4413,10 +4423,10 @@ fn decompile_casts_c_needs() {
     let out = decompiled("decompile/casts", "grow");
     assert_has(&out, "(uint64_t)(uint32_t)eax << 3");
     // A function clang changed (DW_CC_nocall), a parameter nothing reads
-    // dropped and the rest moved up: not the source's prototype, so its
-    // callers pass what it takes.
+    // dropped and the rest moved up: the source's prototype without it, by
+    // the registers the others start in (change 972; no prototype before).
     let out = decompiled("decompile/casts", "pick");
-    assert!(!out.contains("prototype from DWARF"), "{out}");
+    assert_has(&out, "int pick(int a, int b)\n{");
     let out = decompiled("decompile/casts", "use_pick");
     assert_has(&out, "return pick(x, x + x) + 1;");
     // One of two pointers plus a number of bytes: bytes.
@@ -4708,7 +4718,7 @@ fn mcp(
     messages: &[serde_json::Value],
 ) -> std::collections::HashMap<i64, serde_json::Value> {
     use std::io::Write as _;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let mut child = kire_cmd()
         .arg("db")
         .arg(&p.db)
         .arg("mcp")
@@ -5216,7 +5226,7 @@ fn mcp_starts_with_an_empty_project() {
     assert_has(&text(3), "_Z7guardedi");
     // Read-only, a project that doesn't exist is an error still.
     let q = Project::new("mcp-empty-ro");
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .arg("db")
         .arg(&q.db)
         .args(["mcp", "--read-only"])
@@ -6216,7 +6226,7 @@ fn mcp_naming_tools_and_setup() {
         r#"{"mcpServers": {"other": {"command": "x"}}}"#,
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .env("HOME", &home)
         // (VS Code's and Claude Desktop's folder on Windows: in the test's
         // home too, not the real one.)
@@ -6270,7 +6280,7 @@ fn mcp_naming_tools_and_setup() {
     };
     assert!(vscode.is_file());
     // And out again.
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .env("HOME", &home)
         // (VS Code's and Claude Desktop's folder on Windows: in the test's
         // home too, not the real one.)
@@ -6979,6 +6989,38 @@ fn decompile_structs_by_value() {
 }
 
 #[test]
+fn decompile_narrow_indexes_and_rows() {
+    // Change 972. A byte's arithmetic as an index is cast as a whole; a
+    // value the next block's statement reads three times stays in its
+    // variable (zlib's `crc32_z` doubled in size with each step).
+    let f = "decompile/narrowidx";
+    let out = decompiled(f, "steps");
+    assert_has(&out, "crc_2 = (uint32_t)crc_2 >> 8 ^ table[(uint8_t)(crc_2 ^ p[3])];");
+    let out = decompiled(f, "tail");
+    assert_has(&out, "table[(uint8_t)(*rcx ^ crc_2)]");
+    // The rows of an array of arrays, the first too.
+    let out = decompiled(f, "rows");
+    assert_has(&out, "char buf[5][256];");
+    assert_has(&out, "snprintf(buf[4], 256, \"%s.a\", name);");
+    assert_has(&out, "snprintf(buf[0], 256, \"%s.c\", name);");
+    let out = decompiled(f, "second");
+    assert_has(&out, "return *(int32_t*)&iv[0][4];");
+    // A parameter clang left out of a static function: neither there nor in
+    // its calls.
+    let out = decompiled(f, "kept");
+    assert_has(&out, "int kept(const char* name, int n)");
+    let out = decompiled(f, "calls");
+    assert_has(&out, "kept(\"x\", n)");
+    // The saved rbx just above `t`, and `push rax` making room for it.
+    let out = decompiled(f, "pair");
+    assert_has(&out, "uint32_t t[2];");
+    assert!(!out.contains("= rbx") && !out.contains("= rax"), "{out}");
+    // Sums and products of 32-bit numbers in 64 bits.
+    let out = decompiled(f, "wide");
+    assert_has(&out, "(uint64_t)(edx < b) << 32");
+}
+
+#[test]
 fn compilable_string_table_indexed() {
     // Stripped: a table of 3-byte strings indexed (`"* " + i * 3`): the
     // literal reads well, but C that compiles takes the binary's bytes,
@@ -7010,6 +7052,18 @@ fn decompile_stack_slots_walked_by_a_pointer() {
     let out = decompiled("decompile/walk-stripped", "sub_1170");
     assert_has(&out, "uint8_t var_28[24];");
     assert_has(&out, "!= var_28 + 24);");
+}
+
+#[test]
+fn decompile_stack_array_walked_in_a_counted_loop() {
+    // Without debug information, change 973: 16 numbers on the stack
+    // walked by a pointer as another walks a global: one array, not four
+    // vectors, past the first of which C takes the loop never to go
+    // (SQLite's `sqlite3_randomness`).
+    let out = decompiled("decompile/walkcount", "block");
+    assert_has(&out, "int32_t var_48[16];");
+    assert_has(&out, "rdx_2 = var_48;");
+    assert_has(&out, "var_48[15] = esi;");
 }
 
 #[test]
@@ -7958,7 +8012,7 @@ fn two_results_in_c_that_compiles() {
         assert!(r.status.success(), "{}\n{out}", String::from_utf8_lossy(&r.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
-    let off = std::process::Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "--compilable", &fx("decompile/pairret-nodebug")])
         .env("KIRE_PAIR_RETURN_OFF", "1")
         .output()
@@ -9734,7 +9788,7 @@ fn code_and_data_defined_by_hand() {
 fn mcp_lines(p: &Project, messages: &[serde_json::Value]) -> (Vec<serde_json::Value>, f64) {
     use std::io::Write as _;
     let t0 = std::time::Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let mut child = kire_cmd()
         .arg("db")
         .arg(&p.db)
         .arg("mcp")
@@ -10992,7 +11046,7 @@ fn msvc_64_bit_helpers_are_the_operators() {
     // KIRE_SIGNED_DIVISOR_OFF, C divided unsigned).
     let f = fx("decompile/lldiv32.exe");
     let dec = |a: &str, env: &[(&str, &str)]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args([&format!("--decompile={a}"), "--no-debug-files", &f]);
         c.envs(env.iter().copied());
         String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
@@ -11030,7 +11084,7 @@ fn byte_results_with_the_rest_of_eax_kept() {
     // not an `int` whose high bytes the C makes 0 (change 441; with
     // KIRE_BYTE_CLEARED_32_OFF, an `int32_t`).
     let run = |off: bool| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args(["--decompile=0x401e0e", "--no-debug-files", &fx("decompile/pushes32.exe")]);
         if off {
             c.env("KIRE_BYTE_CLEARED_32_OFF", "1");
@@ -11047,7 +11101,7 @@ fn narrow_constants_compared_unsigned_when_no_sign_is_known() {
     // byte length): not `(cl & -32) == -64`, never true in C (change 442;
     // with KIRE_NARROW_EQ_CAST_OFF, as before).
     let run = |off: bool| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args(["--decompile=0x409885", "--no-debug-files", &fx("decompile/lldiv32.exe")]);
         if off {
             c.env("KIRE_NARROW_EQ_CAST_OFF", "1");
@@ -11067,7 +11121,7 @@ fn byte_copied_into_each_of_four_is_no_remainder() {
     // the byte, written `(uint8_t)(a2 % 0)` (change 443; with
     // KIRE_DIVISOR_FITS_OFF, as before).
     let run = |off: bool| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args(["--decompile=0x401f70", "--no-debug-files", &fx("decompile/x87helpers.exe")]);
         if off {
             c.env("KIRE_DIVISOR_FITS_OFF", "1");
@@ -11125,7 +11179,7 @@ fn msvc_conversions_of_64_bit_integers() {
     // (change 451); with KIRE_MSVC_CONVERSIONS_OFF, calls as before.
     let f = fx("decompile/conv64.exe");
     let dec = |a: &str, env: &[(&str, &str)]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args([&format!("--decompile={a}"), "--no-debug-files", &f]);
         c.envs(env.iter().copied());
         String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
@@ -11153,7 +11207,7 @@ fn msvc_sse2_math_without_a_pdb() {
     // calls that take nothing, as before.
     let f = fx("decompile/math32.exe");
     let run = |args: &[&str], env: &[(&str, &str)]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+        let mut c = kire_cmd();
         c.args(args).arg("--no-debug-files").arg(&f);
         c.envs(env.iter().copied());
         String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()

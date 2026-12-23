@@ -471,6 +471,12 @@ fn addr_of_typed<'e>(t: &dyn Types, e: &'e Expr, base_ty: Option<&CType>) -> Opt
         return None;
     }
     let mut segs = Vec::new();
+    // (A pointer to an array: its row first, as an access through it
+    // (`&ivec[0][4]`; `&ivec[4]` is the fourth block after it, 32 bytes on:
+    // OpenSSL's `DES_xcbc_encrypt`). Change 972, `KIRE_ARRAY_ROW_ADDR_OFF`.)
+    if is_array(&p) && !crate::switches::on("KIRE_ARRAY_ROW_ADDR_OFF") {
+        segs.push(Seg::Index(Index::Const(0)));
+    }
     let ty = descend_start(env, &p, c, &mut segs)?;
     if segs.is_empty() || segs.iter().any(is_padding) {
         return None;

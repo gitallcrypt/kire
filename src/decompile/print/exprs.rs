@@ -294,7 +294,13 @@ impl Printer<'_> {
         // A member of a global variable of a known type: `&g.x`, `g.name`
         // (an array is its address).
         if let Some(p) =
-            crate::decompile::typing::global_addr(self, a).filter(|p| !p.segs.is_empty())
+            // (Its start too, where no symbol names it: the same object as
+            // its members to C, `rax != sqlite3Prng.out` stepping from
+            // `&sqlite3Prng`; from `(char*)&__image + 0xfd320` the compiler
+            // takes them for two that never meet: gcc SQLite's
+            // `sqlite3_randomness`. Change 973, `KIRE_GLOBAL_START_OFF`.)
+            crate::decompile::typing::global_addr(self, a)
+                .filter(|p| !p.segs.is_empty() || !crate::switches::on("KIRE_GLOBAL_START_OFF"))
         {
             if let crate::decompile::typing::Base::Global(s, n) = &p.base {
                 self.note_data(n, *s);
@@ -694,7 +700,13 @@ impl Printer<'_> {
                     if p.ty.kind == crate::decompile::proto::TKind::Aggregate
                         && p.ty.pointee.is_some() =>
                 {
-                    (self.path(&p), 16)
+                    // (An array of arrays: its first row, a pointer to what
+                    // it holds as the others are, `buf[0]` as `buf[1]`.)
+                    let rows = p.ty.pointee.as_ref().is_some_and(|e| {
+                        e.kind == crate::decompile::proto::TKind::Aggregate && e.pointee.is_some()
+                    });
+                    let row = if rows && !crate::switches::on("KIRE_ARRAY_ROW_ADDR_OFF") { "[0]" } else { "" };
+                    (format!("{}{row}", self.path(&p)), 16)
                 }
                 Some(p) => (format!("&{}", self.path(&p)), 15),
                 None => match crate::decompile::typing::Types::stack_var(self, *o) {
@@ -2117,6 +2129,17 @@ impl Printer<'_> {
             );
         }
         // a + -c reads better as a - c.
+        // A 64-bit register whose variable is declared 32 bits wide, as the
+        // processor zero-extended it.
+        let narrow_var = |x: &Expr| -> bool {
+            self.f.full == 8
+                && !crate::switches::on("KIRE_NARROW_SUM_WIDEN_OFF")
+                && match *x {
+                    Expr::Loc(Loc::Reg(r)) => !self.vector(r) && self.declared_width(r, 0) == 4,
+                    Expr::Loc(Loc::Web(r, n)) => !self.vector(r) && self.declared_width(r, n) == 4,
+                    _ => false,
+                }
+        };
         if *op == BinOp::Add
             && let Expr::Const(v, cw) = **b
         {
@@ -2130,7 +2153,11 @@ impl Printer<'_> {
                 } else {
                     left
                 };
-                return (format!("{left} - {}", -s), p);
+                // (As a sum with any other constant, change 972: clang
+                // SQLite's `writeJournalHdr` clears `(uint64_t)(uint32_t)r12d
+                // - 28` bytes. Change 973.)
+                let wide = if *w == 8 && narrow_var(a) { "(uint64_t)" } else { "" };
+                return (format!("{wide}{left} - {}", -s), p);
             }
         }
         // 32-bit arithmetic with a negative constant: the negative
@@ -2215,10 +2242,16 @@ impl Printer<'_> {
             format!("({}){t}", int_type(*w, true))
         } else if (*op == BinOp::Shl
             || *op == BinOp::Mul
-            || (matches!(op, BinOp::Add | BinOp::Sub) && matches!(**b, Expr::Const(..))))
+            || (matches!(op, BinOp::Add | BinOp::Sub) && (matches!(**b, Expr::Const(..)) || narrow_var(b))))
             && *w == 8
-            && !ta.starts_with("(uint64_t)")
-            && !ta.starts_with("(int64_t)")
+            // (A comparison isn't cast by its own left side: `((uint64_t)a <
+            // (uint64_t)b) << 32` is an `int` shifted by 32; clang
+            // OpenSSL's `bn_sqr_comba8` lost its carries. Change 972,
+            // `KIRE_NARROW_SUM_WIDEN_OFF`.)
+            && (!(ta.starts_with("(uint64_t)") || ta.starts_with("(int64_t)"))
+                || (qa < 14
+                    && matches!(&**a, Expr::Zext(x, ..) if x.is_condition())
+                    && !crate::switches::on("KIRE_NARROW_SUM_WIDEN_OFF")))
             && (matches!(**a, Expr::Zext(_, f, 8) if f < 8)
                 || ["(uint32_t)", "(uint16_t)", "(uint8_t)"]
                     .iter()
@@ -2294,6 +2327,15 @@ impl Printer<'_> {
             left
         };
         let mut right = self.expr(b, p + 1);
+        // `64 - (uint32_t)ebp` in 64 bits: C subtracts in 32, the constant
+        // an `int` (clang OpenSSL's `RIPEMD160_Update`). Change 972.
+        if *w == 8
+            && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+            && matches!(**a, Expr::Const(v, _) if v <= u64::from(u32::MAX) || v >= (i32::MIN as i64) as u64)
+            && narrow_var(b)
+        {
+            right = format!("(uint64_t){}", self.expr(b, 15));
+        }
         // `n + &g` too: the address on the right (`lea -0x170(,%rdx,8),
         // %rsi; add %rbp,%rsi` with a frame pointer, FreeBSD's SQLite's
         // `rowSetEntrySort`: `edx * 8 - 368 + &var_8` had stepped by 8s).
@@ -3009,6 +3051,71 @@ impl Printer<'_> {
         (format!("({}){}", int_type(*t, false), inner), 15)
     }
 
+    /// An index of 8 or 16 bits that is arithmetic: done in `int` in C, so
+    /// as that width whatever its first operand's cast says, unless nothing
+    /// can be above it (`crc_table[(uint8_t)(rdi ^ *(int8_t*)rsi)]`; without
+    /// the cast a byte above 127 gave an index before the table: zlib's
+    /// `crc32_z`). None: not such an index, or no cast needed. Change 972,
+    /// `KIRE_NARROW_INDEX_ARITH_OFF`.
+    pub(super) fn narrow_index(&self, x: &Expr, f: u8) -> Option<String> {
+        let Expr::Bin(op, l, r, _) = x else { return None };
+        if f > 2
+            || matches!(op, BinOp::Shr | BinOp::Sar)
+            || self.fits_unsigned(x)
+            || crate::switches::on("KIRE_NARROW_INDEX_ARITH_OFF")
+        {
+            return None;
+        }
+        let mut t = self.expr(x, 0);
+        // (The low part of a variable is the variable there: what is above
+        // it goes with the cast.)
+        let whole = |e: &Expr| -> Option<(String, String)> {
+            let Expr::Trunc(y, w) = e else { return None };
+            if *w != f || !matches!(**y, Expr::Loc(Loc::Reg(_) | Loc::Web(..)) | Expr::Param(..)) {
+                return None;
+            }
+            let known = crate::decompile::typing::expr_type(self, y).is_none_or(|t| {
+                matches!(t.kind, crate::decompile::proto::TKind::Int | crate::decompile::proto::TKind::Uint)
+            });
+            if !known || self.ptr_like(y) || y.is_float() {
+                return None;
+            }
+            let t = self.expr(e, 15);
+            let rest = [true, false].iter().find_map(|s| t.strip_prefix(&format!("({})", int_type(f, *s))))?;
+            let name = rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            (name && !rest.is_empty()).then(|| (t.clone(), rest.to_string()))
+        };
+        if matches!(op, BinOp::Xor | BinOp::Or | BinOp::And | BinOp::Add | BinOp::Sub) {
+            if let Some((c, n)) = whole(l)
+                && let Some(rest) = t.strip_prefix(&format!("{c} "))
+            {
+                t = format!("{n} {rest}");
+            }
+            if let Some((c, n)) = whole(r)
+                && let Some(rest) = t.strip_suffix(&format!(" {c}"))
+            {
+                t = format!("{rest} {n}");
+            }
+        }
+        Some(format!("({})({t})", int_type(f, false)))
+    }
+
+    /// Is a narrow value, as C computes it (in `int`), never negative nor
+    /// above its width?
+    fn fits_unsigned(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Bin(BinOp::Xor | BinOp::Or, x, y, _) => self.fits_unsigned(x) && self.fits_unsigned(y),
+            Expr::Bin(BinOp::And, x, y, _) => self.fits_unsigned(x) || self.fits_unsigned(y),
+            Expr::Bin(BinOp::Shr, x, ..) => self.fits_unsigned(x),
+            Expr::Bin(..) | Expr::Neg(..) | Expr::Not(..) => false,
+            Expr::Const(v, w) => crate::decompile::ir::sign_extend(*v, *w) >= 0,
+            x => {
+                let t = self.expr(x, 0);
+                self.sign_of(x, &t) == Some(false)
+            }
+        }
+    }
+
     /// A value made wider with its sign.
     fn sext_p(&self, e: &Expr) -> (String, u8) {
         let Expr::Sext(a, f, t) = e else {
@@ -3119,6 +3226,9 @@ impl Printer<'_> {
             // A signed value widened without its sign: as unsigned
             // (`map[(uint8_t)c]`; `map[c]` would read before the table
             // for a negative `char`).
+            Expr::Zext(x, f, _) if *f < 8 && self.narrow_index(x, *f).is_some() => {
+                self.narrow_index(x, *f).unwrap_or_default()
+            }
             Expr::Zext(x, f, _) if *f < 8 => {
                 let t = self.expr(x, 0);
                 // (Or an element of a `char*` the readable view reads

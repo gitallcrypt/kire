@@ -50,6 +50,16 @@ fn start_opts(name: &str, args: &[&str], serve: &[&str]) -> Server {
     start_env(name, args, serve, &[])
 }
 
+/// Spawn `kire` with `KIRE_THREADS` capped (unless already set) so parallel
+/// `cargo test` runs don't oversubscribe cores by N*N threads.
+fn kire_cmd() -> Command {
+    let mut c = Command::new(bin());
+    if std::env::var_os("KIRE_THREADS").is_none() {
+        c.env("KIRE_THREADS", "2");
+    }
+    c
+}
+
 /// The same, with environment variables for `serve`.
 fn start_env(name: &str, args: &[&str], serve: &[&str], env: &[(&str, &str)]) -> Server {
     let dir = std::env::temp_dir().join(format!("kire-serve-{}-{name}", std::process::id()));
@@ -57,7 +67,7 @@ fn start_env(name: &str, args: &[&str], serve: &[&str], env: &[(&str, &str)]) ->
     std::fs::create_dir_all(dir.join("sysroot")).unwrap();
     let db = dir.join("p.db");
     let sysroot = dir.join("sysroot");
-    let st = Command::new(bin())
+    let st = kire_cmd()
         .args([
             "db",
             db.to_str().unwrap(),
@@ -74,7 +84,7 @@ fn start_env(name: &str, args: &[&str], serve: &[&str], env: &[(&str, &str)]) ->
         String::from_utf8_lossy(&st.stderr)
     );
 
-    let mut child = Command::new(bin())
+    let mut child = kire_cmd()
         .args(["db", db.to_str().unwrap(), "serve", "--port", "0"])
         .args(serve)
         .envs(env.iter().copied())

@@ -1526,6 +1526,9 @@ impl<'a> Printer<'a> {
                 // `movzx edx, r9b`; `s[k[1]]` for a `const unsigned char*
                 // k`). Change 645.
                 if let Expr::Zext(x, f @ (1 | 2), _) = e {
+                    if let Some(t) = self.narrow_index(x, *f) {
+                        return t;
+                    }
                     let t = self.expr(x, 0);
                     if self.sign_of(x, &t).or_else(|| self.declared_signed(x)) == Some(false) {
                         return t;
@@ -2388,6 +2391,19 @@ fn obj_section_data(ctx: &Ctx, a: u64) -> bool {
 /// A loop's step and test as one test where the step is a variable going
 /// up or down and the test reads it once: `++i < n`, `(p += 16) != end`.
 fn fold_step(step: &str, cond: &str) -> Option<String> {
+    // (Two steps: before the test, `(rsi += 2, r8 += 112, n != rsi)`; the
+    // first's amount was read as `2, r8 += 112`, and `n != (rsi += 2, r8 +=
+    // 112)` compares r8: 16 functions of clang's SQLite, `writeJournalHdr`'s
+    // savepoints. Change 973.)
+    let mut depth = 0i32;
+    for c in step.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => return None,
+            _ => {}
+        }
+    }
     let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let (var, new) = if let Some(v) = step.strip_suffix("++") {
         (v, format!("++{v}"))
@@ -2466,6 +2482,8 @@ mod tests {
     #[test]
     fn a_step_folded_into_its_test() {
         assert_eq!(fold_step("i++", "i < n").as_deref(), Some("++i < n"));
+        // Two steps don't fold into the test.
+        assert_eq!(fold_step("rsi += 2, r8 += 112", "n != rsi"), None);
         assert_eq!(
             fold_step("p += 16", "p != end").as_deref(),
             Some("(p += 16) != end")

@@ -676,6 +676,42 @@ fn frontiers(g: &Graph, idom: &[usize]) -> Vec<Vec<usize>> {
     df
 }
 
+/// Would putting `e` for `l` in the statement `s` write it out more than
+/// once where it isn't small? One statement is one use, but may read it
+/// several times: zlib's `crc32_z` reads each step's `crc` three times in
+/// the next step's one statement, and the eighth step was a line of 50,000
+/// characters. (A value tested against itself, `test r, r`, is read once.)
+/// Change 972, `KIRE_REPEATED_VALUES`.
+fn repeated(l: Loc, e: &Expr, s: &Stmt) -> bool {
+    let times = super::passes::count_uses(s, l);
+    if times < 2
+        || crate::switches::on("KIRE_REPEATED_VALUES")
+        || matches!(&s.kind, StmtKind::Assign(Loc::Flags, Expr::Flags(FlagOp::Logic, x, y, _)) if x == y && x.count_loc(l) == 1)
+    {
+        return false;
+    }
+    let (mut size, mut path) = (0, true);
+    e.walk(&mut |x| {
+        size += 1;
+        // (An address, `fs->f->code + pc`, reads better where it is used,
+        // and has its type there.)
+        path &= matches!(
+            x,
+            Expr::Loc(_)
+                | Expr::Param(..)
+                | Expr::Const(..)
+                | Expr::Global(_)
+                | Expr::StackAddr(_)
+                | Expr::Load(..)
+                | Expr::Zext(..)
+                | Expr::Sext(..)
+                | Expr::Trunc(..)
+                | Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl, ..)
+        );
+    });
+    if path { size > 16 } else { size * (times - 1) > 8 }
+}
+
 /// Values moved to their uses in other blocks: an assignment whose value
 /// reaches a use unchanged (every location it reads, and memory if it
 /// reads memory, still holding what it held at the assignment, on every
@@ -753,6 +789,7 @@ pub fn forward_across(f: &mut Func) -> bool {
         if copyable
             || (total.get(&(bi, si)) == Some(&1)
                 && ok.len() == 1
+                && !repeated(*l, e, &f.blocks[ok[0].0].stmts[ok[0].1])
                 && !super::passes::too_deep(e, &f.blocks[ok[0].0].stmts[ok[0].1]))
         {
             plan.push((*l, e.clone(), ok));

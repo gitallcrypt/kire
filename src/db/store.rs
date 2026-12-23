@@ -18,10 +18,7 @@ use super::e;
 fn compress(data: &[u8]) -> Vec<u8> {
     const PARALLEL_THRESHOLD: usize = 4 * 1024 * 1024;
     const CHUNK_SIZE: usize = 2 * 1024 * 1024;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(16);
+    let threads = crate::decompile::analysis::cores().min(16);
     if data.len() >= PARALLEL_THRESHOLD && threads > 1 {
         let chunks: Vec<&[u8]> = data.chunks(CHUNK_SIZE).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);

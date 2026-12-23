@@ -1301,6 +1301,20 @@ fn frame_from_entry_alias(f: &Func) -> bool {
 /// restores, and list them in the header. Runs on the stack addresses,
 /// before slots become variables.
 fn saved_registers(f: &mut Func) {
+    // (An access by the bytes it is: `int t[2]` just below rbx's slot, its
+    // second element 4 bytes below it, kept `var_20 = rbx;` in the C.
+    // Change 972, `KIRE_SAVED_SLOT_NEAR`.)
+    fn overlaps(a: i64, w: u8, o: i64, reg_w: u8) -> bool {
+        a < o + i64::from(reg_w) && a + i64::from(w) > o
+    }
+    fn reaches(e: &Expr, o: i64, reg_w: u8) -> bool {
+        match e {
+            Expr::Load(a, w, _) if let Expr::StackAddr(x) = **a => overlaps(x, *w, o, reg_w),
+            Expr::StackAddr(x) => *x > o - i64::from(reg_w) && *x < o + i64::from(reg_w),
+            e => e.children().iter().any(|c| reaches(c, o, reg_w)),
+        }
+    }
+    let by_width = !crate::switches::on("KIRE_SAVED_SLOT_NEAR");
     let full = f.full;
     // 32-bit ARM: an argument register (or ip) pushed with the saved ones
     // only to keep the stack 8-byte aligned (`push {r3, r4, r5, lr}`),
@@ -1401,6 +1415,14 @@ fn saved_registers(f: &mut Func) {
         let mut ok = true;
         let mut saves = 0;
         let mut restores = 0;
+        // (Not the frame pointer's, -O0 code's: its `pop rbp` taken out this
+        // early leaves a bare `ret`, copied into every arm, and the arms
+        // the other way round. TODO.md, "-O0 code's early returns".)
+        // (`mov rbp, rsp` is gone by now: a frame pointer is one nothing
+        // but the restore sets.)
+        let by_width = by_width
+            && (Some(r) != f.fp
+                || f.blocks.iter().flat_map(|b| &b.stmts).any(|s| s.defs().contains(&reg) && !is_restore(s)));
         for b in &f.blocks {
             for s in &b.stmts {
                 if is_save(s) {
@@ -1414,6 +1436,15 @@ fn saved_registers(f: &mut Func) {
                 if let StmtKind::Store(Expr::StackAddr(to), Expr::StackAddr(_), _) = &s.kind
                     && Some(*to) == f.eh32_sp_slot
                 {
+                    continue;
+                }
+                if by_width {
+                    match &s.kind {
+                        StmtKind::Store(Expr::StackAddr(a), v, _) => {
+                            ok &= *a != o && !reaches(v, o, reg_w);
+                        }
+                        _ => ok &= !s.exprs().iter().any(|e| reaches(e, o, reg_w)),
+                    }
                     continue;
                 }
                 for e in s.exprs() {
@@ -1476,6 +1507,42 @@ fn saved_registers(f: &mut Func) {
         if !padding {
             f.saved.push(r);
         }
+    }
+    if by_width {
+        made_room(f);
+    }
+}
+
+/// x86-64: `push rax` first thing makes room for 8 bytes (clang, for `int
+/// t[2]`): rax holds nothing there, so nothing is stored (`*(int64_t*)&t =
+/// rax;`). Not where the 8 bytes are read back: something that does take
+/// rax and keeps it.
+fn made_room(f: &mut Func) {
+    if !matches!(f.conv, Conv::SysV | Conv::Win64) {
+        return;
+    }
+    let rax = Loc::Reg(0);
+    let Some(k) = f.blocks.first().and_then(|b| {
+        let end = b.stmts.iter().position(|s| s.defs().contains(&rax)).unwrap_or(b.stmts.len());
+        b.stmts[..end]
+            .iter()
+            .position(|s| matches!(&s.kind, StmtKind::Store(Expr::StackAddr(_), Expr::Loc(l), 8) if *l == rax))
+    }) else {
+        return;
+    };
+    let StmtKind::Store(Expr::StackAddr(o), ..) = f.blocks[0].stmts[k].kind else {
+        return;
+    };
+    let mut read = false;
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                read |= matches!(x, Expr::Load(a, 8, _) if matches!(**a, Expr::StackAddr(p) if p == o));
+            });
+        }
+    }
+    if !read {
+        f.blocks[0].stmts[k].kind = StmtKind::Nop;
     }
 }
 
@@ -9717,7 +9784,7 @@ pub(crate) fn too_deep(with: &Expr, s: &Stmt) -> bool {
     with.depth() + s.depth() > MAX_EXPR_DEPTH
 }
 
-fn count_uses(s: &Stmt, l: Loc) -> usize {
+pub(super) fn count_uses(s: &Stmt, l: Loc) -> usize {
     let mut n = 0;
     let mut tmp = s.clone();
     tmp.map_exprs(&mut |e| {

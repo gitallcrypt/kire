@@ -6,6 +6,7 @@
 
 pub mod bytecode;
 pub mod decompile;
+pub mod luajit;
 
 /// Lua binary chunk magic (`\x1bLua`).
 pub const LUAC_SIGNATURE: &[u8; 4] = b"\x1bLua";
@@ -20,6 +21,8 @@ pub enum LuaVersion {
     V52,
     V53,
     V54,
+    LJ20,
+    LJ21,
 }
 
 impl LuaVersion {
@@ -39,6 +42,8 @@ impl LuaVersion {
             Self::V52 => "Lua 5.2",
             Self::V53 => "Lua 5.3",
             Self::V54 => "Lua 5.4",
+            Self::LJ20 => "LuaJIT 2.0",
+            Self::LJ21 => "LuaJIT 2.1",
         }
     }
 }
@@ -192,6 +197,8 @@ pub struct LuaProto {
     /// Raw 32-bit VM instructions.
     pub code: Vec<u32>,
     pub constants: Vec<LuaConst>,
+    /// Numeric constant table for LuaJIT 2.x prototypes (empty for PUC-Rio Lua).
+    pub lj_num_consts: Vec<LuaConst>,
     pub upvalues: Vec<UpvalueDesc>,
     pub protos: Vec<LuaProto>,
     pub line_info: Vec<i32>,
@@ -232,15 +239,19 @@ impl LuaChunk {
     }
 }
 
-/// Quick magic check for a PUC-Rio Lua 5.1–5.4 binary chunk (`\x1bLua`).
+/// Quick magic check for a PUC-Rio Lua 5.1–5.4 (`\x1bLua`) or LuaJIT 2.x (`\x1bLJ`) binary chunk.
 pub fn is_luac_file(data: &[u8]) -> bool {
-    data.len() >= 12 && &data[0..4] == LUAC_SIGNATURE && LuaVersion::from_byte(data[4]).is_some()
+    luajit::is_luajit_chunk(data)
+        || (data.len() >= 12 && &data[0..4] == LUAC_SIGNATURE && LuaVersion::from_byte(data[4]).is_some())
 }
 
-/// Parse a PUC-Rio Lua 5.1–5.4 binary chunk.
+/// Parse a PUC-Rio Lua 5.1–5.4 or LuaJIT 2.x binary chunk.
 pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
+    if luajit::is_luajit_chunk(data) {
+        return luajit::parse(data);
+    }
     if !is_luac_file(data) {
-        return Err("not a Lua 5.1-5.4 binary chunk".into());
+        return Err("not a Lua 5.1-5.4 or LuaJIT 2.x binary chunk".into());
     }
     let version = LuaVersion::from_byte(data[4]).ok_or("unsupported Lua version")?;
     let format = data[5];
@@ -311,6 +322,7 @@ pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
             let _num_bytes = r.bytes(r.lua_num_size as usize)?;
             let _global_upvals = r.u8()?;
         }
+        LuaVersion::LJ20 | LuaVersion::LJ21 => unreachable!(),
     }
 
     if r.instr_size != 4 {
@@ -488,6 +500,7 @@ impl<'a> Reader<'a> {
                 let raw = self.bytes(len - 1)?;
                 Ok(lua_bytes(raw))
             }
+            LuaVersion::LJ20 | LuaVersion::LJ21 => unreachable!(),
         }
     }
 
@@ -623,6 +636,7 @@ fn parse_proto(r: &mut Reader<'_>, version: LuaVersion, parent_src: &str) -> Res
                 protos.push(parse_proto(r, version, &source)?);
             }
         }
+        LuaVersion::LJ20 | LuaVersion::LJ21 => unreachable!(),
     }
 
     if source.is_empty() && !parent_src.is_empty() {
@@ -710,6 +724,7 @@ fn parse_proto(r: &mut Reader<'_>, version: LuaVersion, parent_src: &str) -> Res
         code_offset,
         code,
         constants,
+        lj_num_consts: Vec::new(),
         upvalues,
         protos,
         line_info,

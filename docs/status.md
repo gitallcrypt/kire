@@ -1,6 +1,6 @@
 # What works and what doesn't yet
 
-An honest map for a first-time user (as of 2026.12.22; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
+An honest map for a first-time user (as of 2026.12.23; kept up to date with each batch of changes): where Kire is strong, where it is usable with care, where it is not there yet, the latest measures and where it is going. [Getting started](getting-started.md) shows how to use it; the [user guide](guide/README.md) has the details of each part.
 
 ## Latest measures
 
@@ -8,11 +8,11 @@ How the measures are made: [Measuring](measuring.md). "Behave the same" counts t
 
 | Measure | Value |
 |---|---|
-| The corpus (zlib, bzip2, xz, Lua, SQLite, tinyxml2, BusyBox, curl, OpenSSL, ripgrep; gcc, clang, MinGW, FreeBSD, 32-bit ARM, AArch64, MIPS), c970 (symbols only c874) | decompiled C compiles for 99.6% of functions with debug information (60,368 of 60,612), 99.4% with symbols only, 99.7% stripped (59,969 of 60,153); of those run, 99.7% (27,701 of 27,789), 99.1% (21,639 of 21,832) and 99.3% (27,596 of 27,780) behave the same; stripped copies find 99.7% of the named functions (91,966 of 92,240) and 3,257 more; the readable view 47.3 marks per 100 lines stripped |
-| The hold-out set (jq, zstd, nginx, fd; never tuned on), c969 | 98.3% compile, with debug information (5,553 of 5,651; 95.2% at c964) and stripped (5,562 of 5,656); of those run, 98.1% (4,544 of 4,631) and 98.0% (5,291 of 5,399) behave the same (functions taking or returning structs by value aren't run: 920 functions not run with debug information, most for that); 100% of the named functions found (9,828) |
-| MSVC builds without their PDB (the corpus's programs with cl 14.50 for x86, x64 and ARM64, and SDL3 as released), c969 | 99.7% compile (41,443 of 41,566), 98.8% behave the same (19,110 of 19,351); 99.2% of the PDB's functions found; the readable view 58.8 marks per 100 lines; at c513: the programs' own functions 97.3% (32-bit x86 95.0% at c504), the statically linked C library's 96.7%, the compiler's funclets 99.6% |
+| The corpus (zlib, bzip2, xz, Lua, SQLite, tinyxml2, BusyBox, curl, OpenSSL, ripgrep; gcc, clang, MinGW, FreeBSD, 32-bit ARM, AArch64, MIPS), c973 (symbols only c874) | decompiled C compiles for 99.6% of functions with debug information (60,371 of 60,612), 99.4% with symbols only, 99.7% stripped (59,970 of 60,153); of those run, 99.8% (27,723 of 27,789), 99.1% (21,639 of 21,832) and 99.4% (27,613 of 27,782) behave the same; stripped copies find 99.7% of the named functions (91,966 of 92,240) and 3,257 more; the readable view 46.9 marks per 100 lines stripped |
+| The hold-out set (jq, zstd, nginx, fd; never tuned on), c973 | 98.4% compile with debug information (5,559 of 5,651; 95.2% at c964) and 98.3% stripped (5,562 of 5,656); of those run, 98.1% (4,550 of 4,636) and 98.0% (5,291 of 5,399) behave the same (functions taking or returning structs by value aren't run: 920 functions not run with debug information, most for that); 100% of the named functions found (9,828) |
+| MSVC builds without their PDB (the corpus's programs with cl 14.50 for x86, x64 and ARM64, and SDL3 as released), c973 | 99.7% compile (41,443 of 41,566), 98.8% behave the same (19,114 of 19,351); 99.2% of the PDB's functions found; the readable view 58.9 marks per 100 lines; at c513: the programs' own functions 97.3% (32-bit x86 95.0% at c504), the statically linked C library's 96.7%, the compiler's funclets 99.6% |
 | Library code told from the program's own without the PDB (MSVC builds of tinyxml2 and Lua x86, SDL3 x86 and x64, against their PDBs), c509 | 98.6-99.5% of the library functions found (by signature sets and where they lie), 0.04-0.9% of the program's functions taken for library code (most of them compiler-made destructors or UCRT code the PDB's folders count as the program's) |
-| MSVC builds with their PDB, c969 | 99.4% compile (41,768 of 42,005; 90.5% at c572): the programs' own functions 99.7%, the statically linked C runtime's 98.8% (36.2% at c855), the compiler's 100%; 98.0% behave the same (18,385 of 18,764; 95.3% at c934) |
+| MSVC builds with their PDB, c973 | 99.4% compile (41,768 of 42,005; 90.5% at c572): the programs' own functions 99.7%, the statically linked C runtime's 98.8% (36.2% at c855), the compiler's 100%; 98.0% behave the same (18,347 of 18,723; 95.3% at c934) |
 | Against IDA 9.3 and Ghidra 12.2 (2026-11-06; five programs kept apart from tuning, gcc, clang and MSVC, 19,803 functions) | on the symbols-only copies Kire's C compiles for 81.6% of functions (IDA 60.4%, Ghidra 40.4%) and has the right parameter types for 58% (36%, 40%); IDA finds more functions in stripped MSVC binaries (86% against 54%) and writes control flow closer to the source |
 
 ## File formats
@@ -27,8 +27,8 @@ How the measures are made: [Measuring](measuring.md). "Behave the same" counts t
 | Embedded firmware images | Raw ARM/MIPS blobs (`--find-base`), U-Boot uImage & FIT/FDT, TRX, vendor headers (Netgear/SEAMA/TP-Link/CFE), SquashFS (gzip/xz/lzma/zstd), CPIO `newc`, JFFS2, UBI, VxWorks symbol tables and U-Boot command tables (`src/firmware/`). |
 | .NET assemblies | Full static ECMA-335 metadata, `ildasm`-style CIL disassembly, structured C# decompilation with compiler-lowering recovery (`using`, `lock`, `foreach`, string `switch`, `??`/`?.`, interpolation, `async`/`await`, iterators, lambdas, records, Portable PDB locals), static deobfuscation, Single-File bundle unpacking, and compilable whole-assembly C# export (`--decompile --compilable`). |
 | Java / JVM (`.class`, `.jar`) | Full `.class` constant pool & attribute parser (`src/jvm/`), `.jar` ZIP unpacking, `javap -c`-style bytecode disassembly, structured Java decompiler (generics, `try`/`catch`/`finally`, `try`-with-resources, `switch`, `invokedynamic` lambdas & string concatenation, inner classes), clickable cross-class links, and whole-project `.zip` Java source export (`/api/export-java`). |
-| Lua 5.1–5.4 (`.luac`) | Binary chunk parser (`src/lua/`), `luac -l`-style bytecode disassembly, and structured Lua decompiler (closures/upvalues, table constructors, numeric & generic `for`, `while`/`repeat`, `if`/`elseif`/`else`, short-circuit `and`/`or`), verified against Lua 5.3/5.4's own test suite (`tools/corpus/bytecode.py`). |
-| WebAssembly (`.wasm`) | Binary module parser (`src/wasm/`), WAT disassembler, and structured C-like decompiler (direct `block`/`loop`/`if`/`else`/`br_table` lowering, linear memory & global recovery, indirect calls), verified against WASI builds of zlib and bzip2 (`tools/corpus/bytecode.py`). |
+| Lua 5.1–5.4 and LuaJIT 2.0/2.1 (`.luac`) | Binary chunk parser (`src/lua/`), `luac -l`-style bytecode disassembly, and structured Lua decompiler (closures/upvalues, table constructors, numeric & generic `for`, `while`/`repeat`, `if`/`elseif`/`else`, short-circuit `and`/`or`), `<close>` variables, verified against Lua 5.3/5.4's own test suite (`tools/corpus/bytecode.py`): with names every function of 5.4's parses and 650 of 652 of 5.3's, stripped 991 of 994 and 649 of 652; of the test files that pass as they are, 19 of 26 and 18 of 26 pass decompiled, stripped 12 of 21 and 14 of 21. LuaJIT is new and has only unit tests. |
+| WebAssembly (`.wasm`) | Binary module parser (`src/wasm/`), WAT disassembler, and structured C-like decompiler (direct `block`/`loop`/`if`/`else`/`br_table` lowering, linear memory & global recovery, indirect calls, `do`/`while`, `switch` and `if`/`else`, exceptions (`try_table`, tags)), verified against WASI builds of zlib, bzip2, lz4 and Lua, each built again from its C and run beside the original with the same output (`tools/corpus/bytecode.py`). |
 | Python 3.8–3.13 (`.pyc`) | PEP 552 header (timestamp & hash-based) and `marshal` deserializer (`src/pyc/`), version-aware `dis`-style disassembly, and structured Python decompiler (classes, defaults/`kwdefaults`, decorators, f-strings, `for`/`while`, `if`/`else`, `try`/`except`/`finally`, `with`, `*args`/`**kwargs`, PEP 709 comprehensions, `and`/`or`/ternary) with clickable method & cross-module links in the viewer. |
 
 ## Architectures
@@ -38,12 +38,26 @@ How the measures are made: [Measuring](measuring.md). "Behave the same" counts t
 | x86-64 | yes | yes, the best tested | yes |
 | x86 (32-bit) | yes | yes (cdecl, stdcall, thiscall, fastcall, GCC's regparm, MSVC and GCC; 64-bit numbers in edx:eax and their helpers as operators) | yes |
 | AArch64 | yes | yes | `run`: Linux, Windows on ARM, macOS; `unpack`: Linux (UPX); built-in assembler (`isa/arm64.isa`) |
-| 32-bit ARM (ARM and Thumb) | yes (no NEON) | first version (the whole-program analysis; 64-bit numbers in pairs; the division helpers as `/` and `%`) | `run`: Linux (its system calls too); `unpack`: no; built-in assembler (common A32) |
-| MIPS (32-bit, MIPS I to MIPS32r2) | yes (no ASEs), from a description (`isa/mips.isa`) | first version (o32; the whole-program analysis; 64-bit numbers in pairs) | `run`: Linux, o32, both byte orders (system calls, per-DSO shared-library loading, `$gp` setup, `cfc1`/`ctc1`, `jr $t9` stand-ins); `unpack`: no; built-in assembler (`isa/mips.isa`) |
+| 32-bit ARM (ARM and Thumb) | yes (no NEON) | good (measured on Lua, ARM and Thumb code; the whole-program analysis; 64-bit numbers in pairs; the division helpers as `/` and `%`) | `run`: Linux (its system calls too); `unpack`: no; built-in assembler (common A32) |
+| MIPS (32-bit, MIPS I to MIPS32r2) | yes (no ASEs), from a description (`isa/mips.isa`) | good, not yet run side by side (Lua, zlib and SQLite compile again; o32; the whole-program analysis; 64-bit numbers in pairs) | `run`: Linux, o32, both byte orders (system calls, per-DSO shared-library loading, `$gp` setup, `cfc1`/`ctc1`, `jr $t9` stand-ins); `unpack`: no; built-in assembler (`isa/mips.isa`) |
 | 16-bit x86 (`i8086`, NE & DOS MZ) | yes (`iced-x86` 16-bit) | basic (function discovery, `retf`, `int 21h`; segments/far pointers/`DX:AX` still TODO) | no |
-| PowerPC, others | no | no | no |
+| PowerPC, RISC-V | planned | planned | planned |
+| Others | no | no | no |
 
 Coverage from other tools (drcov, tiny_tracer's `.tag`, address lists; `db coverage`) is kept per binary and shown on the code: how much of each function ran, and the instructions and decompiled lines that did. The emulator runs x86's SSE instructions (SSE2 to SSE4.1; AVX's 256-bit ones not yet), 32-bit ARM's Linux system calls, and MIPS programs (o32, both byte orders). The viewer's Emulate view steps through a function (or arbitrary assembly / hex bytes, assembled natively by Kire's built-in assembler with no external tools, with an optional **defuse.ca** output view showing Raw Hex, String Literal, Array Literal, and offset disassembly) using an in-memory session (registers, flags, stack, memory, breakpoints, step back), also on memory dumps (core files, minidumps, raw memory) or from a dump's thread. The emulator also runs code that isn't in a project (`kire --run=SPEC FILE`): an executable, an object file a compiler made (laid out as a program first; x86-64, 32-bit x86, AArch64, 32-bit ARM) or raw machine code.
+
+## Operating systems
+
+What is known of each system's functions (prototypes, constants, what they do), and what the emulator stands in for.
+
+| | Decompiler | Emulator |
+|---|---|---|
+| Windows | the Windows API's prototypes and constants, exception handling, window procedures; drivers | programs, and drivers (the kernel functions that have stand-ins) |
+| Linux | the C library and system calls by name; kernel modules (`.ko`) | programs; system calls on x86, AArch64, 32-bit ARM and MIPS |
+| BSD | the C library as on Linux, FreeBSD's own layouts (`struct stat`); measured on FreeBSD 14 (x86-64, AArch64) | functions and calls to the C library; not system calls made directly: FreeBSD's numbers are read as Linux's |
+| macOS | the C library, `errno`, `open`'s flags; Objective-C's classes and methods; not Apple's frameworks | small programs, x86-64 and AArch64; not system calls made directly |
+| iOS | the files are read as macOS's; not tested | not tested |
+| Android | native libraries as Linux's; not `.dex` | not tested |
 
 ## The decompiler
 

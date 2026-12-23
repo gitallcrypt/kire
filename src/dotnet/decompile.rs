@@ -1581,7 +1581,14 @@ pub(crate) fn lift_and_structure(
                     if let Some(TypeSig::SzArray(elem_ty) | TypeSig::Array(elem_ty, _)) =
                         expr_type_sig(&arr, method, body)
                     {
-                        val = coerce_literal_if_needed(asm, val, Some(elem_ty));
+                        if matches!(elem_ty.as_ref(), TypeSig::Char)
+                            && let Expr::Cast(ref mut ty, _) = val
+                            && ty == "ushort"
+                        {
+                            *ty = "char".into();
+                        } else {
+                            val = coerce_literal_if_needed(asm, val, Some(elem_ty));
+                        }
                     }
                     stmts.push(Stmt::Assign {
                         lhs: Expr::Index(Box::new(arr), Box::new(idx)),

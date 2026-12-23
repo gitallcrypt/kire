@@ -493,7 +493,7 @@ pub fn decode_insn(pc: usize, raw: u32, version: LuaVersion) -> Insn {
                 LuaVersion::V51 => map_op_51(op_code),
                 LuaVersion::V52 => map_op_52(op_code),
                 LuaVersion::V53 => map_op_53(op_code),
-                LuaVersion::V54 => unreachable!(),
+                LuaVersion::V54 | LuaVersion::LJ20 | LuaVersion::LJ21 => unreachable!(),
             };
             Insn {
                 pc,
@@ -538,6 +538,9 @@ pub fn jump_target(insn: &Insn, version: LuaVersion) -> Option<usize> {
 
 /// Disassemble a single Lua prototype in `luac -l`-like format.
 pub fn disassemble_proto(proto: &LuaProto, version: LuaVersion) -> String {
+    if matches!(version, LuaVersion::LJ20 | LuaVersion::LJ21) {
+        return super::luajit::disassemble_proto(proto, version);
+    }
     use std::fmt::Write;
     let mut out = String::new();
     let _ = writeln!(
@@ -703,6 +706,9 @@ pub struct LuaCallSite {
 
 /// Extract call targets (nested closures & global function calls) from a prototype.
 pub fn proto_calls(proto: &LuaProto, version: LuaVersion) -> Vec<LuaCallSite> {
+    if matches!(version, LuaVersion::LJ20 | LuaVersion::LJ21) {
+        return super::luajit::proto_calls(proto, version);
+    }
     let insns = decode_proto(proto, version);
     let mut reg_global: std::collections::HashMap<u8, String> = std::collections::HashMap::new();
     let mut reg_proto: std::collections::HashMap<u8, u64> = std::collections::HashMap::new();

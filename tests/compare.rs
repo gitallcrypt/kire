@@ -12,6 +12,16 @@ fn fixtures() -> PathBuf {
         .join("fixtures")
 }
 
+/// Spawn `kire` with `KIRE_THREADS` capped (unless already set) so parallel
+/// `cargo test` runs don't oversubscribe cores by N*N threads.
+fn kire_cmd() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kire"));
+    if std::env::var_os("KIRE_THREADS").is_none() {
+        c.env("KIRE_THREADS", "2");
+    }
+    c
+}
+
 /// Same naming scheme as the generator: uppercase letters become `U` + lowercase
 /// (so names stay distinct on case-insensitive file systems), and runs of
 /// other characters become `_`.
@@ -31,7 +41,7 @@ fn slug(opts: &str) -> String {
 }
 
 fn run(file: &str, opts: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .args(opts)
         .arg(file)
         .current_dir(fixtures())
@@ -109,7 +119,7 @@ fn raw_binary() {
     std::fs::create_dir_all(&dir).unwrap();
     let bin = dir.join("code.bin");
     std::fs::write(&bin, [0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3]).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .args(["-b", "binary", "-m", "i386:x86-64", "-D"])
         .arg(&bin)
         .output()
@@ -129,7 +139,7 @@ fn raw_binary() {
 /// expression 2,000 calls deep and overflow its stack printing it.
 #[test]
 fn a_chain_of_two_thousand_calls_decompiles() {
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .args(["--decompile=runtime.callbackasm"])
         .arg("go/shapes.exe")
         .current_dir(fixtures())
@@ -150,7 +160,7 @@ fn a_chain_of_two_thousand_calls_decompiles() {
 
 #[test]
 fn no_arguments_is_an_error() {
-    let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let out = kire_cmd()
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -162,7 +172,7 @@ fn no_arguments_is_an_error() {
 #[test]
 fn arm_functions_decompile() {
     let run = |args: &[&str]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(args)
             .current_dir(fixtures())
             .output()
@@ -187,7 +197,7 @@ fn arm_functions_decompile() {
     let out = run(&["--decompile", "arm/passon-nodebug"]);
     assert!(out.contains("void my_free(void* a1)") || out.contains("void my_free(int32_t a1)"), "{out}");
     assert!(out.contains("my_free(a1->f_4);"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "arm/passon-nodebug"])
         .env("KIRE_PASSED_ON_LESS_OFF", "1")
         .current_dir(fixtures())
@@ -210,7 +220,7 @@ fn arm_functions_decompile() {
     ] {
         assert!(out.contains(line), "{line:?} in:\n{out}");
     }
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/retmem"])
         .env("KIRE_RET_MEM_INTO_OFF", "1")
         .env("KIRE_RET_MEM_SELF_OFF", "1")
@@ -225,7 +235,7 @@ fn arm_functions_decompile() {
     for line in [" = make_end();", " = make_int(\"b\", &", "    return a1_value;"] {
         assert!(out.contains(line), "{line:?} in:\n{out}");
     }
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/retmem-nodebug"])
         .env("KIRE_RET_MEM_FIND_OFF", "1")
         .current_dir(fixtures())
@@ -236,7 +246,7 @@ fn arm_functions_decompile() {
     // function's own (change 407); joined, as before, not so written.
     let out = run(&["--decompile", "decompile/retmem2-nodebug"]);
     assert!(out.contains("*(struct make_int_a1*)a1 = make_int(\"a\", a2);"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/retmem2-nodebug"])
         .env("KIRE_RET_MEM_OWN_STRUCT_OFF", "1")
         .current_dir(fixtures())
@@ -249,7 +259,7 @@ fn arm_functions_decompile() {
     // with the switch, as 407 left them, the pointer an argument more.
     let out = run(&["--decompile", "decompile/retmem3-nodebug"]);
     assert!(out.contains("*(struct adjust_a1*)a1 = getp_internal(a2, a3, a4, 0);"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/retmem3-nodebug"])
         .env("KIRE_RET_MEM_CHAIN_OFF", "1")
         .current_dir(fixtures())
@@ -263,7 +273,7 @@ fn arm_functions_decompile() {
     let out = run(&["--decompile", "decompile/ptrcall-nodebug"]);
     assert!(out.contains("(*fn)(rdi);"), "{out}");
     assert!(out.contains("sk_pop_free(p->f_8, attr_free);"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/ptrcall-nodebug"])
         .env("KIRE_PTR_CALL_SELF_ARG_OFF", "1")
         .env("KIRE_PTR_CALL_USED_REG_OFF", "1")
@@ -278,7 +288,7 @@ fn arm_functions_decompile() {
     let out = run(&["--decompile", "decompile/ptrfree-nodebug"]);
     assert!(out.contains("(*p->f_0->f_10)(p->f_8);"), "{out}");
     assert!(out.contains("void ctx_free(struct ctx_free_a1* p)\n"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/ptrfree-nodebug"])
         .env("KIRE_PASSED_ON_CALL_OFF", "1")
         .current_dir(fixtures())
@@ -292,7 +302,7 @@ fn arm_functions_decompile() {
     let out = run(&["--decompile", "decompile/unread-nodebug"]);
     assert!(out.contains("int32_t get_x(struct get_x_a1* a1)\n"), "{out}");
     assert!(out.contains("raise_err(rdi, 0, edx, 0, r8d);"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/unread-nodebug"])
         .env("KIRE_UNREAD_ARGS_OFF", "1")
         .current_dir(fixtures())
@@ -306,7 +316,7 @@ fn arm_functions_decompile() {
     let out = run(&["--decompile", "decompile/passon2-nodebug"]);
     assert!(out.contains("int32_t ctx_update(struct ctx_update_a1* a1, void* a2, int64_t a3)"), "{out}");
     assert!(out.contains("return ctx_update(a1, &buf, 16) + 1;"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/passon2-nodebug"])
         .env("KIRE_ARGS_SET_TAIL_OFF", "1")
         .current_dir(fixtures())
@@ -320,7 +330,7 @@ fn arm_functions_decompile() {
     for line in ["int32_t open_sock(int32_t a1, int32_t a2, int32_t a3, int64_t a4)\n", "eax = open_sock(10, 2, 17, a1);", "int32_t use_b(int32_t a1)\n"] {
         assert!(out.contains(line), "{line:?} in:\n{out}");
     }
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "decompile/unusedp-nodebug"])
         .env("KIRE_UNUSED_PARAMS_OFF", "1")
         .current_dir(fixtures())
@@ -339,7 +349,7 @@ fn arm_functions_decompile() {
         for line in ["grab(int64_t a1)\n{", "pool_grab(struct pool_grab_a1* a1, int64_t a2)\n{", "pool_zero(struct pool_grab_a1* a1, int64_t a2)\n{", "pool_grab(a1, a2);"] {
             assert!(out.contains(line), "{bin}: {line:?} in:\n{out}");
         }
-        let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let off = kire_cmd()
             .args(["--decompile", bin])
             .env("KIRE_PAIR_PARAMS_OFF", "1")
             .current_dir(fixtures())
@@ -353,7 +363,7 @@ fn arm_functions_decompile() {
         for line in ["void push64(int32_t* a1, int64_t a2)\n{", "push64(var_60, (int64_t)argc);", "void set_op(struct set_op_a1* a1, int32_t a2, int32_t a3, int32_t a4)\n{", "set_op(&var_60[1], 0, argc, argc + 5);"] {
             assert!(out.contains(line), "{bin}: {line:?} in:\n{out}");
         }
-        let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let off = kire_cmd()
             .args(["--decompile", bin])
             .env("KIRE_PAIR_STORED_OFF", "1")
             .current_dir(fixtures())
@@ -366,7 +376,7 @@ fn arm_functions_decompile() {
         // fourth register left: all four registers parameters, then its two
         // stack slots, where the code reads it; with the switch, three.)
         assert!(out.contains("int32_t readat(struct pool_grab_a1* a1, ") && out.contains(" a4, int32_t a5, int32_t a6)\n{"), "{bin}: {out}");
-        let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let off = kire_cmd()
             .args(["--decompile", bin])
             .env("KIRE_STACK_ARGS_ALL_REGS_OFF", "1")
             .current_dir(fixtures())
@@ -387,7 +397,7 @@ fn arm_functions_decompile() {
         }
         assert!(out.contains("int32_t fail(void* a1, const char* "), "{bin}: {out}");
         assert!(out.contains(", ...)\n{"), "{bin}: {out}");
-        let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let off = kire_cmd()
             .args(["--decompile", bin])
             .env("KIRE_VARIADIC_32_OFF", "1")
             .current_dir(fixtures())
@@ -427,7 +437,7 @@ fn arm_functions_decompile() {
 #[test]
 fn mips_functions_decompile() {
     let run = |args: &[&str]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(args)
             .current_dir(fixtures())
             .output()
@@ -492,7 +502,7 @@ fn mips_functions_decompile() {
 #[test]
 fn mips_dispatch_tables() {
     let run = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(args)
             .envs(env.iter().copied())
             .current_dir(fixtures())
@@ -513,7 +523,7 @@ fn mips_dispatch_tables() {
 #[test]
 fn mips_unaligned_accesses() {
     let run = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(args)
             .envs(env.iter().copied())
             .current_dir(fixtures())
@@ -540,7 +550,7 @@ fn mips_unaligned_accesses() {
 #[test]
 fn pairs64_on_32_bit_machines() {
     let run = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(args)
             .envs(env.iter().copied())
             .current_dir(fixtures())
@@ -595,7 +605,7 @@ fn pairs64_on_32_bit_machines() {
 #[test]
 fn pairs64_on_32_bit_x86() {
     let run = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(args)
             .envs(env.iter().copied())
             .current_dir(fixtures())
@@ -641,7 +651,7 @@ fn pairs64_on_32_bit_x86() {
 #[test]
 fn names_from_before_the_rename() {
     let run = |env: (&str, &str)| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(["--decompile=add64", "mips/pairs-le"])
             .env(env.0, env.1)
             .current_dir(fixtures())
@@ -665,7 +675,7 @@ fn names_from_before_the_rename() {
 fn enum_tags_declared_in_c_that_compiles() {
     let out = run("decompile/enums", &["--decompile", "--compilable"]);
     assert!(out.contains("\nenum color { color_0 };\n"), "{out}");
-    let off = Command::new(env!("CARGO_BIN_EXE_kire"))
+    let off = kire_cmd()
         .args(["--decompile", "--compilable", "decompile/enums"])
         .env("KIRE_ENUM_TAG_OFF", "1")
         .current_dir(fixtures())
@@ -681,7 +691,7 @@ fn enum_tags_declared_in_c_that_compiles() {
 #[test]
 fn a_double_moved_out_of_the_fpu_is_its_bits() {
     let run = |env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args(["--decompile=scale", "mips/dhalves-be"])
             .envs(env.iter().copied())
             .current_dir(fixtures())
@@ -703,7 +713,7 @@ fn a_double_moved_out_of_the_fpu_is_its_bits() {
 #[test]
 fn stack_arguments_stored_away_from_the_call() {
     let run = |what: &str, file: &str, env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_kire"))
+        let out = kire_cmd()
             .args([what, file])
             .envs(env.iter().copied())
             .current_dir(fixtures())

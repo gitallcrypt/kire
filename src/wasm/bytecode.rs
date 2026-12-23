@@ -17,6 +17,15 @@ pub struct MemArg {
     pub offset: u32,
 }
 
+/// Catch clause in a Wasm 3.0 `try_table` instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchClause {
+    Catch(u32, u32),    // (tag_idx, label_depth)
+    CatchRef(u32, u32), // (tag_idx, label_depth)
+    CatchAll(u32),      // (label_depth)
+    CatchAllRef(u32),   // (label_depth)
+}
+
 /// Decoded WebAssembly instruction.
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -26,6 +35,14 @@ pub enum Op {
     Loop(BlockType),
     If(BlockType),
     Else,
+    Try(BlockType),
+    Catch(u32),
+    CatchAll,
+    Delegate(u32),
+    Throw(u32),
+    Rethrow(u32),
+    ThrowRef,
+    TryTable(BlockType, Vec<CatchClause>),
     End,
     Br(u32),
     BrIf(u32),
@@ -33,6 +50,8 @@ pub enum Op {
     Return,
     Call(u32),
     CallIndirect(u32, u32),
+    ReturnCall(u32),
+    ReturnCallIndirect(u32, u32),
     Drop,
     Select,
     LocalGet(u32),
@@ -111,6 +130,11 @@ fn decode_one(b: u8, r: &mut Reader<'_>) -> Result<Op, String> {
         0x03 => Op::Loop(read_block_type(r)?),
         0x04 => Op::If(read_block_type(r)?),
         0x05 => Op::Else,
+        0x06 => Op::Try(read_block_type(r)?),
+        0x07 => Op::Catch(r.u32()?),
+        0x08 => Op::Throw(r.u32()?),
+        0x09 => Op::Rethrow(r.u32()?),
+        0x0a => Op::ThrowRef,
         0x0b => Op::End,
         0x0c => Op::Br(r.u32()?),
         0x0d => Op::BrIf(r.u32()?),
@@ -130,6 +154,14 @@ fn decode_one(b: u8, r: &mut Reader<'_>) -> Result<Op, String> {
             let tbl = r.u32()?;
             Op::CallIndirect(tidx, tbl)
         }
+        0x12 => Op::ReturnCall(r.u32()?),
+        0x13 => {
+            let tidx = r.u32()?;
+            let tbl = r.u32()?;
+            Op::ReturnCallIndirect(tidx, tbl)
+        }
+        0x18 => Op::Delegate(r.u32()?),
+        0x19 => Op::CatchAll,
         0x1a => Op::Drop,
         0x1b => Op::Select,
         0x1c => {
@@ -138,6 +170,23 @@ fn decode_one(b: u8, r: &mut Reader<'_>) -> Result<Op, String> {
                 let _ = r.u8()?;
             }
             Op::Select
+        }
+        0x1f => {
+            let bt = read_block_type(r)?;
+            let n = r.u32()? as usize;
+            let mut clauses = Vec::with_capacity(n.min(256));
+            for _ in 0..n {
+                let kind = r.u8()?;
+                let cl = match kind {
+                    0x00 => CatchClause::Catch(r.u32()?, r.u32()?),
+                    0x01 => CatchClause::CatchRef(r.u32()?, r.u32()?),
+                    0x02 => CatchClause::CatchAll(r.u32()?),
+                    0x03 => CatchClause::CatchAllRef(r.u32()?),
+                    _ => return Err(format!("unknown try_table catch kind 0x{kind:02x}")),
+                };
+                clauses.push(cl);
+            }
+            Op::TryTable(bt, clauses)
         }
         0x20 => Op::LocalGet(r.u32()?),
         0x21 => Op::LocalSet(r.u32()?),
@@ -322,7 +371,14 @@ fn decode_one(b: u8, r: &mut Reader<'_>) -> Result<Op, String> {
         0xc2 => Op::Unary("i64.extend8_s"),
         0xc3 => Op::Unary("i64.extend16_s"),
         0xc4 => Op::Unary("i64.extend32_s"),
-        // 0xFC prefix: saturating truncations & bulk memory
+        // Reference types
+        0xd0 => {
+            let ht = r.i32()?;
+            Op::Other(format!("ref.null {ht}"))
+        }
+        0xd1 => Op::Unary("ref.is_null"),
+        0xd2 => Op::Other(format!("ref.func {}", r.u32()?)),
+        // 0xFC prefix: saturating truncations, bulk memory & table ops
         0xfc => {
             let sub = r.u32()?;
             match sub {
@@ -352,8 +408,61 @@ fn decode_one(b: u8, r: &mut Reader<'_>) -> Result<Op, String> {
                     let _mem = r.u8()?;
                     Op::MemoryFill
                 }
+                12 => {
+                    let _elem = r.u32()?;
+                    let _tbl = r.u32()?;
+                    Op::Other("table.init".into())
+                }
+                13 => {
+                    let _elem = r.u32()?;
+                    Op::Other("elem.drop".into())
+                }
+                14 => {
+                    let _dst = r.u32()?;
+                    let _src = r.u32()?;
+                    Op::Other("table.copy".into())
+                }
+                15 => {
+                    let _tbl = r.u32()?;
+                    Op::Other("table.grow".into())
+                }
+                16 => {
+                    let _tbl = r.u32()?;
+                    Op::Other("table.size".into())
+                }
+                17 => {
+                    let _tbl = r.u32()?;
+                    Op::Other("table.fill".into())
+                }
                 other => Op::Other(format!("0xfc.{other}")),
             }
+        }
+        // 0xFD prefix: WebAssembly 128-bit SIMD (consume exact immediates so decoding stays aligned)
+        0xfd => {
+            let sub = r.u32()?;
+            match sub {
+                // v128.load* / v128.store (memarg)
+                0..=11 | 92 | 93 => {
+                    let _ = read_memarg(r)?;
+                }
+                // v128.load{8,16,32,64}_lane / v128.store{8,16,32,64}_lane (memarg + lane)
+                84..=91 => {
+                    let _ = read_memarg(r)?;
+                    let _ = r.u8()?;
+                }
+                // v128.const / i8x16.shuffle (16-byte immediate)
+                12 | 13 => {
+                    for _ in 0..16 {
+                        let _ = r.u8()?;
+                    }
+                }
+                // extract_lane / replace_lane (1-byte lane index)
+                21..=34 => {
+                    let _ = r.u8()?;
+                }
+                _ => {}
+            }
+            Op::Other(format!("simd.0x{sub:02x}"))
         }
         other => Op::Other(format!("op_0x{other:02x}")),
     })
@@ -399,14 +508,17 @@ pub fn disassemble_func(m: &WasmModule, f: &WasmFunc) -> String {
         if is_final_end {
             break;
         }
-        if matches!(insn.op, Op::Else | Op::End) {
+        if matches!(insn.op, Op::Else | Op::Catch(_) | Op::CatchAll | Op::Delegate(_) | Op::End) {
             depth = depth.saturating_sub(1).max(1);
         }
         let va = f.code_offset + insn.offset as u64;
         let pad = "  ".repeat(depth);
         let text = format_op(m, &insn.op);
         let _ = writeln!(out, "{va:08x}: {pad}{text}");
-        if matches!(insn.op, Op::Block(_) | Op::Loop(_) | Op::If(_) | Op::Else) {
+        if matches!(
+            insn.op,
+            Op::Block(_) | Op::Loop(_) | Op::If(_) | Op::Else | Op::Try(_) | Op::TryTable(..) | Op::Catch(_) | Op::CatchAll
+        ) {
             depth += 1;
         }
     }
@@ -458,6 +570,25 @@ fn format_op(m: &WasmModule, op: &Op) -> String {
         Op::Loop(bt) => format!("loop{}", format_block_type(*bt)),
         Op::If(bt) => format!("if{}", format_block_type(*bt)),
         Op::Else => "else".into(),
+        Op::Try(bt) => format!("try{}", format_block_type(*bt)),
+        Op::Catch(tag) => format!("catch ${}", m.tag_name(*tag)),
+        Op::CatchAll => "catch_all".into(),
+        Op::Delegate(d) => format!("delegate {d}"),
+        Op::Throw(tag) => format!("throw ${}", m.tag_name(*tag)),
+        Op::Rethrow(d) => format!("rethrow {d}"),
+        Op::ThrowRef => "throw_ref".into(),
+        Op::TryTable(bt, clauses) => {
+            let mut s = format!("try_table{}", format_block_type(*bt));
+            for cl in clauses {
+                match cl {
+                    CatchClause::Catch(t, l) => s.push_str(&format!(" (catch ${} {l})", m.tag_name(*t))),
+                    CatchClause::CatchRef(t, l) => s.push_str(&format!(" (catch_ref ${} {l})", m.tag_name(*t))),
+                    CatchClause::CatchAll(l) => s.push_str(&format!(" (catch_all {l})")),
+                    CatchClause::CatchAllRef(l) => s.push_str(&format!(" (catch_all_ref {l})")),
+                }
+            }
+            s
+        }
         Op::End => "end".into(),
         Op::Br(l) => format!("br {l}"),
         Op::BrIf(l) => format!("br_if {l}"),
@@ -468,6 +599,8 @@ fn format_op(m: &WasmModule, op: &Op) -> String {
         Op::Return => "return".into(),
         Op::Call(idx) => format!("call ${}", m.func_name(*idx)),
         Op::CallIndirect(t, tbl) => format!("call_indirect (type {t}) (table {tbl})"),
+        Op::ReturnCall(idx) => format!("return_call ${}", m.func_name(*idx)),
+        Op::ReturnCallIndirect(t, tbl) => format!("return_call_indirect (type {t}) (table {tbl})"),
         Op::Drop => "drop".into(),
         Op::Select => "select".into(),
         Op::LocalGet(i) => format!("local.get {i}"),
@@ -503,7 +636,7 @@ pub fn func_calls(m: &WasmModule, f: &WasmFunc) -> Vec<WasmCallSite> {
     let mut out = Vec::new();
     let ni = m.imported_funcs.len() as u32;
     for insn in decode(&f.body) {
-        if let Op::Call(idx) = insn.op {
+        if let Op::Call(idx) | Op::ReturnCall(idx) = insn.op {
             let site = f.code_offset + insn.offset as u64;
             if idx < ni {
                 let (lib, name, _) = &m.imported_funcs[idx as usize];

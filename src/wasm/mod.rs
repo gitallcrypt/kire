@@ -24,6 +24,7 @@ pub enum ValType {
     V128,
     FuncRef,
     ExternRef,
+    ExnRef,
 }
 
 impl ValType {
@@ -36,6 +37,7 @@ impl ValType {
             0x7b => Some(Self::V128),
             0x70 => Some(Self::FuncRef),
             0x6f => Some(Self::ExternRef),
+            0x69 => Some(Self::ExnRef),
             _ => None,
         }
     }
@@ -49,6 +51,7 @@ impl ValType {
             Self::V128 => "v128",
             Self::FuncRef => "funcref",
             Self::ExternRef => "externref",
+            Self::ExnRef => "exnref",
         }
     }
 
@@ -61,6 +64,7 @@ impl ValType {
             Self::V128 => "v128_t",
             Self::FuncRef => "void*",
             Self::ExternRef => "void*",
+            Self::ExnRef => "void*",
         }
     }
 }
@@ -80,6 +84,7 @@ pub enum ImportKind {
     Table,
     Memory,
     Global(ValType, bool),
+    Tag(u32), // type_idx
 }
 
 /// Imported entity from Section 2.
@@ -98,6 +103,7 @@ pub enum ExportKind {
     Table,
     Memory,
     Global,
+    Tag,
 }
 
 /// Exported entity from Section 7.
@@ -114,6 +120,13 @@ pub struct WasmGlobal {
     pub val_type: ValType,
     pub mutable: bool,
     pub init_val: Option<i64>,
+}
+
+/// Exception tag definition from Section 13 (or Tag import).
+#[derive(Debug, Clone)]
+pub struct WasmTag {
+    pub type_idx: u32,
+    pub name: String,
 }
 
 /// Active/passive linear memory data segment from Section 11.
@@ -155,6 +168,7 @@ pub struct WasmModule {
     pub funcs: Vec<WasmFunc>,
     pub exports: Vec<WasmExport>,
     pub globals: Vec<WasmGlobal>,
+    pub tags: Vec<WasmTag>,
     pub start_func: Option<u32>,
     /// Indirect function table mapping (`table_slot -> global_func_idx`) from Section 9 (`Element`).
     pub table_funcs: HashMap<u32, u32>,
@@ -187,6 +201,20 @@ impl WasmModule {
         } else {
             self.funcs.get((idx - ni) as usize)?.type_idx
         };
+        self.types.get(tidx as usize)
+    }
+
+    /// Look up a tag's display name by tag index.
+    pub fn tag_name(&self, idx: u32) -> String {
+        self.tags
+            .get(idx as usize)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("tag_{idx}"))
+    }
+
+    /// Look up a tag's `FuncType` (exception payload types) by tag index.
+    pub fn tag_type(&self, idx: u32) -> Option<&FuncType> {
+        let tidx = self.tags.get(idx as usize)?.type_idx;
         self.types.get(tidx as usize)
     }
 
@@ -396,6 +424,7 @@ pub fn parse(data: &[u8]) -> Result<WasmModule, String> {
     let mut func_type_idxs = Vec::new();
     let mut exports = Vec::new();
     let mut globals = Vec::new();
+    let mut tags: Vec<WasmTag> = Vec::new();
     let mut start_func = None;
     let mut table_funcs: HashMap<u32, u32> = HashMap::new();
     let mut data_segments = Vec::new();
@@ -472,6 +501,15 @@ pub fn parse(data: &[u8]) -> Result<WasmModule, String> {
                             let mut_b = sr.u8()? != 0;
                             ImportKind::Global(vt, mut_b)
                         }
+                        0x04 => {
+                            let _attr = sr.u8()?;
+                            let tidx = sr.u32()?;
+                            tags.push(WasmTag {
+                                type_idx: tidx,
+                                name: name.clone(),
+                            });
+                            ImportKind::Tag(tidx)
+                        }
                         _ => break,
                     };
                     imports.push(WasmImport { module, name, kind });
@@ -508,6 +546,7 @@ pub fn parse(data: &[u8]) -> Result<WasmModule, String> {
                         0x01 => ExportKind::Table,
                         0x02 => ExportKind::Memory,
                         0x03 => ExportKind::Global,
+                        0x04 => ExportKind::Tag,
                         _ => continue,
                     };
                     let index = sr.u32()?;
@@ -592,15 +631,32 @@ pub fn parse(data: &[u8]) -> Result<WasmModule, String> {
                     });
                 }
             }
+            // Tag section (Exception Handling)
+            13 => {
+                let n = sr.u32()?;
+                for _ in 0..n {
+                    let _attr = sr.u8()?;
+                    let tidx = sr.u32()?;
+                    let idx = tags.len();
+                    tags.push(WasmTag {
+                        type_idx: tidx,
+                        name: format!("tag_{idx}"),
+                    });
+                }
+            }
             _ => {}
         }
     }
 
-    // Build export name map for functions
+    // Build export name map for functions and tags
     let mut export_func_names: HashMap<u32, String> = HashMap::new();
     for ex in &exports {
         if ex.kind == ExportKind::Func {
             export_func_names.entry(ex.index).or_insert_with(|| ex.name.clone());
+        } else if ex.kind == ExportKind::Tag
+            && let Some(tag) = tags.get_mut(ex.index as usize)
+        {
+            tag.name = ex.name.clone();
         }
     }
 
@@ -636,6 +692,7 @@ pub fn parse(data: &[u8]) -> Result<WasmModule, String> {
         funcs,
         exports,
         globals,
+        tags,
         start_func,
         table_funcs,
         data_segments,

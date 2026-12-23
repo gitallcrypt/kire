@@ -304,7 +304,7 @@ fn upval_name(proto: &LuaProto, idx: usize) -> String {
         .get(idx)
         .and_then(|u| u.name.clone())
         .unwrap_or_else(|| {
-            if idx == 0 {
+            if idx == 0 && VERSION.with(|v| v.get()) != Some(LuaVersion::V51) {
                 "_ENV".into()
             } else {
                 format!("upval_{idx}")
@@ -1514,6 +1514,11 @@ thread_local! {
 }
 
 fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str) -> Vec<String> {
+    if matches!(version, LuaVersion::LJ20 | LuaVersion::LJ21) {
+        let mut lines = super::luajit::decompile_proto_lines(proto, version, indent);
+        polish_lua_lines(&mut lines);
+        return lines;
+    }
     let key = (proto as *const LuaProto as usize, indent.to_string());
     let top = LABELS.with(|l| l.borrow().is_empty());
     if top {
@@ -1534,6 +1539,7 @@ fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str) ->
     if !used.is_empty() {
         lines = pass(used).0;
     }
+    polish_lua_lines(&mut lines);
     if top {
         DONE.with(|d| d.borrow_mut().clear());
     } else {
@@ -1838,21 +1844,38 @@ fn assign_reg(
         regs.insert(reg, RegState::temp(expr));
         return;
     }
+    let indent_multiline = |val: &str, ind: &str| -> String {
+        if !ind.is_empty() && val.contains('\n') && val.ends_with("\nend") {
+            let mut lines_iter = val.split('\n');
+            let first = lines_iter.next().unwrap_or("");
+            let mut res = String::from(first);
+            for l in lines_iter {
+                res.push('\n');
+                res.push_str(ind);
+                res.push_str(l);
+            }
+            res
+        } else {
+            val.to_string()
+        }
+    };
     if let Some(lname) = local_name_at(proto, reg, pc + 1).or_else(|| local_name_at(proto, reg, pc)) {
         write_first(proto, regs, declared, out, indent, &lname, pc, Some(reg));
+        let e = indent_multiline(&expr, indent);
         if declared.insert(lname.clone()) {
-            out.push(format!("{indent}local {lname} = {expr}"));
+            out.push(format!("{indent}local {lname} = {e}"));
         } else {
-            out.push(format!("{indent}{lname} = {expr}"));
+            out.push(format!("{indent}{lname} = {e}"));
         }
         regs.insert(reg, RegState::local(lname));
     } else if force_emit || (has_call(&expr) && call_would_move(proto, pc, reg)) {
         let vname = reg_var(proto, reg);
         write_first(proto, regs, declared, out, indent, &vname, pc, Some(reg));
+        let e = indent_multiline(&expr, indent);
         if declared.insert(vname.clone()) {
-            out.push(format!("{indent}local {vname} = {expr}"));
+            out.push(format!("{indent}local {vname} = {e}"));
         } else {
-            out.push(format!("{indent}{vname} = {expr}"));
+            out.push(format!("{indent}{vname} = {e}"));
         }
         regs.insert(reg, RegState::local(vname));
     } else {
@@ -2199,6 +2222,11 @@ fn store_reads_changed(
     if NO_NAMES.with(|n| n.get()) {
         return false;
     }
+    // Never fold a self-referential store (e.g. `Vec.__index = Vec`) into the
+    // table constructor, or `Vec` would evaluate to a second empty `{}`.
+    if operands.contains(&t) {
+        return true;
+    }
     let vars: Vec<u8> = operands
         .iter()
         .copied()
@@ -2387,6 +2415,8 @@ fn emit_range(
     let mut pc = start;
     let mut last_vararg_reg: Option<u8> = None;
     VERSION.with(|v| v.set(Some(version)));
+    // The `<close>` variables open here: register and line.
+    let mut tbcs: Vec<(u8, usize)> = Vec::new();
     // The lines written by the time each instruction was reached (after
     // its label): a loop back to it must run them all again.
     let mut out_at: HashMap<usize, usize> = HashMap::new();
@@ -2822,7 +2852,16 @@ fn emit_range(
         match insn.op {
             Op::Move => {
                 let src = read_reg(proto, regs, insn.b as u8, pc);
-                assign_reg(proto, regs, declared, out, indent, insn.a, src, pc, force_mat);
+                let mat = if force_mat
+                    && !read_again(proto, version, pc, insn.a)
+                    && is_lua_ident(&src)
+                    && !move_src_clobbered(proto, version, pc, insn.a, insn.b as u8)
+                {
+                    false
+                } else {
+                    force_mat
+                };
+                assign_reg(proto, regs, declared, out, indent, insn.a, src, pc, mat);
             }
             Op::LoadI => {
                 // Skip materializing FORPREP init/limit/step registers right before FORPREP
@@ -3026,7 +3065,8 @@ fn emit_range(
                 let tbl = read_reg(proto, regs, insn.b as u8, pc);
                 let key = read_rk(proto, regs, insn.c, version, pc);
                 let expr = format_index_expr(&tbl, &key);
-                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, false);
+                let mat = force_mat && read_again(proto, version, pc, insn.a);
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::GetI => {
                 let tbl = read_reg(proto, regs, insn.b as u8, pc);
@@ -3099,6 +3139,20 @@ fn emit_range(
                     }
                 } else {
                     let tbl = read_reg(proto, regs, insn.a, pc);
+                    // Spill any deferred reads from `tbl` (e.g. `a[i], a[j] = a[j], a[i]`)
+                    // before mutating `tbl[key]`.
+                    let tbl_base = tbl.split(&['.', '['][..]).next().unwrap_or(&tbl);
+                    write_first(proto, regs, declared, out, indent, tbl_base, pc, Some(insn.a));
+                    let key = read_rk(proto, regs, insn.b, version, pc);
+                    let val = if version == LuaVersion::V54 && insn.k {
+                        proto
+                            .constants
+                            .get(insn.c as usize)
+                            .map(|c| konst(c, version))
+                            .unwrap_or_else(|| format!("K[{}]", insn.c))
+                    } else {
+                        read_rk(proto, regs, insn.c, version, pc)
+                    };
                     out.push(format!("{indent}{} = {val}", format_index_expr(&tbl, &key)));
                 }
                 if force_mat
@@ -3132,6 +3186,17 @@ fn emit_range(
                     elems.push(format!("[{}] = {val}", insn.b));
                 } else {
                     let tbl = read_reg(proto, regs, insn.a, pc);
+                    let tbl_base = tbl.split(&['.', '['][..]).next().unwrap_or(&tbl);
+                    write_first(proto, regs, declared, out, indent, tbl_base, pc, Some(insn.a));
+                    let val = if insn.k {
+                        proto
+                            .constants
+                            .get(insn.c as usize)
+                            .map(|c| konst(c, version))
+                            .unwrap_or_else(|| format!("K[{}]", insn.c))
+                    } else {
+                        read_reg(proto, regs, insn.c as u8, pc)
+                    };
                     out.push(format!("{indent}{}[{}] = {val}", prefix_expr(&tbl), insn.b));
                 }
                 if force_mat
@@ -3182,6 +3247,17 @@ fn emit_range(
                     }
                 } else {
                     let tbl = read_reg(proto, regs, insn.a, pc);
+                    let tbl_base = tbl.split(&['.', '['][..]).next().unwrap_or(&tbl);
+                    write_first(proto, regs, declared, out, indent, tbl_base, pc, Some(insn.a));
+                    let val = if insn.k {
+                        proto
+                            .constants
+                            .get(insn.c as usize)
+                            .map(|c| konst(c, version))
+                            .unwrap_or_else(|| format!("K[{}]", insn.c))
+                    } else {
+                        read_reg(proto, regs, insn.c as u8, pc)
+                    };
                     let lhs = proto
                         .constants
                         .get(insn.b as usize)
@@ -3387,19 +3463,28 @@ fn emit_range(
                 };
                 // Its upvalues by the names they have here.
                 let mut self_named = false;
-                if version != LuaVersion::V51
-                    && let Some(child) = proto.protos.get(pidx)
-                {
+                if let Some(child) = proto.protos.get(pidx) {
                     for (i, uv) in child.upvalues.iter().enumerate() {
-                        let name = if uv.instack {
-                            local_name_at(proto, uv.idx, pc + 1).or_else(|| local_name_at(proto, uv.idx, pc)).or_else(|| {
+                        // In Lua 5.1, upvalue descriptors live in the pseudo-instructions
+                        // immediately after `CLOSURE` (`MOVE 0 reg` / `GETUPVAL 0 uv`).
+                        let (instack, uv_idx) = if version == LuaVersion::V51 {
+                            match insns.get(pc + 1 + i) {
+                                Some(p) if p.op == Op::Move => (true, p.b as u8),
+                                Some(p) if p.op == Op::GetUpval => (false, p.b as u8),
+                                _ => (uv.instack, uv.idx),
+                            }
+                        } else {
+                            (uv.instack, uv.idx)
+                        };
+                        let name = if instack {
+                            local_name_at(proto, uv_idx, pc + 1).or_else(|| local_name_at(proto, uv_idx, pc)).or_else(|| {
                                 // Stripped: the variable the register is here;
                                 // a value kept as text written to it first (a
                                 // register a closure takes is a variable).
                                 if NO_NAMES.with(|n| n.get()) || uv.name.is_some() {
                                     return None;
                                 }
-                                let r = uv.idx;
+                                let r = uv_idx;
                                 let vname = reg_var(proto, r);
                                 match regs.get(&r) {
                                     // (The function made here, which takes itself.)
@@ -3434,7 +3519,7 @@ fn emit_range(
                                 }
                             })
                         } else {
-                            Some(upval_name(proto, uv.idx as usize))
+                            Some(upval_name(proto, uv_idx as usize))
                         };
                         if let Some(name) = name {
                             UPNAMES.with(|u| u.borrow_mut().insert((child as *const LuaProto as usize, i), name));
@@ -3574,7 +3659,55 @@ fn emit_range(
                     out.push(format!("{indent}{kw}{} = ...", names.join(", ")));
                 }
             }
-            Op::MmBin | Op::MmBinI | Op::MmBinK | Op::VarArgPrep | Op::Close | Op::Tbc | Op::ExtraArg => {
+            Op::Tbc => {
+                // Lua 5.4 `<close>` to-be-closed variable marker on `R(A)`.
+                let vname = local_name_at(proto, insn.a, pc + 1)
+                    .or_else(|| local_name_at(proto, insn.a, pc))
+                    .unwrap_or_else(|| reg_var(proto, insn.a));
+                // The value was given just before: `local v0 = f()`, or
+                // `v0 = f()` where the register held another local. (Not
+                // an earlier line that is `local v0 = ...` too.)
+                let needles = [format!("{indent}local {vname} = "), format!("{indent}{vname} = ")];
+                let given = out
+                    .last()
+                    .and_then(|l| needles.iter().find_map(|n| l.strip_prefix(n.as_str())))
+                    .map(str::to_string);
+                if let Some(rest) = given {
+                    let k = out.len() - 1;
+                    out[k] = format!("{indent}local {vname} <close> = {rest}");
+                    tbcs.push((insn.a, k));
+                } else {
+                    let val = read_reg(proto, regs, insn.a, pc);
+                    tbcs.push((insn.a, out.len()));
+                    out.push(format!("{indent}local {vname} <close> = {val}"));
+                }
+                declared.insert(vname.clone());
+                regs.insert(insn.a, RegState::local(vname));
+            }
+            // Without names, the end of a `<close>` variable's block: `do
+            // ... end` around it from its line on. (It is closed there, and
+            // the register is another variable's after it.)
+            Op::Close if proto.local_vars.is_empty() && tbcs.iter().any(|t| t.0 >= insn.a) => {
+                let k = tbcs.iter().position(|t| t.0 >= insn.a).unwrap_or(0);
+                let (first, at) = tbcs[k];
+                tbcs.truncate(k);
+                // (Not where a `goto` may come in from outside.)
+                if !out[at..].iter().any(|l| l.lines().any(|l| l.trim_start().starts_with("::"))) {
+                    for l in &mut out[at..] {
+                        *l = l.lines().map(|l| if l.is_empty() { String::new() } else { format!("    {l}") }).collect::<Vec<_>>().join("\n");
+                    }
+                    out.insert(at, format!("{indent}do"));
+                    out.push(format!("{indent}end"));
+                    for n in out_at.values_mut().filter(|n| **n > at) {
+                        *n += 1;
+                    }
+                    for r in first..=proto.max_stack_size {
+                        regs.remove(&r);
+                        declared.remove(&reg_var(proto, r));
+                    }
+                }
+            }
+            Op::MmBin | Op::MmBinI | Op::MmBinK | Op::VarArgPrep | Op::Close | Op::ExtraArg => {
                 // Metadata / metamethod / upvalue-closing hints — no direct Lua statement.
             }
             _ => {}
@@ -3789,6 +3922,7 @@ pub fn collect_strings(chunk: &LuaChunk) -> Vec<(u64, String)> {
         for (idx, c) in proto.constants.iter().enumerate() {
             if let LuaConst::Str(s) = c
                 && s.len() >= 2
+                && !s.starts_with("\x00TABLE:")
             {
                 let va = proto.code_offset + 0x8000_0000 + (idx as u64);
                 seen.entry(va).or_insert_with(|| s.clone());
@@ -3796,6 +3930,585 @@ pub fn collect_strings(chunk: &LuaChunk) -> Vec<(u64, String)> {
         }
     }
     seen.into_iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Post-pass control-flow polish (empty `then`, `while` back-jump `if/else`,
+// and `repeat ... until` recovery)
+// ---------------------------------------------------------------------------
+
+fn lua_leading_spaces(s: &str) -> &str {
+    let n = s.bytes().take_while(|&b| b == b' ').count();
+    &s[..n]
+}
+
+fn lua_count_goto(lines: &[String], label: &str) -> usize {
+    let needle = format!("goto {label}");
+    lines
+        .iter()
+        .filter(|l| {
+            let mut s = l.as_str();
+            while let Some(pos) = s.find(&needle) {
+                let after = &s[pos + needle.len()..];
+                if !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                    return true;
+                }
+                s = after;
+            }
+            false
+        })
+        .count()
+}
+
+fn lua_block_delta(trimmed: &str) -> i32 {
+    let mut d = 0i32;
+    if (trimmed.starts_with("if ") && trimmed.ends_with(" then"))
+        || (trimmed.starts_with("while ") && trimmed.ends_with(" do"))
+        || (trimmed.starts_with("for ") && trimmed.ends_with(" do"))
+        || trimmed == "do"
+        || trimmed == "repeat"
+        || (trimmed.starts_with("function ") && !trimmed.ends_with(" end"))
+        || (trimmed.starts_with("local function ") && !trimmed.ends_with(" end"))
+        || (trimmed.contains("= function(") && !trimmed.ends_with(" end"))
+        || (trimmed.ends_with("function()") || trimmed.contains("function(") && !trimmed.ends_with(" end") && !trimmed.ends_with(" end)"))
+    {
+        // Note: inline `if c then ... end` on one line has delta 0.
+        if !(trimmed.starts_with("if ") && trimmed.ends_with(" end"))
+            && !(trimmed.starts_with("do ") && trimmed.ends_with(" end"))
+        {
+            d += 1;
+        }
+    }
+    if trimmed == "end" || trimmed == "end)" || trimmed.starts_with("until ") {
+        d -= 1;
+    }
+    d
+}
+
+fn negate_lua_cond(cond: &str) -> String {
+    let c = cond.trim();
+    if let Some(rest) = c.strip_prefix("not ") {
+        let rest = rest.trim();
+        if rest.starts_with('(') && rest.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps = true;
+            for (i, b) in rest.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 && i + 1 < rest.len() {
+                            wraps = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps {
+                return rest[1..rest.len() - 1].to_string();
+            }
+        }
+        return rest.to_string();
+    }
+    // Single top-level comparison (no top-level `and` / `or`).
+    let bytes = c.as_bytes();
+    let mut depth = 0i32;
+    let mut cmp: Option<(usize, usize, &'static str)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 => {
+                if bytes[i..].starts_with(b" and ") || bytes[i..].starts_with(b" or ") {
+                    cmp = None;
+                    break;
+                }
+                let m = if bytes[i..].starts_with(b" == ") {
+                    Some((i, 4, " ~= "))
+                } else if bytes[i..].starts_with(b" ~= ") {
+                    Some((i, 4, " == "))
+                } else {
+                    None
+                };
+                if let Some(hit) = m {
+                    if cmp.is_some() {
+                        cmp = None;
+                        break;
+                    }
+                    cmp = Some(hit);
+                    i += hit.1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some((pos, len, inv)) = cmp {
+        return format!("{}{}{}", &c[..pos], inv, &c[pos + len..]);
+    }
+    unop("not ", c)
+}
+
+fn polish_lua_lines(lines: &mut Vec<String>) {
+    polish_empty_then(lines);
+    for _ in 0..16 {
+        let mut changed = false;
+        if polish_while_gotos(lines) {
+            changed = true;
+        }
+        if polish_repeat_until(lines) {
+            changed = true;
+        }
+        if polish_else_if(lines) {
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    polish_empty_then(lines);
+    polish_do_return(lines);
+    fold_lua_string_char(lines);
+    fold_lua_const_concat(lines);
+}
+
+/// Whether `R(src)` may be overwritten or mutated before `R(dst)`'s single read.
+fn move_src_clobbered(proto: &LuaProto, version: LuaVersion, pc: usize, dst: u8, src: u8) -> bool {
+    for k in pc + 1..proto.code.len().min(pc + 64) {
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if writes_reg(&i, src, version) || matches!(i.op, Op::SetUpval | Op::SetTabUp | Op::SetGlobal | Op::SetTable | Op::SetField | Op::SetI) {
+            return true;
+        }
+        match reg_use_in(proto, &i, dst, version) {
+            RegUse::Reads => return false,
+            RegUse::Writes | RegUse::Stops => return true,
+            RegUse::Neither => {}
+        }
+        if matches!(i.op, Op::Call | Op::TailCall) {
+            return true;
+        }
+    }
+    true
+}
+
+/// Simplify `do return ... end` to `return ...` when it is the last statement
+/// in its enclosing block (immediately followed by `end`, `else`, or `elseif`).
+fn polish_do_return(lines: &mut [String]) {
+    for i in 0..lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let t = &lines[i][ind.len()..];
+        if let Some(inner) = t.strip_prefix("do ").and_then(|s| s.strip_suffix(" end"))
+            && (inner == "return" || inner.starts_with("return "))
+        {
+            let at_block_end = match lines.get(i + 1) {
+                None => true,
+                Some(next) => {
+                    let nind = lua_leading_spaces(next);
+                    let nt = next.trim();
+                    nind.len() < ind.len()
+                        && (nt == "end" || nt == "else" || nt.starts_with("elseif ") || nt.starts_with("until "))
+                }
+            };
+            if at_block_end {
+                lines[i] = format!("{ind}{inner}");
+            }
+        }
+    }
+}
+
+/// Fold adjacent plain printable-ASCII string literal concatenations (`"Sec" .. "ret"` -> `"Secret"`),
+/// leaving escaped byte strings like `"a\001" .. "2"` intact.
+fn fold_lua_const_concat(lines: &mut [String]) {
+    for line in lines.iter_mut() {
+        loop {
+            let mut replaced = false;
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    let mut j = i + 1;
+                    let mut clean1 = true;
+                    while j < bytes.len() && bytes[j] != b'"' {
+                        if bytes[j] == b'\\' {
+                            clean1 = false;
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if j < bytes.len()
+                        && clean1
+                        && line[j + 1..].starts_with(" .. \"")
+                    {
+                        let s2_start = j + 1 + " .. \"".len();
+                        let mut k = s2_start;
+                        let mut clean2 = true;
+                        while k < bytes.len() && bytes[k] != b'"' {
+                            if bytes[k] == b'\\' {
+                                clean2 = false;
+                                k += 2;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        if k < bytes.len() && clean2 {
+                            let merged = format!("\"{}{}\"", &line[i + 1..j], &line[s2_start..k]);
+                            line.replace_range(i..=k, &merged);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if !replaced {
+                break;
+            }
+        }
+    }
+}
+
+/// Collapse `else\n    if COND then ... end\nend` into `elseif COND then ... end`.
+fn polish_else_if(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 3 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        if lines[i] != format!("{ind}else") {
+            i += 1;
+            continue;
+        }
+        let inner_ind = format!("{ind}    ");
+        if !lines[i + 1].starts_with(&format!("{inner_ind}if "))
+            || !lines[i + 1].ends_with(" then")
+        {
+            i += 1;
+            continue;
+        }
+        // Find matching `{inner_ind}end` for the inner `if`.
+        let mut d = 1i32;
+        let mut inner_end = None;
+        for (j, l) in lines.iter().enumerate().skip(i + 2) {
+            d += lua_block_delta(l.trim());
+            if d == 0 && l == &format!("{inner_ind}end") {
+                inner_end = Some(j);
+                break;
+            }
+        }
+        if let Some(ie) = inner_end
+            && lines.get(ie + 1).is_some_and(|l| l == &format!("{ind}end"))
+        {
+            let rest = lines[i + 1].strip_prefix(&format!("{inner_ind}if ")).unwrap().to_string();
+            let mut rep = Vec::with_capacity(ie - i);
+            rep.push(format!("{ind}elseif {rest}"));
+            for l in &lines[i + 2..ie] {
+                rep.push(l.strip_prefix("    ").unwrap_or(l).to_string());
+            }
+            lines.splice(i..=ie, rep);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fold `string.char(b1, b2, ...)` calls with all-printable ASCII byte literals
+/// into a single Lua string literal (common in obfuscated Lua scripts).
+fn fold_lua_string_char(lines: &mut [String]) {
+    for line in lines.iter_mut() {
+        while let Some(pos) = line.find("string.char(") {
+            let args_start = pos + "string.char(".len();
+            let Some(rel_end) = line[args_start..].find(')') else {
+                break;
+            };
+            let args_str = &line[args_start..args_start + rel_end];
+            if args_str.is_empty() {
+                break;
+            }
+            let mut bytes = Vec::new();
+            let mut ok = true;
+            for part in args_str.split(',') {
+                let p = part.trim();
+                if let Ok(b) = p.parse::<u8>()
+                    && (0x20..=0x7e).contains(&b)
+                {
+                    bytes.push(b);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || bytes.len() < 2 {
+                break;
+            }
+            let s = String::from_utf8(bytes).unwrap();
+            let lit = super::format_lua_string(&s);
+            line.replace_range(pos..=args_start + rel_end, &lit);
+        }
+    }
+}
+
+fn polish_empty_then(lines: &mut Vec<String>) {
+    let mut i = 0;
+    while i + 2 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let t = &lines[i][ind.len()..];
+        if let Some(rest) = t.strip_prefix("if ")
+            && let Some(cond) = rest.strip_suffix(" then")
+            && lines[i + 1] == format!("{ind}else")
+        {
+            let neg = negate_lua_cond(cond);
+            lines[i] = format!("{ind}if {neg} then");
+            lines.remove(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn polish_while_gotos(lines: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_"))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        let next_t = lines[i + 1].strip_prefix(&ind).unwrap_or("");
+        if !(next_t.starts_with("while ") && next_t.ends_with(" do")) {
+            i += 1;
+            continue;
+        }
+        // Find matching `{ind}end` for this `while`.
+        let mut depth = 1i32;
+        let mut end_idx = None;
+        for (j, l) in lines.iter().enumerate().skip(i + 2) {
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}end") {
+                end_idx = Some(j);
+                break;
+            }
+        }
+        let Some(mut w_end) = end_idx else {
+            i += 1;
+            continue;
+        };
+        let body_ind = format!("{ind}    ");
+        let goto_stmt = format!("goto {lbl}");
+
+        // 1. Remove dead `goto L_H` right after `return` / `do return ... end` / `break`.
+        let mut k = i + 2;
+        while k < w_end {
+            if lines[k].trim() == goto_stmt && k > i + 2 {
+                let prev = lines[k - 1].trim();
+                if prev == "return"
+                    || prev.starts_with("return ")
+                    || prev.starts_with("do return")
+                    || prev == "break"
+                {
+                    lines.remove(k);
+                    w_end -= 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            k += 1;
+        }
+
+        // 2. Rewrite `if C then goto L_H end` or `if C then ... goto L_H end`
+        // in any tail-positioned block inside the while body (top-level or nested `else`).
+        let mut k = i + 2;
+        while k < w_end {
+            let line = &lines[k];
+            let k_ind = lua_leading_spaces(line).to_string();
+            if k_ind.len() < body_ind.len() {
+                k += 1;
+                continue;
+            }
+            // Find the end of the block enclosing `k` at indent `k_ind`.
+            let mut blk_end = w_end;
+            if k_ind.len() > body_ind.len() {
+                let mut d = 0i32;
+                let mut found = None;
+                for (m, l) in lines.iter().enumerate().skip(k) {
+                    if m >= w_end {
+                        break;
+                    }
+                    let lt = l.trim();
+                    if d == 0 && (lt == "end" || lt == "else" || lt.starts_with("elseif ")) && lua_leading_spaces(l).len() < k_ind.len() {
+                        found = Some(m);
+                        break;
+                    }
+                    d += lua_block_delta(lt);
+                }
+                let Some(fe) = found else {
+                    k += 1;
+                    continue;
+                };
+                // Only valid if `fe..w_end` is purely closing `end` lines (tail position of `while`).
+                if !lines[fe..w_end].iter().all(|l| l.trim() == "end") {
+                    k += 1;
+                    continue;
+                }
+                blk_end = fe;
+            }
+            // Single-line `if C then goto L_H end`
+            if let Some(rest) = line.strip_prefix(&format!("{k_ind}if "))
+                && let Some(cond) = rest.strip_suffix(&format!(" then {goto_stmt} end"))
+                && k + 1 < blk_end
+            {
+                let neg = negate_lua_cond(cond);
+                let tail: Vec<String> = lines[k + 1..blk_end].iter().map(|s| format!("    {s}")).collect();
+                let mut rep = Vec::with_capacity(tail.len() + 2);
+                rep.push(format!("{k_ind}if {neg} then"));
+                rep.extend(tail);
+                rep.push(format!("{k_ind}end"));
+                lines.splice(k..blk_end, rep);
+                changed = true;
+                break;
+            }
+            // Multi-line `if C then\n...\n    goto L_H\nend`
+            if let Some(rest) = line.strip_prefix(&format!("{k_ind}if "))
+                && rest.ends_with(" then")
+            {
+                let mut d = 1i32;
+                let mut if_end = None;
+                let mut has_else = false;
+                for (m, l) in lines.iter().enumerate().skip(k + 1) {
+                    if m >= blk_end {
+                        break;
+                    }
+                    if d == 1 && (l == &format!("{k_ind}else") || l.starts_with(&format!("{k_ind}elseif "))) {
+                        has_else = true;
+                    }
+                    d += lua_block_delta(l.trim());
+                    if d == 0 && l == &format!("{k_ind}end") {
+                        if_end = Some(m);
+                        break;
+                    }
+                }
+                if !has_else
+                    && let Some(ie) = if_end
+                    && ie >= k + 2
+                    && lines[ie - 1] == format!("{k_ind}    {goto_stmt}")
+                    && ie + 1 < blk_end
+                {
+                    // Remove trailing `goto L_H`, turn `end` into `else`, indent tail, add `end`.
+                    let tail: Vec<String> = lines[ie + 1..blk_end].iter().map(|s| format!("    {s}")).collect();
+                    let mut rep = Vec::with_capacity(tail.len() + 2);
+                    rep.push(format!("{k_ind}else"));
+                    rep.extend(tail);
+                    rep.push(format!("{k_ind}end"));
+                    lines.splice(ie - 1..blk_end, rep);
+                    changed = true;
+                    break;
+                }
+            }
+            k += 1;
+        }
+
+        // 3. Drop `::L_H::` if no `goto L_H` remains anywhere.
+        if lua_count_goto(lines, &lbl) == 0 {
+            lines.remove(i);
+            changed = true;
+            continue;
+        }
+        i += 1;
+    }
+    changed
+}
+
+fn polish_repeat_until(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 2 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_"))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        if lua_count_goto(lines, &lbl) != 1 {
+            i += 1;
+            continue;
+        }
+        let target_suffix = format!(" then goto {lbl} end");
+        // Find `{ind}if COND then goto L_N end` at same block depth.
+        let mut depth = 0i32;
+        let mut end_idx = None;
+        for (j, l) in lines.iter().enumerate().skip(i + 1) {
+            if depth == 0
+                && let Some(rest) = l.strip_prefix(&format!("{ind}if "))
+                && rest.ends_with(&target_suffix)
+            {
+                end_idx = Some(j);
+                break;
+            }
+            depth += lua_block_delta(l.trim());
+            if depth < 0 {
+                break;
+            }
+        }
+        let Some(j) = end_idx else {
+            i += 1;
+            continue;
+        };
+        if j <= i + 1 {
+            i += 1;
+            continue;
+        }
+        // Safety: make sure no `local X` declared at `{ind}` inside `i+1..j` is read after `j`.
+        let mut local_leaks = false;
+        for l in &lines[i + 1..j] {
+            if let Some(rest) = l.strip_prefix(&format!("{ind}local ")) {
+                let lhs = rest.split('=').next().unwrap_or("");
+                for v in lhs.split(',') {
+                    let vn = v.trim();
+                    if is_lua_ident(vn)
+                        && lines[j + 1..].iter().any(|after| reads_name(after, vn))
+                    {
+                        local_leaks = true;
+                        break;
+                    }
+                }
+            }
+            if local_leaks {
+                break;
+            }
+        }
+        if local_leaks {
+            i += 1;
+            continue;
+        }
+        let cond = lines[j]
+            .strip_prefix(&format!("{ind}if "))
+            .and_then(|s| s.strip_suffix(&target_suffix))
+            .unwrap()
+            .to_string();
+        let until_cond = negate_lua_cond(&cond);
+        let mut rep = Vec::with_capacity(j - i + 1);
+        rep.push(format!("{ind}repeat"));
+        for l in &lines[i + 1..j] {
+            rep.push(format!("    {l}"));
+        }
+        rep.push(format!("{ind}until {until_cond}"));
+        lines.splice(i..=j, rep);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -3858,6 +4571,20 @@ mod tests {
     }
 
     #[test]
+    fn close_variables_without_names_keep_their_blocks() {
+        // tests/fixtures/src/lua/close.lua, `luac5.4 -s`: the first closed
+        // where its block ends, its register another variable's after it,
+        // and the second not taken for it.
+        let dec = decompiled(include_bytes!("../../tests/fixtures/lua/close54s.luac"));
+        for want in [
+            "    do\n        local v0_2 <close> = v1(\"z\")\n    end\n    local v0_2 = #v0\n",
+            "    local v0_2 <close> = v1(\"y\")\n    return 10\n",
+        ] {
+            assert!(dec.contains(want), "{want}\n{dec}");
+        }
+    }
+
+    #[test]
     fn values_chosen_by_tests_and_tables_and_scopes() {
         // tests/fixtures/src/lua/values.lua, `luac5.4`.
         let dec = decompiled(include_bytes!("../../tests/fixtures/lua/values54.luac"));
@@ -3877,8 +4604,9 @@ mod tests {
             "assert(select(n, table.unpack(t)) == n and select(\"#\", table.unpack(t)) == n)",
             "assert(#t == 3 and t[1] == n - 2)",
             "assert(not s and string.find(z, string.rep(\"a\", 2)))",
-            // (The loop's label after the locals set before it.)
-            "local lo = 0\n    ::L_",
+            // (The loop's `if ... else` structured without a back-jump label.)
+            "local lo = 0\n    while lo < hi do",
+            "        else\n            hi = m\n        end",
             // (The table and the upvalue as they were before.)
             "local v17 = p\n    p = q\n    v17[q] = q\n    q = 2",
             "local v0 = r\n        r = 20\n        v0.x = 10",
@@ -3920,20 +4648,20 @@ mod tests {
             "print(({ [-10] = 1, [-9] = 2, [-8] = 3 })[-9], v28())",
             // (A constructor's key from a variable set again within it:
             // stores, not `{ [v29] = "a", [v29] = "b" }`.)
-            "v28 = {}\nv28[v29] = \"a\"\nv29 = v17\nv29 = v29(4)\nv28[v29] = \"b\"",
+            "v28 = {}\nv28[v29] = \"a\"\nv29 = v17(4)\nv28[v29] = \"b\"",
             // (A parameter given a value, not a new local.)
             "    if not a0 then\n        a0 = function(a0)",
             // (A function and a table read more than once: their variables,
             // not one made again where each reads it.)
             "    local v1 = { n = v2, ... }\n    local v3 = #v1\n    v2 = v1.n + v3\n",
-            "v28 = v26\nlocal v30 = v26\nlocal v29 = { v30 }\nv30 = v26\n",
+            "print(v26({ v26 }, v26, 2))",
             // (60 values in two batches in the same registers: each value,
             // not the variable the next batch gives another.)
             "\"s49\", \"s50\", \"s51\", \"s52\",",
             // (`nil` set before a loop that sets the variable: the variable
             // after it, not `nil`.)
             "v29 = nil\nfor i33 = 1, 3 do\n    v29 = function()",
-            "local v31 = v29\nprint(v31())",
+            "print(v29())",
         ] {
             assert!(dec.contains(want), "{want}\n{dec}");
         }
@@ -3960,5 +4688,108 @@ mod tests {
             }
             assert!(!dec.contains("goto"), "{dec}");
         }
+    }
+
+    #[test]
+    fn polish_nested_while_elseif_repeat_and_string_char() {
+        let mut lines: Vec<String> = vec![
+            "local s = string.char(72, 101, 108, 108, 111)".into(),
+            "::L_2::".into(),
+            "while v2 ~= 4 do".into(),
+            "    if v2 == 1 then".into(),
+            "        v3 = a0 + a1".into(),
+            "        v2 = 2".into(),
+            "        goto L_2".into(),
+            "    end".into(),
+            "    if v2 == 2 then".into(),
+            "        v3 = v3 * 3".into(),
+            "        v2 = 3".into(),
+            "        goto L_2".into(),
+            "    end".into(),
+            "    if v2 ~= 3 then goto L_2 end".into(),
+            "    v3 = v3 - 5".into(),
+            "    v2 = 4".into(),
+            "end".into(),
+            "::L_10::".into(),
+            "n = n + 1".into(),
+            "if not (n > 10) then goto L_10 end".into(),
+        ];
+        polish_lua_lines(&mut lines);
+        let text = lines.join("\n");
+        assert!(text.contains("local s = \"Hello\""), "{text}");
+        assert!(text.contains("elseif v2 == 2 then"), "{text}");
+        assert!(text.contains("elseif v2 == 3 then"), "{text}");
+        assert!(text.contains("repeat\n    n = n + 1\nuntil n > 10"), "{text}");
+        assert!(!text.contains("goto"), "{text}");
+    }
+
+    #[test]
+    fn polish_do_return_and_const_concat() {
+        let mut lines: Vec<String> = vec![
+            "local s = \"Sec\" .. \"ret\" .. \"Key\"".into(),
+            "local raw = \"a\\001\" .. \"2\"".into(),
+            "if x == 1 then".into(),
+            "    do return 42 end".into(),
+            "end".into(),
+        ];
+        polish_lua_lines(&mut lines);
+        let text = lines.join("\n");
+        assert!(text.contains("local s = \"SecretKey\""), "{text}");
+        assert!(text.contains("local raw = \"a\\001\" .. \"2\""), "{text}");
+        assert!(text.contains("if x == 1 then\n    return 42\nend"), "{text}");
+    }
+
+    #[test]
+    fn parse_disasm_and_decompile_luajit_21() {
+        // Synthetic LuaJIT 2.1 stripped chunk:
+        //   GGET v0, "print"
+        //   KSTR v1, "Hello LuaJIT"
+        //   CALL v0(v1)
+        //   RET0
+        let insns: Vec<u32> = vec![
+            0x0001_0036, // GGET a=0, d=1 ("print", after reverse)
+            0x0000_0127, // KSTR a=1, d=0 ("Hello LuaJIT", after reverse)
+            0x0201_0042, // CALL a=0, b=1 (0 results), c=2 (1 arg) (LJ 2.1 op 0x42)
+            0x0001_004b, // RET0 a=0, d=1 (LJ 2.1 op 0x4b)
+        ];
+        let mut proto_bytes = vec![
+            0x02, // flags = PROTO_VARARG
+            0,    // numparams
+            4,    // framesize
+            0,    // sizeuv
+            2,    // sizekgc = 2
+            0,    // sizekn = 0
+            insns.len() as u8, // sizebc
+        ];
+        for w in &insns {
+            proto_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        // GC constants in reverse order (highest index first):
+        // KGC[1] = "print" (len 5 -> tp = 5 + 5 = 10)
+        proto_bytes.push(5 + 5);
+        proto_bytes.extend_from_slice(b"print");
+        // KGC[0] = "Hello LuaJIT" (len 12 -> tp = 5 + 12 = 17)
+        proto_bytes.push(5 + 12);
+        proto_bytes.extend_from_slice(b"Hello LuaJIT");
+
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(b"\x1bLJ");
+        chunk.push(2); // LuaJIT 2.1
+        chunk.push(0x02); // BCDUMP_F_STRIP
+        chunk.push(proto_bytes.len() as u8);
+        chunk.extend_from_slice(&proto_bytes);
+        chunk.push(0); // end of prototypes
+
+        assert!(crate::lua::is_luac_file(&chunk));
+        let parsed = crate::lua::parse(&chunk).expect("parse LuaJIT 2.1");
+        assert_eq!(parsed.version, LuaVersion::LJ21);
+        let dis = crate::lua::bytecode::disassemble_proto(&parsed.main, parsed.version);
+        assert!(dis.contains("GGET") && dis.contains("\"print\"") && dis.contains("\"Hello LuaJIT\""), "{dis}");
+        let calls = crate::lua::bytecode::proto_calls(&parsed.main, parsed.version);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].import_name.as_deref(), Some("print"));
+        let dec = decompile_chunk(&parsed);
+        assert!(dec.contains("LuaJIT 2.1"), "{dec}");
+        assert!(dec.contains("print") && dec.contains("\"Hello LuaJIT\""), "{dec}");
     }
 }

@@ -321,6 +321,12 @@
 # from voidstep.c (a pointer at a member that is a union with no name,
 # declared `void*`, stepped by bytes; item 7, change 951):
 #   voidstep            x86-64 ELF (gcc -O2 -g)
+# from walkcount.c (an array on the stack walked by a pointer in a loop
+# another counts; change 973):
+#   walkcount           x86-64 ELF (gcc -O2)
+# from narrowidx.c (change 972: byte arithmetic as an index, a value read
+# several times by one statement, arrays of arrays, a dropped parameter):
+#   narrowidx           x86-64 ELF (clang -O2 -g)
 # from stackarr.c (stack arrays read with an index: through an address a few
 # elements below one, and two of an inlined function's; item 7, change 952):
 #   stackarr            x86-64 ELF (clang -O2 -g)
@@ -475,6 +481,8 @@ clang -O2 -fno-stack-protector -fcf-protection=none retcopy.c -o "$out/retcopy"
 gcc -O2 -g -fno-stack-protector -fcf-protection=none voidret.c voidret-main.c -o "$out/voidret"
 gcc -O2 -g -fno-stack-protector -fcf-protection=none voidstep.c -o "$out/voidstep"
 clang -O2 -g -fno-stack-protector -fcf-protection=none stackarr.c -o "$out/stackarr"
+clang -O2 -g -fno-stack-protector -fcf-protection=none narrowidx.c -o "$out/narrowidx"
+gcc -O2 -fno-stack-protector -fcf-protection=none walkcount.c -o "$out/walkcount"
 g++ -O2 -fno-rtti -fcf-protection=none -s inherit.cpp -o "$out/inherit"
 g++ -O2 -fcf-protection=none -s inherit.cpp -o "$out/inherit-rtti"
 g++ -O2 -g -fno-rtti -fcf-protection=none inherit.cpp -o "$out/inherit-g"

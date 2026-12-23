@@ -293,7 +293,9 @@ def wasm_split(text):
     head, funcs, cur, name = [], {}, None, None
     for line in lines:
         m = WASM_DEF.match(line) if cur is None else None
-        if m:
+        # (`static void __wasm_init_data(void) {`: Kire's own helper, among
+        # the declarations, not the program's first function.)
+        if m and not m.group(1).startswith("static"):
             cur, name = [line], m.group(2)
             continue
         if cur is not None:

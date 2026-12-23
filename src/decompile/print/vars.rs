@@ -1418,6 +1418,120 @@ pub(super) fn walked_arrays(f: &Func) -> Vec<(i64, crate::decompile::proto::CTyp
             }
         }
     }
+    if !crate::switches::on("KIRE_WALKED_WITH_COUNTER_OFF") {
+        out.extend(walked_with_counter(f));
+    }
+    out
+}
+
+/// Stack slots walked by a pointer in a loop of one block that something
+/// else counts, from a constant to a constant (`do { *(q + 64) = *q + *p;
+/// q += 16; p++; } while (q != sqlite3Prng.out);`, p from `&var_88`): one
+/// array of as many bytes as the pointer steps over. As four variables, C
+/// takes the loop to end after the first: gcc SQLite's
+/// `sqlite3_randomness`, `u32 x[16]` in its source. Change 973.
+fn walked_with_counter(f: &Func) -> Vec<(i64, crate::decompile::proto::CType)> {
+    let step = |s: &Stmt| -> Option<(Loc, i64)> {
+        let StmtKind::Assign(l, Expr::Bin(op, x, c, _)) = &s.kind else {
+            return None;
+        };
+        let Expr::Const(v, w) = **c else { return None };
+        let k = crate::decompile::ir::sign_extend(v, w);
+        match op {
+            BinOp::Add if **x == Expr::Loc(*l) => Some((*l, k)),
+            BinOp::Sub if **x == Expr::Loc(*l) => Some((*l, -k)),
+            _ => None,
+        }
+    };
+    let fixed = |e: &Expr| match e {
+        Expr::Const(v, w) => Some(crate::decompile::ir::sign_extend(*v, *w)),
+        Expr::Global(g) => Some(*g as i64),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !b.succs.contains(&bi) || b.preds.len() != 2 {
+            continue;
+        }
+        let steps: Vec<(Loc, i64)> = b.stmts.iter().filter_map(step).collect();
+        let once = |l: &Loc| b.stmts.iter().filter(|s| s.defs().contains(l)).count() == 1;
+        // What each is on the way in: set in the one block before the loop.
+        let Some(&before) = b.preds.iter().find(|&&p| p != bi) else { continue };
+        let start = |l: &Loc| {
+            f.blocks[before].stmts.iter().rev().find(|s| s.defs().contains(l)).and_then(|s| match &s.kind {
+                StmtKind::Assign(_, e) => Some(e.clone()),
+                _ => None,
+            })
+        };
+        // How often: the counter's way from its start to what ends it.
+        let mut times = None;
+        if let Some(StmtKind::Branch(c, ..)) = b.stmts.last().map(|s| &s.kind) {
+            c.walk(&mut |x| {
+                let Expr::Cmp(CmpOp::Ne | CmpOp::Eq, l, r, _) = x else { return };
+                let (Expr::Loc(c), end) = (match (&**l, &**r) {
+                    (Expr::Loc(_), r) => (&**l, r),
+                    (l, r) => (r, l),
+                }) else {
+                    return;
+                };
+                let (Some(end), Some((_, k))) = (fixed(end), steps.iter().find(|(l, _)| l == c)) else {
+                    return;
+                };
+                let Some(from) = start(c).as_ref().and_then(fixed) else { return };
+                if *k != 0 && once(c) && (end - from) % k == 0 && (end - from) / k > 1 {
+                    times = Some((end - from) / k);
+                }
+            });
+        }
+        let Some(times) = times.filter(|t| *t <= 0x1000) else { continue };
+        for (l, k) in &steps {
+            let Some(Expr::StackAddr(a)) = start(l) else { continue };
+            let n = times * k;
+            if *k <= 0 || !once(l) || n > 0x1000 || a + n > 0 {
+                continue;
+            }
+            // Its elements as wide as the narrowest access to it.
+            let mut w = *k as u64;
+            let mut see = |o: i64, sw: u8| {
+                if o >= a && o < a + n {
+                    w = w.min(u64::from(sw)).min(1 << (o - a).trailing_zeros().min(12));
+                }
+            };
+            for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+                for d in s.defs() {
+                    if let Loc::Stack(o, sw) = d {
+                        see(o, sw);
+                    }
+                }
+                if let StmtKind::Store(Expr::StackAddr(o), _, sw) = &s.kind {
+                    see(*o, *sw);
+                }
+                for e in s.exprs() {
+                    e.walk(&mut |x| match x {
+                        Expr::Loc(Loc::Stack(o, sw)) => see(*o, *sw),
+                        Expr::Load(p, sw, _) if let Expr::StackAddr(o) = **p => see(o, *sw),
+                        _ => {}
+                    });
+                }
+            }
+            let w = if w.is_power_of_two() { w.min(8) as u8 } else { 1 };
+            let elem = crate::decompile::proto::CType {
+                text: super::int_type(w, true),
+                size: u32::from(w),
+                kind: crate::decompile::proto::TKind::Int,
+                pointee: None,
+            };
+            out.push((
+                a,
+                crate::decompile::proto::CType {
+                    text: format!("{}[{}]", elem.text, n / i64::from(w)),
+                    size: n as u32,
+                    kind: crate::decompile::proto::TKind::Aggregate,
+                    pointee: Some(Box::new(elem)),
+                },
+            ));
+        }
+    }
     out
 }
 

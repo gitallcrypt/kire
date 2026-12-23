@@ -11534,9 +11534,7 @@ pub fn decompile_many(
     ctx: &Ctx,
     funcs: &[(u64, u64, String)],
 ) -> Vec<Result<String, String>> {
-    let mut threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    let mut threads = analysis::cores()
         .clamp(1, 16)
         .min(funcs.len().max(1));
     if let Some(cap) = crate::util::active_thread_cap() {
@@ -11793,10 +11791,7 @@ pub fn built_strings_but(
         .filter(|f| f.import.is_none() && (ctx.is_code)(f.address) && !done.contains(&f.address))
         .map(|f| (f.address, f.size))
         .collect();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 16);
+    let threads = analysis::cores().clamp(1, 16);
     // The functions taken a few at a time by whichever thread is free
     // (not a fixed share each: libcef.dll's run went on for an hour on
     // one core, the other threads done with theirs); how far, every 30
@@ -11877,10 +11872,7 @@ pub(crate) fn built_from_lifted(
     }
     let funcs: Vec<(u64, passes::Func)> = lifted.into_iter().map(|(a, (f, _))| (a, f)).collect();
     let done: crate::hmap::HashSet<u64> = funcs.iter().map(|x| x.0).collect();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 16);
+    let threads = analysis::cores().clamp(1, 16);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let parts: Vec<&[(u64, passes::Func)]> = funcs.chunks(64).collect();
     let mut out: Vec<BuiltString> = std::thread::scope(|sc| {
