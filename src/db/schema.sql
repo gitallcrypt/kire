@@ -242,6 +242,14 @@ CREATE TABLE IF NOT EXISTS type_members (
 CREATE INDEX IF NOT EXISTS type_members_type ON type_members(type_id);
 CREATE INDEX IF NOT EXISTS type_members_name ON type_members(name);
 
+-- The source files (units) that define a type so, where a name has two
+-- definitions in the binary, and for the types that name one of those.
+CREATE TABLE IF NOT EXISTS type_units (
+    type_id     INTEGER NOT NULL REFERENCES types(id) ON DELETE CASCADE,
+    unit        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS type_units_type ON type_units(type_id);
+
 CREATE TABLE IF NOT EXISTS vtables (
     id            INTEGER PRIMARY KEY,
     type_id       INTEGER NOT NULL REFERENCES types(id) ON DELETE CASCADE,

@@ -408,36 +408,116 @@ def measure_pairs(out, progs):
     return results
 
 
+def cross_crypt(s, cc, cfg):
+    """libcrypt for AArch64 (its header and a library to link with, which
+    the cross compiler doesn't bring): commands that make them in
+    `cross`."""
+    if not is_arm64(cfg):
+        return []
+    text = ("struct crypt_data { int initialized; char data[32764]; };\n"
+            "char *crypt(const char *key, const char *salt);\n"
+            "char *crypt_r(const char *key, const char *salt, struct crypt_data *data);\n")
+    code = ('#include "crypt.h"\nchar *crypt(const char *k, const char *s) { return 0; }\n'
+            "char *crypt_r(const char *k, const char *s, struct crypt_data *d) { return 0; }\n")
+    return [["mkdir", "-p", f"{s}/cross"],
+            [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write(sys.argv[2])", f"{s}/cross/crypt.h", text],
+            [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write(sys.argv[2])", f"{s}/cross/crypt.c", code],
+            [cc, "-shared", "-fPIC", "-Wl,-soname,libcrypt.so.1", "-o", f"{s}/cross/libcrypt.so", f"{s}/cross/crypt.c"]]
+
+
 # The hold-out set: programs only measured, never looked at to make a
 # change (`--holdout`, its own baseline `holdout.json`), to see whether
 # what helps the corpus helps elsewhere too (and the corpus isn't being
 # fitted).
 HOLDOUT = [
     {"name": "jq", "tarball": "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz",
-     "lang": "c", "configs": ["gcc-O2", "clang-O2"], "copy": True,
+     "lang": "c", "arm64": True, "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
      "build": lambda s, cc, cxx, fl, out, cfg: [
          {"argv": ["./configure", f"CC={cc}", f"CFLAGS={' '.join(fl)}", "--disable-docs", "--disable-maintainer-mode",
-                   "--without-oniguruma", "--disable-shared"], "cwd": s},
+                   "--without-oniguruma", "--disable-shared",
+                   *(["--host=aarch64-linux-gnu"] if is_arm64(cfg) else [])], "cwd": s},
          # (All of it: `jq` alone races its generated `builtin.inc`.)
          {"argv": ["make", f"-j{JOBS}"], "cwd": s},
          ["cp", f"{s}/jq", f"{out}/jq"],
      ], "bins": ["jq"]},
     {"name": "zstd", "tarball": "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz",
-     "lang": "c", "configs": ["gcc-O2", "clang-O2"], "copy": True,
+     "lang": "c", "arm64": True, "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
      "build": lambda s, cc, cxx, fl, out, cfg: [
          {"argv": ["make", f"-j{JOBS}", "-C", "programs", "zstd", f"CC={cc}", f"CFLAGS={' '.join(fl)}",
                    "HAVE_ZLIB=0", "HAVE_LZMA=0", "HAVE_LZ4=0", "HAVE_THREAD=0"], "cwd": s},
          ["cp", f"{s}/programs/zstd", f"{out}/zstd"],
      ], "bins": ["zstd"]},
+    # (nginx's configure runs what it compiles, for the sizes of types: for
+    # AArch64 configured with the host's gcc, whose types are as wide, and
+    # only built with the cross compiler; `cross_crypt` for its libcrypt.)
     {"name": "nginx", "git": "https://github.com/nginx/nginx.git", "tag": "release-1.27.2", "lang": "c",
-     "configs": ["gcc-O2", "clang-O2"], "copy": True,
+     "arm64": True, "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
      "build": lambda s, cc, cxx, fl, out, cfg: [
-         {"argv": ["auto/configure", f"--with-cc={cc}", f"--with-cc-opt={' '.join(fl)}", "--without-http_rewrite_module",
+         {"argv": ["auto/configure", f"--with-cc={'gcc' if is_arm64(cfg) else cc}", f"--with-cc-opt={' '.join(fl)}", "--without-http_rewrite_module",
                    "--without-http_gzip_module", "--without-pcre"], "cwd": s},
-         {"argv": ["make", f"-j{JOBS}"], "cwd": s},
+         *cross_crypt(s, cc, cfg),
+         {"argv": ["make", f"-j{JOBS}", *([f"CC={cc} -I{s}/cross", f"LINK={cc} -L{s}/cross"] if is_arm64(cfg) else [])],
+          "cwd": s},
          ["cp", f"{s}/objs/nginx", f"{out}/nginx"],
      ], "bins": ["nginx"]},
     {"name": "fd", "git": "https://github.com/sharkdp/fd.git", "tag": "v10.2.0", "lang": "rust", "bins": ["fd"]},
+    # C++ with exceptions and the standard library's containers (change
+    # 1011: the others are C and Rust): the library in its test program.
+    {"name": "jsoncpp", "git": "https://github.com/open-source-parsers/jsoncpp.git", "tag": "1.9.6", "lang": "c++",
+     "arm64": True, "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_CXX_COMPILER={cxx}",
+          "-DCMAKE_BUILD_TYPE=None", f"-DCMAKE_CXX_FLAGS={' '.join(fl)}", "-DBUILD_SHARED_LIBS=OFF",
+          "-DBUILD_OBJECT_LIBS=OFF", "-DJSONCPP_WITH_POST_BUILD_UNITTEST=OFF"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "jsoncpp_test"],
+         ["cp", f"{s}/build/bin/jsoncpp_test", f"{out}/jsoncpp"],
+     ], "bins": ["jsoncpp"]},
+]
+
+# Programs visited one after the other (`--visit NAME`; notes/NEXT.md): the
+# first run is made before anything of the program is read, a hold-out's
+# result; then what fails is looked into, what other programs may have too
+# is fixed, and the next one is visited. Never part of a corpus run.
+VISITS = [
+    # Floating point, fixed-point arithmetic and vector code (SSE, AVX and
+    # NEON intrinsics, chosen at run time).
+    {"name": "opus", "arm64": True, "git": "https://github.com/xiph/opus.git", "tag": "v1.5.2", "lang": "c",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_C_COMPILER={cc}", "-DCMAKE_BUILD_TYPE=None",
+          f"-DCMAKE_C_FLAGS={' '.join(fl)}", "-DBUILD_SHARED_LIBS=OFF", "-DOPUS_BUILD_PROGRAMS=ON",
+          "-DOPUS_BUILD_TESTING=OFF"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "opus_demo"],
+         ["cp", f"{s}/build/opus_demo", f"{out}/opus"],
+     ], "bins": ["opus"]},
+    # C++ without RTTI (its own COM-like interfaces, containers and
+    # strings), and C: its smallest whole program, 7zr. By its own
+    # makefiles, with debug information and without its assembly code,
+    # which has no source to compare with.
+    {"name": "7zip", "arm64": True, "msvc": True, "git": "https://github.com/ip7z/7zip.git", "tag": "26.06", "lang": "c++",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         {"argv": ["make", f"-j{JOBS}", "-f", "makefile.gcc", f"CC={cc}", f"CXX={cxx}", "CFLAGS_WARN_WALL=", "LFLAGS_STRIP=",
+                   "CFLAGS_DEBUG=-g -DNDEBUG"], "cwd": f"{s}/CPP/7zip/Bundles/Alone7z"},
+         ["cp", f"{s}/CPP/7zip/Bundles/Alone7z/_o/7zr", f"{out}/7zr"],
+     ],
+     "nmake": ("CPP/7zip/Bundles/Alone7z", ["USE_C_AES=1", "USE_C_SHA=1", "USE_C_CRC64=1", "USE_C_CRC=1", "USE_C_SORT=1",
+                                            "USE_C_LZFINDOPT=1", "NO_ASM=1"]),
+     "bins": ["7zr"]},
+    # C++ with exceptions, RTTI and the standard library (containers,
+    # streams, shared pointers): the library in its small parser program.
+    {"name": "yaml-cpp", "arm64": True, "git": "https://github.com/jbeder/yaml-cpp.git", "tag": "0.8.0", "lang": "c++",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_CXX_COMPILER={cxx}", "-DCMAKE_BUILD_TYPE=None",
+          f"-DCMAKE_CXX_FLAGS={' '.join(fl)}", "-DYAML_CPP_BUILD_TESTS=OFF", "-DYAML_CPP_BUILD_TOOLS=ON",
+          "-DYAML_BUILD_SHARED_LIBS=OFF", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "yaml-cpp-parse"],
+         ["cp", f"{s}/build/util/parse", f"{out}/yaml-cpp"],
+     ], "bins": ["yaml-cpp"]},
 ]
 
 
@@ -575,6 +655,31 @@ def prebuilt(prog, src, out):
     return out_list
 
 
+def build_nmake(prog, src, copy, cfg_out, arch, env):
+    """A program built with MSVC by its own makefile (`nmake`: its folder
+    and settings), in a copy of its sources, with a PDB: the program's
+    path. (cl reads options from CL and _CL_, link from LINK: its own
+    stay as they are.)"""
+    name = prog["bins"][0]
+    exe = os.path.join(cfg_out, name + ".exe")
+    if os.path.exists(exe):
+        return exe
+    print(f"  building {os.path.basename(cfg_out)} {prog['name']}...", flush=True)
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(src, copy, symlinks=True)
+    where, settings = prog["nmake"]
+    folder = os.path.join(copy, *where.split("/"))
+    env = dict(env, CL=f"/Zi /FS /Fd{os.path.join(folder, 'compiler.pdb')}", _CL_="/WX- /w",
+               LINK=f"/DEBUG /PDB:{os.path.join(cfg_out, name + '.pdb')}")
+    r = run([shutil.which("nmake", path=env["PATH"]) or "nmake", "/nologo", f"PLATFORM={arch}", "O=o", *settings], cwd=folder, env=env)
+    made = os.path.join(folder, "o", name + ".exe")
+    if r.returncode != 0 or not os.path.exists(made):
+        print(f"  {os.path.basename(cfg_out)} {prog['name']}: build failed:\n{(r.stdout + r.stderr)[-3000:]}")
+        return exe
+    shutil.copyfile(made, exe)
+    return exe
+
+
 def build_msvc(progs, out, config=None):
     """--msvc: the programs that take it built with MSVC for each
     architecture it has, and SDL's release."""
@@ -598,6 +703,10 @@ def build_msvc(progs, out, config=None):
             os.makedirs(cfg_out, exist_ok=True)
             os.makedirs(obj_dir, exist_ok=True)
             exes = []
+            if prog.get("nmake"):
+                exe = build_nmake(prog, src, os.path.join(out, "build", cfg, prog["name"]), cfg_out, arch, tc.arches[arch]["env"])
+                built += [(cfg, prog["name"], exe, os.path.join(out, "build", cfg, prog["name"]))] if os.path.exists(exe) else []
+                continue
             for cmd in prog["build"](src, "cc", "c++", [], cfg_out, cfg):
                 argv, exe = to_cl(cmd, tc.arches[arch], cfg_out, obj_dir)
                 exes.append(exe)
@@ -2010,7 +2119,9 @@ def main():
     ap.add_argument("--out", default=os.path.join(HERE, "out"), help="where to fetch and build (default tools/corpus/out)")
     ap.add_argument("--only", help="comma-separated program names")
     ap.add_argument("--holdout", action="store_true",
-                    help="the hold-out set instead (jq, zstd, nginx, fd): only measured, its own baseline holdout.json")
+                    help="the hold-out set instead (jq, zstd, nginx, jsoncpp, for x86-64 and AArch64, and fd): only measured, its own baseline holdout.json")
+    ap.add_argument("--visit", metavar="NAME", choices=[p["name"] for p in VISITS],
+                    help="one of the programs visited instead (visit-NAME.json; the first run's beside it, -first)")
     ap.add_argument("--no-rust", action="store_true", help="skip the Rust programs")
     ap.add_argument("--no-windows", action="store_true", help="skip the Windows programs (SDL's MSVC release)")
     ap.add_argument("--save", action="store_true", help="save the results as baseline.json")
@@ -2072,7 +2183,7 @@ def main():
         sys.exit("--msvc is for Windows (MSVC runs there)")
     if not os.path.exists(RSO):
         sys.exit(f"no {RSO}: build it first (cargo build --release)")
-    progs = [p for p in (HOLDOUT if a.holdout else PROGRAMS) if not a.only or p["name"] in a.only.split(",")]
+    progs = [p for p in ([v for v in VISITS if v["name"] == a.visit] if a.visit else HOLDOUT if a.holdout else PROGRAMS) if not a.only or p["name"] in a.only.split(",")]
     # (Absolute: compilers run elsewhere, MSVC's from the compile
     # server's own folder, are given the sources by this path.)
     a.out = os.path.abspath(a.out)
@@ -2116,7 +2227,10 @@ def main():
         if server:
             server.stop()
     summary = summarize(res)
-    base_path = os.path.join(HERE, "holdout.json" if a.holdout else "baseline.json")
+    if a.visit:
+        a.save = False
+    base_path = os.path.join(a.out, f"visit-{a.visit}-first.json") if a.visit else \
+        os.path.join(HERE, "holdout.json" if a.holdout else "baseline.json")
     base = json.load(open(base_path)) if os.path.exists(base_path) else {}
     bsum = base.get("summary", {})
 
@@ -2370,13 +2484,18 @@ def main():
             if e.get("messages") and e["messages"][0]:
                 print(plain(f"         {e['messages'][0][:200]}"))
     res["step_seconds"] = step_seconds(time.time())
-    with open(os.path.join(a.out, "holdout-result.json" if a.holdout else "result.json"), "w") as f:
+    result = f"visit-{a.visit}.json" if a.visit else "holdout-result.json" if a.holdout else "result.json"
+    with open(os.path.join(a.out, result), "w") as f:
         json.dump({"summary": summary, **res}, f, indent=1, sort_keys=True)
+    if a.visit and not os.path.exists(base_path):
+        shutil.copyfile(os.path.join(a.out, result), base_path)
     # (The hold-out's too where the repository is, beside the corpus's,
     # which the compile server's task copies: its measures, never its code.)
     if a.holdout and os.path.isdir(os.path.join(ROOT, "target")):
         # (copyfile: not the mode, which a Windows drive in WSL refuses.)
         shutil.copyfile(os.path.join(a.out, "holdout-result.json"), os.path.join(ROOT, "target", "holdout-result.json"))
+    if a.visit and not IS_WINDOWS and os.path.isdir(os.path.join(ROOT, "target")):
+        shutil.copyfile(os.path.join(a.out, result), os.path.join(ROOT, "target", result))
     if a.save:
         slim = {"summary": summary,
                 "recompile": res.get("recompile", {}),

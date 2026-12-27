@@ -47,6 +47,8 @@ impl Func {
             frame: 0,
             escaped: Default::default(),
             slot_webs: Default::default(),
+            values_apart: false,
+        debug_names: Default::default(),
             shared_objects: Default::default(),
             vcall_pops: Default::default(),
             float_slots: Default::default(),
@@ -59,6 +61,8 @@ impl Func {
             eh32_sp_slot: None,
             fp_offset: None,
             struct_args: Default::default(),
+            args_end: Default::default(),
+            passed: Default::default(),
             stack_structs: Default::default(),
             decoded: Vec::new(),
             folded_away: Default::default(),
@@ -274,6 +278,38 @@ fn split_keeps_values_that_meet() {
     };
     assert_eq!(def(1), def(2));
     assert_eq!(def(1), *used);
+}
+
+/// ... unless they meet by code nothing runs (after a call that never
+/// returns, the jump back into the function): a count returned isn't the
+/// pointer that code reads from the same register (AArch64 Lua's
+/// `luaB_coresume`, its count a `lua_State*`; change 976).
+#[test]
+fn split_leaves_out_ways_nothing_runs() {
+    let store = |a: u64| StmtKind::Store(Expr::Global(a), reg(RAX), 8);
+    let mut f = Func::from_stmts(&[
+        (
+            0x1000,
+            vec![
+                set(RAX, Expr::c(1, 8)),
+                store(0x5000),
+                set(RAX, Expr::c(2, 8)),
+                StmtKind::Jump(0x1020),
+            ],
+        ),
+        (0x1010, vec![store(0x5008), StmtKind::Jump(0x1020)]),
+        (0x1020, vec![store(0x5010), StmtKind::Return(None)]),
+    ]);
+    super::split::variables(&mut f);
+    let read = |b: usize| match &f.blocks[b].stmts[0].kind {
+        StmtKind::Store(_, Expr::Loc(l), _) => *l,
+        k => panic!("{k:?}"),
+    };
+    let StmtKind::Assign(second, _) = f.blocks[0].stmts[2].kind else {
+        panic!()
+    };
+    assert_eq!(read(2), second);
+    assert_ne!(read(1), second);
 }
 
 /// A long chain of values each used once (`rax = rax * rsi`, 400 times)

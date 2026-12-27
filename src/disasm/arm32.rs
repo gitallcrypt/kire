@@ -258,13 +258,17 @@ impl InsnDecoder for Arm32Decoder {
             let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             let text = if let Some(t) = vfp(word, word >> 28, false, addr, no_syms, resolve) {
                 t
+            } else if let Some(t) = neon(word, false) {
+                neon_text(&t)
             } else if let Some(t) = arm_media(word) {
                 t
             } else {
                 let mut r = U8Reader::new(&bytes[..4]);
                 match self.arm.decode(&mut r) {
                     Ok(i) => format_insn(&i, word, addr, false, None, no_syms, resolve),
-                    Err(_) => undefined_arm(word),
+                    Err(_) => half_multiply(word)
+                        .map(|h| h.text(word >> 28))
+                        .unwrap_or_else(|| undefined_arm(word)),
                 }
             };
             return Insn { len: 4, text };
@@ -296,6 +300,9 @@ impl InsnDecoder for Arm32Decoder {
         };
         if len == 4 {
             let cond = in_it.map(cond_num).unwrap_or(14);
+            if let Some(t) = neon(word, true) {
+                return Insn { len, text: neon_text(&t) };
+            }
             if let Some(t) = vfp(word, cond, true, addr, no_syms, resolve) {
                 return Insn { len, text: t };
             }
@@ -1141,6 +1148,134 @@ fn vfp(
     Some(t)
 }
 
+/// ARM state's products of halves (`smulbb`, `smlabt`, `smulwb`), which
+/// yaxpeax gives up on where the result goes where a factor was: `smulbb
+/// r2, r2, r3`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HalfMultiply {
+    pub d: u8,
+    pub n: u8,
+    pub m: u8,
+    /// Added (`smla..`).
+    pub a: Option<u8>,
+    /// The top half of `n` (None: all 32 bits, `smulw.`), and of `m`.
+    pub n_top: Option<bool>,
+    pub m_top: bool,
+}
+
+pub fn half_multiply(w: u32) -> Option<HalfMultiply> {
+    if w >> 28 == 15 || w & 0x0f90_0090 != 0x0100_0080 {
+        return None;
+    }
+    let r = |lo: u32| (w >> lo & 15) as u8;
+    let (x, y) = (w >> 5 & 1 == 1, w >> 6 & 1 == 1);
+    let (a, n_top) = match w >> 21 & 3 {
+        0 => (Some(r(12)), Some(x)),
+        1 => ((!x).then(|| r(12)), None),
+        3 => (None, Some(x)),
+        _ => return None,
+    };
+    Some(HalfMultiply { d: r(16), n: r(0), m: r(8), a, n_top, m_top: y })
+}
+
+impl HalfMultiply {
+    fn text(&self, cond: u32) -> String {
+        let half = |t: bool| if t { "t" } else { "b" };
+        let name = if self.a.is_some() { "smla" } else { "smul" };
+        let kind = format!("{}{}", self.n_top.map_or("w", half), half(self.m_top));
+        
+        let mut t = format!("{name}{kind}{}\t{}, {}, {}", cond_name(cond_from(cond)), reg(self.d), reg(self.n), reg(self.m));
+        if let Some(a) = self.a {
+            t.push_str(&format!(", {}", reg(a)));
+        }
+        t
+    }
+}
+
+/// The NEON instructions read here: a constant put in a vector register,
+/// and one register or two together (`vorr`, a move where both are the
+/// same).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Neon {
+    /// Doubles from `d`, `n` of them, each `value`; as GNU writes it.
+    Const { d: u8, n: u8, value: u64, kind: NeonConst },
+    /// `d = a | b`, `n` doubles each.
+    Or { d: u8, a: u8, b: u8, n: u8 },
+}
+
+/// How a constant is written: the element's bits, whether `vmvn` (the
+/// value then the complement of the instruction's) or a float.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NeonConst {
+    pub bits: u8,
+    pub not: bool,
+    pub float: bool,
+    pub imm8: u8,
+}
+
+/// `word` as one of them (Thumb's encoding is ARM's but for its top byte).
+pub fn neon(word: u32, thumb: bool) -> Option<Neon> {
+    let w = match (thumb, word >> 24) {
+        (false, 0xf2 | 0xf3) => word,
+        (true, 0xef) => word & 0xff_ffff | 0xf200_0000,
+        (true, 0xff) => word & 0xff_ffff | 0xf300_0000,
+        _ => return None,
+    };
+    let bit = |n: u32| w >> n & 1;
+    let reg = |hi: u32, lo: u32| (hi << 4 | w >> lo & 15) as u8;
+    let n = 1 + bit(6) as u8;
+    // (Q registers have even numbers.)
+    let even = |r: u8| n == 1 || r.is_multiple_of(2);
+    let d = reg(bit(22), 12);
+    if w & 0xffb0_0f10 == 0xf220_0110 {
+        let (a, b) = (reg(bit(7), 16), reg(bit(5), 0));
+        return (even(d) && even(a) && even(b)).then_some(Neon::Or { d, a, b, n });
+    }
+    if w & 0xfeb8_0090 != 0xf280_0010 || !even(d) {
+        return None;
+    }
+    let imm8 = bit(24) << 7 | (w >> 16 & 7) << 4 | w & 15;
+    let (cmode, op) = (w >> 8 & 15, bit(5));
+    let of32 = |v: u32| u64::from(v) << 32 | u64::from(v);
+    let of16 = |v: u32| of32(v << 16 | v);
+    let (bits, value) = match cmode {
+        0 | 2 | 4 | 6 => (32, of32(imm8 << (8 * (cmode >> 1)))),
+        8 | 10 => (16, of16(imm8 << (8 * (cmode >> 1 & 1)))),
+        12 => (32, of32(imm8 << 8 | 0xff)),
+        13 => (32, of32(imm8 << 16 | 0xffff)),
+        14 if op == 0 => (8, of16(imm8 << 8 | imm8)),
+        14 => (64, (0..8).filter(|k| imm8 >> k & 1 == 1).map(|k| 0xffu64 << (8 * k)).sum()),
+        15 if op == 0 => (32, of32(vfp_expand_imm32(imm8))),
+        _ => return None,
+    };
+    let not = op == 1 && cmode < 14;
+    let kind = NeonConst { bits, not, float: cmode == 15, imm8: imm8 as u8 };
+    Some(Neon::Const { d, n, value: if not { !value } else { value }, kind })
+}
+
+/// As GNU objdump writes it.
+fn neon_text(i: &Neon) -> String {
+    let v = |r: u8, n: u8| if n == 2 { format!("q{}", r / 2) } else { format!("d{r}") };
+    match *i {
+        Neon::Or { d, a, b, n } => format!("vorr\t{}, {}, {}", v(d, n), v(a, n), v(b, n)),
+        Neon::Const { d, n, value, kind } => {
+            let shown = if kind.not { !value } else { value };
+            let low = shown as u32;
+            let d = v(d, n);
+            let name = if kind.not { "vmvn" } else { "vmov" };
+            match kind.bits {
+                _ if kind.float => {
+                    format!("vmov.f32\t{d}, #{}\t@ 0x{low:08x} {}", kind.imm8, quarter_float_text(kind.imm8.into(), low))
+                }
+                64 => format!("vmov.i64\t{d}, #0x{shown:016x}"),
+                32 => format!("{name}.i32\t{d}, #{low}\t@ 0x{low:08x}"),
+                16 => format!("{name}.i16\t{d}, #{}\t@ 0x{0:04x}", low & 0xffff),
+                _ => format!("vmov.i8\t{d}, #{}\t@ 0x{0:02x}", low & 0xff),
+            }
+        }
+    }
+}
+
 /// VFPExpandImm for 32 bits.
 fn vfp_expand_imm32(imm8: u32) -> u32 {
     let a = imm8 >> 7 & 1;
@@ -1208,6 +1343,15 @@ fn arm_media(word: u32) -> Option<String> {
             Some(format!("{acc}{c}\t{rd}, {}, {rm}{rot}", r(16)))
         }
     };
+    if op1 == 0b01000 && op2 & 1 == 0 {
+        let (tb, k) = (word >> 6 & 1 == 1, word >> 7 & 31);
+        let shift = match (tb, k) {
+            (false, 0) => String::new(),
+            (false, k) => format!(", lsl #{k}"),
+            (true, k) => format!(", asr #{}", if k == 0 { 32 } else { k }),
+        };
+        return Some(format!("pkh{}{c}\t{rd}, {}, {rm}{shift}", if tb { "tb" } else { "bt" }, r(16)));
+    }
     match (op1, op2) {
         (0b01000, 0b011) => return ext("sxtb16", "sxtab16"),
         (0b01010, 0b011) => return ext("sxtb", "sxtab"),

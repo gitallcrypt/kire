@@ -190,6 +190,9 @@ pub struct TypeDef {
     /// Typedefs: the aliased type; enums: the underlying integer type.
     pub underlying: Option<String>,
     pub vtables: Vec<VTable>,
+    /// The source files whose units define it so (DWARF; the units' own
+    /// files, where a definition in a header has the header's in `file`).
+    pub units: Vec<std::sync::Arc<str>>,
 }
 
 impl TypeDef {
@@ -204,6 +207,7 @@ impl TypeDef {
             members: Vec::new(),
             underlying: None,
             vtables: Vec::new(),
+            units: Vec::new(),
         }
     }
 
@@ -490,8 +494,34 @@ fn typedef_sizes(list: &mut [TypeDef]) {
 
 /// One definition per (kind, name): debug information first, then RTTI
 /// adds vtables and fills in what is missing.
+///
+/// Two that differ, of two source files, stay two: BusyBox's 49 `struct
+/// globals`, one of each program in it, were the first one's, and
+/// `get_cred_or_die` read `hdparm`'s `piomode` (change 978,
+/// `KIRE_ONE_TYPE_PER_NAME`; which a function sees: `TypeEnv::
+/// unit_overlay`). The fullest is first.
 fn merge(all: Vec<TypeDef>) -> Vec<TypeDef> {
-    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let one = crate::switches::on("KIRE_ONE_TYPE_PER_NAME");
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    // (A member's name, offset, bits and value.)
+    type Shape = (String, Option<u64>, Option<(u32, u32)>, Option<i64>);
+    let fields = |t: &TypeDef| -> Vec<Shape> {
+        t.members
+            .iter()
+            .filter(|m| matches!(m.kind, MemberKind::Field | MemberKind::Enumerator))
+            .map(|m| (m.name.clone(), m.offset, m.bits, m.value))
+            .collect()
+    };
+    let differ = |a: &TypeDef, b: &TypeDef| -> bool {
+        if one || a.units.is_empty() || b.units.is_empty() {
+            return false;
+        }
+        if a.kind == Kind::Typedef {
+            return a.underlying.is_some() && b.underlying.is_some() && a.underlying != b.underlying;
+        }
+        let (x, y) = (fields(a), fields(b));
+        !x.is_empty() && !y.is_empty() && (a.size != b.size || x != y)
+    };
     let mut out: Vec<TypeDef> = Vec::new();
     // Debug information before RTTI, richer definitions first.
     let mut all = all;
@@ -508,13 +538,15 @@ fn merge(all: Vec<TypeDef>) -> Vec<TypeDef> {
         } else {
             format!("{} {}", t.kind.name(), t.name)
         };
-        match by_name.get(&key) {
+        let known = by_name.entry(key).or_default();
+        match known.iter().find(|&&i| !differ(&out[i], &t)) {
             None => {
-                by_name.insert(key, out.len());
+                known.push(out.len());
                 out.push(t);
             }
             Some(&i) => {
                 let e = &mut out[i];
+                e.units.extend(t.units.iter().cloned());
                 e.sources |= t.sources;
                 // Where a complete object has its virtual bases (RTTI
                 // reads it from the vtables; debug information gives a

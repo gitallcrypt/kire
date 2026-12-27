@@ -10,6 +10,8 @@ md5 of each file the patch makes, `md5sum` format) and commitmsg-N.txt.
     python tools/compile-mcp/patch_step.py lf         text files checked out with CRLF made LF
     python tools/compile-mcp/patch_step.py diff       what differs from the last commit (stat, then the start of the diff)
     python tools/compile-mcp/patch_step.py tree       the tree's checksum
+    python tools/compile-mcp/patch_step.py incoming   what is fetched from the branch's upstream and not merged
+    python tools/compile-mcp/patch_step.py merge      merge that (nothing fetched or pushed); on a conflict, all put back
     python tools/compile-mcp/patch_step.py fetch BUILD FILE
         copy a file a compile-server build made (its out/ folder, under the
         server's default work folder) to target/fetched/, with its sha256:
@@ -77,6 +79,30 @@ def tree():
     print("tree checksum", hashlib.md5(text.encode("utf-8")).hexdigest())
 
 
+def incoming():
+    git("log", "--oneline", "HEAD..@{upstream}")
+    print("against the last common commit:")
+    git("diff", "--stat=140", "HEAD...@{upstream}")
+    print("changed on both sides:")
+    both = [set(subprocess.run(["git", "diff", "--name-only", r], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split("\n"))
+            for r in ("HEAD...@{upstream}", "@{upstream}...HEAD")]
+    print("\n".join(sorted((both[0] & both[1]) - {""})) or "(none)")
+
+
+def merge():
+    git("diff", "--cached", "--quiet")
+    r = git("-c", "user.name=" + NAME, "-c", "user.email=" + EMAIL, "-c", "core.autocrlf=false",
+            "merge", "--no-edit", "@{upstream}", check=False)
+    if r.returncode != 0:
+        git("diff", "--name-only", "--diff-filter=U", check=False)
+        git("merge", "--abort", check=False)
+        git("status", "--short")
+        sys.exit("not merged: put back as it was")
+    git("log", "--oneline", "-3")
+    git("status", "--short")
+    tree()
+
+
 def fetch(args):
     if len(args) != 2 or not re.match(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]+$", args[0]) \
             or not re.match(r"^[A-Za-z0-9_.+-]+$", args[1]) or args[1].startswith("."):
@@ -103,7 +129,7 @@ def main():
     if what == "fetch":
         fetch(sys.argv[2:])
         return
-    if what not in ("tree", "lf", "diff") and (not n or not re.match(r"^[0-9]+[a-z]?$", n)):
+    if what not in ("tree", "lf", "diff", "incoming", "merge") and (not n or not re.match(r"^[0-9]+[a-z]?$", n)):
         sys.exit("give the change's number (243, 243b)")
     if what == "apply":
         # (Written with LF: Git for Windows' core.autocrlf would write CRLF,
@@ -167,6 +193,10 @@ def main():
         print("\n".join(odd[:20]))
     elif what == "tree":
         tree()
+    elif what == "incoming":
+        incoming()
+    elif what == "merge":
+        merge()
     else:
         sys.exit(__doc__)
 

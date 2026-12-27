@@ -364,8 +364,22 @@ fn own_debug_env(conn: &Connection, binary_id: i64) -> Result<Arc<TypeEnv>, Stri
             }
         }
     }
-    let mut env = ctypes::debug_env(&types, abi);
-    env.unit_defs = std::sync::Arc::new(unit_defs(&types, &files));
+    // The source files (units) that define each so (change 978; none in a
+    // project of before).
+    let mut units: HashMap<usize, Vec<String>> = HashMap::default();
+    if let Ok(mut st) =
+        conn.prepare("SELECT u.type_id, u.unit FROM type_units u JOIN types t ON t.id = u.type_id WHERE t.binary_id = ?1")
+    {
+        let rows = st
+            .query_map([binary_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(e)?;
+        for (id, u) in rows.flatten() {
+            if let Some(&i) = index.get(&id) {
+                units.entry(i).or_default().push(u);
+            }
+        }
+    }
+    let mut env = ctypes::debug_env_by_file(&types, &files, &units, abi);
     // Global variables.
     {
         let globals = debug_global_names(conn, binary_id)?;
@@ -379,72 +393,6 @@ fn own_debug_env(conn: &Connection, binary_id: i64) -> Result<Arc<TypeEnv>, Stri
         c.insert((binary_id, sha), env.clone());
     }
     Ok(env)
-}
-
-/// Types of one name defined differently in two source files, by the file
-/// defining each (BusyBox, one program of many: ash's `struct var` and
-/// `union node`, awk's `typedef struct var_s var` and `node`): every
-/// definition of such a name, under its file, for a function of that file
-/// to take its own (`TypeEnv::unit_overlay`); one type table for the whole
-/// binary had given ash's functions awk's (`ash_ptr_to_globals_var->
-/// varinit[3].var_text` on a `var_s`: clang BusyBox's 45 first errors "no
-/// member named"). A name defined once, or the same in each file (a
-/// header's), isn't one. Change 744, `KIRE_UNIT_TYPES_OFF`.
-fn unit_defs(types: &[ctypes::DebugType], files: &[Option<String>]) -> HashMap<String, Vec<ctypes::DebugType>> {
-    let mut out: HashMap<String, Vec<ctypes::DebugType>> = HashMap::default();
-    if crate::switches::on("KIRE_UNIT_TYPES_OFF") {
-        return out;
-    }
-    // (What tells two definitions apart: kind, size, what a typedef names,
-    // the members' names and offsets. Declarations alone, size 0 and no
-    // members, aren't definitions.)
-    let shape = |t: &ctypes::DebugType| -> String {
-        let m: Vec<String> = t.members.iter().map(|m| format!("{}@{:?}", m.1, m.3)).collect();
-        format!("{}|{}|{:?}|{}", t.kind, t.size, t.underlying, m.join(","))
-    };
-    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
-    for (i, t) in types.iter().enumerate() {
-        if t.kind != "typedef" && t.size == 0 && t.members.is_empty() {
-            continue;
-        }
-        by_name.entry(t.name.as_str()).or_default().push(i);
-    }
-    let mut names: HashSet<String> = HashSet::default();
-    let mut taken: HashSet<usize> = HashSet::default();
-    for (n, ix) in by_name {
-        let shapes: HashSet<String> = ix.iter().map(|&i| shape(&types[i])).collect();
-        if shapes.len() < 2 {
-            continue;
-        }
-        names.insert(n.to_string());
-        for &i in &ix {
-            if let Some(Some(f)) = files.get(i) {
-                out.entry(f.clone()).or_default().push(types[i].clone());
-                taken.insert(i);
-            }
-        }
-    }
-    // (And those of such a file that name one of them, laid out with its
-    // file's: ash's `struct globals_var` holding `struct var varinit[14]`,
-    // whose members are ash's `var`, not awk's.)
-    let word = |text: &str| -> bool {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|w| names.contains(w))
-    };
-    for (i, t) in types.iter().enumerate() {
-        if taken.contains(&i) {
-            continue;
-        }
-        let Some(Some(f)) = files.get(i) else { continue };
-        if !out.contains_key(f) {
-            continue;
-        }
-        let refers = t.underlying.as_deref().is_some_and(word) || t.members.iter().any(|m| word(&m.2));
-        if refers {
-            out.entry(f.clone()).or_default().push(t.clone());
-        }
-    }
-    out
 }
 
 /// What the project says about a binary's types, ready for the decompiler.
@@ -549,21 +497,7 @@ pub fn load(conn: &Connection, binary_id: i64) -> Result<UserTypes, String> {
         let rows = st
             .query_map([binary_id], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))
             .map_err(e)?;
-        // (The same file however each names it: GCC's types under the
-        // path it was given, `shell/ash.c`, its functions' under the whole
-        // one, `/root/bb/src/shell/ash.c`.)
-        let mut known: HashMap<String, Option<String>> = HashMap::default();
-        for (a, f) in rows.flatten() {
-            let k = known
-                .entry(f.clone())
-                .or_insert_with(|| {
-                    env.unit_defs.keys().find(|k| **k == f || f.ends_with(&format!("/{k}")) || k.ends_with(&format!("/{f}"))).cloned()
-                })
-                .clone();
-            if let Some(k) = k {
-                out.unit_files.insert(a, k);
-            }
-        }
+        out.unit_files = env.files_of(rows.flatten());
     }
     out.env = Arc::new(env);
     out.recovered = recovered(conn, binary_id)?;

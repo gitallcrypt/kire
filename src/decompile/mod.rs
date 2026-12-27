@@ -30,6 +30,7 @@ mod chains;
 pub mod fingerprint;
 pub mod compare;
 pub mod consts;
+mod cpp_casts;
 pub mod ctypes;
 pub mod decoders;
 pub mod dialogs;
@@ -151,6 +152,13 @@ pub struct Ctx<'a> {
     /// Go functions' bytes of arguments and results (from the function
     /// table): at most that many words of arguments.
     pub go_args: std::sync::Arc<HashMap<u64, u32>>,
+    /// Go runtime reflection type at a `.rodata`/`.rdata` address (`internal/abi.Type`).
+    pub go_type_at: std::sync::Arc<dyn Fn(u64) -> Option<crate::langmeta::go::GoType> + Send + Sync + 'a>,
+    /// Go runtime reflection type looked up by qualified name (e.g. `main.Person`).
+    #[allow(clippy::type_complexity)]
+    pub go_type_by_name: std::sync::Arc<dyn Fn(&str) -> Option<crate::langmeta::go::GoType> + Send + Sync + 'a>,
+    /// Go runtime interface table at an address (`runtime.itab`).
+    pub go_itab_at: std::sync::Arc<dyn Fn(u64) -> Option<crate::langmeta::go::GoItab> + Send + Sync + 'a>,
     /// The name of the function or data at an address.
     pub name_at: std::sync::Arc<dyn Fn(u64) -> Option<String> + Send + Sync + 'a>,
     /// A C string stored at an address, and whether it is a wide one
@@ -196,6 +204,9 @@ pub struct Ctx<'a> {
     /// Globals holding a function looked up by name (`GetProcAddress`),
     /// and its name: they are also slots (`slot_name`).
     pub looked_up: std::sync::Arc<HashMap<u64, String>>,
+    /// The functions an ELF binary takes from its libraries, by name, and
+    /// whether weakly (null where no library has it: `__gmon_start__`).
+    pub lib_functions: std::sync::Arc<HashMap<String, bool>>,
     /// Globals given a function looked up by name and something else too:
     /// variables of that function's type (`looked_up::globals_and_variables`).
     pub looked_up_vars: std::sync::Arc<HashMap<u64, String>>,
@@ -485,6 +496,9 @@ impl<'a> Ctx<'a> {
             dialogs: self.dialogs.clone(),
             rust: self.rust,
             go_args: self.go_args.clone(),
+            go_type_at: self.go_type_at.clone(),
+            go_type_by_name: self.go_type_by_name.clone(),
+            go_itab_at: self.go_itab_at.clone(),
             name_at: self.name_at.clone(),
             string_at: self.string_at.clone(),
             is_code: self.is_code.clone(),
@@ -500,6 +514,7 @@ impl<'a> Ctx<'a> {
             pieces: self.pieces.clone(),
             hand_named: self.hand_named.clone(),
             looked_up: self.looked_up.clone(),
+            lib_functions: self.lib_functions.clone(),
             looked_up_vars: self.looked_up_vars.clone(),
             looked_up_sole: self.looked_up_sole.clone(),
             looked_up_renames: self.looked_up_renames.clone(),
@@ -707,7 +722,7 @@ impl<'a> Ctx<'a> {
         {
             protos.retain(|a, p| {
                 !((self.name_at)(*a).is_some_and(|n| n.contains(".isra"))
-                    && p.params.iter().any(|q| proto::Proto::by_address(conv, &q.ty)))
+                    && (0..p.params.len()).any(|k| p.param_by_address(conv, k)))
             });
         }
         *self.protos.borrow_mut() = protos;
@@ -889,7 +904,12 @@ impl<'a> Ctx<'a> {
                 proto::arm_base_abi_proto(name)
             };
         }
-        proto::library(name, self.ptr)
+        let mut p = proto::library(name, self.ptr)?;
+        if self.abi.wchar != 2 {
+            p.ret.wide_chars(self.abi.wchar);
+            p.params.iter_mut().for_each(|q| q.ty.wide_chars(self.abi.wchar));
+        }
+        Some(p)
     }
 
     /// The prototype of what a call calls: given in the project, from debug
@@ -934,7 +954,11 @@ impl<'a> Ctx<'a> {
                     {
                         return Some(lib);
                     }
-                    return Some(p.clone());
+                    let p = p.clone();
+                    return Some(match self.conv {
+                        Some(c) if self.compilable.get() || p.result_place(c).is_some() => p.result_said(c),
+                        _ => p,
+                    });
                 }
                 self.named_proto(&(self.name_at)(*t)?)
             }
@@ -1386,7 +1410,8 @@ pub(crate) struct SumOut {
 /// h1(st, copy(v), get(v, p), none())`, the last struct where the
 /// function's own came. Change 969).
 fn stack_struct_args(f: &mut passes::Func, ctx: &Ctx) {
-    if f.conv != Conv::SysV || crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF") {
+    let x86 = f.conv == Conv::Cdecl32 && proto::Proto::small_structs32();
+    if !proto::Proto::structs_on_stack(f.conv) && !x86 {
         return;
     }
     let (ints, floats) = arg_reg_lists(f.conv);
@@ -1394,8 +1419,15 @@ fn stack_struct_args(f: &mut passes::Func, ctx: &Ctx) {
         if let ir::StmtKind::Call { callee, .. } = &s.kind
             && let Some(&a) = s.addrs.first()
             && let Some(p) = ctx.callee_proto(callee)
-            && p.params.iter().any(|x| x.ty.kind == proto::TKind::Aggregate && x.ty.size > 8)
         {
+            if x86 && !p.variadic && p.reg_args == 0 {
+                let words: i64 = p.params.iter().map(|x| i64::from(x.ty.size.div_ceil(4).max(1) * 4)).sum();
+                f.args_end.insert(a, 4 + words + if p.returns_in_memory(f.conv) { 4 } else { 0 });
+            }
+            if !p.params.iter().any(|x| x.ty.kind == proto::TKind::Aggregate && (x.ty.size > 8 || f.conv == Conv::Aapcs32 || x86))
+            {
+                continue;
+            }
             let v: Vec<(i64, u32)> = p
                 .stack_structs(f.conv, &ints, &floats)
                 .into_iter()
@@ -1421,6 +1453,7 @@ pub(crate) fn lifted(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Option<(pas
     }
     unflatten::unflatten(&mut f);
     stack_struct_args(&mut f, ctx);
+    passes::unset_halves(&mut f);
     passes::stack(&mut f);
     passes::split_stack_arg_copies(&mut f);
     f.simplify_all();
@@ -2033,9 +2066,12 @@ pub(crate) fn summarize_with(
             .contains(&start)
     {
         passes::second_return(&mut f);
-    } else if passes::pair_by_code(&f, &|c| ctx.callee_proto(c).is_some_and(|p| proto::Proto::pair64(f.conv, &p.ret))) {
+    } else if passes::pair_by_code(&f, &|c| ctx.callee_proto(c).is_some_and(|p| proto::Proto::pair64(f.conv, &p.ret)))
+        || go_pair_by_code(obj, &f, ctx)
+    {
         // (Or the code gives back a pair, 32-bit ARM and MIPS: change
-        // 611, so its callers read the second half too.)
+        // 611, so its callers read the second half too; or Go string /
+        // (T, error) / multi-return.)
         passes::second_return(&mut f);
     }
     // A prototype that says `void` (and wasn't found to return after all):
@@ -2301,10 +2337,17 @@ pub(crate) fn summarize_with(
         let is4 = |c: &ir::Callee, k: usize| match c {
             // (What the analysis has for the callee: `callee`, not the
             // context's summaries, which it hasn't been given yet.)
-            ir::Callee::Addr(t) if *t != start => {
-                callee(*t).is_some_and(|q| q.args == 0 && q.floats4.contains(&(k as u8)))
+            ir::Callee::Addr(t) if *t != start && callee(*t).is_some_and(|q| q.args == 0 && q.floats4.contains(&(k as u8))) => {
+                true
             }
-            _ => false,
+            // (A library function's, by its prototype: `return floorf(x);`,
+            // a jump. Change 1008.)
+            c => {
+                !crate::switches::on("KIRE_FLOAT_PARAM_LIBRARY_OFF")
+                    && ctx
+                        .callee_proto(c)
+                        .is_some_and(|p| p.params.get(k).is_some_and(|x| x.ty.is_float() && x.ty.size == 4))
+            }
         };
         let (_, float_regs) = arg_reg_lists(f.conv);
         for (i, t) in s.param_types.iter_mut().enumerate() {
@@ -3306,7 +3349,7 @@ fn own_pointer_result(
                 .map(|t| (t.kind == proto::TKind::Pointer).then_some(t)),
             Expr::Global(a) if !(ctx.is_code)(*a) => Some(Some(match (ctx.string_at)(*a) {
                 Some((_, wide)) => proto::pointer_to(
-                    proto::base_type(if wide { "const wchar_t" } else { "const char" }, ptr),
+                    proto::base_type(if wide { "const wchar_t" } else { "const char" }, ptr).with_wide_chars(ctx.abi.wchar),
                     ptr,
                 ),
                 None => proto::pointer_to(proto::base_type("void", ptr), ptr),
@@ -3318,7 +3361,7 @@ fn own_pointer_result(
             Expr::Load(a, lw, false) if *lw == f.full => table_entry(ctx, a).map(|v| {
                 Some(match (ctx.string_at)(v) {
                     Some((_, wide)) => proto::pointer_to(
-                        proto::base_type(if wide { "const wchar_t" } else { "const char" }, ptr),
+                        proto::base_type(if wide { "const wchar_t" } else { "const char" }, ptr).with_wide_chars(ctx.abi.wchar),
                         ptr,
                     ),
                     None => proto::pointer_to(proto::base_type("void", ptr), ptr),
@@ -3760,6 +3803,7 @@ fn user_vars_into(
     reg_name: &dyn Fn(u8, u8) -> String,
 ) {
     debug_vars_into(f);
+    register_vars_into(ctx, f);
     class_types_into(ctx, start, f);
     let Some(vars) = ctx.user_vars.borrow().get(&start).cloned() else {
         return;
@@ -3965,28 +4009,55 @@ fn class_types_into(ctx: &Ctx, start: u64, f: &mut passes::Func) {
     }
 }
 
+/// Where a local of the prototype is, by the offsets used here (once
+/// `passes::stack` found the stack pointer after the prologue and the frame
+/// pointer).
+fn local_place(f: &passes::Func, l: &proto::ProtoLocal) -> Option<i64> {
+    let base = if l.after_prologue {
+        f.low_sp?
+    } else if l.from_fp {
+        f.fp_offset?
+    } else {
+        0
+    };
+    Some(base + l.offset)
+}
+
 /// Debug information's names and types of the stack variables (`r`,
 /// `shapes::Rect` for `var_88`).
 fn debug_vars_into(f: &mut passes::Func) {
     let Some(p) = &f.proto else { return };
-    for l in p.locals.clone() {
-        let o = if l.after_prologue {
-            match f.low_sp {
-                Some(sp) => sp + l.offset,
-                None => continue,
-            }
-        } else if l.from_fp {
-            match f.fp_offset {
-                Some(fp) => fp + l.offset,
-                None => continue,
-            }
-        } else {
-            l.offset
-        };
+    let ptr = f.full as i64;
+    let top = -(f.saved.len() as i64) * ptr;
+    for mut l in p.locals.clone() {
+        let Some(o) = local_place(f, &l) else { continue };
         // Below the return address: locals (parameters are the
         // prototype's).
         if o >= 0 {
             continue;
+        }
+        // (An object of a class only declared, a `std::stringstream`: its
+        // bytes, up to the next variable or the saved registers. C takes no
+        // variable of a type it doesn't know, and what is read inside it
+        // was variables of their own. Change 1012,
+        // `KIRE_DECLARED_LOCAL_KEPT`.)
+        if l.ty.kind == proto::TKind::Aggregate
+            && l.ty.size == 0
+            && l.ty.pointee.is_none()
+            && l.ty.text != "?"
+            && !l.ty.text.contains(['[', '(', '{'])
+            && !crate::switches::on("KIRE_DECLARED_LOCAL_KEPT")
+        {
+            let next = p.locals.iter().filter_map(|m| local_place(f, m)).filter(|&m| m > o).min().unwrap_or(0).min(top);
+            let n = next - o;
+            if (1..=4096).contains(&n) {
+                l.ty = proto::CType {
+                    text: format!("uint8_t[{n}]"),
+                    size: n as u32,
+                    kind: proto::TKind::Aggregate,
+                    pointee: Some(Box::new(proto::base_type("uint8_t", 1))),
+                };
+            }
         }
         // Over what the decompiler worked out (a string's buffer).
         let e = f
@@ -4004,6 +4075,890 @@ fn debug_vars_into(f: &mut passes::Func) {
                 debug: true,
             };
         }
+    }
+}
+
+/// Names and types of the variables debug information has in registers
+/// (`Proto::regs`: each with the addresses it is there at): curl's
+/// `Curl_connect` wrote `*(int64_t*)(conn_2 + 536)` for `conn->created`.
+///
+/// A register holds several in turn, and the code between them was moved
+/// about, so one is given only where it fits: it is in the register right
+/// after every instruction that sets the variable (where any is), and
+/// where one is known at a use, at least as often it as not. Of several
+/// (`conn` of the function, and of what is inlined in it) the outermost.
+/// A pointer's type too, all such having the same; other types are left
+/// to how the value is used (a register is wider). Change 979,
+/// `KIRE_REGISTER_LOCALS_OFF`.
+fn register_vars_into(ctx: &Ctx, f: &mut passes::Func) {
+    use ir::{BinOp, CmpOp, Expr, Loc, StmtKind};
+    let Some(p) = &f.proto else { return };
+    if p.regs.is_empty() || crate::switches::on("KIRE_REGISTER_LOCALS_OFF") {
+        return;
+    }
+    let regs = p.regs.clone();
+    let params = p.params.clone();
+    let full = f.full;
+    // Where the instruction at `a` ends: a value it makes is there then.
+    let x86 = !matches!(f.conv, Conv::Aapcs64 | Conv::Aapcs32 | Conv::O32);
+    let ends: std::cell::RefCell<HashMap<u64, u64>> = Default::default();
+    let end = |a: u64| -> u64 {
+        if !x86 {
+            return a + 4;
+        }
+        *ends.borrow_mut().entry(a).or_insert_with(|| {
+            let b = (4..=15usize).rev().find_map(|n| (ctx.read)(a, n)).unwrap_or_default();
+            let mut d = iced_x86::Decoder::with_ip(u32::from(full) * 8, &b, a, iced_x86::DecoderOptions::NONE);
+            d.decode().next_ip()
+        })
+    };
+    // The variables in register `r` at `a`.
+    let at = |r: u8, a: u64| -> Vec<usize> {
+        regs.iter()
+            .enumerate()
+            .filter(|(_, v)| v.reg == r && v.ranges.iter().any(|&(x, y)| x <= a && a < y))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let register = |l: &Loc| match l {
+        Loc::Reg(r) | Loc::Web(r, _) => Some(*r),
+        _ => None,
+    };
+    // Where each is set, and used: the variables known there.
+    type Seen = (Vec<Vec<usize>>, Vec<Vec<usize>>);
+    // Those multiplied or divided: numbers there, whatever pointer another
+    // range of the register holds (`option_mask32` in BusyBox's
+    // `cal_main`, before its `hp`); and those stepped on from themselves.
+    let mut numbers: std::collections::BTreeSet<typing::Var> = Default::default();
+    let mut stepped: std::collections::BTreeSet<typing::Var> = Default::default();
+    let mut bits: std::collections::BTreeSet<typing::Var> = Default::default();
+    let mut seen: std::collections::BTreeMap<typing::Var, Seen> = Default::default();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        let mut set: Vec<(&Loc, u64)> = Vec::new();
+        let Some(&own) = s.addrs.first() else { continue };
+        // (The last of its instructions: those before it made what it is
+        // made of.)
+        let last = s.addrs.iter().copied().max().unwrap_or(own);
+        match &s.kind {
+            StmtKind::Assign(l, _) => set.push((l, last)),
+            StmtKind::Call { ret, ret2, .. } => {
+                set.extend([ret, ret2].into_iter().flatten().map(|l| (l, last)));
+            }
+            _ => {}
+        }
+        // (A number put there where no variable is known, another value's
+        // turn of the register: its name only. Change 989.)
+        fn number(e: &Expr, full: u8) -> bool {
+            match e {
+                // (`xor ebx, ebx`, a null.)
+                Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) => !matches!(**x, Expr::Const(0, _)),
+                Expr::Cmp(..) | Expr::Neg(..) | Expr::Not(..) => true,
+                Expr::Const(v, _) => *v != 0,
+                Expr::Load(_, w, fl) => *w < full || *fl,
+                Expr::Bin(op, a, b, _) => match op {
+                    BinOp::Add => number(a, full) && number(b, full),
+                    BinOp::Sub => number(a, full),
+                    _ => true,
+                },
+                Expr::Select(_, a, b) => number(a, full) || number(b, full),
+                e => e.is_float(),
+            }
+        }
+        let a_number = match &s.kind {
+            StmtKind::Assign(_, e) => number(e, full),
+            StmtKind::Call { callee, .. } => {
+                ctx.callee_proto(callee).is_some_and(|p| matches!(p.ret.kind, proto::TKind::Int | proto::TKind::Uint | proto::TKind::Float))
+            }
+            _ => false,
+        };
+        for (l, a) in set {
+            if let (Some(r), Some(v)) = (register(l), typing::Var::of_loc(l, full)) {
+                let known = at(r, end(a));
+                if known.is_empty() && a_number {
+                    bits.insert(v);
+                }
+                seen.entry(v).or_default().0.push(known);
+            }
+        }
+        if let StmtKind::Assign(l, e) = &s.kind
+            && let Some(v) = typing::Var::of_loc(l, full)
+            && e.walk_any(&Expr::Loc(*l))
+        {
+            stepped.insert(v);
+        }
+        // (A `double` kept in it at times: curl's `formatf`.)
+        if let StmtKind::Assign(l, e) = &s.kind
+            && e.is_float()
+            && let Some(v) = typing::Var::of_loc(l, full)
+        {
+            bits.insert(v);
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                // (Compared with its sign, or its low half's sign spread, or
+                // negated: a number.)
+                let signed: Vec<&Expr> = match x {
+                    Expr::Cmp(CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge, y, z, _) => vec![y, z],
+                    Expr::Sext(y, ..) | Expr::Neg(y, _) | Expr::Not(y, _) => vec![y],
+                    _ => Vec::new(),
+                };
+                for y in signed {
+                    let mut y = y;
+                    while let Expr::Trunc(z, _) = y {
+                        y = z;
+                    }
+                    if let Expr::Loc(l) = y {
+                        bits.extend(typing::Var::of_loc(l, full));
+                    }
+                }
+                if let Expr::Bin(op, y, z, _) = x {
+                    let to = match op {
+                        BinOp::Mul | BinOp::Shl | BinOp::UDiv | BinOp::SDiv | BinOp::URem | BinOp::SRem => Some(&mut numbers),
+                        // (And those with bits taken: its name, but
+                        // `p & 7` of a pointer is no C.)
+                        BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Shr | BinOp::Sar => Some(&mut bits),
+                        // (One of two addresses' difference put to the
+                        // other: `s += "down"`.)
+                        BinOp::Add if matches!((&**y, &**z), (Expr::Global(_), _) | (_, Expr::Global(_))) => Some(&mut bits),
+                        _ => None,
+                    };
+                    if let Some(to) = to {
+                        let mut work: Vec<&Expr> = vec![y, z];
+                        while let Some(y) = work.pop() {
+                            match y {
+                                Expr::Zext(z, ..) | Expr::Sext(z, ..) | Expr::Trunc(z, _) => work.push(z),
+                                Expr::Select(_, a, b) => work.extend([&**a, &**b]),
+                                // (`(p + 15) & -16`.)
+                                Expr::Bin(BinOp::Add | BinOp::Sub, a, b, _) if !matches!(op, BinOp::Add) => {
+                                    work.extend([&**a, &**b]);
+                                }
+                                Expr::Loc(l) => to.extend(typing::Var::of_loc(l, full)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if let Expr::Loc(l) = x
+                    && let (Some(r), Some(v)) = (register(l), typing::Var::of_loc(l, full))
+                {
+                    let mut known: Vec<usize> = s.addrs.iter().flat_map(|&a| at(r, a)).collect();
+                    known.sort_unstable();
+                    known.dedup();
+                    seen.entry(v).or_default().1.push(known);
+                }
+            });
+        }
+    }
+    let mut found: Vec<(typing::Var, Option<usize>, Option<proto::CType>)> = Vec::new();
+    for (v, (sets, uses)) in &seen {
+        let sets: Vec<&Vec<usize>> = sets.iter().filter(|s| !s.is_empty()).collect();
+        let uses: Vec<&Vec<usize>> = uses.iter().filter(|s| !s.is_empty()).collect();
+        // (Known at no instruction that sets it, clang's `mov x20, x0` of
+        // a call's result: where all its known uses agree.)
+        let Some(first) = sets.first().or(uses.first()) else { continue };
+        let same = |i: usize, j: usize| regs[i].name == regs[j].name && regs[i].ty.text == regs[j].ty.text;
+        let has = |known: &[usize], i: usize| known.iter().any(|&j| same(i, j));
+        // (In the order of `regs`: the outermost first.)
+        let one = first.iter().copied().find(|&i| {
+            let agree = uses.iter().filter(|u| has(u, i)).count();
+            sets.iter().all(|s| has(s, i))
+                && if sets.is_empty() { agree == uses.len() } else { 2 * agree >= uses.len() }
+        });
+        let all = || sets.iter().chain(&uses).flat_map(|s| s.iter().copied());
+        let ty = &regs[one.unwrap_or(first[0])].ty;
+        if ty.kind == proto::TKind::Pointer && numbers.contains(v) {
+            continue;
+        }
+        // (A step of a struct whose size isn't known is no C.)
+        let sized = |t: &proto::CType| {
+            t.kind != proto::TKind::Aggregate || t.pointee.is_some() || ctx.types.borrow().record_of(t).is_some()
+        };
+        let pointer = ty.kind == proto::TKind::Pointer
+            && !crate::switches::on("KIRE_REGISTER_TYPES_OFF")
+            && !bits.contains(v)
+            && (!stepped.contains(v) || ty.pointee.as_deref().is_none_or(sized))
+            && ty.size == u32::from(full)
+            && ty.pointee.as_ref().is_some_and(|x| !x.is_void() && x.text != "?")
+            && all().all(|i| regs[i].ty.text == ty.text);
+        if one.is_some() || pointer {
+            found.push((*v, one, pointer.then(|| ty.clone())));
+        }
+    }
+    for (v, one, ty) in found {
+        let key = match v {
+            typing::Var::Reg(r) => (r, 0),
+            typing::Var::Web(r, n) => (r, n),
+            typing::Var::Stack(_) => continue,
+        };
+        if let Some(i) = one {
+            f.debug_names.entry(key).or_insert_with(|| regs[i].name.clone());
+        }
+        // (A parameter's own register: typed as the parameter, unless it
+        // is another variable there.)
+        let param = key.1 == 0
+            && f.params.iter().position(|(l, _)| *l == Loc::Reg(key.0)).is_some_and(|i| {
+                let own = params.get(i).and_then(|q| q.name.as_ref());
+                f.debug_names.get(&key).is_none_or(|n| Some(n) == own)
+                    // (Or the parameter itself, stepped on: `hostname++`
+                    // in curl's `Curl_is_ASCII_name`, `ch` in its source.)
+                    || f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+                        matches!(&s.kind, StmtKind::Assign(Loc::Reg(x), e) if *x == key.0 && e.walk_any(&Expr::reg(*x)))
+                    })
+            });
+        if ty.is_some() && !param {
+            let e = f.vars.entry(v).or_insert(typing::VarInfo {
+                name: None,
+                ty: None,
+                debug: true,
+            });
+            if e.ty.is_none() {
+                e.ty = ty;
+            }
+        }
+    }
+}
+
+/// A `void*` parameter the function has as a struct's (curl's callbacks:
+/// `struct per_transfer *per = userdata;`): where debug information has
+/// the two in one register at once, a variable of its own at the start.
+/// Change 985, `KIRE_VOID_PARAM_VAR_OFF`.
+fn void_param_vars(ctx: &Ctx, f: &mut passes::Func) {
+    use ir::{Expr, Loc, StmtKind};
+    let Some(p) = &f.proto else { return };
+    if p.regs.is_empty()
+        || crate::switches::on("KIRE_REGISTER_LOCALS_OFF")
+        || crate::switches::on("KIRE_VOID_PARAM_VAR_OFF")
+    {
+        return;
+    }
+    let regs = p.regs.clone();
+    let params = p.params.clone();
+    let full = f.full;
+    let mut made: Vec<(Loc, Loc, usize)> = Vec::new();
+    for (i, (l, _)) in f.params.iter().enumerate() {
+        let (Loc::Reg(r), Some(q)) = (l, params.get(i)) else { continue };
+        let bare = q.ty.text.replace("const ", "").replace("void const", "void").replace(' ', "");
+        // (Or a pointer to a struct only its own file knows, SQLite's
+        // `Vdbe *v = (Vdbe*)pStmt;`, or to the first part of a larger one,
+        // `unixFile *p = (unixFile*)id;`. Change 992,
+        // `KIRE_OPAQUE_PARAM_VAR_OFF`.)
+        let size = |t: &proto::CType| -> Option<u32> {
+            let x = t.pointee.as_deref()?;
+            Some(ctx.types.borrow().record_of(x).map_or(0, |r| r.size))
+        };
+        let of = if bare == "void*" {
+            Some(0)
+        } else if q.ty.kind == proto::TKind::Pointer
+            && q.ty.pointee.as_deref().is_some_and(|x| x.kind == proto::TKind::Aggregate && x.pointee.is_none())
+            && !crate::switches::on("KIRE_OPAQUE_PARAM_VAR_OFF")
+        {
+            size(&q.ty)
+        } else {
+            None
+        };
+        let Some(of) = of else { continue };
+        if f.blocks.iter().flat_map(|b| &b.stmts).any(|s| match &s.kind {
+                StmtKind::Assign(x, _) => x == l,
+                StmtKind::Call { ret, ret2, .. } => [ret, ret2].into_iter().flatten().any(|x| x == l),
+                _ => false,
+            })
+        {
+            continue;
+        }
+        let mut own: Vec<(u8, u64, u64)> = regs
+            .iter()
+            .filter(|v| Some(&v.name) == q.name.as_ref() && v.ty.text == q.ty.text)
+            .flat_map(|v| v.ranges.iter().map(|x| (v.reg, x.0, x.1)))
+            .collect();
+        // (At one place all along: its register.)
+        if own.is_empty() {
+            own.push((*r, 0, u64::MAX));
+        }
+        let known = |t: &proto::CType| {
+            t.pointee.as_deref().is_some_and(|x| x.kind == proto::TKind::Aggregate && ctx.types.borrow().record_of(x).is_some())
+        };
+        let same: Vec<(usize, &proto::ProtoReg)> = regs.iter().enumerate().filter(|(_, v)| {
+            Some(&v.name) != q.name.as_ref()
+                && v.ty.kind == proto::TKind::Pointer
+                && known(&v.ty)
+                && size(&v.ty).is_some_and(|n| n > of)
+                && v.ranges.iter().any(|x| own.iter().any(|y| y.0 == v.reg && x.0.max(y.1) < x.1.min(y.2)))
+        }).collect();
+        // (One, or several of one type: an inlined function's too. Of two
+        // types the one there for most of the code, three times the rest.)
+        let there = |v: &proto::ProtoReg| -> u64 {
+            v.ranges
+                .iter()
+                .flat_map(|x| own.iter().filter(|y| y.0 == v.reg).map(move |y| x.1.min(y.2).saturating_sub(x.0.max(y.1))))
+                .sum()
+        };
+        let Some(&(k, first)) = same.iter().max_by_key(|(i, v)| (there(v), std::cmp::Reverse(*i))) else { continue };
+        let rest: u64 = same.iter().filter(|(_, v)| !typing::same_record(&v.ty, &first.ty)).map(|(_, v)| there(v)).sum();
+        if rest > 0 && (rest * 3 > there(first) || crate::switches::on("KIRE_OPAQUE_PARAM_VAR_OFF")) {
+            continue;
+        }
+        let mut web = 0;
+        for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+            if let StmtKind::Assign(Loc::Web(x, n), _) = &s.kind
+                && x == r
+            {
+                web = web.max(*n);
+            }
+            if let StmtKind::Call { ret, ret2, .. } = &s.kind {
+                for x in [ret, ret2].into_iter().flatten() {
+                    if let Loc::Web(x, n) = x
+                        && x == r
+                    {
+                        web = web.max(*n);
+                    }
+                }
+            }
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::Loc(Loc::Web(x, n)) = x
+                        && x == r
+                    {
+                        web = web.max(*n);
+                    }
+                });
+            }
+        }
+        made.push((*l, Loc::Web(*r, web + 1), k));
+    }
+    for (param, var, k) in made {
+        let i = f.params.iter().position(|(l, _)| *l == param).unwrap_or(usize::MAX) as u32;
+        for s in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+            s.map_exprs(&mut |e| {
+                e.map(&mut |x| match x {
+                    Expr::Loc(l) if l == param => Expr::Loc(var),
+                    Expr::Param(k, _) if k == i => Expr::Loc(var),
+                    x => x,
+                })
+            });
+        }
+        let at = f.blocks.first().and_then(|b| b.stmts.first()).and_then(|s| s.addrs.first()).copied();
+        if let Some(b) = f.blocks.first_mut() {
+            let addrs = at.into_iter().collect();
+            b.stmts.insert(0, ir::Stmt { kind: StmtKind::Assign(var, Expr::Loc(param)), addrs });
+        }
+        if let (Loc::Web(r, n), Some(v)) = (var, typing::Var::of_loc(&var, full)) {
+            f.debug_names.insert((r, n), regs[k].name.clone());
+            f.vars.insert(v, typing::VarInfo { name: None, ty: Some(regs[k].ty.clone()), debug: true });
+        }
+    }
+}
+
+/// What is known of the types before printing: the parameters', the
+/// variables' debug information describes and those set once from them.
+struct EarlyTypes {
+    env: std::sync::Arc<ctypes::TypeEnv>,
+    ptr: u32,
+    params: Vec<proto::CType>,
+    vars: HashMap<ir::Loc, proto::CType>,
+    /// The stack's structs and arrays, by offset.
+    slots: std::collections::BTreeMap<i64, proto::CType>,
+}
+
+impl EarlyTypes {
+    /// `defs`: how often each location is set.
+    fn new(ctx: &Ctx, f: &passes::Func, defs: &HashMap<ir::Loc, u32>) -> EarlyTypes {
+        let mut g = f.clone();
+        debug_vars_into(&mut g);
+        register_vars_into(ctx, &mut g);
+        let mut t = EarlyTypes {
+            slots: Default::default(),
+            env: ctx.types.borrow().clone(),
+            ptr: u32::from(f.full),
+            params: f.proto.as_ref().map(|p| p.params.iter().map(|q| q.ty.clone()).collect()).unwrap_or_default(),
+            vars: HashMap::default(),
+        };
+        for (i, (l, _)) in f.params.iter().enumerate() {
+            if let Some(ty) = t.params.get(i)
+                && !defs.contains_key(l)
+            {
+                t.vars.insert(*l, ty.clone());
+            }
+        }
+        for (v, i) in &g.vars {
+            let l = match v {
+                typing::Var::Reg(r) => ir::Loc::Reg(*r),
+                typing::Var::Web(r, n) => ir::Loc::Web(*r, *n),
+                typing::Var::Stack(o) => {
+                    if let Some(ty) = i.ty.as_ref().filter(|t| t.kind == proto::TKind::Aggregate) {
+                        t.slots.insert(*o, ty.clone());
+                    }
+                    continue;
+                }
+            };
+            if let Some(ty) = &i.ty {
+                t.vars.insert(l, ty.clone());
+            }
+        }
+        for _ in 0..2 {
+            for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+                if let ir::StmtKind::Assign(l, e) = &s.kind
+                    && matches!(l, ir::Loc::Reg(_) | ir::Loc::Web(..))
+                    && defs.get(l) == Some(&1)
+                    && !t.vars.contains_key(l)
+                    && let Some(ty) = typing::expr_type(&t, e).filter(|t| t.kind == proto::TKind::Pointer)
+                {
+                    t.vars.insert(*l, ty);
+                }
+            }
+        }
+        t
+    }
+}
+
+impl typing::Types for EarlyTypes {
+    fn env(&self) -> &ctypes::TypeEnv {
+        &self.env
+    }
+    fn ptr(&self) -> u32 {
+        self.ptr
+    }
+    fn leaf_type(&self, e: &ir::Expr) -> Option<proto::CType> {
+        match e {
+            ir::Expr::Param(i, _) => self.params.get(*i as usize).cloned(),
+            ir::Expr::Loc(l) => self.vars.get(l).cloned(),
+            _ => None,
+        }
+    }
+    fn stack_var(&self, o: i64) -> Option<(i64, proto::CType)> {
+        let (at, t) = self.slots.range(..=o).next_back()?;
+        (o < at + i64::from(t.size)).then(|| (*at, t.clone()))
+    }
+}
+
+/// How often each location is set (what an instruction not translated
+/// touches: more than once).
+fn times_set(f: &passes::Func) -> HashMap<ir::Loc, u32> {
+    use ir::StmtKind;
+    let mut defs: HashMap<ir::Loc, u32> = HashMap::default();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        match &s.kind {
+            StmtKind::Assign(l, _) => *defs.entry(*l).or_default() += 1,
+            StmtKind::Call { ret, ret2, .. } => {
+                for l in [ret, ret2].into_iter().flatten() {
+                    *defs.entry(*l).or_default() += 1;
+                }
+            }
+            StmtKind::Asm { reads, writes, .. } => {
+                for l in reads.iter().chain(writes) {
+                    *defs.entry(*l).or_default() += 2;
+                }
+            }
+            _ => {}
+        }
+    }
+    defs
+}
+
+/// An address as a base and what is added to it (a stack slot's: none).
+pub(crate) fn base_and_offset(a: &ir::Expr) -> (Option<ir::Expr>, i64) {
+    match a {
+        ir::Expr::StackAddr(o) => (None, *o),
+        ir::Expr::Bin(ir::BinOp::Add, b, k, _) if let ir::Expr::Const(k, w) = **k => {
+            ((Some((**b).clone())), ir::sign_extend(k, w))
+        }
+        a => (Some(a.clone()), 0),
+    }
+}
+
+/// A struct or an array set to zero, or a struct copied, sixteen bytes at
+/// a time (`struct termios t = saved;`, `char buf[64] = {0};`): one
+/// `memset` or one assignment, where the stores in a row cover all of it.
+/// Change 987, `KIRE_WHOLE_STORES_OFF`.
+fn whole_stores(ctx: &Ctx, f: &mut passes::Func) {
+    use ir::{BinOp, Expr, Loc, StmtKind};
+    if crate::switches::on("KIRE_WHOLE_STORES_OFF") {
+        return;
+    }
+    // Bytes stored: where, how many, what.
+    type Put = (Option<Expr>, i64, u8, Expr);
+    fn put(s: &ir::Stmt) -> Option<Put> {
+        match &s.kind {
+            StmtKind::Store(a, v, w) => {
+                let (b, o) = base_and_offset(a);
+                Some((b, o, *w, v.clone()))
+            }
+            StmtKind::Assign(Loc::Stack(o, w), v) => Some((None, *o, *w, v.clone())),
+            _ => None,
+        }
+    }
+    let zero = |v: &Expr| match v {
+        Expr::Const(0, _) => true,
+        Expr::FConst(x, _) => *x == 0.0 && x.is_sign_positive(),
+        _ => false,
+    };
+    let source = |v: &Expr, w: u8| -> Option<(Option<Expr>, i64)> {
+        match v {
+            Expr::Load(a, n, _) if *n == w => Some(base_and_offset(a)),
+            Expr::Loc(Loc::Stack(o, n)) if *n == w => Some((None, *o)),
+            _ => None,
+        }
+    };
+    let wide = |s: &ir::Stmt| matches!(&s.kind, StmtKind::Store(_, _, 16) | StmtKind::Assign(Loc::Stack(_, 16), _));
+    if !f.blocks.iter().flat_map(|b| &b.stmts).any(wide) {
+        return;
+    }
+    let defs = times_set(f);
+    let mut used: HashMap<Loc, u32> = HashMap::default();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::Loc(l) = x {
+                    *used.entry(*l).or_default() += 1;
+                }
+            });
+        }
+    }
+    let types = EarlyTypes::new(ctx, f, &defs);
+    let full = f.full;
+    let address = |b: &Option<Expr>, o: i64| match b {
+        None => Expr::StackAddr(o),
+        Some(b) if o == 0 => b.clone(),
+        Some(b) => Expr::bin(BinOp::Add, b.clone(), Expr::c(o as u64, full), full),
+    };
+    let reads = |e: &Expr, l: Loc| e.walk_any(&Expr::Loc(l));
+    let memory = |e: &Expr| {
+        let mut any = false;
+        e.walk(&mut |x| any |= matches!(x, Expr::Load(..) | Expr::Loc(Loc::Stack(..)) | Expr::Call(..)));
+        any
+    };
+    let call = |name: &str, args: Vec<Expr>| StmtKind::Call {
+        ret: None,
+        ret2: None,
+        callee: ir::Callee::Named(name.to_string()),
+        args,
+        clobbers: Vec::new(),
+        arg_regs: Vec::new(),
+        tail: false,
+        hints: Default::default(),
+    };
+    for b in &mut f.blocks {
+        let mut i = 0;
+        while i < b.stmts.len() {
+            // The run from here: zeros, or a copy's loads and stores.
+            let mut base: Option<Option<Expr>> = None;
+            let mut from: Option<(Option<Expr>, i64)> = None;
+            let mut held: Vec<(Loc, Option<Expr>, i64, u8, usize)> = Vec::new();
+            let mut puts: Vec<(i64, u8, usize)> = Vec::new();
+            let mut others: Vec<(i64, i64, usize)> = Vec::new();
+            let mut taken: Vec<usize> = Vec::new();
+            let mut loads: Vec<(usize, usize)> = Vec::new();
+            let mut zeros = None;
+            let mut j = i;
+            while j < b.stmts.len() {
+                let s = &b.stmts[j];
+                if matches!(s.kind, StmtKind::Nop) {
+                    j += 1;
+                    continue;
+                }
+                if let Some((to, o, w, v)) = put(s) {
+                    let z = zero(&v);
+                    let same = base.as_ref().is_none_or(|x| *x == to);
+                    if z && same && zeros != Some(false) {
+                        zeros = Some(true);
+                        base = Some(to);
+                        puts.push((o, w, j));
+                        taken.push(j);
+                        j += 1;
+                        continue;
+                    }
+                    let src = match &v {
+                        Expr::Loc(x) => held.iter().find(|h| h.0 == *x && h.3 == w).map(|h| (h.1.clone(), h.2, Some(h.4))),
+                        _ => None,
+                    }
+                    .or_else(|| source(&v, w).map(|(b, o)| (b, o, None)));
+                    if let Some((sb, so, load)) = src
+                        && same
+                        && zeros != Some(true)
+                        && from.as_ref().is_none_or(|(fb, d)| *fb == sb && *d == so - o)
+                    {
+                        zeros = Some(false);
+                        from = Some((sb, so - o));
+                        base = Some(to);
+                        puts.push((o, w, j));
+                        taken.push(j);
+                        taken.extend(load);
+                        loads.extend(load.map(|l| (j, l)));
+                        j += 1;
+                        continue;
+                    }
+                    // (Another store to it in between.)
+                    if zeros.is_some() && same && !memory(&v) {
+                        others.push((o, o + i64::from(w), j));
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                match &s.kind {
+                    StmtKind::Assign(l @ (Loc::Reg(_) | Loc::Web(..)), v) => {
+                        let bases = base.iter().flatten().chain(from.iter().filter_map(|x| x.0.as_ref()));
+                        if bases.clone().any(|e| reads(e, *l)) || held.iter().any(|h| h.1.as_ref().is_some_and(|e| reads(e, *l))) {
+                            break;
+                        }
+                        if let Expr::Load(_, w @ (8 | 16), _) = v
+                            && zeros != Some(true)
+                            && defs.get(l) == Some(&1)
+                            && used.get(l) == Some(&1)
+                            && let Some((sb, so)) = source(v, *w)
+                        {
+                            held.push((*l, sb, so, *w, j));
+                        } else if let Expr::Loc(Loc::Stack(so, w @ (8 | 16))) = v
+                            && zeros != Some(true)
+                            && defs.get(l) == Some(&1)
+                            && used.get(l) == Some(&1)
+                        {
+                            held.push((*l, None, *so, *w, j));
+                        } else if memory(v) {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let next = if puts.is_empty() { i + 1 } else { puts.iter().map(|p| p.2).max().unwrap_or(i) + 1 };
+            // What is stored in a row of addresses: each such part.
+            puts.sort_by_key(|p| p.0);
+            let mut spans: Vec<(i64, i64, Vec<usize>)> = Vec::new();
+            for &(o, w, k) in &puts {
+                let end = o + i64::from(w);
+                match spans.last_mut() {
+                    Some(x) if o <= x.1 => {
+                        x.1 = x.1.max(end);
+                        x.2.push(k);
+                    }
+                    _ => spans.push((o, end, vec![k])),
+                }
+            }
+            let all_puts = puts.clone();
+            for (lo, hi, ks) in spans {
+                let Some(to) = base.as_ref().filter(|_| puts.iter().any(|p| p.1 == 16 && ks.contains(&p.2))) else { continue };
+                let n = hi - lo;
+                let first = ks.iter().copied().min().unwrap_or(i);
+                // (Other stores there in between: after what it puts there.)
+                let clear = others.iter().all(|&(x, y, k)| {
+                    y <= lo || hi <= x || all_puts.iter().all(|p| p.2 < k || p.0 >= y || p.0 + i64::from(p.1) <= x)
+                });
+                // (Nor is something read in the middle that isn't part of
+                // it.)
+                let clear = clear && held.iter().all(|h| h.4 < first || taken.contains(&h.4));
+                let dest = address(to, lo);
+                let kind = if !clear || !(16..=4096).contains(&n) {
+                    None
+                } else if let Some((sb, d)) = &from {
+                    let src = address(sb, lo + d);
+                    (n > 16 || taken.len() > puts.len())
+                        .then(|| {
+                            let x = typing::whole_access(&types, &dest, n as u32)?;
+                            let y = typing::whole_access(&types, &src, n as u32)?;
+                            (typing::same_record(&x.ty, &y.ty) && dest != src).then(|| {
+                                call("__builtin_memcpy", vec![dest.clone(), src.clone(), Expr::c(n as u64, full)])
+                            })
+                        })
+                        .flatten()
+                } else {
+                    (n >= 32 && ks.len() > 1 && typing::region_access(&types, &dest, n as u32).is_some())
+                        .then(|| call("memset", vec![dest.clone(), Expr::c(0, 4), Expr::c(n as u64, full)]))
+                };
+                if let Some(kind) = kind {
+                    let mut addrs: Vec<u64> = Vec::new();
+                    // (A copy: with its loads, whose values nothing else has.)
+                    let read = loads.iter().filter(|l| ks.contains(&l.0)).map(|l| l.1);
+                    for k in ks.iter().copied().chain(read) {
+                        addrs.append(&mut b.stmts[k].addrs);
+                        b.stmts[k].kind = StmtKind::Nop;
+                    }
+                    addrs.sort_unstable();
+                    addrs.dedup();
+                    b.stmts[first] = ir::Stmt { kind, addrs };
+                }
+            }
+            i = next.max(i + 1);
+        }
+    }
+}
+
+/// Bytes of bit fields read once into a register and tested, set and
+/// cleared there (`al = *(int8_t*)((char*)d + 24); if (al & 1) ... *(...) =
+/// al | 2;`): each use reads them itself, where nothing in between can have
+/// changed them, so it is the field it is (`if (d->done) ... d->more =
+/// 1;`). Change 986, `KIRE_FLAG_COPIES_OFF`.
+fn flag_copies(ctx: &Ctx, f: &mut passes::Func) {
+    use ir::{BinOp, CmpOp, Expr, Loc, StmtKind};
+    if ctx.is_big_endian() || crate::switches::on("KIRE_FLAG_COPIES_OFF") || crate::switches::on("KIRE_BIT_FIELDS_OFF") {
+        return;
+    }
+    fn bare(mut e: &Expr) -> &Expr {
+        while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = e {
+            e = x;
+        }
+        e
+    }
+    let reg = |l: &Loc| matches!(l, Loc::Reg(_) | Loc::Web(..));
+    let mut defs: HashMap<Loc, u32> = HashMap::default();
+    let mut from: Vec<(usize, usize, Loc)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
+            match &s.kind {
+                StmtKind::Assign(l, e) => {
+                    *defs.entry(*l).or_default() += 1;
+                    if reg(l) && matches!(bare(e), Expr::Load(_, w, false) if *w <= 8) {
+                        from.push((bi, si, *l));
+                    }
+                }
+                StmtKind::Call { ret, ret2, .. } => {
+                    for l in [ret, ret2].into_iter().flatten() {
+                        *defs.entry(*l).or_default() += 1;
+                    }
+                }
+                StmtKind::Asm { reads, writes, .. } => {
+                    for l in reads.iter().chain(writes) {
+                        *defs.entry(*l).or_default() += 2;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    from.retain(|(_, _, l)| defs.get(l) == Some(&1) && !f.params.iter().any(|(p, _)| p == l));
+    if from.is_empty() {
+        return;
+    }
+    // Every use of `x` in an expression: how many, and the bits asked of it
+    // where each is a mask's; none with another use.
+    let uses = |s: &ir::Stmt, x: Loc| -> (usize, Vec<u64>) {
+        let (mut all, mut masks) = (0, Vec::new());
+        for e in s.exprs() {
+            e.walk(&mut |y| match y {
+                Expr::Loc(l) if *l == x => all += 1,
+                Expr::Bin(op @ (BinOp::And | BinOp::Or | BinOp::Shr), a, k, w)
+                    if matches!(bare(a), Expr::Loc(l) if *l == x) =>
+                {
+                    if let Expr::Const(k, _) = **k {
+                        let wide = u64::MAX >> (64 - 8 * u32::from((*w).clamp(1, 8)));
+                        let k = k & wide;
+                        masks.push(match op {
+                            BinOp::Shr => u64::MAX << k.min(63),
+                            // (Cleared: the bits it leaves out.)
+                            BinOp::And if (!k & wide).count_ones() < k.count_ones() => !k & wide,
+                            _ => k,
+                        });
+                    }
+                }
+                Expr::Cmp(CmpOp::Lt | CmpOp::Ge, a, k, w)
+                    if matches!(**k, Expr::Const(0, _)) && matches!(bare(a), Expr::Loc(l) if *l == x) =>
+                {
+                    masks.push(1 << (8 * u32::from((*w).clamp(1, 8)) - 1));
+                }
+                _ => {}
+            });
+        }
+        (all, masks)
+    };
+    from.retain(|&(_, _, x)| {
+        let mut n = 0;
+        let ok = f.blocks.iter().flat_map(|b| &b.stmts).all(|s| {
+            let (all, masks) = uses(s, x);
+            n += all;
+            all == masks.len()
+        });
+        ok && n > 0
+    });
+    if from.is_empty() {
+        return;
+    }
+    let types = EarlyTypes::new(ctx, f, &defs);
+    // An address as a base and what is added to it.
+    let parts = |a: &Expr| -> (Expr, i64) {
+        match a {
+            Expr::Bin(BinOp::Add, b, k, _) if let Expr::Const(k, w) = **k => ((**b).clone(), ir::sign_extend(k, w)),
+            a => (a.clone(), 0),
+        }
+    };
+    for (bi, si, x) in from {
+        let StmtKind::Assign(_, value) = f.blocks[bi].stmts[si].kind.clone() else { continue };
+        let Expr::Load(a, w, _) = bare(&value) else { continue };
+        let (a, w) = ((**a).clone(), *w);
+        let mut locs: Vec<Loc> = Vec::new();
+        value.walk(&mut |e| {
+            if let Expr::Loc(l) = e {
+                locs.push(*l);
+            }
+        });
+        let (base, off) = parts(&a);
+        // The code it reaches before anything may have changed the bytes.
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        let (mut met, mut masks) = (0, Vec::new());
+        let mut work = vec![(bi, si + 1)];
+        let mut been = vec![bi];
+        let mut through: Vec<usize> = Vec::new();
+        while let Some((b, from)) = work.pop() {
+            let mut open = true;
+            for (i, s) in f.blocks[b].stmts.iter().enumerate().skip(from) {
+                let (n, m) = uses(s, x);
+                if n > 0 {
+                    met += n;
+                    masks.extend(m);
+                    found.push((b, i));
+                }
+                open = match &s.kind {
+                    StmtKind::Store(to, _, n) => {
+                        let (tb, to) = parts(to);
+                        tb == base && (to + i64::from(*n) <= off || off + i64::from(w) <= to)
+                    }
+                    StmtKind::Call { .. } | StmtKind::Asm { .. } => false,
+                    StmtKind::Assign(Loc::Stack(..), _) => false,
+                    StmtKind::Assign(l, _) => !locs.contains(l),
+                    _ => true,
+                };
+                if !open {
+                    break;
+                }
+            }
+            // (On to where every way in comes from such code.)
+            if open {
+                through.push(b);
+                for &n in &f.blocks[b].succs {
+                    if !been.contains(&n) && f.blocks[n].preds.iter().all(|p| through.contains(p)) {
+                        been.push(n);
+                        work.push((n, 0));
+                    }
+                }
+            }
+        }
+        let total: usize = f.blocks.iter().flat_map(|b| &b.stmts).map(|s| uses(s, x).0).sum();
+        if met != total {
+            continue;
+        }
+        // One of the bits asked for is a bit field.
+        let bits = 8 * u32::from(w);
+        let named = masks.iter().any(|m| {
+            let m = m & (u64::MAX >> (64 - bits));
+            if m == 0 {
+                return false;
+            }
+            let at = m.trailing_zeros();
+            let run = (m >> at).trailing_ones().min(32);
+            let to = Expr::bin(
+                BinOp::Add,
+                base.clone(),
+                Expr::c((off + i64::from(at / 8)) as u64, f.full),
+                f.full,
+            );
+            (1..=run).any(|n| typing::bit_access(&types, &to, at % 8, n).is_some())
+        });
+        if !named {
+            continue;
+        }
+        for (b, i) in found {
+            f.blocks[b].stmts[i].map_exprs(&mut |e| e.subst(x, &value));
+        }
+        f.blocks[bi].stmts[si].kind = StmtKind::Nop;
     }
 }
 
@@ -4648,34 +5603,120 @@ fn rust_noreturn(name: &str) -> bool {
     check(name) || check(&d)
 }
 
-/// Go runtime helpers in assembly with conventions of their own, which
-/// their code doesn't show (they save every register they touch): the
-/// write barriers (no arguments; the buffer in r11), `duffzero` (rdi, and
-/// the zero in x15), `duffcopy` (rsi, rdi), `morestack`.
+/// Go runtime helpers in assembly with conventions of their own (they save
+/// every register they touch), plus core Go runtime & stdlib functions whose
+/// argument and return registers are fixed by Go's register ABI (`GoAmd64` /
+/// `GoArm64`).
 fn go_special(obj: &Obj, ctx: &Ctx, t: u64) -> Option<passes::Summary> {
-    if !ctx.go_abi || obj.arch != Arch::X86_64 {
+    if !ctx.go_abi || !matches!(obj.arch, Arch::X86_64 | Arch::Aarch64) {
         return None;
     }
     let n = (ctx.name_at)(t)?;
     let r = ir::Loc::Reg;
-    let (args, clobbers, ret): (usize, Vec<ir::Loc>, Option<ir::Loc>) =
+    let is_arm = obj.arch == Arch::Aarch64;
+    let (r0, r1) = if is_arm {
+        (r(0), r(1))
+    } else {
+        (r(x86::RAX), r(x86::RBX))
+    };
+
+    // 1. Assembly helpers with special save-all conventions.
+    let asm_special: Option<(usize, Vec<ir::Loc>, Option<ir::Loc>)> =
         if n.starts_with("runtime.gcWriteBarrier") {
-            (0, vec![r(11)], Some(r(11)))
+            let buf = if is_arm { r(25) } else { r(11) };
+            Some((0, vec![buf], Some(buf)))
         } else if n == "runtime.duffzero" {
-            (0, vec![r(x86::RDI)], None)
+            let clob = if is_arm { vec![r(20)] } else { vec![r(x86::RDI)] };
+            Some((0, clob, None))
         } else if n == "runtime.duffcopy" {
-            (0, vec![r(x86::RSI), r(x86::RDI), r(x86::XMM0)], None)
+            let clob = if is_arm {
+                vec![r(20), r(21)]
+            } else {
+                vec![r(x86::RSI), r(x86::RDI), r(x86::XMM0)]
+            };
+            Some((0, clob, None))
         } else if n.starts_with("runtime.morestack") {
-            (0, Vec::new(), None)
+            Some((0, Vec::new(), None))
         } else {
-            return None;
+            None
         };
+
+    let (args, clobbers, ret, ret2, noreturn) = if let Some((a, c, rv)) = asm_special {
+        (a, c, rv, None, false)
+    } else {
+        // 2. Standard Go ABIInternal runtime/stdlib helpers (caller-saved clobbers).
+        let (a, rv, rv2, nr): (usize, Option<ir::Loc>, Option<ir::Loc>, bool) = match n.as_str() {
+            "runtime.newobject" => (1, Some(r0), None, false),
+            "runtime.makeslice" | "runtime.makeslice64" => (3, Some(r0), None, false),
+            "runtime.makeslicecopy" => (4, Some(r0), None, false),
+            "runtime.growslice" => (5, Some(r0), Some(r1), false),
+            "runtime.makemap_small" => (0, Some(r0), None, false),
+            "runtime.makemap" | "runtime.makemap64" => (3, Some(r0), None, false),
+            "runtime.mapaccess1"
+            | "runtime.mapaccess1_fast32"
+            | "runtime.mapaccess1_fast64"
+            | "runtime.mapassign"
+            | "runtime.mapassign_fast32"
+            | "runtime.mapassign_fast64" => (3, Some(r0), None, false),
+            "runtime.mapaccess1_faststr" | "runtime.mapassign_faststr" => {
+                (4, Some(r0), None, false)
+            }
+            "runtime.mapaccess2"
+            | "runtime.mapaccess2_fast32"
+            | "runtime.mapaccess2_fast64" => (3, Some(r0), Some(r1), false),
+            "runtime.mapaccess2_faststr" => (4, Some(r0), Some(r1), false),
+            "runtime.mapdelete"
+            | "runtime.mapdelete_fast32"
+            | "runtime.mapdelete_fast64"
+            | "runtime.mapiterinit" => (3, None, None, false),
+            "runtime.mapdelete_faststr" => (4, None, None, false),
+            "runtime.mapiternext" | "runtime.closechan" | "runtime.newproc"
+            | "runtime.deferproc" | "runtime.deferprocStack" => (1, None, None, false),
+            "runtime.deferreturn" | "runtime.printnl" => (0, None, None, false),
+            "runtime.makechan" | "runtime.makechan64" => (2, Some(r0), None, false),
+            "runtime.chansend1" | "runtime.chanrecv1" => (2, None, None, false),
+            "runtime.chanrecv2" => (2, Some(r0), None, false),
+            "runtime.convT"
+            | "runtime.convTnoptr"
+            | "runtime.convTstring"
+            | "runtime.assertE2I"
+            | "runtime.assertE2I2"
+            | "runtime.assertI2I"
+            | "runtime.assertI2I2"
+            | "runtime.typeAssert" => (2, Some(r0), None, false),
+            "runtime.convT16" | "runtime.convT32" | "runtime.convT64" => {
+                (1, Some(r0), None, false)
+            }
+            "runtime.convTslice" | "runtime.memequal" => (3, Some(r0), None, false),
+            "runtime.concatstring2" => (5, Some(r0), Some(r1), false),
+            "runtime.concatstring3" => (7, Some(r0), Some(r1), false),
+            "runtime.concatstring4" => (9, Some(r0), Some(r1), false),
+            "runtime.concatstring5" => (11, Some(r0), Some(r1), false),
+            "runtime.slicebytetostring" | "runtime.stringtoslicebyte" => {
+                (3, Some(r0), Some(r1), false)
+            }
+            "runtime.intstring" | "runtime.gorecover" => (2, Some(r0), Some(r1), false),
+            "runtime.gopanic" => (2, None, None, true),
+            "strings.TrimSpace" | "strings.ToLower" | "strings.ToUpper" | "strconv.Atoi"
+            | "errors.New" => (2, Some(r0), Some(r1), false),
+            "strconv.Itoa" => (1, Some(r0), Some(r1), false),
+            "fmt.Sprintf" | "fmt.Errorf" | "fmt.Printf" => (5, Some(r0), Some(r1), false),
+            "fmt.Println" => (3, Some(r0), Some(r1), false),
+            _ => return None,
+        };
+        let conv = if is_arm {
+            Conv::GoArm64
+        } else {
+            Conv::GoAmd64
+        };
+        (a, call_regs(conv).0, rv, rv2, nr)
+    };
     Some(passes::Summary {
         args,
         clobbers,
         ret,
-        ret2: None,
-        noreturn: false,
+        ret2,
+        noreturn,
         param_types: Vec::new(),
         ret_type: None,
         callback: None,
@@ -5290,6 +6331,21 @@ pub fn context_with<'a>(
     // Globals holding a function looked up by name (`GetProcAddress`):
     // slots for it, as import slots are.
     let (looked_up, looked_up_vars) = looked_up::globals_and_variables(obj, &slots);
+    let lib_functions: HashMap<String, bool> = if let Some(file) = &obj.file
+        && file.format() == object::BinaryFormat::Elf
+    {
+        use object::{Object as _, ObjectSymbol as _};
+        file.dynamic_symbols()
+            .filter(|s| {
+                s.is_undefined()
+                    && (s.kind() == object::SymbolKind::Text
+                        || s.is_weak() && s.kind() == object::SymbolKind::Unknown)
+            })
+            .filter_map(|s| Some((s.name().ok()?.to_string(), s.is_weak())))
+            .collect()
+    } else {
+        HashMap::default()
+    };
     let looked_up_sole: std::collections::HashSet<u64> = {
         let base = |n: &str| n.split('@').next().unwrap_or(n).to_string();
         let imported: std::collections::HashSet<String> = slots.values().map(|n| base(n)).collect();
@@ -5328,6 +6384,13 @@ pub fn context_with<'a>(
     let rust = crate::langmeta::rust::detect(obj).is_rust;
     let go_abi =
         matches!(obj.arch, Arch::X86_64 | Arch::Aarch64) && crate::langmeta::go::register_abi(obj);
+    let go_rt_types = std::sync::Arc::new(if go_abi {
+        crate::langmeta::go::runtime_types(obj)
+    } else {
+        None
+    });
+    let go_rt_for_type = go_rt_types.clone();
+    let go_rt_for_itab = go_rt_types;
     let lib_types = ctypes::library_types(
         if pe {
             "windows"
@@ -5410,6 +6473,16 @@ pub fn context_with<'a>(
         } else {
             HashMap::default()
         }),
+        go_type_at: std::sync::Arc::new({
+            let rt = go_rt_for_type.clone();
+            move |a: u64| rt.as_ref().as_ref()?.type_at(obj, a)
+        }),
+        go_type_by_name: std::sync::Arc::new(move |name: &str| {
+            go_rt_for_type.as_ref().as_ref()?.type_by_name(name).cloned()
+        }),
+        go_itab_at: std::sync::Arc::new(move |a: u64| {
+            go_rt_for_itab.as_ref().as_ref()?.itab_at(a).cloned()
+        }),
         name_at: std::sync::Arc::new(name_at),
         string_at: std::sync::Arc::new(string_at),
         is_code: std::sync::Arc::new(is_code),
@@ -5431,6 +6504,7 @@ pub fn context_with<'a>(
         pieces: Default::default(),
         hand_named: Default::default(),
         looked_up: std::sync::Arc::new(looked_up),
+        lib_functions: std::sync::Arc::new(lib_functions),
         looked_up_vars: std::sync::Arc::new(looked_up_vars),
         looked_up_sole: std::sync::Arc::new(looked_up_sole),
         looked_up_renames: Default::default(),
@@ -6223,7 +7297,14 @@ fn go_wrapper_prologue(f: &mut passes::Func) {
         let writes_p = sb.stmts.iter().any(|s| {
             matches!(
                 &s.kind,
-                StmtKind::Store(addr, _, 8) if matches!(addr, Expr::Loc(Loc::Reg(r)) if *r == p_reg)
+                StmtKind::Store(addr, _, 8)
+                    if matches!(addr, Expr::Loc(Loc::Reg(r)) if *r == p_reg)
+                        || matches!(
+                            addr,
+                            Expr::Bin(BinOp::Add, a, b, _)
+                                if matches!(&**a, Expr::Loc(Loc::Reg(r)) if *r == p_reg)
+                                    && matches!(&**b, Expr::Const(0, _))
+                        )
             )
         });
         let jumps_body = matches!(sb.stmts.last().map(|s| &s.kind), Some(StmtKind::Jump(j)) if *j == body_addr);
@@ -6256,6 +7337,196 @@ fn go_wrapper_prologue(f: &mut passes::Func) {
     f.notes.push(
         "the goroutine's panic-frame wrapper prologue left out: added by the compiler".into(),
     );
+}
+
+/// Go functions returning a 2-register value (`string` `{ptr, len}`, `error`
+/// `{itab, data}`, `(T, error)`, `(T, bool)`) that are called only via an
+/// interface `itab` or decompiled standalone: detect when every return path
+/// defines the second return register (`rbx` on GoAmd64, `x1` on GoArm64)
+/// and at least one return produces an unambiguous Go pair (string literal,
+/// `itab`, or tail/final call returning 2 values).
+fn go_pair_by_code(obj: &Obj, f: &passes::Func, ctx: &Ctx) -> bool {
+    use ir::{Callee, Expr, Loc, StmtKind};
+    if !matches!(f.conv, Conv::GoAmd64 | Conv::GoArm64)
+        || f.proto.is_some()
+        || f.returns2.is_some()
+    {
+        return false;
+    }
+    let first = Loc::Reg(f.ret_regs.0);
+    let second = Loc::Reg(if f.conv == Conv::GoAmd64 {
+        x86::RBX
+    } else {
+        1
+    });
+    if !matches!(f.returns, Some((l, _)) if l == first)
+        || passes::unset_on_some_path(f, second)
+    {
+        return false;
+    }
+    let is_ro_string = |addr: u64, len: u64| -> bool {
+        if len == 0 || len > 4096 {
+            return false;
+        }
+        let Some(bytes) = (ctx.rodata)(addr, len as usize) else {
+            return false;
+        };
+        let Ok(s) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        !s.is_empty()
+            && s.chars()
+                .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+    };
+    let callee_returns_pair = |c: &Callee| -> bool {
+        match c {
+            Callee::Addr(a) => {
+                ctx.known_ref().get(a).is_some_and(|s| s.ret2.is_some())
+                    || go_special(obj, ctx, *a).is_some_and(|s| s.ret2.is_some())
+            }
+            Callee::Named(_) | Callee::Ptr(_) => false,
+        }
+    };
+    for b in &f.blocks {
+        if !matches!(b.stmts.last().map(|s| &s.kind), Some(StmtKind::Return(_))) {
+            continue;
+        }
+        let mut first_val: Option<u64> = None;
+        let mut second_val: Option<u64> = None;
+        for s in b.stmts.iter().rev() {
+            match &s.kind {
+                StmtKind::Return(_) => {}
+                StmtKind::Assign(l, Expr::Global(a) | Expr::Const(a, _))
+                    if *l == second && second_val.is_none() =>
+                {
+                    if (ctx.go_itab_at)(*a).is_some() {
+                        return true;
+                    }
+                    second_val = Some(*a);
+                }
+                StmtKind::Assign(l, Expr::Global(a) | Expr::Const(a, _))
+                    if *l == first && first_val.is_none() =>
+                {
+                    first_val = Some(*a);
+                }
+                StmtKind::Call {
+                    callee,
+                    ret,
+                    ret2,
+                    ..
+                } if first_val.is_none() && second_val.is_none() => {
+                    if (*ret == Some(first) && *ret2 == Some(second))
+                        || callee_returns_pair(callee)
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let (Some(a), Some(n)) = (first_val, second_val)
+            && is_ro_string(a, n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Elide compiler-inserted GC write barrier slow paths (`if (runtime.writeBarrier.enabled)
+/// { runtime.gcWriteBarrierN(); ... }`) on GoAmd64 and GoArm64, keeping the direct fast path.
+fn go_write_barrier(f: &mut passes::Func, ctx: &Ctx) {
+    use ir::{Callee, StmtKind};
+    let is_wb_call = |s: &ir::Stmt| {
+        matches!(&s.kind, StmtKind::Call { callee: Callee::Addr(t), .. }
+            if (ctx.name_at)(*t).is_some_and(|n| n.starts_with("runtime.gcWriteBarrier")))
+    };
+    let is_other_call = |s: &ir::Stmt| {
+        matches!(&s.kind, StmtKind::Call { .. }) && !is_wb_call(s)
+    };
+    let wb_blocks: crate::hmap::HashSet<u64> = f
+        .blocks
+        .iter()
+        .filter(|b| {
+            b.stmts.iter().any(is_wb_call)
+                && !b.stmts.iter().any(is_other_call)
+                && matches!(b.stmts.last().map(|s| &s.kind), Some(StmtKind::Jump(_)))
+        })
+        .map(|b| b.start)
+        .collect();
+    if wb_blocks.is_empty() {
+        return;
+    }
+    let mut redirected = false;
+    for b in &mut f.blocks {
+        if let Some(s) = b.stmts.last_mut()
+            && let StmtKind::Branch(_, t, e) = &s.kind
+        {
+            let fast = if wb_blocks.contains(t) && !wb_blocks.contains(e) {
+                Some(*e)
+            } else if wb_blocks.contains(e) && !wb_blocks.contains(t) {
+                Some(*t)
+            } else {
+                None
+            };
+            if let Some(target) = fast {
+                s.kind = StmtKind::Jump(target);
+                redirected = true;
+            }
+        }
+    }
+    if !redirected {
+        return;
+    }
+    f.blocks.retain(|b| !wb_blocks.contains(&b.start));
+    f.notes.push(
+        "GC write barriers (runtime.gcWriteBarrier) left out: added by the compiler".into(),
+    );
+}
+
+/// On GoAmd64 (`ABIInternal`), `xmm15` is reserved as a permanent zero register
+/// used by the compiler to zero-initialize stack slots (`movups [rsp+...], xmm15`).
+/// Replace reads of `xmm15` with `0` (splitting 16-byte zero stores into two
+/// 8-byte zero stores so dead-store elimination and struct typing work cleanly).
+fn go_zero_xmm15(f: &mut passes::Func) {
+    if f.conv != Conv::GoAmd64 {
+        return;
+    }
+    let x15 = ir::Loc::Reg(x86::XMM0 + 15);
+    let writes_x15 = f.blocks.iter().any(|b| {
+        b.stmts.iter().any(|s| {
+            matches!(&s.kind, ir::StmtKind::Assign(l, v) if *l == x15 && !matches!(v, ir::Expr::Const(0, _)))
+        })
+    });
+    if writes_x15 {
+        return;
+    }
+    let zero = ir::Expr::Const(0, 8);
+    for b in &mut f.blocks {
+        let mut out = Vec::with_capacity(b.stmts.len());
+        for mut s in std::mem::take(&mut b.stmts) {
+            if let ir::StmtKind::Store(addr, val, 16) = &s.kind
+                && matches!(val, ir::Expr::Loc(l) if *l == x15)
+            {
+                let a = s.addrs.first().copied().unwrap_or(0);
+                let a1 = addr.clone();
+                let a2 = ir::Expr::bin(ir::BinOp::Add, addr.clone(), ir::Expr::Const(8, 8), 8);
+                out.push(ir::Stmt::new(
+                    ir::StmtKind::Store(a1, zero.clone(), 8),
+                    a,
+                ));
+                out.push(ir::Stmt::new(
+                    ir::StmtKind::Store(a2, zero.clone(), 8),
+                    a,
+                ));
+                continue;
+            }
+            s.map_exprs(&mut |e| e.subst(x15, &zero));
+            out.push(s);
+        }
+        b.stmts = out;
+    }
 }
 
 /// Find the function's code, lift it, and build the function (blocks
@@ -6985,6 +8256,8 @@ fn prepare_with(
         frame: 0,
         escaped: Default::default(),
         slot_webs: Default::default(),
+        values_apart: false,
+        debug_names: Default::default(),
         shared_objects: Default::default(),
         vcall_pops: Default::default(),
         float_slots: Default::default(),
@@ -7013,6 +8286,8 @@ fn prepare_with(
         }),
         fp_offset: None,
         struct_args: Default::default(),
+        args_end: Default::default(),
+        passed: Default::default(),
         stack_structs: Default::default(),
         decoded: Vec::new(),
         folded_away: Default::default(),
@@ -7036,7 +8311,8 @@ fn prepare_with(
                 return None;
             }
             proto::arm_base_abi_proto(&n)
-        }),
+        })
+        .map(|p| if ctx.compilable.get() || p.result_place(conv).is_some() { p.result_said(conv) } else { p }),
         param_decls: Vec::new(),
         this_param: false,
         named_params: Vec::new(),
@@ -7204,6 +8480,8 @@ fn prepare_with(
     if matches!(conv, Conv::GoAmd64 | Conv::GoArm64) && !raw {
         go_stack_check(&mut f, ctx);
         go_wrapper_prologue(&mut f);
+        go_write_barrier(&mut f, ctx);
+        go_zero_xmm15(&mut f);
     }
     f.link();
     // Calls and tail jumps to jump thunks: to where they lead.
@@ -7300,7 +8578,20 @@ fn constant_reads(f: &mut passes::Func, ctx: &Ctx) -> bool {
     use ir::Expr;
     let mut changed = false;
     let big = f.big_endian;
+    let f_full = f.full;
     let value = |g: u64, w: u8, fl: bool| -> Option<Expr> {
+        // (A GOT slot of the program's own data: the address it holds, so a
+        // sum with it is one with the array, `(char*)gains + row * 8`, not
+        // `row * 8 + gains`, eight rows in C. Change 1008,
+        // `KIRE_OWN_DATA_SLOT_READ`.)
+        if !fl
+            && w == f_full
+            && (ctx.slot_data)(g)
+            && let Some(&t) = ctx.relocated.get(&g)
+            && !crate::switches::on("KIRE_OWN_DATA_SLOT_READ")
+        {
+            return Some(Expr::Global(t));
+        }
         // (32-bit ARM: a float loaded from a literal pool inside a
         // function's code, `vldr d6, [pc, #60]`, is the constant it holds,
         // whatever its value; read relative to the function's own symbol,
@@ -7663,6 +8954,40 @@ fn reports_overrun(code: &[u8], bits: u8, overrun: [u8; 4]) -> bool {
         status |= own.windows(4).any(|w| w == overrun);
     }
     fast && status
+}
+
+/// The call of `fmod` gcc adds after working the remainder out itself, for
+/// `errno` alone: its result isn't used. The remainder is written as
+/// `fmod` (`x86::remainder_loops`), which sets it. True when one was left
+/// out. Change 976.
+fn errno_calls(f: &mut passes::Func, ctx: &Ctx) -> bool {
+    use ir::{Callee, Expr, StmtKind};
+    let mut worked_out = false;
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                worked_out |= matches!(x, Expr::Call(c, _) if matches!(&**c, Callee::Named(n) if n == "fmod"));
+            });
+        }
+    }
+    if !worked_out {
+        return false;
+    }
+    let mut hit = false;
+    for s in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        if let StmtKind::Call { callee, ret: None, tail: false, .. } = &s.kind {
+            let name = match callee {
+                Callee::Named(n) => Some(n.clone()),
+                Callee::Addr(t) => (ctx.name_at)(*t),
+                Callee::Ptr(_) => None,
+            };
+            if name.is_some_and(|n| n.split('@').next() == Some("fmod")) {
+                s.kind = StmtKind::Nop;
+                hit = true;
+            }
+        }
+    }
+    hit
 }
 
 /// The checks compilers add against stack overflows, which the source
@@ -8057,6 +9382,8 @@ pub(crate) fn final_ir(
         dump(&f, "unflattened");
     }
     stack_struct_args(&mut f, ctx);
+    f.values_apart = true;
+    passes::unset_halves(&mut f);
     passes::stack(&mut f);
     passes::split_stack_arg_copies(&mut f);
     dump(&f, "stack");
@@ -8096,6 +9423,7 @@ pub(crate) fn final_ir(
     passes::unread_args(&mut f, &summary, &|c| ctx.via(c));
     passes::choices_branched_on(&mut f);
     passes::struct_results(&mut f, &|c| ctx.callee_proto(c));
+    passes::kept_lanes(&mut f);
     passes::div32_helpers(&mut f, &|c| match c {
         ir::Callee::Named(n) => Some(n.clone()),
         ir::Callee::Addr(t) => (ctx.name_at)(*t),
@@ -8268,8 +9596,10 @@ pub(crate) fn final_ir(
     {
         // ... or that callers read a second one.
         passes::second_return(&mut f);
-    } else if passes::pair_by_code(&f, &|c| ctx.callee_proto(c).is_some_and(|p| proto::Proto::pair64(f.conv, &p.ret))) {
-        // ... or the code gives back a pair (32-bit ARM, MIPS).
+    } else if passes::pair_by_code(&f, &|c| ctx.callee_proto(c).is_some_and(|p| proto::Proto::pair64(f.conv, &p.ret)))
+        || go_pair_by_code(obj, &f, ctx)
+    {
+        // ... or the code gives back a pair (32-bit ARM, MIPS, Go).
         passes::second_return(&mut f);
     }
     // Only 32 bits of what it returns mean something (its callers read
@@ -8306,7 +9636,10 @@ pub(crate) fn final_ir(
     // Registers saved around calls and loaded back: kept instead.
     passes::spills(&mut f);
     passes::propagate(&mut f);
-    if drop_canary(&mut f, ctx) | constant_reads(&mut f, ctx) {
+    if drop_canary(&mut f, ctx) | constant_reads(&mut f, ctx) | errno_calls(&mut f, ctx) {
+        passes::propagate(&mut f);
+    }
+    if ssa::stack_elements(&mut f) {
         passes::propagate(&mut f);
     }
     // Strings built by stores: the call they stand for (what fed the
@@ -8335,6 +9668,8 @@ pub(crate) fn final_ir(
             passes::propagate(&mut f);
         }
     }
+    // `(i + i * 2) * 8`, two `lea`s for one element of 24 bytes: `i * 24`.
+    passes::scaled_sums(&mut f);
     // One stack area two objects in two branches: each its own.
     split::shared_objects(&mut f, ctx);
     // Registers holding unrelated values: a variable for each.
@@ -8488,6 +9823,9 @@ fn decompile_inner(
     if !crate::switches::on("KIRE_NO_REGIONS") && !crate::switches::on("KIRE_NO_REGIONS2") {
         passes::merge_condition_regions(&mut f);
     }
+    void_param_vars(ctx, &mut f);
+    flag_copies(ctx, &mut f);
+    whole_stores(ctx, &mut f);
     structure::merge_tests(&mut f);
     let cfg_loops = structure::Structurer::new(&f).loop_count();
     if !crate::switches::on("KIRE_NO_SPLIT") {
@@ -8685,14 +10023,31 @@ fn decompile_inner(
     f.try_regions.retain(|r| !r.clauses.is_empty());
     let conv = f.conv;
     let go_abi = ctx.go_abi;
-    let reg_name = move |r: u8, w: u8| match conv {
-        Conv::GoAmd64 if r == 14 => "g".to_string(),
-        Conv::GoArm64 if r == 28 => "g".to_string(),
-        Conv::Aapcs64 if go_abi && r == 28 => "g".to_string(),
-        Conv::Aapcs64 | Conv::GoArm64 => arm64::reg_name(r, w),
-        Conv::Aapcs32 => arm32::reg_name(r, w),
-        Conv::O32 => mips::reg_name(r, w),
-        _ => x86::reg_name(r, bits, w),
+    // (Names the source gave its own variables, `v1` on AArch64: the
+    // register's variable is `v1_r` there. Change 1007,
+    // `KIRE_REG_NAMES_SHARED`.)
+    let given: std::collections::HashSet<String> = if crate::switches::on("KIRE_REG_NAMES_SHARED") {
+        Default::default()
+    } else {
+        f.vars
+            .values()
+            .filter_map(|v| v.name.clone())
+            .chain(f.proto.iter().flat_map(|p| p.locals.iter().map(|l| l.name.clone())))
+            // (A parameter's name is `KIRE_REG_PARAM_WIDTHS_OFF`'s.)
+            .filter(|n| !f.param_decls.iter().flatten().any(|p| p.0 == *n))
+            .collect()
+    };
+    let reg_name = move |r: u8, w: u8| {
+        let n = match conv {
+            Conv::GoAmd64 if r == 14 => "g".to_string(),
+            Conv::GoArm64 if r == 28 => "g".to_string(),
+            Conv::Aapcs64 if go_abi && r == 28 => "g".to_string(),
+            Conv::Aapcs64 | Conv::GoArm64 => arm64::reg_name(r, w),
+            Conv::Aapcs32 => arm32::reg_name(r, w),
+            Conv::O32 => mips::reg_name(r, w),
+            _ => x86::reg_name(r, bits, w),
+        };
+        if given.contains(&n) { n + "_r" } else { n }
     };
     // What catch clauses catch, in the variables the runtime puts it in
     // (a reference's address).
@@ -10015,6 +11370,12 @@ fn eh32_frame_code(f: &mut passes::Func, fe: &crate::eh::FuncEh, ctx: &Ctx) {
     // (Offsets from the stack pointer on entry: ebp is -4.)
     let slots: &[i64] = if fe.scheme == crate::eh::Scheme::Seh {
         &[-8, -0xc, -0x10, -0x14, -0x1c]
+    } else if !crate::switches::on("KIRE_EH_PROLOG_OFF")
+        && !fe.regions.iter().flat_map(|r| &r.actions).any(|a| matches!(a, crate::eh::Action::Catch { .. }))
+    {
+        // (Nothing to catch: no stack pointer kept at `[ebp-0x10]`, a
+        // variable of the function's there.)
+        &[-8, -0xc, -0x10]
     } else {
         &[-8, -0xc, -0x10, -0x14]
     };
@@ -10744,7 +12105,9 @@ pub fn names_of(
             // Rust's names have no arguments, and a trait's method has
             // spaces (`<rg::Foo as core::fmt::Debug>::fmt`).
             let rust = v.starts_with("_R") || (v.starts_with("_ZN") && v.contains("17h"));
-            if d.contains('(') && !rust {
+            if let Some(n) = static_local(&d).filter(|_| !rust) {
+                *v = n;
+            } else if d.contains('(') && !rust {
                 *v = qualified_name(&d).to_string();
             } else if !d.contains(' ') || rust {
                 *v = d;
@@ -10778,6 +12141,20 @@ pub fn returns_int64(ctx: &Ctx, a: u64) -> bool {
     ctx.callee_proto(&ir::Callee::Addr(a)).is_some_and(|p| {
         p.ret.size == 8 && matches!(p.ret.kind, proto::TKind::Int | proto::TKind::Uint)
     })
+}
+
+/// How wide the `float` or `double` one of the binary's functions gives
+/// is, as the C declares it (`float_ret`).
+pub fn float_result_width(ctx: &Ctx, a: u64) -> Option<u8> {
+    if returns_float(ctx, a) != Some(true) {
+        return None;
+    }
+    let size = match ctx.callee_proto(&ir::Callee::Addr(a)) {
+        Some(p) => p.ret.size,
+        None if crate::switches::on("KIRE_FLOAT_DECL_OFF") => 8,
+        None => ctx.known_ref().get(&a).and_then(|s| s.ret_type.as_ref()).map_or(8, |t| t.size),
+    };
+    matches!(size, 4 | 8).then_some(size as u8)
 }
 
 pub fn returns_float(ctx: &Ctx, a: u64) -> Option<bool> {
@@ -10862,6 +12239,42 @@ pub(crate) fn library_stub_parts(obj: &Obj, start: u64) -> Option<(u64, i64)> {
     })
 }
 
+/// The name of a function's own static variable, `Exp::Blank()::e`, as
+/// `Exp::Blank::e`, and of what the compiler keeps beside it (`guard
+/// variable for Exp::Blank()::e`): cut at the arguments they had the
+/// function's own. Change 1012, `KIRE_STATIC_LOCALS_BY_FUNCTION`.
+pub fn static_local(demangled: &str) -> Option<String> {
+    let (rest, tail) = [("guard variable for ", "_guard"), ("reference temporary #", "_temp")]
+        .iter()
+        .find_map(|(p, t)| demangled.strip_prefix(p).map(|r| (r, *t)))
+        .unwrap_or((demangled, ""));
+    let rest = if tail == "_temp" { rest.split_once(" for ")?.1 } else { rest };
+    let (f, var) = rest.rsplit_once("::")?;
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let f = f.strip_suffix(" const").unwrap_or(f);
+    if !f.ends_with(')') || f.ends_with("(anonymous namespace)") || var.is_empty() || !var.chars().all(word) {
+        return None;
+    }
+    if crate::switches::on("KIRE_STATIC_LOCALS_BY_FUNCTION") {
+        return None;
+    }
+    Some(format!("{}::{var}{tail}", qualified_name(f)))
+}
+
+#[cfg(test)]
+mod static_local_tests {
+    #[test]
+    fn named_by_their_function() {
+        let n = |s: &str| super::static_local(s);
+        assert_eq!(n("ns::Exp::Blank()::e").as_deref(), Some("ns::Exp::Blank::e"));
+        assert_eq!(n("guard variable for ns::f(int, a::b const&)::e").as_deref(), Some("ns::f::e_guard"));
+        assert_eq!(n("reference temporary #0 for C::g() const::x").as_deref(), Some("C::g::x_temp"));
+        assert_eq!(n("ns::(anonymous namespace)::x"), None);
+        assert_eq!(n("C::g() const"), None);
+        assert_eq!(n("f(int)::{lambda()#1}::operator()() const"), None);
+    }
+}
+
 /// The qualified name in a demangled function name, without the return
 /// type, calling convention and arguments:
 /// `public: virtual char const * __cdecl zoo::Dog::sound(void) const` and
@@ -10906,6 +12319,23 @@ pub fn qualified_name(demangled: &str) -> &str {
     let mut quoted = false;
     let mut start = 0;
     for (i, c) in head.char_indices() {
+        // (From `operator` on it is all name: a conversion's type,
+        // `UString::operator wchar_t const *`, whose name was `*` and read
+        // as a dereference, `*(s)`; and `operator<` opens nothing. Change
+        // 1010.)
+        if angle == 0
+            && !quoted
+            && head[i..].strip_prefix("operator").is_some_and(|r| {
+                // (`operator new` stays `new`, C's `malloc` as it reads.)
+                !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && !r.starts_with(" new")
+                    && !r.starts_with(" delete")
+            })
+            && !head[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            && !crate::switches::on("KIRE_OPERATORS_UNNAMED")
+        {
+            break;
+        }
         match c {
             '`' => quoted = true,
             '\'' => quoted = false,
@@ -10931,9 +12361,26 @@ pub fn sized_symbols(obj: &Obj) -> Vec<(u64, u64, String)> {
         .collect()
 }
 
+/// Which structs are written without `packed` (`emit::Natural`).
+fn natural_structs(ctx: &Ctx) -> emit::Natural {
+    match ctx.conv {
+        Some(Conv::Aapcs32) if !crate::switches::on("KIRE_ARM_STRUCT_PARTS_OFF") => emit::Natural::Aligned,
+        Some(Conv::Cdecl32) if proto::Proto::small_structs32() => emit::Natural::Plain,
+        _ => emit::Natural::No,
+    }
+}
+
 /// The types debug information describes, and its global variables.
 pub fn debug_env_of(t: &crate::types::Types, abi: ctypes::Abi) -> ctypes::TypeEnv {
-    let mut env = ctypes::debug_env(&crate::types::debug_types(t), abi);
+    let files: Vec<Option<String>> = t.list.iter().map(|t| t.file.as_ref().map(|f| f.to_string())).collect();
+    let units: HashMap<usize, Vec<String>> = t
+        .list
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.units.is_empty())
+        .map(|(i, t)| (i, t.units.iter().map(|u| u.to_string()).collect()))
+        .collect();
+    let mut env = ctypes::debug_env_by_file(&crate::types::debug_types(t), &files, &units, abi);
     let globals: Vec<(u64, String, String)> = t
         .globals
         .iter()
@@ -11175,6 +12622,29 @@ fn typed_globals(env: &ctypes::TypeEnv) -> HashMap<String, proto::CType> {
     typed
 }
 
+/// The classes members and bases name that no unit of the program has
+/// (`std::runtime_error`, which YAML's `Exception` is made of): names to
+/// write as C's, as the known ones are. Change 1012,
+/// `KIRE_DECLARED_NAMES_KEPT`.
+fn declared_members(env: &ctypes::TypeEnv) -> Vec<String> {
+    if crate::switches::on("KIRE_DECLARED_NAMES_KEPT") {
+        return Vec::new();
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for f in env.records.values().flat_map(|r| &r.fields) {
+        let mut t = &f.ty;
+        while let Some(p) = t.pointee.as_deref() {
+            t = p;
+        }
+        if t.size == 0 && t.kind == proto::TKind::Aggregate && t.text.contains("::") && !t.text.contains(['(', '[', '*', '&', '{']) {
+            let n = t.text.trim_start_matches("const ");
+            let n = ["struct ", "union ", "enum ", "class "].iter().find_map(|k| n.strip_prefix(k)).unwrap_or(n);
+            out.insert(n.to_string());
+        }
+    }
+    out.into_iter().collect()
+}
+
 impl UnitTypes {
     pub fn new(ctx: &Ctx, funcs: &[(String, u64)], data: &[(u64, u64, String)]) -> UnitTypes {
         let mut env = (*ctx.lib_types).clone();
@@ -11198,6 +12668,7 @@ impl UnitTypes {
                 .unwrap_or(n);
             odd.push(bare.to_string());
         }
+        odd.extend(declared_members(&env));
         // Names as the unit spells them (`f.isra.0` is `f_isra_0`).
         let plain: HashMap<String, String> = odd.iter().map(|n| (emit::ident(n), n.clone())).collect();
         let prepared = emit::prepare(&env, &odd);
@@ -11347,13 +12818,16 @@ pub fn compilable_with(ctx: &Ctx, u: &UnitTypes, texts: &[String]) -> String {
         }
         import_stdcall(ctx, n)
     };
+    let lib_function = |n: &str| ctx.lib_functions.get(real(n).as_str()).copied();
     let names = emit::Names {
         platform: Some(ctx.platform),
+        lib_function: &lib_function,
         proto: &proto,
         returns: &returns,
         float_ret: &float_ret,
         float_sig: &float_sig,
         ret_struct: &ret_struct,
+        natural: natural_structs(ctx),
         in_memory: &in_memory,
         global: &global,
         global_type: &global_type,
@@ -11362,6 +12836,219 @@ pub fn compilable_with(ctx: &Ctx, u: &UnitTypes, texts: &[String]) -> String {
         api_conv: &api_conv,
     };
     emit::unit_prepared(texts, &u.prepared, &names)
+}
+
+/// `text` with the type names `names` has replaced: whole words outside
+/// literals, not a field's (after `.` or `->`).
+fn types_renamed(text: &str, names: &HashMap<String, String>) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 64);
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += 1 + usize::from(b[i] == b'\\');
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphanumeric() || c == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                let field = text[..start].ends_with('.') || text[..start].ends_with("->");
+                if !field && let Some(n) = names.get(&text[start..i]) {
+                    out.push_str(&text[from..start]);
+                    out.push_str(n);
+                    from = i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&text[from.min(text.len())..]);
+    out
+}
+
+/// A whole program as one unit (`compilable_with`), its functions at
+/// `addrs`, where two of its files define a type differently (BusyBox, 91
+/// `struct globals`): C has one meaning for a name in a file, so each
+/// file's is named after it (`globals__less`) in its functions, and a
+/// global of such a type is read as that file's. Before, the functions'
+/// C had their own fields and the unit one of the structs. Change 978,
+/// `KIRE_EXPORT_TYPES_ONE_NAME`.
+pub fn compilable_program(ctx: &Ctx, u: &UnitTypes, addrs: &[u64], texts: &[String]) -> String {
+    ctx.enter_base();
+    let files = ctx.unit_files.borrow().clone();
+    let base = ctx.types.borrow().clone();
+    if files.is_empty()
+        || base.unit_defs.is_empty()
+        || addrs.len() != texts.len()
+        || crate::switches::on("KIRE_EXPORT_TYPES_ONE_NAME")
+    {
+        return compilable_with(ctx, u, texts);
+    }
+    let mut order: Vec<&String> = base.unit_defs.keys().collect();
+    order.sort();
+    let renamed = |t: &ctypes::DebugType, m: &HashMap<String, String>| -> ctypes::DebugType {
+        let mut t = t.clone();
+        if let Some(n) = m.get(&t.name) {
+            t.name = n.clone();
+        }
+        t.underlying = t.underlying.map(|x| types_renamed(&x, m));
+        for f in &mut t.members {
+            f.2 = types_renamed(&f.2, m);
+        }
+        t.virtuals.clear();
+        t.vtables.clear();
+        t
+    };
+    // Each file's names, until those naming a renamed one are named apart
+    // too (a struct holding it).
+    let mut maps: HashMap<&String, HashMap<String, String>> = HashMap::default();
+    for _ in 0..4 {
+        // A name's definitions, as each file has them.
+        let mut meant: std::collections::BTreeMap<&str, Vec<(String, Vec<&String>)>> = Default::default();
+        for f in &order {
+            let none = HashMap::default();
+            let m = maps.get(*f).unwrap_or(&none);
+            let mut own: std::collections::BTreeMap<&str, String> = Default::default();
+            for t in &base.unit_defs[*f] {
+                let mut r = renamed(t, m);
+                r.name = t.name.clone();
+                own.entry(&t.name).or_default().push_str(&format!(
+                    "{}|{}|{:?}|{:?}|{:?};",
+                    r.kind, r.size, r.underlying, r.members, r.enumerators
+                ));
+            }
+            for (n, what) in own {
+                let v = meant.entry(n).or_default();
+                match v.iter_mut().find(|x| x.0 == what) {
+                    Some(x) => x.1.push(f),
+                    None => v.push((what, vec![f])),
+                }
+            }
+        }
+        let mut next: HashMap<&String, HashMap<String, String>> = HashMap::default();
+        for (n, defs) in meant {
+            if defs.len() < 2 && !base.several.contains(n) {
+                continue;
+            }
+            let mut used: HashSet<String> = HashSet::default();
+            for (_, fs) in defs {
+                let stem = std::path::Path::new(fs[0].as_str())
+                    .file_stem()
+                    .map_or("file".into(), |s| s.to_string_lossy().into_owned());
+                let first = emit::ident(&format!("{n}__{stem}"));
+                let mut new = first.clone();
+                let mut k = 2;
+                while !used.insert(new.clone()) {
+                    new = format!("{first}_{k}");
+                    k += 1;
+                }
+                for f in fs {
+                    next.entry(f).or_default().insert(n.to_string(), new.clone());
+                }
+            }
+        }
+        if next == maps {
+            break;
+        }
+        maps = next;
+    }
+    let mut all: Vec<ctypes::DebugType> = Vec::new();
+    let mut have: HashSet<(String, String)> = HashSet::default();
+    for f in &order {
+        let Some(m) = maps.get(*f) else { continue };
+        for t in &base.unit_defs[*f] {
+            let t = renamed(t, m);
+            if have.insert((t.kind.clone(), t.name.clone())) {
+                all.push(t);
+            }
+        }
+    }
+    let mut env = (*base).clone();
+    env.define(&all, ctx.abi);
+    // Globals of such types, by the names the functions write.
+    let odd: Vec<(u64, &String, &String)> = base
+        .globals
+        .iter()
+        .filter(|(_, (_, t))| maps.values().any(|m| types_renamed(&t.text, m) != t.text))
+        .map(|(a, (n, t))| (*a, n, &t.text))
+        .collect();
+    let texts: Vec<String> = addrs
+        .iter()
+        .zip(texts)
+        .map(|(a, text)| {
+            let Some(m) = files.get(a).and_then(|f| maps.get(f)) else { return text.clone() };
+            let mut text = types_renamed(text, m);
+            for (at, n, ty) in &odd {
+                let new = types_renamed(ty, m);
+                if new == **ty {
+                    continue;
+                }
+                let (elem, array) = match new.split_once('[') {
+                    Some((e, _)) => (e.trim_end().to_string(), true),
+                    None => (new, false),
+                };
+                let n = emit::ident(n);
+                for n in [format!("{n}_{at:x}"), n] {
+                    text = global_read_as(&text, &n, &elem, array);
+                }
+            }
+            text
+        })
+        .collect();
+    // The prototypes the unit declares its functions with.
+    let protos = ctx.protos.borrow().clone();
+    fn retype(t: &mut proto::CType, m: &HashMap<String, String>) {
+        t.text = types_renamed(&t.text, m);
+        if let Some(p) = &mut t.pointee {
+            retype(p, m);
+        }
+    }
+    for (a, p) in ctx.protos.borrow_mut().iter_mut() {
+        if let Some(m) = files.get(a).and_then(|f| maps.get(f)) {
+            retype(&mut p.ret, m);
+            for q in &mut p.params {
+                retype(&mut q.ty, m);
+            }
+        }
+    }
+    *ctx.types.borrow_mut() = std::sync::Arc::new(env);
+    let out = compilable_with(ctx, u, &texts);
+    *ctx.types.borrow_mut() = base;
+    *ctx.protos.borrow_mut() = protos;
+    out
+}
+
+/// The global `name` read through (`name->f`, `name.f`, `name[i]`) as one
+/// of type `ty` (an array of them).
+fn global_read_as(text: &str, name: &str, ty: &str, array: bool) -> String {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (i, _) in text.match_indices(name) {
+        let end = i + name.len();
+        let whole = (i == 0 || !word(b[i - 1])) && b.get(end).is_none_or(|c| !word(*c));
+        let field = text[..i].ends_with('.') || text[..i].ends_with("->");
+        let rest = &text[end..];
+        if i < from || !whole || field || !(rest.starts_with("->") || rest.starts_with('.') || rest.starts_with('[')) {
+            continue;
+        }
+        out.push_str(&text[from..i]);
+        if array {
+            out.push_str(&format!("(({ty}*){name})"));
+        } else {
+            out.push_str(&format!("(*({ty}*)&{name})"));
+        }
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
 /// `compilable` for each text alone (a unit per function), the work on
@@ -11420,6 +13107,7 @@ pub fn compilable_many_at(
             .unwrap_or(n);
         odd.push(bare.to_string());
     }
+    odd.extend(declared_members(&env));
     // Names as the unit spells them (`f.isra.0` is `f_isra_0`).
     let plain: HashMap<String, &str> = odd.iter().map(|n| (emit::ident(n), n.as_str())).collect();
     let real = |n: &str| -> String { plain.get(n).map_or(n.to_string(), |r| r.to_string()) };
@@ -11506,13 +13194,16 @@ pub fn compilable_many_at(
         }
         import_stdcall(ctx, n)
     };
+    let lib_function = |n: &str| ctx.lib_functions.get(real(n).as_str()).copied();
     let names = emit::Names {
         platform: Some(ctx.platform),
+        lib_function: &lib_function,
         proto: &proto,
         returns: &returns,
         float_ret: &float_ret,
         float_sig: &float_sig,
         ret_struct: &ret_struct,
+        natural: natural_structs(ctx),
         in_memory: &in_memory,
         global: &global,
         global_type: &global_type,
@@ -11668,6 +13359,12 @@ pub fn dump(
                 protos.insert(f.address, p.clone());
             }
         }
+    }
+    // (Each function the types of its own file, as in a project. Change
+    // 983.)
+    if !env.unit_defs.is_empty() {
+        let of = protos.iter().filter_map(|(a, p)| Some((*a, p.file.as_ref()?.to_string())));
+        ctx.set_unit_files(env.files_of(of));
     }
     ctx.set_types(std::sync::Arc::new(env));
     ctx.set_protos(protos);
@@ -12158,19 +13855,38 @@ pub(crate) fn signature_types(
             }
         }
     };
-    let method = cpp_method(sym, f.params.len(), mangled);
+    // (A thunk to a virtual function, `_ZThn8_...`: `this` first too, of a
+    // base inside the class, its bytes. It had the first argument's type:
+    // `wchar_t* a1` and `a1 - 4`. Change 1010, `KIRE_THUNK_THIS_OFF`.)
+    let thunk = (sym.starts_with("_ZTh") || sym.starts_with("_ZTv") || sym.starts_with("_ZTc"))
+        && !crate::switches::on("KIRE_THUNK_THIS_OFF");
+    // (A virtual one whatever it reads: 7-Zip's `ScanProgress(const
+    // CDirItemsStat&, const FString&, bool)`, whose last parameter nothing
+    // reads, had each of its types one too early. Change 1010,
+    // `KIRE_VIRTUAL_THIS_OFF`.)
+    let method = !thunk
+        && (cpp_method(sym, f.params.len(), mangled)
+            || sym.starts_with("_ZN")
+                && !crate::switches::on("KIRE_VIRTUAL_THIS_OFF")
+                && ctx.method_classes().contains_key(&start));
     let mut kinds: Vec<(Option<proto::CType>, bool, Option<u32>)> = Vec::new();
     if method {
         let Some((scope, _, _)) = method_scope(&d) else {
             return out;
         };
         kinds.push((class_ptr(scope), false, Some(4)));
+    } else if thunk {
+        kinds.push((Some(proto::pointer_to(proto::base_type("void", ptr), ptr)), false, Some(4)));
     }
     for a in &args {
         if a == "..." {
             break;
         }
-        kinds.push(arg(a));
+        let mut k = arg(a);
+        if let Some(t) = &mut k.0 {
+            t.wide_chars(ctx.abi.wchar);
+        }
+        kinds.push(k);
     }
     // Where each goes.
     let mut places: Vec<(ir::Loc, Option<proto::CType>)> = Vec::new();

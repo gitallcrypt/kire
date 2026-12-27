@@ -324,6 +324,46 @@
 # from walkcount.c (an array on the stack walked by a pointer in a loop
 # another counts; change 973):
 #   walkcount           x86-64 ELF (gcc -O2)
+# from runcause.c, runcause2.c, runcause-arm.s and runcause-a64.s (change
+# 976: functions that ran differently, by cause):
+#   runcause            x86-64 ELF (gcc -O2 -g)
+#   runcause2           x86-64 ELF (clang -O2 -g)
+#   runcause-arm        32-bit ARM ELF (zig cc, `pip install ziglang`)
+#   runcause-a64        AArch64 ELF (the same)
+# from batch977.c (change 977: what the batch at 976 found):
+#   batch977            x86-64 ELF (gcc -O2 -g)
+#   batch977-clang      x86-64 ELF (clang -O2 -g)
+# from flagcopies.c (changes 984 to 986: several bit fields at once, a
+# callback's `void *`, flags read once):
+#   flagcopies          x86-64 ELF (gcc -O2 -g)
+#   flagcopies-clang    x86-64 ELF (clang -O2 -g)
+# from vartypes.c (changes 989 and 990: variables typed by what they are given):
+#   vartypes            x86-64 ELF (gcc -O2 -g)
+#   vartypes-clang      x86-64 ELF (clang -O2 -g)
+# from rows.c (change 995: tables of structs walked and indexed):
+#   rows                x86-64 ELF (gcc -O2 -g)
+#   rows-clang          x86-64 ELF (clang -O2 -g)
+# from slots.c (change 1000: values kept on the stack in turn):
+#   slots               x86-64 ELF (gcc -O2 -g)
+#   slots-clang         x86-64 ELF (clang -O2 -g)
+# from members.c (change 982: sixteen bytes stored over several members):
+#   members             x86-64 ELF (gcc -O2 -g)
+#   members-clang       x86-64 ELF (clang -O2 -g)
+# from unions.c (change 981: members that are unions without a name):
+#   unions              x86-64 ELF (gcc -O2 -g)
+#   unions-clang        x86-64 ELF (clang -O2 -g)
+# from bitfields.c (change 980: bit fields by name):
+#   bitfields           x86-64 ELF (gcc -O2 -g)
+#   bitfields-clang     x86-64 ELF (clang -O2 -g)
+#   bitfields-a64       AArch64 ELF (zig cc -O2 -g)
+# from regvars.c (change 979: variables debug information has in registers):
+#   regvars             x86-64 ELF (gcc -O2 -g)
+#   regvars-a64         AArch64 ELF (zig cc -O2 -g)
+# from sameglobals.c, sameglobals2.c, sameglobals3.c (change 978: a struct
+# of one name in each file):
+#   sameglobals         x86-64 ELF (gcc -O2 -g)
+# from functypes.c (change 976: types declared inside functions):
+#   functypes           x86-64 ELF (gcc -O2 -g)
 # from narrowidx.c (change 972: byte arithmetic as an index, a value read
 # several times by one statement, arrays of arrays, a dropped parameter):
 #   narrowidx           x86-64 ELF (clang -O2 -g)
@@ -644,3 +684,63 @@ $a64 $a64exe trapa64.c $a64end -o "$out/trapa64"
 $a64 $a64exe deinta64.c $a64end -o "$out/deinta64"
 $a64 -g $a64exe stackarr.c $a64end -o "$out/stackarra64"
 clang --target=aarch64-linux-gnu -fuse-ld=lld -nostartfiles -nodefaultlibs $L/crt1.o $L/crti.o poola64.s $a64end -o "$out/poola64"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none runcause.c -o "$out/runcause" -lm
+clang -O2 -g -fno-stack-protector runcause2.c -o "$out/runcause2"
+gcc -O2 -g -fno-stack-protector functypes.c -o "$out/functypes"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none sameglobals.c sameglobals2.c sameglobals3.c -o "$out/sameglobals"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none regvars.c -o "$out/regvars"
+python3 -m ziglang cc -target aarch64-linux-gnu -O2 -g -shared -nostdlib -fPIC regvars.c -o "$out/regvars-a64"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none bitfields.c -o "$out/bitfields"
+clang -O2 -g -fno-stack-protector bitfields.c -o "$out/bitfields-clang"
+python3 -m ziglang cc -target aarch64-linux-gnu -O2 -g -shared -nostdlib -fPIC bitfields.c -o "$out/bitfields-a64"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none flagcopies.c -o "$out/flagcopies"
+clang -O2 -g -fno-stack-protector flagcopies.c -o "$out/flagcopies-clang"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none vartypes.c -o "$out/vartypes"
+clang -O2 -g -fno-stack-protector vartypes.c -o "$out/vartypes-clang"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none rows.c -o "$out/rows"
+clang -O2 -g -fno-stack-protector rows.c -o "$out/rows-clang"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none slots.c -o "$out/slots"
+clang -O2 -g -fno-stack-protector slots.c -o "$out/slots-clang"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none members.c -o "$out/members"
+clang -O2 -g -fno-stack-protector members.c -o "$out/members-clang"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none unions.c -o "$out/unions"
+clang -O2 -g -fno-stack-protector unions.c -o "$out/unions-clang"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none batch977.c -o "$out/batch977"
+clang -O2 -g -fno-stack-protector batch977.c -o "$out/batch977-clang"
+gcc -O2 -g -fno-stack-protector -fcf-protection=none byvalue.c -o "$out/byvalue"
+clang -O2 -g -fno-stack-protector byvalue.c -o "$out/byvalue-clang"
+zig="python3 -m ziglang cc -O2 -g -fno-sanitize=all -fno-stack-protector -nostdlib -static -Wl,-e,main"
+$zig -target arm-linux-gnueabihf -mcpu=cortex_a7 byvalue.c -o "$out/byvalue-arm"
+$zig -target aarch64-linux-gnu byvalue.c -o "$out/byvalue-a64"
+x86_64-w64-mingw32-gcc -O2 -g -w -nostdlib -Wl,-e,main -Wl,--defsym,__main=shifted byvalue.c -o "$out/byvalue-win64.exe"
+# (The MSVC ABI's, with a PDB: change 1007.)
+for a in i686:x86 x86_64:x64; do
+    n="$out/byvalue-${a#*:}"
+    clang --target=${a%:*}-pc-windows-msvc -msse2 -O2 -w -g -gcodeview -ffreestanding -c byvalue.c -o "$n.obj"
+    lld-link /nologo /debug /pdbaltpath:%_PDB% /entry:main /subsystem:console /nodefaultlib /force:unresolved "$n.obj" /pdb:"$n.pdb" /out:"$n.exe"
+    rm "$n.obj"
+done
+$zig -fno-vectorize -fno-unroll-loops -target arm-linux-gnueabihf -mcpu=cortex_a7 armops.c -o "$out/armops"
+python3 -m ziglang cc -target arm-linux-gnueabihf -mcpu=cortex_a7 -nostdlib -static runcause-arm.s -o "$out/runcause-arm"
+python3 -m ziglang cc -target aarch64-linux-gnu -nostdlib -static runcause-a64.s -o "$out/runcause-a64"
+# from cppunits.cpp (change 1010: C++ classes, references, operators and
+# `noexcept`), and cppret.cpp (methods returning a class, for the MSVC
+# ABI) and ehprolog.s (32-bit C++ frames set up by a shared prologue).
+g++ -O2 -g -fno-stack-protector -fdebug-prefix-map="$PWD"=. cppunits.cpp -o "$out/cppunits-gcc"
+clang++ -O2 -g -fdebug-prefix-map="$PWD"=. cppunits.cpp -o "$out/cppunits"
+for a in i686:x86 x86_64:x64 aarch64:arm64; do
+    n="cppret-${a#*:}"
+    case $a in i686*) safeseh=/safeseh:no ;; *) safeseh= ;; esac
+    clang --target=${a%:*}-pc-windows-msvc -O2 -g -gcodeview -gno-codeview-command-line -fno-exceptions -fdebug-compilation-dir=. -c cppret.cpp -o "$out/$n.obj"
+    (cd "$out" && lld-link /nologo /nodefaultlib /debug /pdbaltpath:%_PDB% /entry:entry /subsystem:console /Brepro $safeseh $n.obj /pdb:$n.pdb /out:$n.exe && rm $n.obj)
+done
+printf 'LIBRARY VCRUNTIME140.dll\nEXPORTS\n__CxxFrameHandler3\n' > "$out/v.def"
+llvm-dlltool -m i386 -d "$out/v.def" -l "$out/v.lib"
+clang --target=i686-pc-windows-msvc -c ehprolog.s -o "$out/ehprolog.obj"
+lld-link /nologo /nodefaultlib /entry:entry /subsystem:console /safeseh:no /Brepro "$out/ehprolog.obj" "$out/v.lib" /out:"$out/ehprolog.exe"
+rm "$out/v.def" "$out/v.lib" "$out/ehprolog.obj"
+
+# cppstd: from cppstd.cpp (change 1012: C++ with the standard library: a
+# stream member, vectors of values and of pointers, a deque, a unique_ptr,
+# a stringstream, a function's static object, an operator).
+g++ -O2 -g -fdebug-prefix-map="$PWD"=. cppstd.cpp -o "$out/cppstd"

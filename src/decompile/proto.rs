@@ -37,6 +37,34 @@ pub struct CType {
 }
 
 impl CType {
+    /// The `void` of a constructor MSVC compiled, which returns the object
+    /// all the same: `this`'s type noted, for where a caller uses it
+    /// (`returns_after_all`). Change 1010, `KIRE_CONSTRUCTORS_VOID`.
+    pub fn constructed(this: CType) -> CType {
+        CType { pointee: Some(Box::new(this)), ..CType::void() }
+    }
+
+    /// The type with `wchar_t` as wide as the platform has it.
+    pub fn with_wide_chars(mut self, wchar: u32) -> CType {
+        self.wide_chars(wchar);
+        self
+    }
+
+    /// `wchar_t` as wide as the platform has it (`Abi::wchar`: 4 bytes, an
+    /// `int`, on Unix), here and in what it points at.
+    pub fn wide_chars(&mut self, wchar: u32) {
+        if wchar == 4 {
+            let bare = self.text.trim_start_matches("const ").trim_start_matches("volatile ").trim();
+            if bare == "wchar_t" {
+                self.size = 4;
+                self.kind = TKind::Int;
+            }
+            if let Some(p) = &mut self.pointee {
+                p.wide_chars(wchar);
+            }
+        }
+    }
+
     pub fn void() -> CType {
         CType {
             text: "void".into(),
@@ -208,6 +236,21 @@ pub struct ProtoParam {
     pub unused: bool,
 }
 
+/// A variable of the function's (or of one inlined in it) in a register,
+/// with where it is: debug information's. Change 979.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProtoReg {
+    pub name: String,
+    pub ty: CType,
+    /// As the decompiler numbers them (`Loc::Reg`).
+    pub reg: u8,
+    /// The addresses it is there at (from, to: past the last).
+    pub ranges: Vec<(u64, u64)>,
+    /// How deep it is declared: the function's own first, then its blocks'
+    /// and those of what is inlined.
+    pub level: u8,
+}
+
 /// A function's prototype.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Proto {
@@ -230,6 +273,11 @@ pub struct Proto {
     /// Debug information's local variables on the stack (names and types
     /// for the decompiler's stack variables).
     pub locals: Vec<ProtoLocal>,
+    /// ... and those in registers.
+    pub regs: Vec<ProtoReg>,
+    /// The source file of its unit (not kept in a project, which has its
+    /// functions' files).
+    pub file: Option<std::sync::Arc<str>>,
     /// The result comes back in two registers (Rust's `&str`, `(u64,
     /// u64)`, `Option<usize>`): what each holds. Empty: `ret` in one.
     pub ret_parts: Vec<CType>,
@@ -239,10 +287,35 @@ pub struct Proto {
     pub param_parts: Vec<Vec<CType>>,
     /// `ret_parts` are the bytes of the struct `ret` (C), not two values.
     pub ret_struct: bool,
+    /// The result goes through a hidden pointer whatever its size (a PDB
+    /// says so of a C++ class with constructors). Change 1007.
+    pub ret_memory: bool,
 }
 
 impl Proto {
     pub fn to_json(&self) -> Value {
+        let mut v = self.to_json_();
+        if !self.regs.is_empty() {
+            v["regs"] = self
+                .regs
+                .iter()
+                .map(|r| {
+                    // (Each from where the one before ends.)
+                    let mut at = 0u64;
+                    let mut d: Vec<u64> = Vec::new();
+                    for &(a, b) in &r.ranges {
+                        d.extend([a.wrapping_sub(at), b.wrapping_sub(a)]);
+                        at = b;
+                    }
+                    json!({ "n": r.name, "t": r.ty.to_json(), "r": r.reg, "l": r.level, "a": d })
+                })
+                .collect::<Vec<_>>()
+                .into();
+        }
+        v
+    }
+
+    fn to_json_(&self) -> Value {
         json!({
             "ret": self.ret.to_json(),
             "params": self.params.iter().map(|p| {
@@ -259,6 +332,7 @@ impl Proto {
             "rp": self.ret_parts.iter().map(CType::to_json).collect::<Vec<_>>(),
             "pp": self.param_parts.iter().map(|v| v.iter().map(CType::to_json).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "rs": self.ret_struct,
+            "rm": self.ret_memory,
             "locals": self.locals.iter().map(|l| json!({
                 "o": l.offset, "n": l.name, "t": l.ty.to_json(), "p": l.after_prologue, "fp": l.from_fp,
             })).collect::<Vec<_>>(),
@@ -293,6 +367,7 @@ impl Proto {
             reg_args: v.get("ra").and_then(Value::as_u64).unwrap_or(0) as u8,
             regparm: v.get("rpm").and_then(Value::as_bool).unwrap_or(false),
             stdcall: false,
+            file: None,
             ret_parts: v
                 .get("rp")
                 .and_then(Value::as_array)
@@ -312,6 +387,32 @@ impl Proto {
                 })
                 .unwrap_or_default(),
             ret_struct: v.get("rs").and_then(Value::as_bool).unwrap_or(false),
+            ret_memory: v.get("rm").and_then(Value::as_bool).unwrap_or(false),
+            regs: v
+                .get("regs")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| {
+                            let mut at = 0u64;
+                            let d: Vec<u64> = r.get("a")?.as_array()?.iter().filter_map(Value::as_u64).collect();
+                            let mut ranges = Vec::with_capacity(d.len() / 2);
+                            for [gap, len] in d.as_chunks::<2>().0 {
+                                let from = at.wrapping_add(*gap);
+                                at = from.wrapping_add(*len);
+                                ranges.push((from, at));
+                            }
+                            Some(ProtoReg {
+                                name: r.get("n")?.as_str()?.to_string(),
+                                ty: CType::from_json(r.get("t")?)?,
+                                reg: r.get("r")?.as_u64()? as u8,
+                                level: r.get("l")?.as_u64()? as u8,
+                                ranges,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             locals: v
                 .get("locals")
                 .and_then(Value::as_array)
@@ -367,6 +468,45 @@ impl Proto {
             && !crate::switches::on("KIRE_PAIRS64_OFF")
     }
 
+    /// Is `t` a 16-byte Rust fat pointer (`&str`, `&[T]`, `&mut [T]`,
+    /// `&dyn Trait`, `*const [T]`, etc.)? In the Rust ABI, fat pointers are
+    /// `ScalarPair`s passed and returned in two registers even on Win64
+    /// (never by hidden pointer or `sret`).
+    pub fn is_rust_fat_ptr(t: &CType) -> bool {
+        if t.kind != TKind::Aggregate || t.size != 16 {
+            return false;
+        }
+        let s = t.text.trim();
+        matches!(
+            s,
+            "ref$<str$>"
+                | "ref_mut$<str$>"
+                | "ptr_const$<str$>"
+                | "ptr_mut$<str$>"
+                | "&str"
+                | "&mut str"
+                | "*const str"
+                | "*mut str"
+        ) || [
+            "ref$<slice2$<",
+            "ref_mut$<slice2$<",
+            "ptr_const$<slice2$<",
+            "ptr_mut$<slice2$<",
+            "ref$<dyn$",
+            "ref_mut$<dyn$",
+            "ptr_const$<dyn$",
+            "ptr_mut$<dyn$",
+            "&[",
+            "&mut [",
+            "*const [",
+            "*mut [",
+            "&dyn ",
+            "&mut dyn ",
+        ]
+        .iter()
+        .any(|p| s.starts_with(p))
+    }
+
     /// Is a parameter of this type passed by its address (a copy the
     /// caller makes): Win64's structs of other sizes than 1, 2, 4 and 8
     /// bytes, AArch64's larger than 16 (`SDL_GUID guid` arrives as a
@@ -374,6 +514,7 @@ impl Proto {
     pub fn by_address(conv: Conv, t: &CType) -> bool {
         t.kind == TKind::Aggregate
             && t.size > 0
+            && !Self::is_rust_fat_ptr(t)
             && match conv {
                 Conv::Win64 => !matches!(t.size, 1 | 2 | 4 | 8),
                 Conv::Aapcs64 | Conv::GoArm64 => t.size > 16,
@@ -382,12 +523,37 @@ impl Proto {
             && !crate::switches::on("KIRE_STRUCT_BY_ADDRESS_OFF")
     }
 
+    /// Is parameter `i` passed by its address? (AArch64: not one of up to
+    /// four `double`s, in a vector register each. Change 1004.)
+    pub fn param_by_address(&self, conv: Conv, i: usize) -> bool {
+        self.params.get(i).is_some_and(|p| Self::by_address(conv, &p.ty))
+            && !(conv == Conv::Aapcs64 && self.param_parts.get(i).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// Are the structs a call's registers have no room for followed where
+    /// they are on the stack (`stack_structs`)? x86-64 System V, and AArch64
+    /// since change 1004.
+    pub fn structs_on_stack(conv: Conv) -> bool {
+        match conv {
+            Conv::SysV => !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF"),
+            Conv::Aapcs64 => !crate::switches::on("KIRE_A64_STRUCT_PARTS_OFF"),
+            Conv::Aapcs32 => !crate::switches::on("KIRE_ARM_STRUCT_PARTS_OFF"),
+            _ => false,
+        }
+    }
+
+    /// Are 32-bit x86's structs of up to 8 bytes by value structs where
+    /// they are on the stack, not numbers? Since change 1007.
+    pub fn small_structs32() -> bool {
+        !crate::switches::on("KIRE_X86_SMALL_STRUCTS_OFF")
+    }
+
     /// Does the function return its result through a hidden pointer (a
     /// struct too big for registers)?
     pub fn returns_in_memory(&self, conv: Conv) -> bool {
         self.ret_parts.is_empty()
             && self.ret.kind == TKind::Aggregate
-            && match conv {
+            && (self.ret_memory || match conv {
                 Conv::SysV => self.ret.size > 16,
                 Conv::Win64 => !matches!(self.ret.size, 1 | 2 | 4 | 8),
                 Conv::Aapcs64 => self.ret.size > 16,
@@ -395,7 +561,74 @@ impl Proto {
                 Conv::Cdecl32 => self.ret.size > 8,
                 // Go spreads results over registers, or the stack.
                 Conv::GoAmd64 | Conv::GoArm64 => false,
+            })
+    }
+
+    /// For C that compiles: a C++ class returned through a hidden pointer
+    /// where C returns a struct of its size in registers (7-Zip's 16-byte
+    /// `UString` on x86-64), with the pointer said: `UString* f(UString*
+    /// result, ...)`, the same registers. (Not on AArch64, whose x8 C has
+    /// no parameter in.) Change 1010, `KIRE_HIDDEN_RESULT_UNSAID`.
+    pub fn result_said(self, conv: Conv) -> Proto {
+        if let Some(at) = self.result_place(conv) {
+            let mut p = Proto { ret_memory: false, ..self };
+            let to = pointer_to(p.ret.clone(), if conv == Conv::Cdecl32 { 4 } else { 8 });
+            p.ret = to.clone();
+            p.params.insert(at, ProtoParam { name: Some("result".into()), ty: to, ..Default::default() });
+            if !p.param_parts.is_empty() {
+                p.param_parts.insert(at, Vec::new());
             }
+            return p;
+        }
+        if !self.ret_memory
+            || !self.ret_parts.is_empty()
+            || self.ret.kind != TKind::Aggregate
+            || !matches!(conv, Conv::SysV | Conv::Win64 | Conv::Cdecl32)
+            || conv == Conv::Cdecl32 && self.reg_args != 0
+            || crate::switches::on("KIRE_HIDDEN_RESULT_UNSAID")
+        {
+            return self;
+        }
+        let by_c = Proto { ret_memory: false, ..self.clone() };
+        // (32-bit x86: Linux's C returns every struct through memory.)
+        if by_c.returns_in_memory(conv) || conv == Conv::Cdecl32 && self.source != "pdb" {
+            return self;
+        }
+        let mut p = by_c;
+        let to = pointer_to(p.ret.clone(), if conv == Conv::Cdecl32 { 4 } else { 8 });
+        p.ret = to.clone();
+        p.params.insert(
+            0,
+            ProtoParam { name: Some("result".into()), ty: to, ..Default::default() },
+        );
+        if !p.param_parts.is_empty() {
+            p.param_parts.insert(0, Vec::new());
+        }
+        p
+    }
+
+    /// Where among the parameters MSVC passes the pointer to a class a
+    /// function returns, where that isn't what `locations` takes: after
+    /// `this` (rdx, x1, the second stack word), in ecx for `__fastcall`,
+    /// in x0 on ARM64 (x8 is C's structs' only). `result_said` puts it
+    /// there, in the readable view too, whose body had `this` for both:
+    /// 7-Zip's `UString CReparseAttr::GetPath() const`, and every other
+    /// method returning a class. Change 1010, `KIRE_MSVC_RESULT_FIRST`.
+    pub fn result_place(&self, conv: Conv) -> Option<usize> {
+        if self.source != "pdb"
+            || self.regparm
+            || !self.returns_in_memory(conv)
+            || crate::switches::on("KIRE_MSVC_RESULT_FIRST")
+        {
+            return None;
+        }
+        let this = self.params.first().is_some_and(|p| p.name.as_deref() == Some("this"));
+        match conv {
+            Conv::Cdecl32 if self.reg_args == 2 && !this => Some(0),
+            Conv::Win64 | Conv::Cdecl32 if this => Some(1),
+            Conv::Aapcs64 if self.ret_memory => Some(usize::from(this)),
+            _ => None,
+        }
     }
 
     /// Where each parameter arrives (`None`: in a way the decompiler
@@ -411,6 +644,38 @@ impl Proto {
     /// register it arrives in (empty: not in registers).
     pub fn part_locations(&self, conv: Conv, int_regs: &[u8], float_regs: &[u8]) -> Vec<Vec<Loc>> {
         self.place(conv, int_regs, float_regs).1
+    }
+
+    /// What each register holds of a struct in registers: the offset, the
+    /// width, and whether it is floating point. (x86-64: eight bytes in
+    /// each; AArch64: a vector register for each floating point member.)
+    /// Nothing where one is floating point with
+    /// `KIRE_STRUCT_FLOAT_PARTS_OFF`, as before change 1003.
+    pub fn part_places(conv: Conv, parts: &[CType], size: u32) -> Vec<(i64, u8, bool)> {
+        if parts.iter().any(CType::is_float) && crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF") {
+            return Vec::new();
+        }
+        let packed = matches!(conv, Conv::Aapcs64 | Conv::Aapcs32) && parts.iter().all(CType::is_float);
+        // (32-bit ARM: a word in each.)
+        let word: u8 = if matches!(conv, Conv::Aapcs32 | Conv::Cdecl32) { 4 } else { 8 };
+        let mut at = 0;
+        parts
+            .iter()
+            .map(|t| {
+                // (The last one only what is left of the struct: 4 of one
+                // of 12 bytes. Written as 8, past its end, clang left the
+                // store out.)
+                let left = i64::from(size) - at;
+                let w = match left {
+                    _ if t.is_float() => t.size as u8,
+                    1 | 2 | 4 if !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF") => left as u8,
+                    _ => word,
+                };
+                let p = (at, w, t.is_float());
+                at += if packed { i64::from(t.size) } else { i64::from(word) };
+                p
+            })
+            .collect()
     }
 
     /// 32-bit x86: for each struct over 8 bytes passed by value (x86-64
@@ -503,6 +768,84 @@ impl Proto {
                     };
                     Some(Loc::Reg(order[(ni - 1).min(2)]))
                 }
+                // (Without its words, a prototype kept by an older analysis:
+                // one of up to 8 bytes as a number, as it was.)
+                Conv::Aapcs32
+                    if p.ty.kind == TKind::Aggregate
+                        && Self::structs_on_stack(conv)
+                        && (size > 8 || self.param_parts.get(i).is_some_and(|v| !v.is_empty())) =>
+                {
+                    let parts = self.param_parts.get(i).cloned().unwrap_or_default();
+                    let words = ((size + 3) / 4) as usize;
+                    let mut whole_on_stack = |stack: &mut i64, even: bool| {
+                        if even {
+                            *stack = (*stack + 7) / 8 * 8;
+                        }
+                        structs_out[i] = Some(*stack);
+                        *stack += 4 * words as i64;
+                        None
+                    };
+                    if let Some(t) = parts.first().filter(|t| t.is_float()) {
+                        // Vector registers one after another, or none (and
+                        // none for what comes after).
+                        let step = (t.size / 4) as usize;
+                        let n = parts.len() * step;
+                        match (0..=16 - n).step_by(step).find(|&k| vfp_used[k..k + n].iter().all(|u| !u)) {
+                            Some(k) => {
+                                vfp_used[k..k + n].fill(true);
+                                let regs: Vec<Loc> = (0..parts.len())
+                                    .map(|j| {
+                                        Loc::Reg(if step == 1 {
+                                            super::arm32::S0 + (k + j) as u8
+                                        } else {
+                                            super::arm32::D0 + (k / 2 + j) as u8
+                                        })
+                                    })
+                                    .collect();
+                                let first = regs[0];
+                                parts_out.resize(i, Vec::new());
+                                parts_out.push(regs);
+                                Some(first)
+                            }
+                            None => {
+                                vfp_used = [true; 16];
+                                whole_on_stack(&mut stack, step == 2)
+                            }
+                        }
+                    } else {
+                        let even = parts.first().is_some_and(|t| t.text == EVEN_WORD);
+                        if even && ni % 2 == 1 {
+                            ni += 1;
+                        }
+                        let left = int_regs.len().saturating_sub(ni);
+                        if words <= left || left > 0 && stack == 0 {
+                            // (What the registers have no room for: on the
+                            // stack, from its start.)
+                            let regs: Vec<Loc> = (0..words)
+                                .map(|j| {
+                                    if j < left {
+                                        Loc::Reg(int_regs[ni + j])
+                                    } else {
+                                        Loc::Stack(4 * (j - left) as i64, 4)
+                                    }
+                                })
+                                .collect();
+                            ni += words.min(left);
+                            stack += 4 * words.saturating_sub(left) as i64;
+                            if parts.is_empty() {
+                                None
+                            } else {
+                                let first = regs[0];
+                                parts_out.resize(i, Vec::new());
+                                parts_out.push(regs);
+                                Some(first)
+                            }
+                        } else {
+                            ni = int_regs.len();
+                            whole_on_stack(&mut stack, even)
+                        }
+                    }
+                }
                 Conv::Aapcs32 => {
                     if p.ty.is_float() {
                         let found = if size == 8 {
@@ -576,7 +919,9 @@ impl Proto {
                     }
                 }
                 Conv::Cdecl32 => {
-                    if p.ty.kind == TKind::Aggregate && size > 8 {
+                    // (Up to 8 bytes too: change 1007,
+                    // `KIRE_X86_SMALL_STRUCTS_OFF`, a number.)
+                    if p.ty.kind == TKind::Aggregate && (size > 8 || p.ty.size > 0 && Self::small_structs32()) {
                         structs_out[i] = Some(stack);
                         stack += (size + 3) / 4 * 4;
                         None
@@ -585,16 +930,42 @@ impl Proto {
                     }
                 }
                 Conv::Win64 => {
-                    // One slot per parameter, whatever its kind.
-                    let slot = i + ni;
-                    if slot < 4 {
-                        Some(Loc::Reg(if p.ty.is_float() {
-                            float_regs[slot]
-                        } else {
-                            int_regs[slot]
-                        }))
+                    // One slot per parameter, whatever its kind — except
+                    // Rust ScalarPair fat pointers (`&str`, `&[T]`, `&dyn T`)
+                    // whose `param_parts` occupy two consecutive Win64 slots.
+                    if let Some(parts) = self.param_parts.get(i).filter(|v| !v.is_empty()) {
+                        let mut regs = Vec::with_capacity(parts.len());
+                        for (k, t) in parts.iter().enumerate() {
+                            let slot = i + ni + k;
+                            let l = if slot < 4 {
+                                Loc::Reg(if t.is_float() {
+                                    float_regs[slot]
+                                } else {
+                                    int_regs[slot]
+                                })
+                            } else {
+                                let l = Loc::Stack(stack, 8);
+                                stack += 8;
+                                l
+                            };
+                            regs.push(l);
+                        }
+                        ni += parts.len() - 1;
+                        let first = regs[0];
+                        parts_out.resize(i, Vec::new());
+                        parts_out.push(regs);
+                        Some(first)
                     } else {
-                        on_stack(&mut stack)
+                        let slot = i + ni;
+                        if slot < 4 {
+                            Some(Loc::Reg(if p.ty.is_float() {
+                                float_regs[slot]
+                            } else {
+                                int_regs[slot]
+                            }))
+                        } else {
+                            on_stack(&mut stack)
+                        }
                     }
                 }
                 Conv::SysV | Conv::Aapcs64 | Conv::GoAmd64 | Conv::GoArm64 => {
@@ -610,11 +981,18 @@ impl Proto {
                         } else {
                             on_stack(&mut stack)
                         }
-                    } else if p.ty.kind == TKind::Aggregate && size > 16 {
+                    } else if p.ty.kind == TKind::Aggregate
+                        && size > 16
+                        && !(conv == Conv::Aapcs64 && self.param_parts.get(i).is_some_and(|v| !v.is_empty()))
+                    {
                         if conv == Conv::Aapcs64 && ni < int_regs.len() {
                             // Passed by reference.
                             ni += 1;
                             Some(Loc::Reg(int_regs[ni - 1]))
+                        } else if conv == Conv::Aapcs64 && Self::structs_on_stack(conv) {
+                            // (Its address on the stack.)
+                            stack += 8;
+                            Some(Loc::Stack(stack - 8, 8))
                         } else {
                             if conv == Conv::SysV {
                                 structs_out[i] = Some(stack);
@@ -624,9 +1002,8 @@ impl Proto {
                         }
                     } else if p.ty.kind == TKind::Aggregate
                         && size > 8
-                        && conv == Conv::SysV
+                        && Self::structs_on_stack(conv)
                         && !self.fits_registers(i, int_regs.len().saturating_sub(ni), float_regs.len().min(8).saturating_sub(nf))
-                        && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF")
                     {
                         // (Two eight bytes and too few registers left: all
                         // of it on the stack, as a larger one: `f(st, a, b,
@@ -635,6 +1012,15 @@ impl Proto {
                         // Change 969.)
                         structs_out[i] = Some(stack);
                         stack += (size + 7) / 8 * 8;
+                        // (AArch64: once one doesn't fit, none after it goes
+                        // in registers of that kind.)
+                        if conv == Conv::Aapcs64 {
+                            if self.param_parts.get(i).and_then(|v| v.first()).is_some_and(CType::is_float) {
+                                nf = max_f;
+                            } else {
+                                ni = int_regs.len();
+                            }
+                        }
                         None
                     } else if let Some(parts) = self.param_parts.get(i).filter(|v| !v.is_empty()) {
                         // Each eight bytes in an integer or a vector
@@ -661,6 +1047,13 @@ impl Proto {
                         } else {
                             let l = on_stack(&mut stack);
                             stack += (size + 7) / 8 * 8 - 8;
+                            if conv == Conv::Aapcs64 && Self::structs_on_stack(conv) {
+                                if nfl > 0 {
+                                    nf = max_f;
+                                } else {
+                                    ni = int_regs.len();
+                                }
+                            }
                             l
                         }
                     } else {
@@ -680,6 +1073,10 @@ impl Proto {
         (out, parts_out, structs_out)
     }
 }
+
+/// The type of each word of a 32-bit ARM struct aligned to eight bytes
+/// (`Proto::param_parts`), which starts at an even register.
+pub const EVEN_WORD: &str = "uint32_t even";
 
 /// Prototypes of common C library, POSIX and Windows functions, for calls
 /// to imports (and to statically linked copies found by name).
@@ -715,7 +1112,11 @@ pub fn returns_after_all(p: &mut Proto, ret: CType) {
     if !p.ret.is_void() {
         return;
     }
-    p.ret = ret;
+    // (A constructor's, MSVC's: the object, `CType::constructed`.)
+    p.ret = match p.ret.pointee.take() {
+        Some(this) => *this,
+        None => ret,
+    };
     p.ret_parts.clear();
     p.source = match p.source {
         "dwarf" => "dwarf-ret",
@@ -850,26 +1251,12 @@ pub fn library(name: &str, ptr: u32) -> Option<Proto> {
     {
         return Some(p.clone());
     }
-    // Rust v0-mangled allocator shims (`_RNvCs..._7___rustc11___rdl_alloc` -> `__rust_alloc`).
-    if n.starts_with("_R") {
-        let rust_alloc = if n.ends_with("___rdl_alloc") || n.ends_with("___rust_alloc") {
-            Some("__rust_alloc")
-        } else if n.ends_with("___rdl_alloc_zeroed") || n.ends_with("___rust_alloc_zeroed") {
-            Some("__rust_alloc_zeroed")
-        } else if n.ends_with("___rdl_dealloc") || n.ends_with("___rust_dealloc") {
-            Some("__rust_dealloc")
-        } else if n.ends_with("___rdl_realloc") || n.ends_with("___rust_realloc") {
-            Some("__rust_realloc")
-        } else if n.ends_with("___rust_alloc_error_handler") {
-            Some("__rust_alloc_error_handler")
-        } else {
-            None
-        };
-        if let Some(key) = rust_alloc
-            && let Some(p) = table.get(key)
-        {
-            return Some(p.clone());
-        }
+    // Rust v0-mangled (`_R...`) and legacy (`_ZN...`) stdlib / allocator /
+    // panic functions whose exact signatures are known across all platforms.
+    if (n.starts_with("_R") || n.starts_with("_ZN"))
+        && let Some(p) = rust_stdlib_proto(n, ptr, table)
+    {
+        return Some(p);
     }
     let chk = bare.strip_suffix("_chk")?;
     let p = table.get(chk)?;
@@ -917,6 +1304,96 @@ pub fn library(name: &str, ptr: u32) -> Option<Proto> {
     Some(p)
 }
 
+fn rust_stdlib_proto(n: &str, ptr: u32, table: &HashMap<String, Proto>) -> Option<Proto> {
+    // Fast path for Rust v0 allocator shims (`_RNvCs..._7___rustc11___rdl_alloc`).
+    if n.starts_with("_R") {
+        let rust_alloc = if n.ends_with("___rdl_alloc") || n.ends_with("___rust_alloc") {
+            Some("__rust_alloc")
+        } else if n.ends_with("___rdl_alloc_zeroed") || n.ends_with("___rust_alloc_zeroed") {
+            Some("__rust_alloc_zeroed")
+        } else if n.ends_with("___rdl_dealloc") || n.ends_with("___rust_dealloc") {
+            Some("__rust_dealloc")
+        } else if n.ends_with("___rdl_realloc") || n.ends_with("___rust_realloc") {
+            Some("__rust_realloc")
+        } else if n.ends_with("___rust_alloc_error_handler") {
+            Some("__rust_alloc_error_handler")
+        } else {
+            None
+        };
+        if let Some(key) = rust_alloc
+            && let Some(p) = table.get(key)
+        {
+            return Some(p.clone());
+        }
+    }
+    let d = crate::symbols::demangle(n);
+    // Strip trailing `::h<16-hex>` disambiguator if present.
+    let base = match d.rsplit_once("::h") {
+        Some((b, h)) if h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit()) => b,
+        _ => d.as_str(),
+    };
+    let decl = match base {
+        "core::option::expect_failed" | "core::panicking::panic" => {
+            "void f(const char* msg, size_t msg_len, const void* loc)"
+        }
+        "core::option::unwrap_failed" | "core::panicking::panic_explicit" => {
+            "void f(const void* loc)"
+        }
+        "core::result::unwrap_failed" => {
+            "void f(const char* msg, size_t msg_len, const void* err, const void* vtable, const void* loc)"
+        }
+        "core::panicking::panic_fmt" => {
+            "void f(const void* fmt_template, const void* args, const void* loc)"
+        }
+        "core::panicking::panic_nounwind" => "void f(const char* msg, size_t msg_len)",
+        "core::panicking::panic_bounds_check"
+        | "core::slice::index::slice_end_index_len_fail"
+        | "core::slice::index::slice_start_index_len_fail"
+        | "core::slice::index::slice_index_order_fail" => {
+            "void f(size_t index, size_t len, const void* loc)"
+        }
+        "std::io::stdio::_print" | "std::io::stdio::_eprint" => {
+            "void f(const void* fmt_template, const void* args)"
+        }
+        "alloc::fmt::format::format_inner" | "alloc::fmt::format" => {
+            "void f(void* out, const void* fmt_template, const void* args)"
+        }
+        "core::fmt::write" => {
+            "int f(void* out, const void* vtable, const void* fmt_template, const void* args)"
+        }
+        "<std::fs::OpenOptions>::_open" => {
+            let mut p = parse_decl("void f(const void* self, const char* path, size_t len)", ptr)?.1;
+            let word = base_type("uint64_t", ptr);
+            p.ret = base_type("uint64_t", ptr);
+            p.ret_parts = vec![word.clone(), word];
+            return Some(p);
+        }
+        "std::env::args_os" | "std::env::args" => "void f(void* out)",
+        "<std::env::Args as core::iter::traits::iterator::Iterator>::next"
+        | "<std::env::ArgsOs as core::iter::traits::iterator::Iterator>::next" => {
+            "void f(void* out, void* iter)"
+        }
+        "alloc::string::String::push_str" => "void f(void* self, const char* s, size_t len)",
+        "core::slice::index::slice_error_fail" => {
+            "void f(const char* s, size_t len, size_t index, const void* loc)"
+        }
+        "alloc::raw_vec::handle_error" => "void f(const void* err)",
+        _ if base.starts_with("core::panicking::assert_failed") => {
+            "void f(int kind, const void* left, const void* right, const void* msg_opt, const void* loc)"
+        }
+        _ if base.starts_with("core::panicking::panic_const::panic_const_") => {
+            "void f(const void* loc)"
+        }
+        _ if base == "std::panicking::begin_panic::<&str>"
+            || base == "std::rt::begin_panic::<&str>" =>
+        {
+            "void f(const char* msg, size_t msg_len, const void* loc)"
+        }
+        _ => return None,
+    };
+    parse_decl(decl, ptr).map(|(_, p)| p)
+}
+
 fn parse_table(ptr: u32) -> HashMap<String, Proto> {
     let mut out = HashMap::default();
     for line in LIBRARY.lines() {
@@ -947,9 +1424,12 @@ pub fn parse_decl(line: &str, ptr: u32) -> Option<(String, Proto)> {
         regparm: false,
         stdcall: false,
         locals: Vec::new(),
+            regs: Vec::new(),
+            file: None,
         ret_parts: Vec::new(),
         param_parts: Vec::new(),
         ret_struct: false,
+        ret_memory: false,
     };
     for a in top_level(args) {
         let a = a.trim();
@@ -1095,6 +1575,7 @@ pub fn pointer_to(t: CType, ptr: u32) -> CType {
 
 /// A named base type or typedef from protos.txt (unknown names: a struct,
 /// only used through pointers there).
+/// (`wchar_t` as Windows has it, 2 bytes: `CType::wide_chars` for others.)
 pub fn base_type(text: &str, ptr: u32) -> CType {
     let t = text.trim();
     let bare = t
@@ -1309,5 +1790,67 @@ mod declare_tests {
         );
         assert_eq!(declare_text("int", "f(int a)"), "int f(int a)");
         assert_eq!(declare_text("void (*)()", "f(int a)"), "void (*f(int a))()");
+    }
+
+    #[test]
+    fn rust_fat_ptr_and_stdlib_protos() {
+        use super::*;
+        let str_ty = CType {
+            text: "ref$<str$>".into(),
+            size: 16,
+            kind: TKind::Aggregate,
+            pointee: None,
+        };
+        assert!(Proto::is_rust_fat_ptr(&str_ty));
+        assert!(!Proto::by_address(Conv::Win64, &str_ty));
+
+        let word = base_type("uint64_t", 8);
+        let p = Proto {
+            ret: str_ty.clone(),
+            params: vec![
+                ProtoParam {
+                    name: Some("s".into()),
+                    ty: str_ty,
+                    ..Default::default()
+                },
+                ProtoParam {
+                    name: Some("n".into()),
+                    ty: word.clone(),
+                    ..Default::default()
+                },
+            ],
+            ret_parts: vec![word.clone(), word.clone()],
+            param_parts: vec![vec![word.clone(), word], Vec::new()],
+            ret_struct: true,
+            ret_memory: false,
+            ..Default::default()
+        };
+        assert!(!p.returns_in_memory(Conv::Win64));
+        let int_regs = [1u8, 2, 8, 9];
+        let float_regs = [16u8, 17, 18, 19];
+        assert_eq!(
+            p.locations(Conv::Win64, &int_regs, &float_regs),
+            vec![Some(Loc::Reg(1)), Some(Loc::Reg(8))]
+        );
+        assert_eq!(
+            p.part_locations(Conv::Win64, &int_regs, &float_regs),
+            vec![vec![Loc::Reg(1), Loc::Reg(2)], Vec::new()]
+        );
+
+        let expect = library("_RNvNtCs8xEFJqa6dYS_4core6option13expect_failed", 8).unwrap();
+        assert_eq!(expect.params.len(), 3);
+        assert_eq!(expect.params[2].name.as_deref(), Some("loc"));
+
+        let bounds = library("_RNvNtCs8xEFJqa6dYS_4core9panicking18panic_bounds_check", 8).unwrap();
+        assert_eq!(bounds.params.len(), 3);
+        assert_eq!(bounds.params[0].name.as_deref(), Some("index"));
+
+        let begin = library("_RINvNtCse0R8cuyqEa_3std9panicking11begin_panicReEB4_", 8).unwrap();
+        assert_eq!(begin.params.len(), 3);
+        assert_eq!(begin.params[2].name.as_deref(), Some("loc"));
+
+        let print = library("_ZN3std2io5stdio6_print17h0123456789abcdefE", 8).unwrap();
+        assert_eq!(print.params.len(), 2);
+        assert_eq!(print.params[0].name.as_deref(), Some("fmt_template"));
     }
 }

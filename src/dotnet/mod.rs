@@ -239,6 +239,7 @@ pub struct GenericParam {
     pub flags: u16,
     pub owner: Token,
     pub name: String,
+    pub constraints: Vec<Token>,
 }
 
 #[derive(Clone, Debug)]
@@ -395,6 +396,50 @@ impl Assembly {
             .collect();
         list.sort_by_key(|g| g.number);
         list.into_iter().map(|g| g.name.clone()).collect()
+    }
+
+    /// Format C# `where T : ...` clauses for a generic TypeDef or MethodDef.
+    pub fn format_generic_constraints(
+        &self,
+        owner: Token,
+        type_gen: &[String],
+        method_gen: &[String],
+    ) -> String {
+        let mut list: Vec<&GenericParam> = self
+            .generic_params
+            .iter()
+            .filter(|g| g.owner == owner)
+            .collect();
+        list.sort_by_key(|g| g.number);
+        let mut out = String::new();
+        for gp in list {
+            let is_class = (gp.flags & 0x0004) != 0;
+            let is_struct = (gp.flags & 0x0008) != 0;
+            let is_new = (gp.flags & 0x0010) != 0;
+            let mut parts: Vec<String> = Vec::new();
+            if is_struct {
+                parts.push("struct".into());
+            } else if is_class {
+                parts.push("class".into());
+            }
+            for &ctok in &gp.constraints {
+                let full = self.full_type_name_with_gen(ctok, type_gen, method_gen);
+                if is_struct && full == "System.ValueType" {
+                    continue;
+                }
+                let cname = self.short_type_name_with_gen(ctok, type_gen, method_gen);
+                if !cname.is_empty() && cname != "object" {
+                    parts.push(cname);
+                }
+            }
+            if is_new && !is_struct {
+                parts.push("new()".into());
+            }
+            if !parts.is_empty() {
+                out.push_str(&format!(" where {} : {}", gp.name, parts.join(", ")));
+            }
+        }
+        out
     }
 
     /// Parameter names for a `MethodDef` (1-based `sequence` -> name).
@@ -1469,6 +1514,7 @@ fn parse_tables(
                         flags,
                         owner,
                         name,
+                        constraints: Vec::new(),
                     });
                 }
             }
@@ -1483,8 +1529,16 @@ fn parse_tables(
                 }
             }
             TBL_GENERIC_PARAM_CONSTRAINT => {
-                let row = sz_tbl(TBL_GENERIC_PARAM) + (if w_tdr { 4 } else { 2 });
-                cur.skip(n as usize * row);
+                let w_gp = tbl_w(TBL_GENERIC_PARAM);
+                for _ in 0..n {
+                    let owner_row = cur.idx(w_gp);
+                    let constraint = decode_coded(cur.idx(w_tdr), CI_TYPEDEF_OR_REF, 2);
+                    if owner_row >= 1
+                        && let Some(gp) = generic_params.get_mut((owner_row - 1) as usize)
+                    {
+                        gp.constraints.push(constraint);
+                    }
+                }
             }
             _ => {
                 // Unknown future table — stop reading further tables.

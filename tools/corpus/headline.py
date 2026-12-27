@@ -5,6 +5,8 @@ side by side (tools/difftest), how many behave the same. Per kind of
 copy measured (with debug information, symbols only, stripped).
 
     python3 tools/corpus/headline.py tools/corpus/out/result.json [OLD.json]
+    python3 tools/corpus/headline.py --only arm64 FILE [OLD.json]   (its AArch64 builds; --not arm64: the rest)
+    python3 tools/corpus/headline.py --not jsoncpp FILE [OLD.json]  (without one program's, or --only it)
 
 Since change 502 also by where the functions came from (the program's
 own code, library code linked in, code the compiler made), from the
@@ -121,9 +123,31 @@ def readability_line(r, rc):
             print(f"  {'':<12} reads like machine code, {view}: {readability.describe(t)}")
 
 
+def load(fn, only, without):
+    """The results, of the configurations whose name starts with `only`,
+    without those starting with `without`."""
+    r = json.load(open(fn))
+    if only or without:
+        for k in ("binaries", "recompile", "symbols_only", "stripped"):
+            if isinstance(r.get(k), dict):
+                r[k] = {b: v for b, v in r[k].items()
+                        if (not only or named(b, only)) and not (without and named(b, without))}
+    return r
+
+
+def named(build, name):
+    """`arm64-O2/jq` is of `arm64` and of `jq`."""
+    return build.startswith(name) or build.split("/")[-1] == name
+
+
 def main():
-    for fn in sys.argv[1:]:
-        r = json.load(open(fn))
+    argv, opts = sys.argv[1:], {"--only": None, "--not": None}
+    while len(argv) > 1 and argv[0] in opts:
+        opts[argv[0]] = argv[1]
+        argv = argv[2:]
+    only, without = opts["--only"], opts["--not"]
+    for fn in argv:
+        r = load(fn, only, without)
         print(fn)
         found_line(r)
         for name, rc in kinds(r):
@@ -157,9 +181,9 @@ def main():
                         c[k] = c.get(k, 0) + n
                 print(f"  {'':<12} the solver on {asked} without a verdict: {c.get('same', 0)} the same, "
                       f"{c.get('differ', 0)} differ, {c.get('unknown', 0)} unknown, {c.get('not handled', 0)} not handled")
-    if len(sys.argv) == 3:
-        print(f"{sys.argv[1]} against {sys.argv[2]}")
-        common(json.load(open(sys.argv[1])), json.load(open(sys.argv[2])))
+    if len(argv) == 2:
+        print(f"{argv[0]} against {argv[1]}")
+        common(load(argv[0], only, without), load(argv[1], only, without))
 
 
 def found_line(r):

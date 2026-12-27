@@ -176,7 +176,7 @@ pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
     let flags = r.u8()?;
     r.be = (flags & BCDUMP_F_BE) != 0;
     let stripped = (flags & BCDUMP_F_STRIP) != 0;
-    let _fr2 = (flags & BCDUMP_F_FR2) != 0;
+    let fr2 = (flags & BCDUMP_F_FR2) != 0;
 
     let chunk_name = if !stripped {
         let len = r.uleb128()? as usize;
@@ -397,6 +397,8 @@ pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
             last_line_defined: firstline + numline,
             num_params,
             is_vararg: (pflags & PROTO_VARARG) != 0,
+            needs_arg: false,
+            is_fr2: fr2,
             max_stack_size: framesize,
             code_offset,
             code,
@@ -658,17 +660,27 @@ pub fn proto_calls(proto: &LuaProto, version: LuaVersion) -> Vec<LuaCallSite> {
 // LuaJIT 2.0 / 2.1 Decompiler
 // ---------------------------------------------------------------------------
 
-fn lj_reg_name(proto: &LuaProto, r: u8) -> String {
-    if (r as usize) < proto.num_params as usize {
+fn lj_reg_name(proto: &LuaProto, r: u8, parent_uvs: &[String]) -> String {
+    let mut base = if (r as usize) < proto.num_params as usize {
         if let Some(lv) = proto.local_vars.get(r as usize)
             && lv.start_pc == 0
             && !lv.name.starts_with('(')
         {
-            return lv.name.clone();
+            lv.name.clone()
+        } else {
+            format!("a{r}")
         }
-        return format!("a{r}");
+    } else {
+        format!("v{r}")
+    };
+    if parent_uvs.contains(&base) {
+        let mut k = 2u32;
+        while parent_uvs.contains(&format!("{base}_{k}")) {
+            k += 1;
+        }
+        base = format!("{base}_{k}");
     }
-    format!("v{r}")
+    base
 }
 
 fn lj_format_idx(tbl: &str, key: &LuaConst) -> String {
@@ -682,6 +694,15 @@ fn lj_format_idx(tbl: &str, key: &LuaConst) -> String {
 
 /// Decompile a LuaJIT 2.0 / 2.1 prototype into structured Lua lines.
 pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str) -> Vec<String> {
+    decompile_proto_lines_with_uvs(proto, version, indent, &[])
+}
+
+fn decompile_proto_lines_with_uvs(
+    proto: &LuaProto,
+    version: LuaVersion,
+    indent: &str,
+    parent_uvs: &[String],
+) -> Vec<String> {
     let is_21 = version == LuaVersion::LJ21;
     let insns: Vec<LjInsn> = proto
         .code
@@ -697,7 +718,10 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
     let mut jump_targets: HashSet<usize> = HashSet::new();
     for &ins in &insns {
         let m = lj_op_name(ins.op, is_21);
-        if matches!(m, "JMP" | "UCLO" | "FORI" | "JFORI" | "FORL" | "IFORL" | "JFORL" | "ITERL" | "IITERL" | "JITERL") {
+        if matches!(
+            m,
+            "JMP" | "UCLO" | "ISNEXT" | "FORI" | "JFORI" | "FORL" | "IFORL" | "JFORL" | "ITERL" | "IITERL" | "JITERL"
+        ) {
             jump_targets.insert(lj_jump_target(ins));
         }
     }
@@ -705,7 +729,7 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
     let mut regs: HashMap<u8, String> = HashMap::new();
     let mut declared: HashSet<String> = HashSet::new();
     for p in 0..proto.num_params {
-        let name = lj_reg_name(proto, p);
+        let name = lj_reg_name(proto, p, parent_uvs);
         declared.insert(name.clone());
         regs.insert(p, name);
     }
@@ -713,26 +737,196 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
     let mut out = Vec::new();
     let mut pc = 0usize;
     let mut emitted_gotos: HashSet<usize> = HashSet::new();
+    let mut for_idx_stack: Vec<Option<String>> = Vec::new();
+    let mut pending_uclo_ends: Vec<(usize, Vec<u8>, Vec<String>)> = Vec::new();
+
+    // Detect loop-scoped `UCLO` blocks: when a loop body `loop_start..uclo_pc`
+    // (closed by a loop-latch `UCLO A` immediately at/before the backward loop
+    // jump targeting `loop_start`) creates closures capturing registers `>= A`
+    // that are mutated in the loop body, wrap the entire loop body in
+    // `do local vR = vR ... end` so every iteration gets its own upvalue cell(s).
+    let mut loop_uclo_starts: HashMap<usize, (usize, Vec<u8>)> = HashMap::new();
+    for (uclo_pc, uins) in insns.iter().enumerate() {
+        if lj_op_name(uins.op, is_21) != "UCLO" {
+            continue;
+        }
+        // Only match a loop-latch `UCLO`: either `uclo_pc` itself jumps back to
+        // `loop_start`, or the immediately following loop latch (`uclo_pc + 1`,
+        // or `uclo_pc + 2` after `ITERC`/`ITERN`) jumps back to `loop_start`.
+        let uclo_tgt = lj_jump_target(*uins);
+        let loop_start: Option<usize> = if uclo_tgt < uclo_pc {
+            Some(uclo_tgt)
+        } else {
+            let latch_pc = if uclo_pc + 1 < insns.len()
+                && matches!(lj_op_name(insns[uclo_pc + 1].op, is_21), "ITERC" | "ITERN")
+            {
+                uclo_pc + 2
+            } else {
+                uclo_pc + 1
+            };
+            insns.get(latch_pc).and_then(|bi| {
+                if matches!(
+                    lj_op_name(bi.op, is_21),
+                    "JMP" | "UCLO" | "FORL" | "IFORL" | "JFORL" | "ITERL" | "IITERL" | "JITERL" | "LOOP" | "ILOOP" | "JLOOP"
+                ) {
+                    let tgt = lj_jump_target(*bi);
+                    (tgt < uclo_pc).then_some(tgt)
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(ls) = loop_start else {
+            continue;
+        };
+        // Collect registers `>= uins.a` captured by any `FNEW` inside `ls..uclo_pc`.
+        let mut cap_regs: Vec<u8> = Vec::new();
+        let mut any_mut_in_body = false;
+        for (fpc, fi) in insns.iter().enumerate().take(uclo_pc).skip(ls) {
+            if lj_op_name(fi.op, is_21) == "FNEW"
+                && let Some(LuaConst::Int(cidx)) = lj_kgc(proto, fi.d)
+                && let Some(child) = proto.protos.get(*cidx as usize)
+            {
+                for u in &child.upvalues {
+                    if u.instack && u.idx != fi.a && u.idx >= uins.a {
+                        if !cap_regs.contains(&u.idx) {
+                            cap_regs.push(u.idx);
+                        }
+                        if insns[fpc + 1..uclo_pc].iter().any(|pi| {
+                            let m = lj_op_name(pi.op, is_21);
+                            !matches!(
+                                m,
+                                "JMP" | "UCLO" | "TSETV" | "TSETS" | "TSETB" | "TSETM" | "TSETR" | "GSET"
+                                    | "USETV" | "USETS" | "USETN" | "USETP"
+                                    | "RET" | "RET0" | "RET1" | "RETM"
+                                    | "ISLT" | "ISGE" | "ISLE" | "ISGT" | "ISEQV" | "ISNEV"
+                                    | "ISEQS" | "ISNES" | "ISEQN" | "ISNEN" | "ISEQP" | "ISNEP"
+                                    | "IST" | "ISF" | "LOOP" | "ILOOP" | "JLOOP"
+                            ) && pi.a == u.idx
+                        }) {
+                            any_mut_in_body = true;
+                        }
+                    }
+                }
+            }
+        }
+        if cap_regs.is_empty() || !any_mut_in_body {
+            continue;
+        }
+        // Check balanced `FORI`/`FORL` and no external jump strictly into `ls+1..uclo_pc`.
+        let mut for_depth = 0i32;
+        let mut for_ok = true;
+        for pi in &insns[ls..uclo_pc] {
+            match lj_op_name(pi.op, is_21) {
+                "FORI" | "JFORI" => for_depth += 1,
+                "FORL" | "IFORL" | "JFORL" => {
+                    for_depth -= 1;
+                    if for_depth < 0 {
+                        for_ok = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_ext = insns.iter().enumerate().any(|(q, qi)| {
+            (q < ls || q >= uclo_pc)
+                && matches!(
+                    lj_op_name(qi.op, is_21),
+                    "JMP" | "UCLO" | "ISNEXT" | "FORI" | "JFORI" | "FORL" | "IFORL" | "JFORL" | "ITERL" | "IITERL" | "JITERL"
+                )
+                && {
+                    let t = lj_jump_target(*qi);
+                    t > ls && t < uclo_pc
+                }
+        });
+        if for_ok && for_depth == 0 && !has_ext {
+            cap_regs.sort_unstable();
+            loop_uclo_starts.entry(ls).or_insert((uclo_pc, cap_regs));
+        }
+    }
 
     let read_r = |regs: &HashMap<u8, String>, r: u8| -> String {
-        regs.get(&r).cloned().unwrap_or_else(|| lj_reg_name(proto, r))
+        regs.get(&r).cloned().unwrap_or_else(|| lj_reg_name(proto, r, parent_uvs))
     };
 
     let set_r = |regs: &mut HashMap<u8, String>, declared: &mut HashSet<String>, out: &mut Vec<String>, r: u8, expr: String| {
-        let name = lj_reg_name(proto, r);
+        let name = lj_reg_name(proto, r, parent_uvs);
         let kw = if declared.insert(name.clone()) { "local " } else { "" };
         out.push(format!("{indent}{kw}{name} = {expr}"));
         regs.insert(r, name);
     };
 
     while pc < insns.len() {
-        if jump_targets.contains(&pc) {
+        while pending_uclo_ends.last().is_some_and(|(epc, _, _)| *epc == pc) {
+            if let Some((_, _, added_decl)) = pending_uclo_ends.pop() {
+                for name in added_decl {
+                    declared.remove(&name);
+                }
+            }
+            out.push(format!("{indent}end"));
+        }
+        if let Some((uclo_pc, cap_regs)) = loop_uclo_starts.get(&pc)
+            && pending_uclo_ends.last().is_none_or(|(outer, _, _)| *uclo_pc <= *outer)
+        {
+            // Pre-declare non-captured registers assigned inside `pc..*uclo_pc` before `::L_{pc}::`.
+            let mut skip_for_idx: HashSet<u8> = HashSet::new();
+            for pi in &insns[pc..*uclo_pc] {
+                let m = lj_op_name(pi.op, is_21);
+                if matches!(m, "FORI" | "JFORI") {
+                    skip_for_idx.insert(pi.a.saturating_add(3));
+                    continue;
+                }
+                let mut cand_regs: Vec<u8> = Vec::new();
+                if matches!(m, "CALL" | "CALLM" | "VARG" | "ITERC" | "ITERN") {
+                    let nres = pi.b.saturating_sub(1);
+                    for k in 0..nres {
+                        cand_regs.push(pi.a.saturating_add(k));
+                    }
+                } else if !matches!(
+                    m,
+                    "JMP" | "UCLO" | "ISNEXT" | "TSETV" | "TSETS" | "TSETB" | "TSETM" | "TSETR" | "GSET"
+                        | "USETV" | "USETS" | "USETN" | "USETP"
+                        | "RET" | "RET0" | "RET1" | "RETM"
+                        | "ISLT" | "ISGE" | "ISLE" | "ISGT" | "ISEQV" | "ISNEV"
+                        | "ISEQS" | "ISNES" | "ISEQN" | "ISNEN" | "ISEQP" | "ISNEP"
+                        | "IST" | "ISF" | "LOOP" | "ILOOP" | "JLOOP" | "FORL" | "IFORL" | "JFORL"
+                        | "ITERL" | "IITERL" | "JITERL" | "CALLT" | "CALLMT"
+                ) {
+                    cand_regs.push(pi.a);
+                }
+                for cr in cand_regs {
+                    if !cap_regs.contains(&cr) && !skip_for_idx.contains(&cr) {
+                        let cn = lj_reg_name(proto, cr, parent_uvs);
+                        if declared.insert(cn.clone()) {
+                            out.push(format!("{indent}local {cn}"));
+                        }
+                    }
+                }
+            }
+            if jump_targets.contains(&pc) {
+                out.push(format!("{indent}::L_{pc}::"));
+            }
+            out.push(format!("{indent}do"));
+            let mut added_decl: Vec<String> = Vec::new();
+            for &cr in cap_regs {
+                let cn = lj_reg_name(proto, cr, parent_uvs);
+                if declared.contains(&cn) {
+                    out.push(format!("{indent}    local {cn} = {cn}"));
+                } else {
+                    declared.insert(cn.clone());
+                    added_decl.push(cn.clone());
+                    out.push(format!("{indent}    local {cn}"));
+                }
+            }
+            pending_uclo_ends.push((*uclo_pc, cap_regs.clone(), added_decl));
+        } else if jump_targets.contains(&pc) {
             out.push(format!("{indent}::L_{pc}::"));
         }
         let ins = insns[pc];
         let mnem = lj_op_name(ins.op, is_21);
 
-        // Comparison ops are always followed by `JMP` to the false branch.
+        // Comparison ops in LuaJIT are followed by `JMP` taken when the condition is TRUE.
         if matches!(
             mnem,
             "ISLT" | "ISGE" | "ISLE" | "ISGT" | "ISEQV" | "ISNEV" | "ISEQS" | "ISNES"
@@ -741,9 +935,9 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
             let a = read_r(&regs, ins.a);
             let cond = match mnem {
                 "ISLT" => format!("{a} < {}", read_r(&regs, ins.d as u8)),
-                "ISGE" => format!("{a} >= {}", read_r(&regs, ins.d as u8)),
+                "ISGE" => format!("not ({a} < {})", read_r(&regs, ins.d as u8)),
                 "ISLE" => format!("{a} <= {}", read_r(&regs, ins.d as u8)),
-                "ISGT" => format!("{a} > {}", read_r(&regs, ins.d as u8)),
+                "ISGT" => format!("not ({a} <= {})", read_r(&regs, ins.d as u8)),
                 "ISEQV" => format!("{a} == {}", read_r(&regs, ins.d as u8)),
                 "ISNEV" => format!("{a} ~= {}", read_r(&regs, ins.d as u8)),
                 "ISEQS" => format!("{a} == {}", lj_kgc(proto, ins.d).map(LuaConst::format_lua).unwrap_or_else(|| "nil".into())),
@@ -761,7 +955,17 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
             {
                 let tgt = lj_jump_target(jmp);
                 emitted_gotos.insert(tgt);
-                out.push(format!("{indent}if not ({cond}) then goto L_{tgt} end"));
+                if mnem == "ISTC" || mnem == "ISFC" {
+                    let dst_name = lj_reg_name(proto, ins.a, parent_uvs);
+                    if declared.insert(dst_name.clone()) {
+                        out.push(format!("{indent}local {dst_name}"));
+                    }
+                    regs.insert(ins.a, dst_name.clone());
+                    let src_expr = read_r(&regs, ins.d as u8);
+                    out.push(format!("{indent}if {cond} then {dst_name} = {src_expr}; goto L_{tgt} end"));
+                } else {
+                    out.push(format!("{indent}if {cond} then goto L_{tgt} end"));
+                }
                 pc += 2;
                 continue;
             }
@@ -847,18 +1051,18 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
                 set_r(&mut regs, &mut declared, &mut out, ins.a, parts.join(" .. "));
             }
             "UGET" => {
-                let uv = proto
-                    .upvalues
+                let uv = parent_uvs
                     .get(ins.d as usize)
-                    .and_then(|u| u.name.clone())
+                    .cloned()
+                    .or_else(|| proto.upvalues.get(ins.d as usize).and_then(|u| u.name.clone()))
                     .unwrap_or_else(|| format!("upval_{}", ins.d));
                 set_r(&mut regs, &mut declared, &mut out, ins.a, uv);
             }
             "USETV" | "USETS" | "USETN" | "USETP" => {
-                let uv = proto
-                    .upvalues
+                let uv = parent_uvs
                     .get(ins.a as usize)
-                    .and_then(|u| u.name.clone())
+                    .cloned()
+                    .or_else(|| proto.upvalues.get(ins.a as usize).and_then(|u| u.name.clone()))
                     .unwrap_or_else(|| format!("upval_{}", ins.a));
                 let val = match mnem {
                     "USETV" => read_r(&regs, ins.d as u8),
@@ -869,20 +1073,219 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
                 out.push(format!("{indent}{uv} = {val}"));
             }
             "FNEW" => {
+                let mut self_rec = false;
+                let mut closed_uvs: Vec<String> = Vec::new();
+                let mut closed_uv_regs: Vec<u8> = Vec::new();
+                let mut defer_end_pc: Option<usize> = None;
+                if let Some(LuaConst::Int(cidx)) = lj_kgc(proto, ins.d)
+                    && let Some(child) = proto.protos.get(*cidx as usize)
+                {
+                    let child_insns: Vec<LjInsn> = child.code.iter().enumerate().map(|(k, &w)| decode_lj(k, w)).collect();
+                    let mut deferred_uvs: Vec<(u8, String, usize)> = Vec::new();
+                    for (uv_idx, u) in child.upvalues.iter().enumerate() {
+                        if !u.instack || u.idx == ins.a {
+                            continue;
+                        }
+                        if pending_uclo_ends.iter().any(|(_, regs, _)| regs.contains(&u.idx)) {
+                            continue;
+                        }
+                        // Capture by value when a loop closes `u.idx` via `UCLO`
+                        // after `pc` (before looping back to `<= pc`).
+                        let child_mutates = child_insns.iter().any(|ci| {
+                            matches!(lj_op_name(ci.op, is_21), "USETV" | "USETS" | "USETN" | "USETP")
+                                && ci.a as usize == uv_idx
+                        });
+                        let loop_uclo = insns.iter().enumerate().skip(pc + 1).find_map(|(up, ci)| {
+                            if lj_op_name(ci.op, is_21) == "UCLO" && u.idx >= ci.a {
+                                // Confirm there is a backward jump at `>= up` targeting `<= pc`.
+                                let in_loop = insns.iter().skip(up).any(|bi| {
+                                    matches!(
+                                        lj_op_name(bi.op, is_21),
+                                        "JMP" | "UCLO" | "FORL" | "IFORL" | "JFORL" | "ITERL" | "IITERL" | "JITERL" | "LOOP" | "ILOOP" | "JLOOP"
+                                    ) && lj_jump_target(*bi) <= pc
+                                });
+                                if in_loop {
+                                    return Some(up);
+                                }
+                            }
+                            None
+                        });
+                        if let Some(uclo_pc) = loop_uclo {
+                            let parent_mutates = insns[pc + 1..uclo_pc].iter().any(|pi| {
+                                let m = lj_op_name(pi.op, is_21);
+                                !matches!(
+                                    m,
+                                    "JMP" | "UCLO" | "TSETV" | "TSETS" | "TSETB" | "TSETM" | "TSETR" | "GSET"
+                                        | "USETV" | "USETS" | "USETN" | "USETP"
+                                        | "RET" | "RET0" | "RET1" | "RETM"
+                                        | "ISLT" | "ISGE" | "ISLE" | "ISGT" | "ISEQV" | "ISNEV"
+                                        | "ISEQS" | "ISNES" | "ISEQN" | "ISNEN" | "ISEQP" | "ISNEP"
+                                        | "IST" | "ISF" | "LOOP" | "ILOOP" | "JLOOP"
+                                ) && pi.a == u.idx
+                            });
+                            let parent_reads_after = child_mutates
+                                && insns[pc + 1..uclo_pc]
+                                    .iter()
+                                    .any(|pi| pi.a == u.idx || pi.b == u.idx || pi.c == u.idx || pi.d == u.idx as u16);
+                            let n = lj_reg_name(proto, u.idx, parent_uvs);
+                            if !parent_mutates && !parent_reads_after {
+                                if !closed_uvs.contains(&n) {
+                                    closed_uvs.push(n);
+                                    closed_uv_regs.push(u.idx);
+                                }
+                            } else {
+                                deferred_uvs.push((u.idx, n, uclo_pc));
+                            }
+                        }
+                    }
+                    // If any captured upvalue is mutated/read between `pc` and `UCLO`,
+                    // extend the `do ... end` block all the way to `uclo_pc` (when balanced
+                    // and free of external jump entries) so the closure and parent share
+                    // the exact same per-iteration upvalue cell until `UCLO`.
+                    if !deferred_uvs.is_empty()
+                        && let Some(&uclo_pc) = deferred_uvs.iter().map(|(_, _, up)| up).min()
+                        && pending_uclo_ends.last().is_none_or(|(outer, _, _)| uclo_pc <= *outer)
+                    {
+                        let mut for_depth = 0i32;
+                        let mut for_balanced = true;
+                        for pi in &insns[pc + 1..uclo_pc] {
+                            match lj_op_name(pi.op, is_21) {
+                                "FORI" | "JFORI" => for_depth += 1,
+                                "FORL" | "IFORL" | "JFORL" => {
+                                    for_depth -= 1;
+                                    if for_depth < 0 {
+                                        for_balanced = false;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let has_ext_entry = insns.iter().enumerate().any(|(q, qi)| {
+                            (q <= pc || q >= uclo_pc)
+                                && matches!(
+                                    lj_op_name(qi.op, is_21),
+                                    "JMP" | "UCLO" | "ISNEXT" | "FORI" | "JFORI" | "FORL" | "IFORL" | "JFORL" | "ITERL" | "IITERL" | "JITERL"
+                                )
+                                && {
+                                    let t = lj_jump_target(*qi);
+                                    t > pc && t < uclo_pc
+                                }
+                        });
+                        if for_balanced && for_depth == 0 && !has_ext_entry {
+                            for (ur, un, up) in deferred_uvs {
+                                if up == uclo_pc && !closed_uvs.contains(&un) {
+                                    closed_uvs.push(un);
+                                    closed_uv_regs.push(ur);
+                                }
+                            }
+                            defer_end_pc = Some(uclo_pc);
+                        }
+                    }
+                }
+                let inner_indent = if closed_uvs.is_empty() {
+                    indent.to_string()
+                } else {
+                    format!("{indent}    ")
+                };
                 let expr = if let Some(LuaConst::Int(cidx)) = lj_kgc(proto, ins.d)
                     && let Some(child) = proto.protos.get(*cidx as usize)
                 {
-                    let params: Vec<String> = (0..child.num_params).map(|i| lj_reg_name(child, i)).collect();
-                    let body = decompile_proto_lines(child, version, &format!("{indent}    "));
+                    self_rec = child.upvalues.iter().any(|u| u.instack && u.idx == ins.a);
+                    let child_uvs: Vec<String> = child
+                        .upvalues
+                        .iter()
+                        .map(|u| {
+                            if u.instack {
+                                lj_reg_name(proto, u.idx, parent_uvs)
+                            } else {
+                                parent_uvs
+                                    .get(u.idx as usize)
+                                    .cloned()
+                                    .or_else(|| u.name.clone())
+                                    .unwrap_or_else(|| format!("upval_{}", u.idx))
+                            }
+                        })
+                        .collect();
+                    let mut params: Vec<String> = (0..child.num_params)
+                        .map(|i| lj_reg_name(child, i, &child_uvs))
+                        .collect();
+                    if child.is_vararg {
+                        params.push("...".into());
+                    }
+                    let body = decompile_proto_lines_with_uvs(child, version, &format!("{inner_indent}    "), &child_uvs);
                     if body.is_empty() {
                         format!("function({}) end", params.join(", "))
                     } else {
-                        format!("function({})\n{}\n{indent}end", params.join(", "), body.join("\n"))
+                        format!("function({})\n{}\n{inner_indent}end", params.join(", "), body.join("\n"))
                     }
                 } else {
                     format!("function() --[[ proto {} ]] end", ins.d)
                 };
-                set_r(&mut regs, &mut declared, &mut out, ins.a, expr);
+                if !closed_uvs.is_empty() {
+                    let name = lj_reg_name(proto, ins.a, parent_uvs);
+                    if declared.insert(name.clone()) {
+                        out.push(format!("{indent}local {name}"));
+                    }
+                    if let Some(uclo_pc) = defer_end_pc {
+                        // Pre-declare any non-captured registers assigned inside `pc+1..uclo_pc`
+                        // so their declarations don't stay trapped inside `do ... end`.
+                        let mut skip_for_idx: HashSet<u8> = HashSet::new();
+                        for pi in &insns[pc + 1..uclo_pc] {
+                            let m = lj_op_name(pi.op, is_21);
+                            if matches!(m, "FORI" | "JFORI") {
+                                skip_for_idx.insert(pi.a.saturating_add(3));
+                                continue;
+                            }
+                            let mut cand_regs: Vec<u8> = Vec::new();
+                            if matches!(m, "CALL" | "CALLM" | "VARG" | "ITERC" | "ITERN") {
+                                let nres = pi.b.saturating_sub(1);
+                                for k in 0..nres {
+                                    cand_regs.push(pi.a.saturating_add(k));
+                                }
+                            } else if !matches!(
+                                m,
+                                "JMP" | "UCLO" | "ISNEXT" | "TSETV" | "TSETS" | "TSETB" | "TSETM" | "TSETR" | "GSET"
+                                    | "USETV" | "USETS" | "USETN" | "USETP"
+                                    | "RET" | "RET0" | "RET1" | "RETM"
+                                    | "ISLT" | "ISGE" | "ISLE" | "ISGT" | "ISEQV" | "ISNEV"
+                                    | "ISEQS" | "ISNES" | "ISEQN" | "ISNEN" | "ISEQP" | "ISNEP"
+                                    | "IST" | "ISF" | "LOOP" | "ILOOP" | "JLOOP" | "FORL" | "IFORL" | "JFORL"
+                                    | "ITERL" | "IITERL" | "JITERL" | "CALLT" | "CALLMT"
+                            ) {
+                                cand_regs.push(pi.a);
+                            }
+                            for cr in cand_regs {
+                                if !closed_uv_regs.contains(&cr) && !skip_for_idx.contains(&cr) {
+                                    let cn = lj_reg_name(proto, cr, parent_uvs);
+                                    if declared.insert(cn.clone()) {
+                                        out.push(format!("{indent}local {cn}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.push(format!("{indent}do"));
+                    for uv in &closed_uvs {
+                        out.push(format!("{inner_indent}local {uv} = {uv}"));
+                    }
+                    out.push(format!("{inner_indent}{name} = {expr}"));
+                    if let Some(uclo_pc) = defer_end_pc {
+                        pending_uclo_ends.push((uclo_pc, closed_uv_regs.clone(), Vec::new()));
+                    } else {
+                        out.push(format!("{indent}end"));
+                    }
+                    regs.insert(ins.a, name);
+                } else if self_rec {
+                    let name = lj_reg_name(proto, ins.a, parent_uvs);
+                    if declared.insert(name.clone()) {
+                        out.push(format!("{indent}local {name}"));
+                    }
+                    out.push(format!("{indent}{name} = {expr}"));
+                    regs.insert(ins.a, name);
+                } else {
+                    set_r(&mut regs, &mut declared, &mut out, ins.a, expr);
+                }
             }
             "TNEW" => {
                 set_r(&mut regs, &mut declared, &mut out, ins.a, "{}".into());
@@ -943,14 +1346,53 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
             "TSETB" => {
                 out.push(format!("{indent}{}[{}] = {}", read_r(&regs, ins.b), ins.c, read_r(&regs, ins.a)));
             }
+            "TSETM" => {
+                let tbl = read_r(&regs, ins.a.saturating_sub(1));
+                let mult = read_r(&regs, ins.a);
+                let base = match lj_knum(proto, ins.d) {
+                    Some(LuaConst::Float(f)) => f.to_bits() as u32,
+                    Some(LuaConst::Int(n)) => *n as u32,
+                    _ => 1,
+                };
+                out.push(format!(
+                    "{indent};(function(...) for _i = 1, select(\"#\", ...) do {tbl}[{base} + _i - 1] = select(_i, ...) end end)({mult})"
+                ));
+            }
             "CALL" | "CALLT" | "CALLM" | "CALLMT" => {
+                let arg_base: u8 = if proto.is_fr2 { 2 } else { 1 };
                 let callee = read_r(&regs, ins.a);
-                let nargs = ins.c.saturating_sub(1);
-                let args: Vec<String> = (1..=nargs).map(|k| read_r(&regs, ins.a.saturating_add(k))).collect();
+                let is_mult = mnem == "CALLM" || mnem == "CALLMT";
+                let nargs = if is_mult { ins.c } else { ins.c.saturating_sub(1) };
+                let mut args: Vec<String> = (0..nargs)
+                    .map(|k| read_r(&regs, ins.a.saturating_add(arg_base + k)))
+                    .collect();
+                if is_mult {
+                    args.push(read_r(&regs, ins.a.saturating_add(arg_base + nargs)));
+                }
                 let call = format!("{callee}({})", args.join(", "));
                 if mnem == "CALLT" || mnem == "CALLMT" {
                     out.push(format!("{indent}return {call}"));
-                } else if ins.b <= 1 {
+                } else if ins.b == 0 {
+                    // MULTRES: if `pc + 1` is `JMP`/`UCLO` targeting a `RETM` whose
+                    // multiret tail is `ins.a`, emit `return ..., {call}` right here
+                    // so the call isn't lost or overwritten across the jump.
+                    if let Some(&next) = insns.get(pc + 1)
+                        && matches!(lj_op_name(next.op, is_21), "JMP" | "UCLO")
+                        && let Some(&ret) = insns.get(lj_jump_target(next))
+                        && lj_op_name(ret.op, is_21) == "RETM"
+                        && ret.a.saturating_add(ret.d as u8) == ins.a
+                    {
+                        let mut vals: Vec<String> = (0..ret.d as u8)
+                            .map(|k| read_r(&regs, ret.a.saturating_add(k)))
+                            .collect();
+                        vals.push(call);
+                        out.push(format!("{indent}return {}", vals.join(", ")));
+                        pc += 2;
+                        continue;
+                    }
+                    // Otherwise leave expression in `ins.a` for immediately following CALLM/TSETM/RETM.
+                    regs.insert(ins.a, call);
+                } else if ins.b == 1 {
                     out.push(format!("{indent}{call}"));
                 } else {
                     let nres = ins.b - 1;
@@ -958,18 +1400,52 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
                         set_r(&mut regs, &mut declared, &mut out, ins.a, call);
                     } else {
                         let mut names = Vec::new();
-                        let mut any_new = false;
+                        let mut new_names = Vec::new();
                         for k in 0..nres {
                             let r = ins.a.saturating_add(k);
-                            let n = lj_reg_name(proto, r);
+                            let n = lj_reg_name(proto, r, parent_uvs);
                             if declared.insert(n.clone()) {
-                                any_new = true;
+                                new_names.push(n.clone());
                             }
                             regs.insert(r, n.clone());
                             names.push(n);
                         }
-                        let kw = if any_new { "local " } else { "" };
-                        out.push(format!("{indent}{kw}{} = {call}", names.join(", ")));
+                        if new_names.len() == names.len() {
+                            out.push(format!("{indent}local {} = {call}", names.join(", ")));
+                        } else {
+                            if !new_names.is_empty() {
+                                out.push(format!("{indent}local {}", new_names.join(", ")));
+                            }
+                            out.push(format!("{indent}{} = {call}", names.join(", ")));
+                        }
+                    }
+                }
+            }
+            "VARG" => {
+                if ins.b == 0 {
+                    regs.insert(ins.a, "...".into());
+                } else if ins.b == 2 {
+                    set_r(&mut regs, &mut declared, &mut out, ins.a, "...".into());
+                } else if ins.b > 2 {
+                    let nres = ins.b - 1;
+                    let mut names = Vec::new();
+                    let mut new_names = Vec::new();
+                    for k in 0..nres {
+                        let r = ins.a.saturating_add(k);
+                        let n = lj_reg_name(proto, r, parent_uvs);
+                        if declared.insert(n.clone()) {
+                            new_names.push(n.clone());
+                        }
+                        regs.insert(r, n.clone());
+                        names.push(n);
+                    }
+                    if new_names.len() == names.len() {
+                        out.push(format!("{indent}local {} = ...", names.join(", ")));
+                    } else {
+                        if !new_names.is_empty() {
+                            out.push(format!("{indent}local {}", new_names.join(", ")));
+                        }
+                        out.push(format!("{indent}{} = ...", names.join(", ")));
                     }
                 }
             }
@@ -982,32 +1458,90 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
                 out.push(format!("{indent}return {}", read_r(&regs, ins.a)));
             }
             "RET" | "RETM" => {
-                let nres = ins.d.saturating_sub(1);
-                if nres == 0 {
+                let is_mult = mnem == "RETM";
+                let nres = if is_mult { ins.d } else { ins.d.saturating_sub(1) };
+                let mut vals: Vec<String> = (0..nres as u8)
+                    .map(|k| read_r(&regs, ins.a.saturating_add(k)))
+                    .collect();
+                if is_mult {
+                    vals.push(read_r(&regs, ins.a.saturating_add(nres as u8)));
+                }
+                if vals.is_empty() {
                     if pc + 1 < insns.len() {
                         out.push(format!("{indent}return"));
                     }
                 } else {
-                    let vals: Vec<String> = (0..nres as u8).map(|k| read_r(&regs, ins.a.saturating_add(k))).collect();
                     out.push(format!("{indent}return {}", vals.join(", ")));
                 }
             }
-            "JMP" | "UCLO" => {
+            "JMP" | "UCLO" | "ISNEXT" => {
                 let tgt = lj_jump_target(ins);
+                if let Some(&iter_ins) = insns.get(tgt)
+                    && matches!(lj_op_name(iter_ins.op, is_21), "ITERC" | "ITERN")
+                {
+                    // Pre-declare loop variables before jumping to ITERC/ITERN so
+                    // they are in scope throughout the loop body.
+                    let nvars = iter_ins.b.saturating_sub(1);
+                    for k in 0..nvars {
+                        let r = iter_ins.a.saturating_add(k);
+                        let n = lj_reg_name(proto, r, parent_uvs);
+                        if declared.insert(n.clone()) {
+                            out.push(format!("{indent}local {n}"));
+                        }
+                        regs.insert(r, n);
+                    }
+                }
                 if tgt != pc + 1 {
                     emitted_gotos.insert(tgt);
                     out.push(format!("{indent}goto L_{tgt}"));
                 }
             }
+            "ITERC" | "ITERN" => {
+                let func = read_r(&regs, ins.a.saturating_sub(3));
+                let state = read_r(&regs, ins.a.saturating_sub(2));
+                let ctrl = read_r(&regs, ins.a.saturating_sub(1));
+                let nvars = ins.b.saturating_sub(1).max(1);
+                let mut names = Vec::new();
+                let mut new_names = Vec::new();
+                for k in 0..nvars {
+                    let r = ins.a.saturating_add(k);
+                    let n = lj_reg_name(proto, r, parent_uvs);
+                    if declared.insert(n.clone()) {
+                        new_names.push(n.clone());
+                    }
+                    regs.insert(r, n.clone());
+                    names.push(n);
+                }
+                if new_names.len() == names.len() {
+                    out.push(format!("{indent}local {} = {func}({state}, {ctrl})", names.join(", ")));
+                } else {
+                    if !new_names.is_empty() {
+                        out.push(format!("{indent}local {}", new_names.join(", ")));
+                    }
+                    out.push(format!("{indent}{} = {func}({state}, {ctrl})", names.join(", ")));
+                }
+            }
+            "ITERL" | "IITERL" | "JITERL" => {
+                let tgt = lj_jump_target(ins);
+                let v0 = read_r(&regs, ins.a);
+                let ctrl = read_r(&regs, ins.a.saturating_sub(1));
+                emitted_gotos.insert(tgt);
+                out.push(format!("{indent}if {v0} ~= nil then {ctrl} = {v0}; goto L_{tgt} end"));
+            }
             "FORI" | "JFORI" => {
-                let idx = lj_reg_name(proto, ins.a.saturating_add(3));
+                let idx = lj_reg_name(proto, ins.a.saturating_add(3), parent_uvs);
                 let init = read_r(&regs, ins.a);
                 let lim = read_r(&regs, ins.a.saturating_add(1));
                 let step = read_r(&regs, ins.a.saturating_add(2));
                 regs.insert(ins.a.saturating_add(3), idx.clone());
+                let added = if declared.insert(idx.clone()) { Some(idx.clone()) } else { None };
+                for_idx_stack.push(added);
                 out.push(format!("{indent}for {idx} = {init}, {lim}, {step} do"));
             }
             "FORL" | "IFORL" | "JFORL" => {
+                if let Some(Some(old)) = for_idx_stack.pop() {
+                    declared.remove(&old);
+                }
                 out.push(format!("{indent}end"));
             }
             _ => {}
@@ -1026,6 +1560,8 @@ pub fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str
         }
         true
     });
+
+    super::decompile::polish_luajit_lines(&mut out);
 
     out
 }

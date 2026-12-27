@@ -304,6 +304,9 @@ pub fn find_with(
     if obj.is_elf() && !obj.relocatable {
         f.elf_plt();
     }
+    if obj.is_elf() && !obj.relocatable && !crate::switches::on("KIRE_ELF_INIT_FINI_OFF") {
+        f.init_fini();
+    }
     if !obj.relocatable {
         f.entry(file);
         f.eh_frame(file);
@@ -1272,6 +1275,37 @@ impl<'o, 'a> Finder<'o, 'a> {
                 relocatable && global,
                 import,
             );
+        }
+    }
+
+    /// The functions the loader calls before and after the program's, by
+    /// the dynamic table's `DT_INIT` and `DT_FINI`: nothing in the file
+    /// calls them, so in a stripped one they were in no list. Named
+    /// `_init` and `_fini` where they are the C runtime's (crti.o's), at
+    /// the start of `.init` and `.fini`.
+    fn init_fini(&mut self) {
+        let Some(dynamic) = self.obj.sections.iter().find(|s| s.name == ".dynamic" && s.contents) else {
+            return;
+        };
+        let big = self.obj.file.as_ref().is_some_and(|f| !object::Object::is_little_endian(f));
+        let word = if self.obj.bits64 { 8 } else { 4 };
+        let num = |b: &[u8]| -> u64 {
+            b.iter().enumerate().fold(0, |v, (i, &x)| {
+                v | (x as u64) << (8 * if big { b.len() - 1 - i } else { i })
+            })
+        };
+        let mut found = Vec::new();
+        for e in dynamic.data.chunks_exact(2 * word) {
+            match (num(&e[..word]), num(&e[word..])) {
+                (0, _) => break,
+                (12, a) if a != 0 => found.push((a, ".init", "_init")),
+                (13, a) if a != 0 => found.push((a, ".fini", "_fini")),
+                _ => {}
+            }
+        }
+        for (a, section, name) in found {
+            let crt = self.obj.sections.iter().any(|s| s.name == section && s.vma == a);
+            self.add(None, a, 0, crt.then_some((name, u8::MAX - 1)), FROM_POINTER, false, None);
         }
     }
 

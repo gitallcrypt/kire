@@ -61,6 +61,38 @@ pub fn detect(obj: &Obj) -> RustInfo {
     if !crates.is_empty() {
         info.is_rust = true;
     }
+    // Dynamically-linked Rust binaries (e.g. `rustc.exe`) may have no `/rustc/`
+    // strings in their own `.rdata`, only Rust v0 symbols/imports or `std-*.dll`.
+    if !info.is_rust
+        && let Some(file) = obj.file.as_ref()
+    {
+        use object::{Object, ObjectSymbol};
+        let is_rust_sym = |n: &str| {
+            n.starts_with("_RNv")
+                || n.starts_with("_RINv")
+                || n.starts_with("_RNC")
+                || n == "rust_eh_personality"
+                || n == "rust_begin_unwind"
+        };
+        if file.imports().into_iter().flatten().flatten().any(|i| {
+            let sym_match = matches!(
+                i.name(),
+                object::NameOrOrdinal::Name(b) if is_rust_sym(&String::from_utf8_lossy(b))
+            );
+            let lib = String::from_utf8_lossy(i.library()).to_ascii_lowercase();
+            sym_match
+                || (lib.starts_with("std-") && lib.ends_with(".dll"))
+                || (lib.starts_with("rustc_driver-") && lib.ends_with(".dll"))
+        }) || file
+            .symbols()
+            .chain(file.dynamic_symbols())
+            .take(20_000)
+            .filter_map(|s| s.name().ok())
+            .any(is_rust_sym)
+        {
+            info.is_rust = true;
+        }
+    }
     info.crates = crates.into_iter().collect();
     info
 }

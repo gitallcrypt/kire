@@ -11,11 +11,23 @@ use std::fmt::Write as _;
 use super::ctypes::{Record, TypeEnv};
 use super::proto::{CType, Proto, TKind};
 
+/// How a struct is written that C lays out as the binary does without
+/// `packed`: as any other, with its alignment (32-bit ARM), or plain (32-bit
+/// x86).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Natural {
+    No,
+    Aligned,
+    Plain,
+}
+
 /// What the emitter is told about the names the functions use.
 pub struct Names<'a> {
     /// The binary's platform: a library constant the readable view names
     /// is defined with its value there (`RTLD_GLOBAL`). (Change 540.)
     pub platform: Option<super::consts::Platform>,
+    /// A function the binary takes from a library, and whether weakly.
+    pub lib_function: &'a dyn Fn(&str) -> Option<bool>,
     /// A function's prototype by name (the project's headers and
     /// declarations, debug information, the library table).
     pub proto: &'a dyn Fn(&str) -> Option<Proto>,
@@ -33,6 +45,8 @@ pub struct Names<'a> {
     /// the analysis found (the call is `x = f(...)`, the hidden pointer no
     /// argument).
     pub ret_struct: &'a dyn Fn(&str) -> Option<CType>,
+    /// Structs C lays out the same without `packed` written so.
+    pub natural: Natural,
     /// A function returning a struct through memory its caller gives (a
     /// hidden pointer before its arguments): the struct's size, said in a
     /// comment the side-by-side runs read (`/* returned in memory: f 40
@@ -243,12 +257,98 @@ fn stdint(t: &str) -> bool {
 /// A name as a C identifier (`uInt64_toAscii.isra.0` →
 /// `uInt64_toAscii_isra_0`, `zoo::Dog` → `zoo__Dog`).
 pub fn ident(n: &str) -> String {
+    // (An operator by its name, `UString::operator+=` as
+    // `UString__operator_add_assign`: by its signs' `_` all of a class's
+    // were one name, `operator`. Change 1010, `KIRE_OPERATORS_UNNAMED`.)
+    if let Some(i) = n.rfind("operator")
+        && !n[..i].ends_with(word_char)
+        && !crate::switches::on("KIRE_OPERATORS_UNNAMED")
+    {
+        let rest = &n[i + 8..];
+        let end = rest.find(|c: char| !"+-*/%^&|~!=<>,".contains(c)).unwrap_or(rest.len());
+        // (Then a template's arguments: `operator+<char>` is `+`, and
+        // `operator<< <char>` has a space. Change 1012,
+        // `KIRE_TEMPLATE_OPERATORS_UNNAMED`.)
+        let end = if end > 1
+            && end < rest.len()
+            && rest[..end].ends_with('<')
+            && rest[end..].starts_with(|c: char| word_char(c) || c == ':')
+            && rest[end..].contains('>')
+            && !crate::switches::on("KIRE_TEMPLATE_OPERATORS_UNNAMED")
+        {
+            end - 1
+        } else {
+            end
+        };
+        let word = match &rest[..end] {
+            "+" => "add",
+            "-" => "sub",
+            "*" => "mul",
+            "/" => "div",
+            "%" => "mod",
+            "^" => "xor",
+            "&" => "and",
+            "|" => "or",
+            "~" => "compl",
+            "!" => "not",
+            "=" => "assign",
+            "<" => "lt",
+            ">" => "gt",
+            "+=" => "add_assign",
+            "-=" => "sub_assign",
+            "*=" => "mul_assign",
+            "/=" => "div_assign",
+            "%=" => "mod_assign",
+            "^=" => "xor_assign",
+            "&=" => "and_assign",
+            "|=" => "or_assign",
+            "<<" => "shl",
+            ">>" => "shr",
+            "<<=" => "shl_assign",
+            ">>=" => "shr_assign",
+            "==" => "eq",
+            "!=" => "ne",
+            "<=" => "le",
+            ">=" => "ge",
+            "<=>" => "cmp",
+            "&&" => "both",
+            "||" => "either",
+            "++" => "inc",
+            "--" => "dec",
+            "," => "comma",
+            "->" => "arrow",
+            "->*" => "arrow_mul",
+            _ => "",
+        };
+        // (Then a template's arguments, a clone's number: as they are.)
+        // (Or the address that tells two of one name apart, `operator<<_add0`.)
+        if !word.is_empty() && !rest[end..].starts_with(|c| word_char(c) && c != '_') {
+            let tail = &rest[end..];
+            let head = format!("{}operator_{word}", &n[..i]);
+            return if tail.is_empty() { ident(&head) } else { format!("{}_{}", ident(&head), ident(tail).trim_start_matches('_')) };
+        }
+    }
     let mut o = String::new();
     let mut prev = ' ';
+    // (A template's pointers and references are said: `vector<Token>` and
+    // `vector<Token*>` were one name, and the members of the one had the
+    // other's types. Change 1012, `KIRE_TEMPLATE_POINTERS_UNSAID`.)
+    let mut angles = 0u32;
+    let said = n.contains('<') && n.contains(['*', '&']) && !crate::switches::on("KIRE_TEMPLATE_POINTERS_UNSAID");
     for c in n.chars() {
         let after = std::mem::replace(&mut prev, c);
+        match c {
+            '<' => angles += 1,
+            '>' if after != '-' => angles = angles.saturating_sub(1),
+            _ => {}
+        }
         if c.is_ascii_alphanumeric() || c == '_' {
             o.push(c);
+        } else if said && angles > 0 && matches!(c, '*' | '&') {
+            if !o.ends_with('_') {
+                o.push('_');
+            }
+            o.push_str(if c == '*' { "ptr" } else { "ref" });
         } else if c == ']' && after == '[' {
             // `operator delete[]` (as `delete[]`) isn't `delete`: MinGW's
             // tinyxml2 destructors linked to the wrong one.
@@ -503,7 +603,73 @@ fn vptr_union(text: &str, vtbl: &str) -> Option<String> {
 fn sanitize(text: &str, odd: &Renames) -> String {
     // (The known names first: a function's own, `X<void>::operator()
     // <<lambda_...>,...>`, is one.)
-    lambda_names(&odd.apply(text)).into_owned()
+    declared_names(&lambda_names(&odd.apply(text))).into_owned()
+}
+
+/// Classes the debug information only declares, which no list of its types
+/// has, as C names: `struct YAML::_Indent* indent`, a parameter nothing
+/// reads through. Known by the keyword before them. Change 1012,
+/// `KIRE_DECLARED_NAMES_KEPT`.
+fn declared_names(text: &str) -> std::borrow::Cow<'_, str> {
+    const WORDS: [&str; 4] = ["struct ", "class ", "union ", "enum "];
+    if !text.contains("::") || !WORDS.iter().any(|w| text.contains(w)) || crate::switches::on("KIRE_DECLARED_NAMES_KEPT") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut from = 0;
+    while let Some((k, w)) = WORDS
+        .iter()
+        .filter_map(|w| text[from..].find(w).map(|k| (from + k, w)))
+        .min()
+    {
+        let start = k + w.len();
+        from = start;
+        if text[..k].ends_with(word_char) {
+            continue;
+        }
+        // The name: words, `::`, and templates' arguments whole.
+        let b = text.as_bytes();
+        let mut i = start;
+        while i < b.len() {
+            if word_char(b[i] as char) {
+                i += 1;
+            } else if text[i..].starts_with("::") {
+                i += 2;
+            } else if text[i..].starts_with("(anonymous namespace)") {
+                i += "(anonymous namespace)".len();
+            } else if b[i] == b'<' && i > start {
+                let mut deep = 0u32;
+                let Some(e) = text[i..].char_indices().find_map(|(j, c)| {
+                    match c {
+                        '<' => deep += 1,
+                        '>' => deep -= 1,
+                        '\n' | ';' | '{' => return Some(None),
+                        _ => {}
+                    }
+                    (deep == 0).then_some(Some(i + j + 1))
+                }) else {
+                    break;
+                };
+                let Some(e) = e else { break };
+                i = e;
+            } else {
+                break;
+            }
+        }
+        let name = &text[start..i];
+        if name.contains("::") && !name.ends_with(':') {
+            out.push_str(&text[done..start]);
+            out.push_str(&ident(name));
+            done = i;
+            from = i;
+        }
+    }
+    if done == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[done..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// MSVC's names of a lambda's type in a function, as its PDB writes them
@@ -618,7 +784,10 @@ impl Renames {
     pub fn new(names: &[String]) -> Renames {
         let mut names: Vec<(String, String)> = names
             .iter()
-            .filter(|n| !n.is_empty() && !n.chars().all(word_char))
+            // (A name of signs alone is none: a PDB with `operator*` gave `*`,
+            // and every pointer became `_`: `CObjectVector_UString_ s`.
+            // Change 1010.)
+            .filter(|n| !n.chars().all(word_char) && n.chars().any(word_char))
             .map(|n| (n.clone(), ident(n)))
             .collect();
         names.sort();
@@ -710,6 +879,167 @@ fn no_refs(decl: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// A function's local references (`PROPVARIANT& prop;`) as pointers, as
+/// its code uses them (`prop->vt`): an `&` right after a type and before a
+/// space and a name; between two values there is a space before it. Change
+/// 1010, `KIRE_LOCAL_REFERENCES_KEPT`.
+fn local_refs(body: &str) -> String {
+    if !body.contains("& ") || crate::switches::on("KIRE_LOCAL_REFERENCES_KEPT") {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len());
+    for l in body.split_inclusive('\n') {
+        let t = l.trim_start();
+        let declares = t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !t.starts_with("return");
+        match l.find("& ").filter(|&i| {
+            declares
+                // (`T&& x` too, but not `a && b`.)
+                && l[..i].trim_end_matches('&').ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '*' | '>'))
+                && l[i + 2..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        }) {
+            Some(i) => {
+                let head = l[..i].trim_end_matches('&');
+                out.push_str(head);
+                out.push_str("* ");
+                out.push_str(&l[i + 2..]);
+            }
+            None => out.push_str(l),
+        }
+    }
+    out
+}
+
+/// A name that is both an integer (`typedef int32_t REGEX_OP;`) and an
+/// enumeration's tag (`enum REGEX_OP op`), as C has them apart and C++
+/// doesn't: the integer, its values without a tag. Change 1012,
+/// `KIRE_CPP_ENUM_TAGS_KEPT`.
+fn cpp_enums(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("\nenum ") || crate::switches::on("KIRE_CPP_ENUM_TAGS_KEPT") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let tags: HashSet<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("enum ")?.split_once(" {").map(|x| x.0))
+        .collect();
+    let both: HashSet<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("typedef ")?.strip_suffix(';')?.rsplit_once(' '))
+        .filter(|(t, n)| tags.contains(n) && !t.starts_with("enum "))
+        .map(|x| x.1)
+        .collect();
+    if both.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("enum ") {
+        let name = &rest[i + 5..];
+        let name = &name[..name.find(|c| !word_char(c)).unwrap_or(name.len())];
+        out.push_str(&rest[..i]);
+        if rest[..i].ends_with(word_char) || !both.contains(name) {
+            out.push_str("enum ");
+            rest = &rest[i + 5..];
+        } else if rest[i + 5 + name.len()..].starts_with(" {") {
+            out.push_str("enum");
+            rest = &rest[i + 5 + name.len()..];
+        } else {
+            rest = &rest[i + 5..];
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// A C++ unit's functions declared, and pointers to functions, with no
+/// parameters said: `()` takes any arguments in C and none in C++, so
+/// `(...)`. Change 1010, `KIRE_CPP_WORDS_KEPT`.
+fn cpp_any_params(text: &str) -> String {
+    if crate::switches::on("KIRE_CPP_WORDS_KEPT") {
+        return text.to_string();
+    }
+    // (`int64_t (*slot)()`, `(int64_t (*)())p`, and a function declared,
+    // not defined here.)
+    let defined: HashSet<&str> = text
+        .lines()
+        .zip(text.lines().skip(1))
+        .filter(|(l, n)| *n == "{" && l.ends_with(')'))
+        .filter_map(|(l, _)| l.split('(').next()?.rsplit([' ', '*']).next())
+        .collect();
+    let mut any = String::with_capacity(text.len() + 64);
+    for l in text.split_inclusive('\n') {
+        let t = l.trim_end();
+        if t.starts_with('#') || !t.contains("()") {
+            any.push_str(l);
+            continue;
+        }
+        let bare = t.strip_prefix("__attribute__((noreturn)) ").unwrap_or(t);
+        let name = bare.split('(').next().and_then(|h| h.rsplit([' ', '*']).next()).unwrap_or("");
+        if t.ends_with("();")
+            && !t.starts_with([' ', '/', '}'])
+            && bare.matches('(').count() == 1
+            && t.trim_start().contains(' ')
+            && !defined.contains(name)
+        {
+            any.push_str(&t[..t.len() - 3]);
+            any.push_str("(...);\n");
+            continue;
+        }
+        // (`(*name)()` after a type, `(*)()` in a cast: not a call,
+        // `(*p)()` alone.)
+        let mut rest = l;
+        while let Some(i) = rest.find(")()") {
+            let head = &rest[..i];
+            let open = head.rfind('(').unwrap_or(0);
+            let of_type = head[open..].starts_with("(*")
+                && head[open + 1..].trim_start_matches('*').chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && head[..open].trim_end().ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '*'))
+                && !head[..open].trim_end().ends_with("return");
+            any.push_str(&rest[..i + 1]);
+            any.push_str(if of_type { "(...)" } else { "()" });
+            rest = &rest[i + 3..];
+        }
+        any.push_str(rest);
+    }
+    any
+}
+
+/// C's names that are words of C++ (a method's `this`, a variable `new`)
+/// in a unit for a C++ compiler: with a `_`. All the text is C, where they
+/// are names. Change 1010, `KIRE_CPP_WORDS_KEPT`.
+fn cpp_words(text: &str) -> String {
+    const WORDS: &[&str] = &[
+        "this", "new", "delete", "class", "template", "typename", "operator", "private", "public", "protected", "friend",
+        "virtual", "namespace", "using", "export", "explicit", "mutable", "and", "or", "not", "xor", "typeid",
+    ];
+    if crate::switches::on("KIRE_CPP_WORDS_KEPT") {
+        return text.to_string();
+    }
+    let (code, lits) = string_literals_out(text);
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(code.len());
+    let mut in_comment = false;
+    for l in code.split_inclusive('\n') {
+        // (Comments and the preprocessor's lines as they are.)
+        let t = l.trim_start();
+        if in_comment || t.starts_with("/*") || t.starts_with("//") || t.starts_with('#') {
+            in_comment = if in_comment || t.starts_with("/*") { !l.contains("*/") } else { false };
+            out.push_str(l);
+            continue;
+        }
+        let mut rest = l;
+        while let Some(i) = rest.find(word) {
+            let end = rest[i..].find(|c| !word(c)).map_or(rest.len(), |e| i + e);
+            out.push_str(&rest[..end]);
+            if WORDS.contains(&&rest[i..end]) {
+                out.push('_');
+            }
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+    }
+    string_literals_back(&out, &lits)
 }
 
 /// C++ words C doesn't have: `class x` is `struct x`. And a pointer to a
@@ -915,7 +1245,11 @@ fn c_words(text: &str) -> String {
     while let Some(i) = rest.find("class ") {
         let before = rest[..i].chars().last();
         out.push_str(&rest[..i]);
-        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+        // (Nor a member's name: BusyBox's `query->class != 256`. Change
+        // 979.)
+        // (Nor a variable's: `if (class == 1)`. Change 1006.)
+        let named = rest[i + 6..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') || rest[..i].ends_with("->") || !named {
             out.push_str("class ");
         } else {
             out.push_str("struct ");
@@ -1181,6 +1515,22 @@ fn parse_function(text: &str) -> Option<Func> {
             }
             None => decl,
         };
+        // (`std__string* result = &result_value;`, the class a function
+        // returns: the variables after it were taken for globals, and one
+        // named `remainder` for C's function. Change 1012,
+        // `KIRE_RESULT_ENDS_LOCALS`.)
+        let set;
+        let decl = match decl.split_once(" = &") {
+            Some((d, v))
+                if v.strip_suffix(';').is_some_and(|v| v.chars().all(word_char))
+                    && d.contains(' ')
+                    && !crate::switches::on("KIRE_RESULT_ENDS_LOCALS") =>
+            {
+                set = format!("{d};");
+                set.as_str()
+            }
+            _ => decl,
+        };
         let ts = tokens(decl);
         // `T name;`, `T* name[4];`, `int (*f)(int);`: words, `*`, sizes.
         let words = ts.iter().filter(|t| t.k == K::Ident).count();
@@ -1378,6 +1728,7 @@ fn types_c(
     odd: &Renames,
     taken: &BTreeSet<String>,
     vtbls: &HashMap<String, String>,
+    natural: Natural,
 ) -> String {
     // All the names needed (closing over field and typedef types).
     let mut all: BTreeSet<String> = BTreeSet::new();
@@ -1420,6 +1771,9 @@ fn types_c(
             tag(n).is_none()
                 && env.records.contains_key(*n)
                 && env.typedefs.get(*n).is_none_or(|t| t.text == **n)
+                // (An enum's name too, curl's `h1_tunnel_state` beside its
+                // `struct h1_tunnel_state`: bare, the enum. Change 1006.)
+                && !(env.enums.contains_key(*n) && all.contains(&format!("struct {n}")))
         })
         .collect();
     // Forward declarations.
@@ -1514,6 +1868,7 @@ fn types_c(
     // Typedefs and structs, each after what it needs: the typedefs it
     // names, the structs it holds by value.
     let mut e = Emit {
+        natural,
         env,
         odd,
         done: HashSet::default(),
@@ -1552,6 +1907,8 @@ fn enum_int(env: &TypeEnv, n: &str) -> &'static str {
 }
 
 struct Emit<'a> {
+    /// 32-bit ARM: how a struct is aligned chooses its registers.
+    natural: Natural,
     env: &'a TypeEnv,
     odd: &'a Renames,
     done: HashSet<String>,
@@ -1573,7 +1930,10 @@ impl Emit<'_> {
         if t.kind != TKind::Aggregate {
             return None;
         }
-        let mut name = t.text.clone();
+        // (`const ASN1_TEMPLATE tt`, a member of OpenSSL's `ASN1_ADB_TABLE`.
+        // Change 1006.)
+        let plain = |t: &str| t.split_whitespace().filter(|w| !matches!(*w, "const" | "volatile")).collect::<Vec<_>>().join(" ");
+        let mut name = plain(&t.text);
         for _ in 0..8 {
             match self.env.typedefs.get(&name) {
                 Some(x) if x.kind == TKind::Aggregate && x.text != name => {
@@ -1583,7 +1943,7 @@ impl Emit<'_> {
                     {
                         y = e;
                     }
-                    name = y.text.clone();
+                    name = plain(&y.text);
                 }
                 _ => break,
             }
@@ -1661,6 +2021,30 @@ impl Emit<'_> {
         }
     }
 
+    /// The alignment C gives the struct with no `packed`, where that puts
+    /// each member where it is.
+    fn natural_align(&self, r: &Record, depth: u32) -> Option<u32> {
+        let mut most = 1;
+        for f in &r.fields {
+            let mut t = &f.ty;
+            while t.kind == TKind::Aggregate
+                && let Some(e) = t.pointee.as_deref()
+            {
+                t = e;
+            }
+            let align = match self.by_value(&f.ty) {
+                Some(v) if depth < 16 => self.natural_align(self.env.records.get(&v)?, depth + 1)?,
+                None if t.kind != TKind::Aggregate && matches!(t.size, 1 | 2 | 4 | 8) => t.size,
+                _ => return None,
+            };
+            if f.bits.is_some() || f.offset % align != 0 {
+                return None;
+            }
+            most = most.max(align);
+        }
+        (!r.union && r.size.is_multiple_of(most)).then_some(most)
+    }
+
     /// A struct, after the typedefs it names and the structs it holds.
     fn need_record(&mut self, n: &str, depth: u32) {
         if depth > 64 || !self.done.insert(format!("r {n}")) {
@@ -1706,7 +2090,32 @@ impl Emit<'_> {
                 f.ty.size = held.size;
             }
         }
-        let text = record_text(n, &r, self.odd);
+        let mut text = record_text(n, &r, self.odd);
+        // (`packed` takes a struct's alignment from the registers it is
+        // passed in on 32-bit ARM, one with a `double` from an odd one:
+        // left out where C lays it out the same without.)
+        // (And on 32-bit x86, where a struct whose alignment is asked for
+        // is passed by its address by MSVC's rules. Change 1007.)
+        if self.natural != Natural::No
+            && let Some(align) = self.natural_align(&r, 0)
+            // (One ending in an array has no padding after it: not one whose
+            // size its members' alignment doesn't make up.)
+            && (self.natural == Natural::Aligned
+                || r.fields.last().is_some_and(|f| (f.offset + f.ty.size).next_multiple_of(align) == r.size || f.ty.pointee.is_none()))
+            && let Some(at) = text.rfind("} __attribute__((packed, aligned(")
+        {
+            text.truncate(at);
+            if self.natural == Natural::Aligned {
+                let _ = writeln!(text, "}} __attribute__((aligned({align})));");
+            } else {
+                // (Its padding too: three bytes of it are an array to clang,
+                // and a struct with one of those is returned in memory.)
+                if align <= 4 && padded_as_c(&r) {
+                    text = text.lines().filter(|l| !l.starts_with("    uint8_t _pad")).fold(String::new(), |t, l| t + l + "\n");
+                }
+                text.push_str("};\n");
+            }
+        }
         // (A class whose vtable struct the unit declares: its vtable
         // pointer also as a pointer to one, `vtbl`. Change 850.)
         match self.vtbls.get(n).and_then(|v| vptr_union(&text, v)) {
@@ -1714,6 +2123,29 @@ impl Emit<'_> {
             None => self.out.push_str(&text),
         }
     }
+}
+
+/// Is each gap between a struct's members (scalars, and arrays of them)
+/// the padding C puts there itself?
+fn padded_as_c(r: &Record) -> bool {
+    let mut at = 0;
+    let mut most = 1;
+    for f in &r.fields {
+        let mut t = &f.ty;
+        while t.kind == TKind::Aggregate {
+            match t.pointee.as_deref() {
+                Some(e) => t = e,
+                None => return false,
+            }
+        }
+        let align = t.size.max(1);
+        if f.offset != u32::next_multiple_of(at, align) {
+            return false;
+        }
+        most = most.max(align);
+        at = f.offset + f.ty.size;
+    }
+    at.next_multiple_of(most) == r.size
 }
 
 /// A struct as C, with its members at their offsets whatever C would do
@@ -1748,7 +2180,24 @@ fn record_text(n: &str, r: &Record, odd: &Renames) -> String {
         }
         s.push_str("    } __attribute__((packed));\n");
     } else {
-        s.push_str(&struct_body(r, odd));
+        let mut body = struct_body(r, odd);
+        // An array at the end, which may go on past the struct (Lua's
+        // `TString`: `char contents[1]`): nothing after it, or C takes an
+        // index to stop at its end. The alignment makes up the size. Change
+        // 998, `KIRE_LAST_ARRAY_PADDED`.
+        let align = r.align.clamp(1, 16).next_power_of_two();
+        if let Some(f) = r.fields.last()
+            && f.ty.kind == TKind::Aggregate
+            && f.ty.pointee.is_some()
+            && (f.offset + f.ty.size).next_multiple_of(align) == r.size
+            && !crate::switches::on("KIRE_LAST_ARRAY_PADDED")
+            && let Some(at) = body.trim_end().rfind('\n')
+            && body[at + 1..].starts_with("    uint8_t _pad")
+            && body[..at].ends_with("];")
+        {
+            body.truncate(at + 1);
+        }
+        s.push_str(&body);
     }
     // (Bit-fields laid out as GCC does on Linux, which the padding above
     // counts on: MinGW's compilers lay them out as MSVC does by default, a
@@ -1805,6 +2254,72 @@ fn seq_text(
     // `unicode : 1` flags share a byte, was 0x40 bytes, not 0x38, and
     // x86's `__acrt_lowio_destroy_handle_array` stepped through its array
     // by the wrong size). Change 959, `KIRE_BIT_UNIT_TYPE_OFF`.)
+    // (A field that starts in a byte the one before it ends in, by that
+    // byte in a PDB: counted in the first one's unit. `live : 1` at the
+    // last bit after `probe_len : 31`, SDL3's `SDL_HashItem`, was left out.
+    // Change 988.)
+    let mut own: Vec<super::ctypes::Field> = Vec::with_capacity(fields.len());
+    let mut end = (0u32, 0u32); // (the unit, the bytes it reaches to)
+    for f in fields {
+        let mut f = (*f).clone();
+        if let Some((bo, bits)) = f.bits {
+            let start = f.offset * 8 + bo;
+            if f.offset > end.0 && f.offset < end.1 && start + bits <= end.0 * 8 + 64 {
+                f.bits = Some((start - end.0 * 8, bits));
+                f.offset = end.0;
+            } else if f.offset != end.0 {
+                end = (f.offset, f.offset);
+            }
+            let (bo, bits) = f.bits.unwrap_or_default();
+            end.1 = end.1.max(f.offset + (bo + bits).div_ceil(8));
+        } else {
+            end = (0, 0);
+        }
+        own.push(f);
+    }
+    // (A class only declared here, no unit of the program's with all of it,
+    // as a member or base: its bytes, up to the next member. C takes no
+    // member of a type it doesn't know. Change 1010,
+    // `KIRE_DECLARED_MEMBER_KEPT`.)
+    if !crate::switches::on("KIRE_DECLARED_MEMBER_KEPT") {
+        for k in 0..own.len() {
+            let f = &own[k];
+            if f.bits.is_none()
+                && f.ty.size == 0
+                && f.ty.kind == TKind::Aggregate
+                && f.ty.pointee.is_none()
+                && !f.ty.text.contains(['[', '('])
+                && let Some(next) = own[k + 1..].iter().map(|g| g.offset).find(|&o| o > f.offset).or(to)
+                && next > f.offset
+                && !own[k + 1..].iter().any(|g| g.offset == f.offset)
+            {
+                let n = next - f.offset;
+                let byte = super::proto::base_type("uint8_t", 1);
+                own[k].ty = CType {
+                    text: format!("uint8_t[{n}]"),
+                    size: n,
+                    kind: TKind::Aggregate,
+                    pointee: Some(Box::new(byte)),
+                };
+            }
+        }
+    }
+    let fields = &own;
+    // (Four bytes after a `float`: as one. As bytes, they put a struct
+    // passed by value, `struct { float x; double y; }`, in an integer
+    // register on x86-64, where its first eight bytes are floating point
+    // and go in xmm0. Change 1003.)
+    let padding = |at: u32, n: u32, pad: usize| {
+        let after_float = n == 4
+            && at % 8 == 4
+            && at < 16
+            && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")
+            && fields.iter().any(|f| {
+                let t = if f.ty.kind == TKind::Aggregate { f.ty.pointee.as_deref().unwrap_or(&f.ty) } else { &f.ty };
+                f.offset + f.ty.size == at && t.kind == TKind::Float && t.size == 4
+            });
+        if after_float { format!("float _pad{pad};") } else { format!("uint8_t _pad{pad}[{n}];") }
+    };
     let mut reach: HashMap<u32, u32> = HashMap::default();
     for f in fields {
         if let Some((bo, bits)) = f.bits {
@@ -1837,6 +2352,15 @@ fn seq_text(
                     if unit < at {
                         continue;
                     }
+                    // (Packed, the next bits would go on in this byte:
+                    // `unsigned char a : 5; unsigned char b : 4;`, `b` at
+                    // the next one. Change 988.)
+                    if let Some((u, next)) = bit_at
+                        && !next.is_multiple_of(8)
+                    {
+                        let rest = next.next_multiple_of(8) - next;
+                        let _ = writeln!(s, "{ind}{} : {rest};", unit_type(u, rest));
+                    }
                     if unit > at {
                         let _ = writeln!(s, "{ind}uint8_t _pad{pad}[{}];", unit - at);
                         *pad += 1;
@@ -1861,7 +2385,7 @@ fn seq_text(
             continue;
         }
         if f.offset > at {
-            let _ = writeln!(s, "{ind}uint8_t _pad{pad}[{}];", f.offset - at);
+            let _ = writeln!(s, "{ind}{}", padding(at, f.offset - at, *pad));
             *pad += 1;
         }
         let _ = writeln!(s, "{ind}{};", field_decl(f, odd));
@@ -1870,7 +2394,7 @@ fn seq_text(
     if let Some(to) = to
         && to > at
     {
-        let _ = writeln!(s, "{ind}uint8_t _pad{pad}[{}];", to - at);
+        let _ = writeln!(s, "{ind}{}", padding(at, to - at, *pad));
         *pad += 1;
     }
     s
@@ -2061,6 +2585,8 @@ static inline float __rnd_modef(float x, int m) { return (float)__rnd_mode(x, m)
 static inline float __rnd_awayf(float x) { return (float)__rnd_away(x); }\n\
 /* SSE4.2's `crc32`: CRC-32C (Castagnoli) of n bytes of v, bit by bit */\n\
 static inline uint64_t __crc32c(uint64_t c, uint64_t v, int n) { uint32_t r = (uint32_t)c; for (int i = 0; i < 8 * n; i++) { r ^= (uint32_t)(v >> i & 1); r = (r >> 1) ^ (0x82f63b78u & (0u - (r & 1))); } return r; }\n\
+/* AArch64's `crc32x` and its like: zlib's CRC-32, the same way */\n\
+static inline uint64_t __crc32(uint64_t c, uint64_t v, int n) { uint32_t r = (uint32_t)c; for (int i = 0; i < 8 * n; i++) { r ^= (uint32_t)(v >> i & 1); r = (r >> 1) ^ (0xedb88320u & (0u - (r & 1))); } return r; }\n\
 static inline int __fpcr_rmode(uint64_t c) { int r = (int)(c >> 22) & 3; return r == 1 ? 2 : r == 2 ? 1 : r; }\n\
 #define __rnd_x87(x) __rnd_mode((x), (__x87_getcw() >> 10) & 3)\n\
 #define __rnd_sse(x) __rnd_mode((x), (int)(__getmxcsr() >> 13) & 3)\n\
@@ -2155,7 +2681,8 @@ static inline int64_t __mulh(int64_t a, int64_t b) { return (__int128)a * b >> 6
 static inline uint64_t __umulh(uint64_t a, uint64_t b) { uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32; uint64_t ll = al * bl, lh = al * bh, hl = ah * bl; uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl; return ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32); }\n\
 static inline int64_t __mulh(int64_t a, int64_t b) { uint64_t h = __umulh((uint64_t)a, (uint64_t)b); if (a < 0) h -= (uint64_t)b; if (b < 0) h -= (uint64_t)a; return (int64_t)h; }\n\
 #endif\n\
-static inline int64_t __bsr(uint64_t x) { return 63 - __builtin_clzll(x); }\n\
+/* (a negative int is 32 bits here, not 64 with its sign: change 1008) */\n\
+#define __bsr(x) ((int64_t)(sizeof(x) <= 4 ? 31 - __builtin_clz((uint32_t)(x)) : 63 - __builtin_clzll((uint64_t)(x))))\n\
 static inline void __stos1(void* d, uint8_t v, uint64_t n) { __builtin_memset(d, v, n); }\n\
 static inline void __stos2(void* d, uint16_t v, uint64_t n) { uint16_t* p = (uint16_t*)d; while (n--) *p++ = v; }\n\
 static inline void __stos4(void* d, uint32_t v, uint64_t n) { uint32_t* p = (uint32_t*)d; while (n--) *p++ = v; }\n\
@@ -2682,6 +3209,7 @@ const DEFINED: &[&str] = &[
     "__rnd_modef",
     "__rnd_awayf",
     "__crc32c",
+    "__crc32",
     "__fpcr_rmode",
     "__rnd_x87",
     "__rnd_sse",
@@ -2716,6 +3244,8 @@ const DEFINED: &[&str] = &[
 fn header_record_guard(n: &str) -> Option<&'static str> {
     match n {
         "__mbstate_t" | "__max_align_t" => Some("_SYS__TYPES_H_"),
+        // (glibc's `<bits/types.h>`, change 988.)
+        "__fsid_t" => Some("_BITS_TYPES_H"),
         _ => None,
     }
 }
@@ -2829,6 +3359,12 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
         // `parse_lzma12`, clang's 10 of 13 differing. Change 858.)
         let (code, lits) = string_literals_out(t);
         let code = seh_c(&c_only(&sanitize(&code, odd))).replace("* const ", "* ");
+        // (Before the locals are read: they ended at the first reference,
+        // and the rest were `extern`s too.)
+        let code = match code.split_once("\n{\n") {
+            Some((head, body)) => format!("{head}\n{{\n{}", local_refs(body)),
+            None => code,
+        };
         let r = parse_function(&string_literals_back(&code, &lits));
         match r {
             Some(f) => funcs.push(f),
@@ -2859,7 +3395,9 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
             if t.k == K::Ident
                 && (env.records.contains_key(t.t)
                     || env.typedefs.contains_key(t.t)
-                    || env.enums.contains_key(t.t))
+                    || env.enums.contains_key(t.t)
+                    // (Known by its tag, the C library's `struct timezone`.)
+                    || env_names.contains_key(t.t))
                 && !f.locals.contains(t.t)
                 && !stdint(t.t)
                 && !keywords.contains(t.t)
@@ -2890,7 +3428,13 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                         calls.insert(t.t.to_string());
                         continue;
                     }
+                    // (An operator after it that no type has: BusyBox's
+                    // table `control_info + i`, of `struct control_info`s.
+                    // Change 1006.)
                     if matches!(next, "." | "->" | "[")
+                        || matches!(next, "+" | "-" | "/" | "%" | "=" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "|" | "^" | "<<" | ">>" | "?" | "&&" | "||")
+                        // (Or one before it, `t - timezone`, the C library's.)
+                        || matches!(prev, "+" | "-" | "/" | "%" | "==" | "!=" | "<=" | ">=" | "<<" | ">>" | "|" | "^" | "&&" | "||" | "?")
                         || (matches!(prev, "&" | "return" | "=") && !matches!(next, "*" | ")"))
                     {
                         globals.insert(t.t.to_string());
@@ -3159,6 +3703,17 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
         } else {
             decl
         };
+        // (A weak one: null where no library has it, which the code tests
+        // before it calls: crtbegin's `call_weak_fn`, `if (__gmon_start__
+        // != 0)`, always true of a function that isn't weak. Change 976.)
+        let decl = if (names.lib_function)(c) == Some(true)
+            && !decl.starts_with("extern ")
+            && !crate::switches::on("KIRE_LIB_FUNCTION_AS_NUMBER")
+        {
+            format!("__attribute__((weak)) {decl}")
+        } else {
+            decl
+        };
         protos.insert(c.clone(), decl);
     }
     lap("prototypes");
@@ -3219,6 +3774,24 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
             (Some(t), _) => {
                 type_words(&type_text(&t, odd), &mut types);
                 sanitize(&t.declare(g), odd)
+            }
+            // A library's function by its address (`scandir(d, &e, 0,
+            // alphasort)`), not called here: a function. As a number, its
+            // first bytes were passed (BusyBox's `tree_print`). Change
+            // 976, `KIRE_LIB_FUNCTION_AS_NUMBER`.
+            (None, None)
+                if !crate::switches::on("KIRE_LIB_FUNCTION_AS_NUMBER")
+                    && let Some(weak) = (names.lib_function)(g) =>
+            {
+                format!("int64_t {g}(){}", if weak { " __attribute__((weak))" } else { "" })
+            }
+            // (A small table of the program's, four bytes known, read a
+            // byte at a time: 7-Zip's `kProps[index]`.)
+            (None, Some(n @ 1..=8))
+                if !crate::switches::on("KIRE_UNKNOWN_GLOBAL_INDEX_OFF")
+                    && funcs.iter().any(|f| !f.locals.contains(g) && has_subscript(&f.text, g)) =>
+            {
+                format!("uint8_t {g}[{n}]")
             }
             (None, Some(1)) => format!("uint8_t {g}"),
             (None, Some(2)) => format!("int16_t {g}"),
@@ -3334,6 +3907,11 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                 {
                     format!("enum {key}")
                 }
+                // (A struct of an enum's name, by its tag: the bare name is
+                // the enum's, curl's `h1_tunnel_state`. Change 1006.)
+                Some(key) if kw == Some("struct") && env.enums.contains_key(key) && env.records.contains_key(key) => {
+                    format!("struct {key}")
+                }
                 Some(key) if !env.records.contains_key(&n) && !env.typedefs.contains_key(&n) => {
                     if env.records.contains_key(key)
                         || env.typedefs.contains_key(key)
@@ -3359,7 +3937,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
         .collect();
     let mut types = types;
     types.extend(vtbl_names.keys().cloned());
-    let t = types_c(env, &types, odd, &taken, &vtbl_names);
+    let t = types_c(env, &types, odd, &taken, &vtbl_names, names.natural);
     lap("types");
     if !t.is_empty() || !vtbls.is_empty() {
         out.push_str("\n/* Types */\n");
@@ -3468,7 +4046,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     // pads): the unit is for a C++ compiler (`is_cpp`), its functions and
     // globals still with C's names and linkage (change 508).
     if is_cpp(&out) && !crate::switches::on("KIRE_CPP_UNITS_OFF") {
-        out = cpp_catch_namespaces(out, env);
+        out = cpp_catch_namespaces(cpp_words(&out), env);
         let at = out
             .find("\n/* Globals */\n")
             .or_else(|| out.find("\n/* Functions */\n"))
@@ -3483,7 +4061,12 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     }
     // (Not inside string literals: change 858.)
     let (code, lits) = string_literals_out(&out);
-    string_literals_back(&c_only(&code), &lits)
+    let text = string_literals_back(&c_only(&code), &lits);
+    if is_cpp(&text) && !crate::switches::on("KIRE_CPP_UNITS_OFF") {
+        super::cpp_casts::cpp_casts(&cpp_any_params(&cpp_enums(&text.replace("__auto_type ", "auto ").replace("void* __cxa_begin_catch(void* exc);", "void* __cxa_begin_catch(void* exc) throw();"))))
+    } else {
+        text
+    }
 }
 
 /// For C++ `try`/`catch` units, declare caught namespaced types (`eh2::Error`)
@@ -4066,6 +4649,11 @@ mod tests {
 
     /// A helper defined after an attribute is kept when used (change 593).
     #[test]
+    fn a_parameter_named_class_is_no_type() {
+        assert_eq!(c_words("if (class == 1) f(class x)"), "if (class == 1) f(struct x)");
+    }
+
+    #[test]
     fn helpers_after_an_attribute_kept() {
         let kept = used_only(HELPERS, "x = __getmxcsr();");
         assert!(kept.contains("__builtin_ia32_stmxcsr"), "{kept}");
@@ -4096,9 +4684,11 @@ mod tests {
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|n| (n == "counter").then_some(4),
             global_type: &|_| None,
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4130,9 +4720,11 @@ mod tests {
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|_| None,
             global_type: &|_| None,
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4166,9 +4758,11 @@ mod tests {
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|n| (n == "ns_box").then_some(4),
             global_type: &|n| (n == "ns_box").then(|| boxed.clone()),
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4204,9 +4798,11 @@ mod tests {
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|_| None,
             global_type: &|_| None,
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4255,9 +4851,11 @@ mod tests {
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|_| None,
             global_type: &|_| None,
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4306,9 +4904,11 @@ mod tests {
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|_| None,
             global_type: &|_| None,
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4341,9 +4941,11 @@ void* f(void)
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|n| (n == "alloc_hook").then_some(8),
             global_type: &|_| None,
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4382,9 +4984,11 @@ int64_t g(void)
             float_ret: &|_| None,
             float_sig: &|_| None,
             ret_struct: &|_| None,
+            natural: Natural::No,
             in_memory: &|_| None,
             global: &|n| (n == "enumerator").then_some(8),
             global_type: &|_| None,
+            lib_function: &|_| None,
             noreturn: &|_| false,
             conv: &|_| None,
             api_conv: &|_| None,
@@ -4396,8 +5000,46 @@ int64_t g(void)
     }
 
     #[test]
+    fn cpp_references_words_and_operators() {
+        assert_eq!(ident("UString::operator+="), "UString__operator_add_assign");
+        assert_eq!(ident("operator=="), "operator_eq");
+        assert_eq!(ident("std::operator+<char, T>"), "std__operator_add_char_T");
+        assert_eq!(ident("std::operator==<char>"), "std__operator_eq_char");
+        assert_eq!(ident("YAML::operator<<_add0"), "YAML__operator_shl_add0");
+        assert_ne!(ident("AString::operator="), ident("AString::operator=="));
+        assert_eq!(ident("my_operator"), "my_operator");
+        // (`a && b` isn't one: before 1010 was committed it became `a * b`.)
+        let b = "    PROPVARIANT& prop;\n    T&& x;\n    if (*rdx == 34 && rdx[k] == 34) {\n    a = b & c;\n";
+        assert_eq!(local_refs(b), "    PROPVARIANT* prop;\n    T* x;\n    if (*rdx == 34 && rdx[k] == 34) {\n    a = b & c;\n");
+        assert_eq!(cpp_words("f(this, new);\n"), "f(this_, new_);\n");
+        assert_eq!(cpp_words("// this\n#define new 1\ng(\"this\");\n"), "// this\n#define new 1\ng(\"this\");\n");
+        let u = "struct v {\n    int64_t (*Release)();\n};\nint64_t h();\nint f()\n{\n    return ((int64_t (*)())p)(1) + h() + (*p)();\n}\n";
+        assert_eq!(
+            cpp_any_params(u),
+            "struct v {\n    int64_t (*Release)(...);\n};\nint64_t h(...);\nint f()\n{\n    return ((int64_t (*)(...))p)(1) + h() + (*p)();\n}\n"
+        );
+        // A name of signs alone renames nothing.
+        assert_eq!(Renames::new(&["*".into(), "a::b".into()]).apply("a::b* p"), "a__b* p");
+    }
+
+    #[test]
+    fn an_enum_that_is_an_integer_too_is_the_integer_in_cpp() {
+        assert_eq!(
+            super::cpp_enums("typedef int32_t OP;\nenum OP { OP_0 };\nenum Q { Q_0 };\nvoid f(enum OP op, enum Q q);\n"),
+            "typedef int32_t OP;\nenum { OP_0 };\nenum Q { Q_0 };\nvoid f(OP op, enum Q q);\n"
+        );
+    }
+
+    #[test]
     fn identifiers_of_cpp_names() {
         assert_eq!(ident("zoo::Dog"), "zoo__Dog");
+        assert_eq!(ident("vector<Token*>"), "vector_Token_ptr");
+        assert_eq!(ident("It<T, T const&, T**>::p"), "It_T_T_const_ref_T_ptr_ptr___p");
+        assert_eq!(
+            super::declared_names("void f(struct YAML::_Indent* a, struct b* c, class n::T<int, x::y> d);"),
+            "void f(struct YAML___Indent* a, struct b* c, class n__T_int_x__y d);"
+        );
+        assert_eq!(super::declared_names("struct a { A::b c; }"), "struct a { A::b c; }");
         assert_eq!(ident("X::~X"), "X__dtor_X");
         assert_eq!(ident("f.isra.0"), "f_isra_0");
         // `operator delete[]` and `operator delete` stay two functions.
@@ -4446,6 +5088,34 @@ int64_t g(void)
         );
         // Side by side in one unit: no anonymous union for them.
         assert!(!t.contains("union {"), "{t}");
+        // One in the last bit of the unit, by its own byte as a PDB's are
+        // (SDL3's `SDL_HashItem`, change 988).
+        let r = Record {
+            fields: vec![
+                f("hash", 0, ty("unsigned int", 4), None),
+                f("probe_len", 4, ty("unsigned int", 4), Some((0, 31))),
+                f("live", 7, ty("unsigned int", 4), Some((7, 1))),
+                f("next", 8, ty("unsigned int", 4), None),
+            ],
+            size: 12,
+            align: 4,
+            ..r
+        };
+        let hash = record_text("struct SDL_HashItem", &r, &Renames::default());
+        // At the next byte, though this one has room.
+        let r = Record {
+            fields: vec![
+                f("a", 0, ty("unsigned char", 1), Some((0, 5))),
+                f("b", 1, ty("unsigned char", 1), Some((0, 4))),
+            ],
+            size: 2,
+            align: 1,
+            ..r
+        };
+        let t = record_text("struct two", &r, &Renames::default());
+        assert!(t.contains("char a : 5;\n    unsigned char : 3;\n    unsigned char b : 4;"), "{t}");
+        let t = hash;
+        assert!(t.contains("unsigned int probe_len : 31;\n    unsigned int live : 1;\n    unsigned int next;"), "{t}");
     }
 
     #[test]

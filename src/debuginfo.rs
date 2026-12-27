@@ -372,9 +372,7 @@ fn load_pdb(obj: &Obj, p: &Path) -> Result<DebugInfo, String> {
             continue;
         };
         let mut lines = program.lines();
-        while let Ok(Ok(Some(line))) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lines.next()))
-        {
+        while let Ok(Ok(Some(line))) = catch_unwind_quiet(|| lines.next()) {
             let Some(rva) = line.offset.to_rva(&map) else {
                 continue;
             };
@@ -670,6 +668,37 @@ fn load_dwarf(obj: &Obj, p: &Path) -> Result<DebugInfo, String> {
         lines,
         data: Vec::new(),
     })
+}
+
+/// Run `f` inside `catch_unwind` while suppressing the default panic hook's
+/// stderr message on the current thread only. Used around `pdb2`'s C13 line
+/// table iterator, which panics (`self.offset <= end_offset`) on some modern
+/// `rustc` PDBs.
+fn catch_unwind_quiet<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    use std::cell::Cell;
+    use std::sync::Once;
+
+    thread_local! {
+        static QUIET_PANIC: Cell<bool> = const { Cell::new(false) };
+    }
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !QUIET_PANIC.with(Cell::get) {
+                prev(info);
+            }
+        }));
+    });
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            QUIET_PANIC.with(|c| c.set(self.0));
+        }
+    }
+    let prev = QUIET_PANIC.with(|c| c.replace(true));
+    let _g = Guard(prev);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
 
 #[cfg(test)]

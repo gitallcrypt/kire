@@ -2291,6 +2291,7 @@ fn pe32(obj: &Obj, mem: &Mem, names: &dyn Fn(u64) -> Option<String>) -> Vec<Func
         let d: &[u8] = &sec.data;
         let u32_at = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as u64;
         let fs0 = [0x64u8, 0xa1, 0, 0, 0, 0];
+        let eh_prolog = !crate::switches::on("KIRE_EH_PROLOG_OFF");
         let mut i = 0;
         while i + 30 < d.len() {
             // (`mov eax, fs:[0]` first, as Visual C++ 5 has it, or after.)
@@ -2329,6 +2330,45 @@ fn pe32(obj: &Obj, mem: &Mem, names: &dyn Fn(u64) -> Option<String>) -> Vec<Func
                 }
                 i = j + 3;
                 continue;
+            }
+            // (`mov eax, fs:[0]` between: `push ebp; mov ebp, esp; mov eax,
+            // fs:[0]; push -1; push X; push eax`.)
+            if eh_prolog
+                && d[i..i + 3] == [0x55, 0x8b, 0xec]
+                && d[i + 3..i + 9] == fs0
+                && d[i + 9..i + 12] == [0x6a, 0xff, 0x68]
+                && d[i + 16] == 0x50
+                && let Some(f) = cxx32(&tables, sec.vma + i as u64, u32_at(i + 12), names)
+            {
+                out.push(f);
+                i += 16;
+                continue;
+            }
+            // The shared prologue of C++ functions built for size: `mov eax,
+            // X; call __EH_prolog`, or `push size; mov eax, X; call
+            // __EH_prolog3` and kin. Change 1010, `KIRE_EH_PROLOG_OFF`.
+            let sized = match d[i] {
+                0x6a => 2,
+                0x68 => 5,
+                _ => 0,
+            };
+            if d[i + sized] == 0xb8 && d[i + sized + 5] == 0xe8 && eh_prolog {
+                let at = i + sized;
+                let to = (sec.vma + at as u64 + 10)
+                    .wrapping_add(u32_at(at + 6) as i32 as i64 as u64)
+                    & 0xffff_ffff;
+                let heads: &[u8] = if sized == 0 {
+                    &[0x6a, 0xff, 0x50, 0x64, 0xa1, 0, 0, 0, 0, 0x50]
+                } else {
+                    &[0x50, 0x64, 0xff, 0x35, 0, 0, 0, 0]
+                };
+                if mem.bytes(to, heads.len()).is_some_and(|c| c == heads)
+                    && let Some(f) = cxx32(&tables, sec.vma + i as u64, u32_at(at + 1), names)
+                {
+                    out.push(f);
+                    i = at + 10;
+                    continue;
+                }
             }
             // MSVC's shared prologue: `push size; push scope_table; call
             // __SEH_prolog4` (which registers `_except_handler4`).

@@ -4,6 +4,30 @@
 
 use super::*;
 
+/// The width of the `float` or `double` a function gives, by its prototype
+/// (`sqrt`, `floorf`, one of the binary's) or its name (the preamble's
+/// `__rnd_mode`).
+pub(super) fn scalar_call(ctx: &Ctx, e: &Expr) -> Option<u8> {
+    let Expr::Call(c, _) = e else { return None };
+    if crate::switches::on("KIRE_ROUNDED_AS_VECTOR") {
+        return None;
+    }
+    if let Callee::Named(n) = &**c {
+        if n.starts_with("_mm") {
+            return None;
+        }
+        if n.starts_with("__rnd_") {
+            return Some(if n.ends_with('f') { 4 } else { 8 });
+        }
+    }
+    let Some(p) = ctx.callee_proto(c) else {
+        let Callee::Addr(a) = &**c else { return None };
+        return crate::decompile::float_result_width(ctx, *a);
+    };
+    let t = p.ret;
+    (t.kind == crate::decompile::proto::TKind::Float && matches!(t.size, 4 | 8)).then_some(t.size as u8)
+}
+
 pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
     let full = f.full;
     let key = |l: &Loc| match l {
@@ -29,6 +53,13 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
     let mut vec: HashMap<(u8, u16), u8> = HashMap::default();
     // Vector variables given another's value: (to, from).
     let mut copies: Vec<((u8, u16), (u8, u16))> = Vec::new();
+    // Those given eight bytes as they are (loaded, moved from an integer
+    // register, a struct's), and those read as a `float`.
+    let mut moved: HashSet<(u8, u16)> = HashSet::default();
+    let mut single: HashSet<(u8, u16)> = HashSet::default();
+    // (Read as a `double`; a result of a call through a pointer.)
+    let mut double: HashSet<(u8, u16)> = HashSet::default();
+    let mut given: HashSet<(u8, u16)> = HashSet::default();
     // (Written other than zero-extended from 1 or 2 bytes.)
     let mut signed: HashSet<(u8, u16)> = HashSet::default();
     for b in &f.blocks {
@@ -42,6 +73,11 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                     // constant is the bits of whichever).
                     let w = match e {
                         Expr::Const(..) => 0,
+                        // (Zeroed, `pxor xmm1, xmm1`, for a `float` or a
+                        // `double`: by its other values. A sum of `float`s
+                        // had been a `double`, and rounded as one. Change
+                        // 1008, `KIRE_ZEROED_AS_DOUBLE`.)
+                        Expr::FConst(v, _) if *v == 0.0 && !crate::switches::on("KIRE_ZEROED_AS_DOUBLE") => 0,
                         // A copy of another: as wide as that (below).
                         Expr::Loc(src)
                             if let Some(sk) = key(src)
@@ -59,6 +95,10 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         {
                             e.width()
                         }
+                        // (A rounding's or a square root's, `floorf(x)`: the
+                        // number it gives, not a whole vector. Change 1008,
+                        // `KIRE_ROUNDED_AS_VECTOR`.)
+                        e if let Some(w) = scalar_call(ctx, e) => w,
                         // The x87 stack only holds doubles (`sqrt(st0)`).
                         _ if crate::decompile::simplify::is_fpu(k.0) => 8,
                         // (32-bit ARM's d0-d31 and MIPS's floating-point
@@ -87,6 +127,15 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         }
                         _ => 16,
                     };
+                    if w == 8
+                        && matches!(e, Expr::Load(_, 8, _) | Expr::Loc(Loc::Stack(_, 8)) | Expr::Bits(_, 8, _))
+                    {
+                        moved.insert(k);
+                    }
+                    // (One `float` put in it on another way: the first.)
+                    if w == 4 && e.is_float() {
+                        single.insert(k);
+                    }
                     let e = vec.entry(k).or_insert(0);
                     *e = (*e).max(w);
                 }
@@ -109,7 +158,14 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         }
                         e => e.width().max(1),
                     };
-                    if !matches!(e, Expr::Zext(_, 1 | 2, _)) {
+                    // (A parameter declared unsigned comes in widened with
+                    // zeros: ARM SQLite's `freeSpace`, `u16 iSize`, whose
+                    // other values an `int16_t` gave `memset` as negative.
+                    // Change 977.)
+                    let unsigned_param = matches!(e, Expr::Param(i, 1 | 2)
+                        if f.param_decls.get(*i as usize).is_some_and(|d| d.as_ref()
+                            .is_some_and(|(_, t)| t.kind == crate::decompile::proto::TKind::Uint && t.size <= 2)));
+                    if !matches!(e, Expr::Zext(_, 1 | 2, _)) && !unsigned_param {
                         signed.insert(k);
                     }
                     def(k, Some(w.min(full)));
@@ -148,6 +204,14 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         }
                         def(k, w);
                     }
+                    // (A vector register's from a function nothing declares.)
+                    if let Some(k) = ret.as_ref().and_then(key)
+                        && k.0 >= crate::decompile::simplify::VEC_BASE.with(|v| v.get())
+                        && matches!(callee, Callee::Ptr(_))
+                        && ctx.callee_proto(callee).is_none()
+                    {
+                        given.insert(k);
+                    }
                     if let Some(k) = ret2.as_ref().and_then(key) {
                         def(k, None);
                     }
@@ -156,6 +220,20 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
             }
             for e in s.exprs() {
                 e.walk(&mut |x| match x {
+                    Expr::Bits(a, 4, true) => {
+                        if let Expr::Loc(l) = &**a
+                            && let Some(k) = key(l)
+                        {
+                            single.insert(k);
+                        }
+                    }
+                    Expr::Bits(a, 8, _) => {
+                        if let Expr::Loc(l) = &**a
+                            && let Some(k) = key(l)
+                        {
+                            double.insert(k);
+                        }
+                    }
                     Expr::Trunc(a, w) => {
                         if let Expr::Loc(l) = &**a
                             && let Some(k) = key(l)
@@ -220,6 +298,42 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
             w
         };
         out.insert(k, w);
+    }
+    // Two floats moved as eight bytes and read one by one (a struct's in
+    // xmm0): a whole vector, `__lo_f32(xmm0)`; declared a `double`, C
+    // compares both as one. (32-bit ARM and MIPS have no such: their
+    // registers hold a double at most.) Change 1003,
+    // `KIRE_TWO_FLOATS_AS_DOUBLE`.
+    if !matches!(f.conv, crate::decompile::Conv::O32 | crate::decompile::Conv::Aapcs32)
+        && !single.is_empty()
+        && !moved.is_empty()
+        && !crate::switches::on("KIRE_TWO_FLOATS_AS_DOUBLE")
+    {
+        let mut more = true;
+        while more {
+            more = false;
+            for (k, sk) in &copies {
+                for set in [&mut single, &mut moved] {
+                    if set.contains(k) != set.contains(sk) {
+                        set.insert(*k);
+                        set.insert(*sk);
+                        more = true;
+                    }
+                }
+            }
+        }
+        for k in single.intersection(&moved) {
+            if vec.get(k) == Some(&8) && !crate::decompile::simplify::is_fpu(k.0) {
+                vec.insert(*k, 16);
+            }
+        }
+    }
+    // (What a function through a pointer gives, read as a `float` only: one.
+    // Change 1008.)
+    for k in given.difference(&double).filter(|k| single.contains(k)) {
+        if vec.get(k).is_none_or(|&w| w == 0) && !crate::switches::on("KIRE_FLOAT_RESULT_PTR_OFF") {
+            vec.insert(*k, 4);
+        }
     }
     // A copy is as wide as what it copies (both ways: they hold the same).
     let mut changed = true;
@@ -392,8 +506,17 @@ fn escaping_objects(
             },
             _ => None,
         };
-        if let (Callee::Named(n), Some(Expr::StackAddr(o))) = (c, args.first()) {
-            let bytes = match n.as_str() {
+        // (Through its stub, `memset@plt`, by the stub's name.)
+        let stub = match c {
+            Callee::Addr(t) => (ctx.name_at)(*t).map(|n| n.split('@').next().unwrap_or(&n).to_string()),
+            _ => None,
+        };
+        let named = match c {
+            Callee::Named(n) => Some(n.as_str()),
+            _ => stub.as_deref().filter(|n| matches!(*n, "memset" | "memcpy" | "memmove")),
+        };
+        if let (Some(n), Some(Expr::StackAddr(o))) = (named, args.first()) {
+            let bytes = match n {
                 "__stos1" | "__movs1" => konst(args.get(2)),
                 "__stos2" | "__movs2" => konst(args.get(2)).map(|k| k * 2),
                 "__stos4" | "__movs4" => konst(args.get(2)).map(|k| k * 4),
@@ -1010,7 +1133,7 @@ pub(super) fn passed_structs(
                     // (Bytes: `void*`, `char*`, or wide characters; a struct
                     // pointer types it as the struct.)
                     .is_none_or(|t| {
-                        (t.size <= 1 || t.size == 2 && is_char_text(&t.text))
+                        (t.size <= 1 || t.size == ctx.abi.wchar && is_char_text(&t.text))
                             && env.record_of(t).is_none()
                     })
             {
@@ -1018,10 +1141,10 @@ pub(super) fn passed_structs(
                 // text[128]`; `LPWSTR` and a count of characters, `cch...`:
                 // that many `wchar_t`s), else bytes.
                 let pointee = pp.ty.pointee.as_deref();
-                let wide = pointee.is_some_and(|t| t.size == 2 && is_char_text(&t.text))
+                let wide = pointee.is_some_and(|t| t.size == ctx.abi.wchar && is_char_text(&t.text))
                     && q.name.as_deref().is_some_and(|n| n.starts_with("cch"));
                 let (elem, count, size) = if wide {
-                    ("wchar_t", *n, *n as u32 * 2)
+                    ("wchar_t", *n, *n as u32 * ctx.abi.wchar)
                 } else if pointee.is_some_and(|t| t.size == 1 && is_char_text(&t.text)) {
                     ("char", *n, *n as u32)
                 } else {
@@ -1100,29 +1223,35 @@ pub(super) fn passed_structs(
     // four `int32_t`s read as one (`*(SDL_GUID*)&var_58`).
     let struct_args = !crate::switches::on("KIRE_X86_STACK_STRUCT_ARGS_OFF");
     let mut copied: Vec<(i64, crate::decompile::proto::CType)> = Vec::new();
+    // (A call inside an expression too, `x += area(p)`: change 1003.)
+    let in_expressions = !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF");
+    let mut copies = |callee: &Callee, args: &[Expr]| {
+        if (struct_args && f.conv == crate::decompile::Conv::Cdecl32
+            || crate::decompile::proto::Proto::structs_on_stack(f.conv)
+            // (Win64: the copy whose address is passed. Change 1005.)
+            || f.conv == crate::decompile::Conv::Win64 && !crate::switches::on("KIRE_WIN64_STRUCT_PARTS_OFF"))
+            && let Some(p) = ctx.callee_proto(callee)
+        {
+            for (a, pp) in args.iter().zip(&p.params) {
+                if let Expr::Call(c, v) = a
+                    && matches!(&**c, Callee::Named(n) if n.starts_with(crate::decompile::passes::STRUCT_REF))
+                    && let [Expr::StackAddr(o)] = v.as_slice()
+                    && pp.ty.kind == crate::decompile::proto::TKind::Aggregate
+                    && let Some(r) = env.record_of(&pp.ty)
+                    && r.size > 0
+                {
+                    let mut t = pp.ty.clone();
+                    t.size = r.size;
+                    copied.push((*o, t));
+                }
+            }
+        }
+    };
     for b in &f.blocks {
         for s in &b.stmts {
             if let StmtKind::Call { callee, args, .. } = &s.kind {
                 look(callee, args);
-                if (struct_args && f.conv == crate::decompile::Conv::Cdecl32
-                    || f.conv == crate::decompile::Conv::SysV
-                        && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF"))
-                    && let Some(p) = ctx.callee_proto(callee)
-                {
-                    for (a, pp) in args.iter().zip(&p.params) {
-                        if let Expr::Call(c, v) = a
-                            && matches!(&**c, Callee::Named(n) if n.starts_with(crate::decompile::passes::STRUCT_REF))
-                            && let [Expr::StackAddr(o)] = v.as_slice()
-                            && pp.ty.kind == crate::decompile::proto::TKind::Aggregate
-                            && let Some(r) = env.record_of(&pp.ty)
-                            && r.size > 0
-                        {
-                            let mut t = pp.ty.clone();
-                            t.size = r.size;
-                            copied.push((*o, t));
-                        }
-                    }
-                }
+                copies(callee, args);
             }
             // A struct returned through memory the caller gives, into a
             // stack slot: the slot a variable of the struct
@@ -1145,25 +1274,125 @@ pub(super) fn passed_structs(
                 e.walk(&mut |x| {
                     if let Expr::Call(c, args) = x {
                         look(c, args);
+                        if in_expressions {
+                            copies(c, args);
+                        }
                     }
                 });
             }
         }
     }
     found.extend(rets);
+    // (32-bit x86: a store of 8 or 16 bytes that goes on past one, a
+    // `double` for another call from its last word on, `movaps [esp], xmm0`
+    // of twelve bytes and the argument after them: those bytes too. Change
+    // 1007.)
+    if f.conv == crate::decompile::Conv::Cdecl32 && crate::decompile::proto::Proto::small_structs32() {
+        let of: Vec<(i64, i64)> = copied.iter().map(|(o, t)| (*o, *o + i64::from(t.size))).collect();
+        for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+            if let StmtKind::Assign(Loc::Stack(x, w @ (8 | 16)), _) | StmtKind::Store(Expr::StackAddr(x), _, w @ (8 | 16)) = &s.kind
+                && of.iter().any(|&(a, b)| (a..b).contains(x) && *x + i64::from(*w) > b)
+            {
+                copied.push((*x, byte_array(u32::from(*w))));
+            }
+        }
+    }
     // (Two calls' structs in one place: the larger, which holds both;
     // `var_88` a `params7` then passed as a 40-byte `params`. Change 968.)
     copied.sort_by_key(|(o, t)| (*o, std::cmp::Reverse(t.size)));
     copied.dedup_by_key(|x| x.0);
+    // (Two that share only some of their bytes, the arguments of two calls
+    // whose stacks aren't aligned alike: the bytes of both. Change 1003.)
+    if in_expressions {
+        let mut merged: Vec<(i64, crate::decompile::proto::CType)> = Vec::new();
+        for (o, t) in copied {
+            if let Some((a, l)) = merged.last_mut()
+                && o < *a + i64::from(l.size)
+            {
+                let end = (o + i64::from(t.size)).max(*a + i64::from(l.size));
+                if end > *a + i64::from(l.size) {
+                    *l = byte_array((end - *a) as u32);
+                }
+                continue;
+            }
+            merged.push((o, t));
+        }
+        copied = merged;
+    }
+    // (One shorter than its place, `struct { char a, b; }` in a word, and
+    // written as the whole word: all of the place's bytes, or C takes the
+    // write to go past it and leaves it out. Change 1004,
+    // `KIRE_SHORT_STACK_STRUCT`.)
+    if !crate::switches::on("KIRE_SHORT_STACK_STRUCT") {
+        let word = i64::from(f.full);
+        for (o, t) in &mut copied {
+            let (a, end) = (*o, *o + i64::from(t.size));
+            let place = a + i64::from(t.size.next_multiple_of(word as u32));
+            if end == place {
+                continue;
+            }
+            let mut past = false;
+            let mut see = |x: i64, w: u8| past |= (a..end).contains(&x) && x + i64::from(w) > end && x + i64::from(w) <= place;
+            for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+                match &s.kind {
+                    StmtKind::Assign(Loc::Stack(x, w), _) | StmtKind::Store(Expr::StackAddr(x), _, w) => see(*x, *w),
+                    _ => {}
+                }
+            }
+            if past {
+                *t = byte_array((place - a) as u32);
+            }
+        }
+    }
+    // (32-bit x86: where each struct another function fills in, or is
+    // passed, is, which an array before it doesn't go on into: the ten
+    // words a struct is copied from, `int32_t var_68[18]` over the one at
+    // var_40. Change 1007.)
+    let structs: Vec<i64> = if f.conv == crate::decompile::Conv::Cdecl32 && crate::decompile::proto::Proto::small_structs32() {
+        found.iter().chain(&copied).map(|x| x.0).collect()
+    } else {
+        Vec::new()
+    };
     let larger: Vec<(i64, u32)> = copied.iter().map(|(o, t)| (*o, t.size)).collect();
     found.extend(copied);
     found.extend(escaping_objects(f, ctx, &env, &found));
-    found.extend(walked_arrays(f));
+    // (One that starts inside what a `memset` covers is part of that:
+    // `PgHdr* a[32]` in SQLite's `sqlite3PcacheDirtyList`, all of it
+    // zeroed, then walked from `a[1]`, was three variables. Change 977.)
+    let covers = zeroed(f, ctx);
+    let mut whole: Vec<(i64, crate::decompile::proto::CType)> = Vec::new();
+    for (a, t) in walked_arrays(f) {
+        let w = i64::from(f.full);
+        let around = covers.iter().find(|&(&o, &n)| {
+            o < a && a + i64::from(t.size) <= o + n && n % w == 0 && (a - o) % w == 0 && o + n <= 0
+        });
+        let Some((&o, &n)) = around else {
+            found.push((a, t));
+            continue;
+        };
+        let elem = crate::decompile::proto::CType {
+            text: super::int_type(w as u8, true),
+            size: w as u32,
+            kind: crate::decompile::proto::TKind::Int,
+            pointee: None,
+        };
+        let t = crate::decompile::proto::CType {
+            text: format!("{}[{}]", elem.text, n / w),
+            size: n as u32,
+            kind: crate::decompile::proto::TKind::Aggregate,
+            pointee: Some(Box::new(elem)),
+        };
+        if !whole.iter().any(|x| x.0 == o) {
+            whole.push((o, t));
+        }
+    }
     // (Change 952, `KIRE_INDEXED_SLOT_HELD_OFF`: an indexed array where a
     // one-element array was inferred,
     // `int32_t var_388[1]` for FreeBSD AArch64 bzip2's `stackLo[100]`:
     // the indexed one.)
-    let indexed = indexed_arrays(f, &vars, &used);
+    let mut indexed = indexed_arrays(f, &vars, &used);
+    indexed.retain(|(o, _)| !whole.iter().any(|(a, t)| a <= o && *o < a + i64::from(t.size)));
+    indexed.extend(whole);
     let grow = !crate::switches::on("KIRE_INDEXED_SLOT_HELD_OFF");
     for (o, t) in indexed.iter().filter(|_| grow) {
         if vars.get(o).is_some_and(|v| {
@@ -1175,6 +1404,15 @@ pub(super) fn passed_structs(
     }
     found.extend(indexed.iter().cloned());
     found.retain(|(o, t)| !larger.iter().any(|(at, n)| at == o && t.size < *n));
+    for (o, t) in &mut found {
+        if let Some(e) = t.pointee.clone().filter(|e| e.size > 0 && t.text == format!("{}[{}]", e.text, t.size / e.size))
+            && let Some(at) = structs.iter().filter(|&&s| s > *o && s < *o + i64::from(t.size)).min()
+            && (at - *o) % i64::from(e.size) == 0
+        {
+            t.size = (at - *o) as u32;
+            t.text = format!("{}[{}]", e.text, t.size / e.size);
+        }
+    }
     found.sort_by_key(|x| x.0);
     found.dedup_by(|a, b| a.0 == b.0 && a.1.text == b.1.text);
     for (o, t) in found {
@@ -1206,7 +1444,130 @@ pub(super) fn passed_structs(
             vars.insert(o, t);
         }
     }
+    for (o, t) in partly_shared(f, &vars, param_slots) {
+        vars.insert(o, t);
+    }
     vars
+}
+
+/// Slots that share only some of their bytes (4 bytes at -0x34 and 8 at
+/// -0x30 read as 8 at -0x34, two floats put together): the bytes of all of
+/// them as one variable. Declared one by one, C puts each where it likes.
+/// Not where one of a debug or found variable is among them. Change 1003,
+/// `KIRE_SHARED_SLOTS_APART`.
+fn partly_shared(
+    f: &Func,
+    vars: &std::collections::BTreeMap<i64, crate::decompile::proto::CType>,
+    param_slots: &HashMap<i64, u32>,
+) -> Vec<(i64, crate::decompile::proto::CType)> {
+    if crate::switches::on("KIRE_SHARED_SLOTS_APART") {
+        return Vec::new();
+    }
+    let mut used: std::collections::BTreeSet<(i64, i64)> = std::collections::BTreeSet::new();
+    let mut see = |o: i64, w: u8| {
+        if o < 0 && o > crate::decompile::split::SHARED_OBJECTS {
+            used.insert((o, o + i64::from(w.max(1))));
+        }
+    };
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for l in s.defs().into_iter().chain(s.uses()) {
+            if let Loc::Stack(o, w) = l {
+                see(o, w);
+            }
+        }
+        if let StmtKind::Store(Expr::StackAddr(o), _, w) = &s.kind {
+            see(*o, *w);
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::Load(a, w, _) = x
+                    && let Expr::StackAddr(o) = **a
+                {
+                    see(o, *w);
+                }
+            });
+        }
+    }
+    let mut out = Vec::new();
+    let mut group: Vec<(i64, i64)> = Vec::new();
+    let mut end = i64::MIN;
+    let mut close = |group: &mut Vec<(i64, i64)>, end: i64| {
+        let part = group
+            .iter()
+            .enumerate()
+            .any(|(k, &(a, b))| group[k + 1..].iter().any(|&(c, d)| a < c && c < b && b < d));
+        if part
+            && let Some(&(start, _)) = group.first()
+            && !vars.iter().any(|(s, t)| *s < end && start < s + i64::from(t.size.max(1)))
+            && !param_slots.keys().any(|s| (start..end).contains(s))
+        {
+            out.push((start, byte_array((end - start) as u32)));
+        }
+        group.clear();
+    };
+    for (a, b) in used {
+        if a >= end {
+            close(&mut group, end);
+            end = b;
+        }
+        end = end.max(b);
+        group.push((a, b));
+    }
+    close(&mut group, end);
+    out
+}
+
+/// `uint8_t[n]`.
+fn byte_array(n: u32) -> crate::decompile::proto::CType {
+    crate::decompile::proto::CType {
+        text: format!("uint8_t[{n}]"),
+        size: n,
+        kind: crate::decompile::proto::TKind::Aggregate,
+        pointee: Some(Box::new(crate::decompile::proto::CType {
+            text: "uint8_t".into(),
+            size: 1,
+            kind: crate::decompile::proto::TKind::Uint,
+            pointee: None,
+        })),
+    }
+}
+
+/// The stack addresses a `memset` of a constant size starts at, and the
+/// size.
+fn zeroed(f: &Func, ctx: &Ctx) -> HashMap<i64, i64> {
+    let mut out: HashMap<i64, i64> = HashMap::default();
+    let mut look = |c: &Callee, args: &[Expr]| {
+        let named = match c {
+            Callee::Named(n) => n == "memset",
+            Callee::Addr(t) => (ctx.name_at)(*t).is_some_and(|n| n.split('@').next() == Some("memset")),
+            _ => false,
+        };
+        let n = match args.get(2) {
+            Some(Expr::Const(n, _)) => *n as i64,
+            Some(Expr::Zext(x, ..)) if let Expr::Const(n, _) = **x => n as i64,
+            _ => return,
+        };
+        if let Some(Expr::StackAddr(o)) = args.first()
+            && named
+            && (1..0x10000).contains(&n)
+        {
+            let e = out.entry(*o).or_insert(0);
+            *e = (*e).max(n);
+        }
+    };
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let StmtKind::Call { callee, args, .. } = &s.kind {
+            look(callee, args);
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::Call(c, args) = x {
+                    look(c, args);
+                }
+            });
+        }
+    }
+    out
 }
 
 /// The stack addresses read or written with an index that isn't a
@@ -1283,6 +1644,240 @@ pub(crate) fn biased_base(
     })
 }
 
+/// Of the bases below an array (`far_below`), those named nowhere else:
+/// no variables.
+pub(super) fn only_indexed(f: &Func, far: &HashMap<i64, (i64, i64)>) -> Vec<i64> {
+    let mut left: HashMap<i64, i64> = far.keys().map(|o| (*o, 0)).collect();
+    let indexed = |a: &Expr, left: &mut HashMap<i64, i64>| {
+        if let Expr::Bin(BinOp::Add, b, ..) = a
+            && let Expr::StackAddr(o) = **b
+            && let Some(n) = left.get_mut(&o)
+        {
+            *n -= 1;
+        }
+    };
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for l in s.defs().into_iter().chain(s.uses()) {
+            if let Loc::Stack(o, _) = l {
+                left.remove(&o);
+            }
+        }
+        if let StmtKind::Store(a, ..) = &s.kind {
+            indexed(a, &mut left);
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| match x {
+                Expr::Load(a, ..) => indexed(a, &mut left),
+                Expr::StackAddr(o) => {
+                    if let Some(n) = left.get_mut(o) {
+                        *n += 1;
+                    }
+                }
+                _ => {}
+            });
+        }
+    }
+    left.into_iter().filter(|(_, n)| *n == 0).map(|(o, _)| o).collect()
+}
+
+/// Bases an element or a few below an array, only ever part of a pointer (`p =
+/// (char*)&A[-1] + n * 4`, `-0x4(%rsp,%rax,4)`, a loop that counts down to
+/// the first element), with the array's start: no variable, though the
+/// debug information that would say so is gone. x86-64's compilers put an
+/// array of 16 bytes and more at a multiple of 16, so the base isn't where
+/// one starts. Change 1008, `KIRE_BELOW_ARRAY_OFF`.
+pub(super) fn one_below(
+    f: &Func,
+    vars: &BTreeMap<i64, crate::decompile::proto::CType>,
+    far: &HashMap<i64, (i64, i64)>,
+) -> HashMap<i64, i64> {
+    use crate::decompile::Conv;
+    let mut out: HashMap<i64, i64> = HashMap::default();
+    if !matches!(f.conv, Conv::SysV | Conv::Win64) || crate::switches::on("KIRE_BELOW_ARRAY_OFF") {
+        return out;
+    }
+    let base = |x: &Expr| -> Option<(i64, i64)> {
+        let Expr::Bin(BinOp::Add, b, i, _) = x else { return None };
+        let Expr::StackAddr(o) = **b else { return None };
+        let (_, size) = scaled_index(i, 1)?;
+        Some((o, size))
+    };
+    // How often each address is named, and how often as such a base.
+    let mut named: HashMap<i64, (u32, u32)> = HashMap::default();
+    let mut direct: HashSet<i64> = HashSet::default();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for l in s.defs().into_iter().chain(s.uses()) {
+            if let Loc::Stack(o, _) = l {
+                direct.insert(o);
+            }
+        }
+        // (Read or written from there: `far_below`'s.)
+        if let StmtKind::Store(a, ..) = &s.kind {
+            match a {
+                Expr::StackAddr(o) => {
+                    direct.insert(*o);
+                }
+                a => direct.extend(base(a).map(|(o, _)| o).filter(|o| !far.contains_key(o))),
+            }
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| match x {
+                Expr::Load(a, ..) => direct.extend(base(a).map(|(o, _)| o).filter(|o| !far.contains_key(o))),
+                Expr::StackAddr(o) => named.entry(*o).or_default().0 += 1,
+                x => {
+                    if let Some((o, size)) = base(x) {
+                        let array = |s: &i64| {
+                            (s + 8) % 16 == 0
+                                && vars.get(s).is_some_and(|t| {
+                                    t.kind == crate::decompile::proto::TKind::Aggregate
+                                        && t.size >= 16
+                                        && t.pointee.as_deref().is_some_and(|p| i64::from(p.size) == size)
+                                })
+                        };
+                        if let Some(start) = (1..=4).map(|k| o + k * size).take_while(|s| s - o < 16).find(array) {
+                            named.entry(o).or_default().1 += 1;
+                            out.insert(o, start);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    out.retain(|o, _| !direct.contains(o) && !vars.contains_key(o) && named.get(o).is_some_and(|(all, as_base)| all == as_base));
+    out
+}
+
+/// The least a value can be (`far_below`).
+struct Least<'a> {
+    f: &'a Func,
+    ssa: crate::decompile::ssa::Ssa,
+}
+
+impl Least<'_> {
+    /// ... at a statement: a constant, a variable every way there sets to
+    /// one or adds to. `i64::MAX`: only itself, round a loop.
+    fn of(&self, e: &Expr, at: (usize, usize), seen: &mut Vec<(usize, Loc)>) -> Option<i64> {
+        use crate::decompile::ir::sign_extend;
+        match e {
+            Expr::Const(v, w) => Some(sign_extend(*v, *w)),
+            Expr::Bin(BinOp::Add, x, c, _) => match **c {
+                Expr::Const(v, w) => {
+                    let (x, k) = (self.of(x, at, seen)?, sign_extend(v, w));
+                    // (Round a loop only up.)
+                    if x == i64::MAX { (k >= 0).then_some(x) } else { x.checked_add(k) }
+                }
+                _ => None,
+            },
+            Expr::Zext(x, 4, _) => self.of(x, at, seen).filter(|x| *x >= 0),
+            Expr::Loc(l) => self.def(*l, self.ssa.before(at.0, at.1, self.ssa.var(*l)?)?, seen),
+            _ => None,
+        }
+    }
+
+    fn def(&self, l: Loc, d: crate::decompile::ssa::Def, seen: &mut Vec<(usize, Loc)>) -> Option<i64> {
+        use crate::decompile::ssa::Def;
+        match d {
+            Def::Stmt(b, s) => match &self.f.blocks[b].stmts[s].kind {
+                StmtKind::Assign(x, e) if *x == l => self.of(e, (b, s), seen),
+                _ => None,
+            },
+            Def::Phi(b) => {
+                if seen.contains(&(b, l)) {
+                    return Some(i64::MAX);
+                }
+                if seen.len() > 8 {
+                    return None;
+                }
+                seen.push((b, l));
+                let mut least = i64::MAX;
+                for &p in &self.f.blocks[b].preds {
+                    let n = self.f.blocks[p].stmts.len();
+                    let v = self.ssa.before(p, n, self.ssa.var(l)?).and_then(|d| self.def(l, d, seen));
+                    least = least.min(v?);
+                }
+                seen.pop();
+                Some(least)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// An index into elements at least `w` bytes wide, `i * 8`: what is
+/// multiplied, and the elements' size.
+pub(super) fn scaled_index(i: &Expr, w: u8) -> Option<(&Expr, i64)> {
+    let (x, size) = match i {
+        Expr::Bin(BinOp::Mul, i, k, _) if let Expr::Const(k @ (2 | 4 | 8), _) = **k => (&**i, k as i64),
+        Expr::Bin(BinOp::Shl, i, k, _) if let Expr::Const(k @ 1..=3, _) = **k => (&**i, 1 << k),
+        Expr::Const(..) => return None,
+        i => (i, 1),
+    };
+    (size >= i64::from(w)).then_some((x, size))
+}
+
+/// Bases below an array in `vars` that the code indexes from far enough up
+/// to be in it: the array's start, and how many elements below it the base
+/// is. The index never gets smaller than a constant it starts from:
+/// `W[i - 15]` in a loop from 16 (`-0x9c(%rsp,%rax,4)`, clang BusyBox's
+/// `sha256_process_block64`, had been `var_174[i]`, seven elements that
+/// something else is after). Change 976, `KIRE_BELOW_ARRAY_FAR_OFF`.
+pub(super) fn far_below(
+    f: &Func,
+    vars: &BTreeMap<i64, crate::decompile::proto::CType>,
+) -> HashMap<i64, (i64, i64)> {
+    let mut out: HashMap<i64, Option<(i64, i64)>> = HashMap::default();
+    if crate::switches::on("KIRE_BELOW_ARRAY_FAR_OFF") {
+        return HashMap::default();
+    }
+    // (Only where there is such a base.)
+    let far = |a: &Expr| {
+        matches!(a, Expr::Bin(BinOp::Add, b, i, _)
+            if matches!(**b, Expr::StackAddr(_)) && scaled_index(i, 1).is_some())
+    };
+    let any = f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+        let mut hit = matches!(&s.kind, StmtKind::Store(a, ..) if far(a));
+        for e in s.exprs() {
+            e.walk(&mut |x| hit |= matches!(x, Expr::Load(a, ..) if far(a)));
+        }
+        hit
+    });
+    if !any {
+        return HashMap::default();
+    }
+    let least = Least { f, ssa: crate::decompile::ssa::Ssa::build(f) };
+    let mut see = |a: &Expr, w: u8, at: (usize, usize)| {
+        let Expr::Bin(BinOp::Add, b, i, _) = a else { return };
+        let Expr::StackAddr(o) = **b else { return };
+        // (An element's low bytes too: `*(int32_t*)&W[j - 2]` of 8 bytes
+        // each, curl's `sha256_compress`.)
+        let Some((i, w)) = scaled_index(i, w) else { return };
+        let found = least.of(i, at, &mut Vec::new()).filter(|m| (1..=0x1000).contains(m)).and_then(|m| {
+            let first = o + m * w;
+            let (s, t) = vars.range(..=first).next_back()?;
+            let array = t.kind == crate::decompile::proto::TKind::Aggregate
+                && t.pointee.as_deref().is_some_and(|p| i64::from(p.size) == w);
+            (array && *s > o && first < s + i64::from(t.size) && (s - o) % w == 0).then_some((*s, (s - o) / w))
+        });
+        // (Every access from there, or none.)
+        out.entry(o).and_modify(|x| *x = x.filter(|x| Some(*x) == found)).or_insert(found);
+    };
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (si, st) in b.stmts.iter().enumerate() {
+            if let StmtKind::Store(a, _, w) = &st.kind {
+                see(a, *w, (bi, si));
+            }
+            for e in st.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::Load(a, w, _) = x {
+                        see(a, *w, (bi, si));
+                    }
+                });
+            }
+        }
+    }
+    out.into_iter().filter_map(|(o, x)| Some((o, x?))).collect()
+}
+
 /// Stack slots read and written with an index that isn't a constant
 /// (`((int32_t*)&var_668)[i]`): an array, from there to the next slot
 /// the code uses, not one number C may put anywhere (bzip2's
@@ -1299,9 +1894,10 @@ fn indexed_arrays(
     }
     let bases = indexed_bases(f);
     let grow = !crate::switches::on("KIRE_INDEXED_SLOT_HELD_OFF");
+    let far = far_below(f, vars);
     let biased: HashSet<i64> = bases
         .iter()
-        .filter(|(o, w)| biased_base(**o, **w, &bases, vars).is_some())
+        .filter(|(o, w)| far.contains_key(*o) || biased_base(**o, **w, &bases, vars).is_some())
         .map(|(o, _)| *o)
         .collect();
     let mut out = Vec::new();
@@ -1382,14 +1978,69 @@ pub(super) fn walked_arrays(f: &Func) -> Vec<(i64, crate::decompile::proto::CTyp
             _ => None,
         }
     };
+    // Variables that only ever hold one address on the stack, or another
+    // such variable (32-bit ARM SQLite's `sqlite3_randomness` keeps the
+    // end in a register, then in a slot): that address.
+    let wide = !crate::switches::on("KIRE_WALKED_ARRAYS_64_ONLY");
+    let mut held: HashMap<Loc, i64> = HashMap::default();
+    if wide {
+        // What each is copied from (a slot and the register it is loaded
+        // back into: each other), taken to hold what any of it says until
+        // something says otherwise.
+        let mut defs: HashMap<Loc, Vec<&Expr>> = HashMap::default();
+        for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+            for l in s.defs() {
+                match &s.kind {
+                    StmtKind::Assign(_, e @ (Expr::StackAddr(_) | Expr::Loc(_))) => defs.entry(l).or_default().push(e),
+                    _ => defs.entry(l).or_default().push(&Expr::Const(0, 1)),
+                }
+            }
+        }
+        let says = |e: &Expr, held: &HashMap<Loc, i64>| match e {
+            Expr::StackAddr(o) => Some(*o),
+            Expr::Loc(m) => held.get(m).copied(),
+            _ => None,
+        };
+        for _ in 0..4 {
+            for (l, es) in &defs {
+                if let Some(o) = es.iter().find_map(|e| says(e, &held)) {
+                    held.entry(*l).or_insert(o);
+                }
+            }
+        }
+        loop {
+            let wrong: Vec<Loc> = held
+                .iter()
+                .filter(|(l, o)| !defs[*l].iter().all(|e| says(e, &held) == Some(**o)))
+                .map(|(l, _)| *l)
+                .collect();
+            if wrong.is_empty() {
+                break;
+            }
+            for l in wrong {
+                held.remove(&l);
+            }
+        }
+    }
     let mut out = Vec::new();
     for b in &f.blocks {
         for s in &b.stmts {
             for e in s.exprs() {
                 e.walk(&mut |x| {
-                    let Expr::Cmp(_, l, r, 8) = x else { return };
+                    let Expr::Cmp(_, l, r, w) = x else { return };
+                    // (Pointers compared, on 32-bit machines too. Change
+                    // 976, `KIRE_WALKED_ARRAYS_64_ONLY`.)
+                    if *w != if wide { f.full } else { 8 } {
+                        return;
+                    }
+                    let end_of = |e: &Expr| match e {
+                        Expr::Loc(l) => held.get(l).copied(),
+                        _ => None,
+                    };
                     let (end, other) = match (&**l, &**r) {
                         (Expr::StackAddr(o), y) | (y, Expr::StackAddr(o)) => (*o, y),
+                        (x, y) if let Some(o) = end_of(x) => (o, y),
+                        (x, y) if let Some(o) = end_of(y) => (o, x),
                         _ => return,
                     };
                     let Some(v) = base(other) else { return };
@@ -1420,6 +2071,57 @@ pub(super) fn walked_arrays(f: &Func) -> Vec<(i64, crate::decompile::proto::CTyp
     }
     if !crate::switches::on("KIRE_WALKED_WITH_COUNTER_OFF") {
         out.extend(walked_with_counter(f));
+    }
+    out
+}
+
+/// Constant addresses that are places in a table, whatever text may start
+/// there: put in a variable that is stepped by two bytes or more, or past
+/// a string's end (`p += strlen(p) + 1`), or taken away from a pointer or
+/// compared with one. As a string of its own, C has another object there:
+/// BusyBox's `print_signames`, `for (i = 1; i < 32; i++)` over `char
+/// signals[32][7]`, was `rbp = "HUP"; do {...} while (rbp += 7, ...)`, and
+/// `strchr(xxreadtoken_chars, c) - xxreadtoken_chars` two strings. Change
+/// 976, `KIRE_WALKED_STRINGS_OFF`.
+pub(super) fn walked_strings(f: &Func) -> HashSet<u64> {
+    let mut out = HashSet::default();
+    if crate::switches::on("KIRE_WALKED_STRINGS_OFF") {
+        return out;
+    }
+    let mut stepped: HashSet<Loc> = HashSet::default();
+    let stmts = || f.blocks.iter().flat_map(|b| &b.stmts);
+    for s in stmts() {
+        if let StmtKind::Assign(l, Expr::Bin(BinOp::Add, x, c, _)) = &s.kind {
+            let on = |e: &Expr| *e == Expr::Loc(*l);
+            let past_the_end = match (&**x, &**c) {
+                (x, Expr::Const(k, w)) if on(x) => crate::decompile::ir::sign_extend(*k, *w).abs() >= 2,
+                (Expr::Bin(BinOp::Add, a, b, _), Expr::Const(1, _)) => on(a) || on(b),
+                _ => false,
+            };
+            if past_the_end {
+                stepped.insert(*l);
+            }
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::Bin(BinOp::Sub, a, b, _) | Expr::Cmp(_, a, b, _) = x {
+                    match (&**a, &**b) {
+                        (Expr::Global(_), Expr::Global(_) | Expr::Const(..)) | (Expr::Const(..), Expr::Global(_)) => {}
+                        (Expr::Global(g), _) | (_, Expr::Global(g)) => {
+                            out.insert(*g);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    }
+    for s in stmts() {
+        if let StmtKind::Assign(l, Expr::Global(g)) = &s.kind
+            && stepped.contains(l)
+        {
+            out.insert(*g);
+        }
     }
     out
 }
@@ -1724,6 +2426,19 @@ impl Printer<'_> {
         if !crate::switches::on("KIRE_SLOT_WEB_NAMES_KEPT_OFF") {
             for &w in f.slot_webs.keys() {
                 taken.insert(self.slot_name(w));
+            }
+        }
+        // (And the binary's own variables the function uses: `t7 = &t7[1]`
+        // for a `T7*` named after its type. Change 995,
+        // `KIRE_GLOBALS_SHADOWED`.)
+        if !crate::switches::on("KIRE_GLOBALS_SHADOWED") {
+            for e in f.blocks.iter().flat_map(|b| &b.stmts).flat_map(|s| s.exprs()) {
+                e.walk(&mut |x| {
+                    if let Expr::Global(g) = x {
+                        taken.extend(self.env.global_at(*g).map(|(_, n, _)| n.to_string()));
+                        taken.extend((self.ctx.name_at)(*g));
+                    }
+                });
             }
         }
         let named_already = taken.clone();
@@ -2207,6 +2922,13 @@ impl Printer<'_> {
             want.insert(k, (5, usize::MAX - counters.len() + at, n.to_string()));
             weak_offers.insert((k, n.to_string()));
         }
+        // (What debug information calls them, before all.)
+        for (at, (&k, n)) in f.debug_names.iter().enumerate() {
+            if !given(k) && !(k.1 == 0 && self.param_regs.contains_key(&k.0)) {
+                want.insert(k, (0, at, n.clone()));
+                strong_offers.insert((k, n.clone()));
+            }
+        }
         let mut order: Vec<(VarKey, (u8, usize, String))> = want.into_iter().collect();
         order.sort_by_key(|(k, (p, at, _))| (*p, *at, *k));
         // (The copies of parameters, by statement, worked out before the
@@ -2264,9 +2986,13 @@ impl Printer<'_> {
         for (k, (_, _, n)) in order {
             let mut name = n.clone();
             let mut i = 2;
+            // (Named as its type, curl's `struct connectdata *conn` beside
+            // `conn`: the source's own name stays where the code is to
+            // read; C that compiles may cast to the type further on.)
+            let own = !self.ctx.compilable.get() && f.debug_names.get(&k) == Some(&n);
             while taken.contains(&name)
                 || reg_names.contains(&name)
-                || is_type(&name)
+                || (is_type(&name) && !(own && name == n))
                 || C_WORDS.contains(&name.as_str())
             {
                 name = format!("{n}_{i}");
@@ -2554,8 +3280,16 @@ impl Printer<'_> {
         if cands.is_empty() {
             return;
         }
+        // (Or pointers to one struct by two of its names, SQLite's `Mem*`
+        // and `sqlite3_value*`. Change 989, `KIRE_TWO_NAMES_TWO_TYPES`.)
+        let two_names = crate::switches::on("KIRE_TWO_NAMES_TWO_TYPES");
         let same = |a: &crate::decompile::proto::CType, b: &crate::decompile::proto::CType| {
-            strip_const(&a.text) == strip_const(&b.text) && a.size == b.size
+            a.size == b.size
+                && (strip_const(&a.text) == strip_const(&b.text)
+                    || !two_names
+                        && a.pointee.as_deref().zip(b.pointee.as_deref()).is_some_and(|(x, y)| {
+                            self.env_ref().record_of(x).zip(self.env_ref().record_of(y)).is_some_and(|(r, q)| std::ptr::eq(r, q))
+                        }))
         };
         let is_null = |e: &Expr| matches!(e, Expr::Const(0, _));
         // The readable view: a variable given a string literal points at
@@ -2618,6 +3352,23 @@ impl Printer<'_> {
                 Use::Copy(to) => expr_type(self, &to.expr(full)),
             }
         };
+        // Every value it is given has the type: whatever a use takes it
+        // for (a struct passed as its first member's type, `list_add(&n->
+        // head)`; a cast in the source). Change 989,
+        // `KIRE_USES_DROP_TYPES`.
+        let uses_drop = crate::switches::on("KIRE_USES_DROP_TYPES");
+        let from_values = |v: &Var, t: &crate::decompile::proto::CType| -> bool {
+            !uses_drop
+                && !void_ptr(t)
+                && (rets.get(v).into_iter().flatten().any(|r| r.is_some())
+                    || given.get(v).into_iter().flatten().any(|e| !is_null(e)))
+                && rets.get(v).into_iter().flatten().all(|r| r.as_ref().is_some_and(|x| same(x, t)))
+                && given
+                    .get(v)
+                    .into_iter()
+                    .flatten()
+                    .all(|e| is_null(e) || expr_type(self, e).is_some_and(|x| same(&x, t)))
+        };
         // A register given a parameter's value only (`msg_2 = msg`, a copy
         // kept while the parameter's slot holds something else): the
         // parameter's type.
@@ -2640,16 +3391,103 @@ impl Printer<'_> {
             }
             expr_type(self, e).filter(|t| !t.is_void() && t.size == full as u32)
         };
+        let one_by_one = crate::switches::on("KIRE_COPY_TYPES_ONE_BY_ONE");
+        let mut dropped_once: HashSet<Var> = HashSet::default();
+        // (Typed as a copy of another variable: every value it is given
+        // must have the type, none only not known.)
+        let mut strict: HashSet<Var> = HashSet::default();
+        // First what the values say, all of them together: a variable has
+        // the one pointer type its values have (`var_ec = p->aOp`, `r9 =
+        // var_ec + pc * 20`, `r9++`), and one given two is none. Where one
+        // is found to be none, what was read through it is worked out
+        // again without it. A use's type (what a function takes it as)
+        // comes after, and never against these. Change 991,
+        // `KIRE_TYPES_JOINED_OFF`.
+        let mut joined: HashSet<Var> = HashSet::default();
+        // (Whose values say nothing that stands.)
+        let mut stale: HashSet<Var> = HashSet::default();
+        let mut never: HashSet<Var> = HashSet::default();
+        let joins = !crate::switches::on("KIRE_TYPES_JOINED_OFF");
+        if joins {
+            let through = |e: &Expr, of: &HashSet<Var>| -> bool {
+                let mut found = false;
+                e.walk(&mut |x| found |= var_of(x).is_some_and(|v| of.contains(&v)));
+                found
+            };
+            for _ in 0..24 {
+                self.inferred.borrow_mut().retain(|v, _| !joined.contains(v));
+                joined.clear();
+                let mut two: HashSet<Var> = HashSet::default();
+                for _ in 0..24 {
+                    let mut more = false;
+                    for v in cands.iter().filter(|v| !never.contains(v)) {
+                        let mut has = self.inferred.borrow().get(v).cloned();
+                        let first = has.is_none();
+                        let values = given.get(v).into_iter().flatten().filter(|e| !is_null(e) && !literal(e));
+                        let types = values
+                            .map(|e| (Some(*e), expr_type(self, e)))
+                            .chain(rets.get(v).into_iter().flatten().map(|t| (None, t.clone())));
+                        for (e, t) in types {
+                            // (A number as wide as a pointer that Kire
+                            // named: not known.)
+                            let own = |t: &crate::decompile::proto::CType| {
+                                t.size == full as u32 && [super::int_type(full, true), super::int_type(full, false)].contains(&t.text)
+                            };
+                            let Some(t) = t.filter(|t| !void_ptr(t) && !own(t)) else { continue };
+                            if useful(&t) && has.as_ref().is_none_or(|x| same(x, &t)) {
+                                has = has.or(Some(t));
+                            } else if e.is_none_or(|e| !through(e, &two)) {
+                                two.insert(*v);
+                            }
+                        }
+                        if first && let Some(t) = has {
+                            self.inferred.borrow_mut().insert(*v, t);
+                            joined.insert(*v);
+                            more = true;
+                        }
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                // (Given two: only where it doesn't come from another that is.)
+                let first: Vec<Var> = two
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        let mut others = two.clone();
+                        others.remove(v);
+                        !given.get(v).into_iter().flatten().any(|e| through(e, &others))
+                    })
+                    .collect();
+                if two.is_empty() {
+                    break;
+                }
+                never.extend(if first.is_empty() { two.into_iter().collect() } else { first });
+            }
+            self.inferred.borrow_mut().retain(|v, _| !never.contains(v));
+            joined.retain(|v| !never.contains(v));
+        }
         for _ in 0..6 {
             let mut changed = false;
             // Propose: the type of a value given, or of a use, now known.
+            // (And of copies of those: a pointer in a register kept on the
+            // stack over calls and read back into another, `var_c8 = r13;
+            // ... r13_4 = var_c8;`, each given another's value: checked
+            // once all have one. Change 989, `KIRE_COPY_TYPES_ONE_BY_ONE`.)
+            for round in 0..if one_by_one { 1 } else { 12 } {
+            let mut more = false;
             for v in &cands {
-                if self.inferred.borrow().contains_key(v) {
+                if self.inferred.borrow().contains_key(v) || (round > 0 && dropped_once.contains(v)) {
                     continue;
                 }
                 let t = param_copy(v).or_else(|| {
+                    if never.contains(v) {
+                        return None;
+                    }
                     given
                         .get(v)
+                        .filter(|_| !stale.contains(v))
                         .into_iter()
                         .flatten()
                         .filter_map(|e| expr_type(self, e))
@@ -2663,10 +3501,16 @@ impl Printer<'_> {
                                 .cloned()
                         })
                         .or_else(|| {
-                            uses.iter()
-                                .filter(|(x, _)| x == v)
-                                .filter_map(|(_, u)| wanted(u))
-                                .find(|t| useful(t))
+                            // (Not a copy's: only from what it is given.)
+                            // (What a function takes it as, or a member,
+                            // before what a copy is.)
+                            let of = |copies: bool| {
+                                uses.iter()
+                                    .filter(|(x, u)| x == v && round == 0 && (!joins || matches!(u, Use::Copy(_)) == copies))
+                                    .filter_map(|(_, u)| wanted(u))
+                                    .find(|t| useful(t))
+                            };
+                            of(false).or_else(|| if joins { of(true) } else { None })
                         })
                         // A string literal given: characters.
                         .or_else(|| {
@@ -2690,8 +3534,16 @@ impl Printer<'_> {
                 });
                 if let Some(t) = t {
                     self.inferred.borrow_mut().insert(*v, t);
+                    if round > 0 {
+                        strict.insert(*v);
+                    }
                     changed = true;
+                    more = true;
                 }
+            }
+            if !more {
+                break;
+            }
             }
             // Check: every value given has it (or is a null or void
             // pointer; for stack slots, a value of unknown type).
@@ -2708,10 +3560,11 @@ impl Printer<'_> {
                 for (v, t) in current {
                     // Stack slots (variables in unoptimized code) and
                     // registers given one value only hold one thing.
-                    let lenient = matches!(v, Var::Stack(_))
+                    let lenient = !strict.contains(&v)
+                        && (matches!(v, Var::Stack(_))
                         || given.get(&v).map_or(0, |g| g.len())
                             + rets.get(&v).map_or(0, |r| r.len())
-                            <= 1;
+                            <= 1);
                     // (An enum's own values: constants among its
                     // enumerators', or a choice between them.)
                     let members = (!crate::switches::on("KIRE_DEBUG_ENUMS_OFF"))
@@ -2749,15 +3602,23 @@ impl Printer<'_> {
                         .into_iter()
                         .flatten()
                         .all(|r| r.as_ref().is_some_and(|x| same(x, &t) || void_ptr(x)))
-                        && uses
+                        && (from_values(&v, &t)
+                            || uses
                             .iter()
                             .filter(|(x, _)| *x == v)
+                            // (A copy may hold other things too.)
+                            .filter(|(_, u)| !joins || !matches!(u, Use::Copy(_)))
                             .all(|(_, u)| match wanted(u) {
                                 Some(x) if useful(&x) => same(&x, &t),
                                 _ => true,
-                            });
+                            }));
                     if !ok {
                         self.inferred.borrow_mut().remove(&v);
+                        // (Twice: it is no better the third time, and what
+                        // is worked out from it is wrong each time.)
+                        if !dropped_once.insert(v) && joins {
+                            stale.insert(v);
+                        }
                         dropped = true;
                     }
                 }
@@ -2985,14 +3846,14 @@ impl Printer<'_> {
             if w >= self.f.full {
                 return n;
             }
-            return format!("({}){n}", int_type(w, true));
+            return self.cast_str(&int_type(w, true), &n, 16).0;
         }
         if let Some((i, pw)) = self.param_regs.get(&r) {
             let name = self.param_name(*i);
             if w >= *pw || w == self.f.full {
                 return name;
             }
-            return format!("({}){name}", int_type(w, true));
+            return self.cast_str(&int_type(w, true), &name, 16).0;
         }
         self.sized(r, 0, w)
     }
@@ -3089,6 +3950,11 @@ impl Printer<'_> {
         // (A shift is its left operand's type; an unsigned operand makes
         // any other unsigned too: only a signed cast before other
         // operations says nothing.)
+        // (Nor is what `c ? a : b` starts with: that is `c`'s. Its arms say.
+        // Change 997, `KIRE_ARMS_MIXED_OFF`.)
+        if matches!(e, Expr::Select(..)) && !crate::switches::on("KIRE_ARMS_MIXED_OFF") {
+            return self.mixed_unsigned(e).then_some(false);
+        }
         let whole = !matches!(e, Expr::Bin(op, ..) if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Sar))
             || crate::switches::on("KIRE_SIGN_OF_SUM_CAST");
         for (pre, s) in [
@@ -3152,6 +4018,21 @@ impl Printer<'_> {
                     && (self.mixed_unsigned(v) || self.sign_of(v, &self.expr(v, 15)) == Some(false))
             }),
             Expr::Bin(BinOp::Shr, x, _, w) => crate::decompile::simplify::width(x) == *w && self.sign_of(x, &self.expr(x, 15)) == Some(false),
+            // (Negated, or shifted left: as what it is made of. Change
+            // 994, `KIRE_CMP_MIXED_OFF`.)
+            Expr::Bin(BinOp::Shl, x, _, w) | Expr::Neg(x, w) | Expr::Not(x, w)
+                if !crate::switches::on("KIRE_CMP_MIXED_OFF") && crate::decompile::simplify::width(x) == *w =>
+            {
+                self.mixed_unsigned(x) || self.sign_of(x, &self.expr(x, 15)) == Some(false)
+            }
+            // (`c ? a * 3 : (uint64_t)n` is unsigned, all of it. Change
+            // 997, `KIRE_ARMS_MIXED_OFF`.)
+            Expr::Select(_, x, y) if !crate::switches::on("KIRE_ARMS_MIXED_OFF") => [x, y].iter().any(|v| {
+                !matches!(***v, Expr::Const(..))
+                    // (A byte is an `int` there.)
+                    && !matches!(***v, Expr::Zext(_, 1 | 2, 4))
+                    && (self.mixed_unsigned(v) || self.sign_of(v, &self.expr(v, 15)) == Some(false))
+            }),
             _ => false,
         }
     }
@@ -3302,10 +4183,10 @@ impl Printer<'_> {
         let dw = self.declared_width(r, n);
         let name = self.var_name(r, n, dw);
         if w < dw {
-            format!("({}){name}", int_type(w, true))
+            self.cast_str(&int_type(w, true), &name, 16).0
         } else if w > dw && !self.unsigned.contains(&(r, n)) {
             // Written narrower: the rest is zero.
-            format!("({}){name}", int_type(dw, false))
+            self.cast_str(&int_type(dw, false), &name, 16).0
         } else {
             name
         }
@@ -3362,7 +4243,7 @@ impl Printer<'_> {
             if w >= self.f.full {
                 return name;
             }
-            return format!("({}){name}", int_type(w, true));
+            return self.cast_str(&int_type(w, true), &name, 16).0;
         }
         self.sized(r, n, w)
     }
@@ -3523,6 +4404,9 @@ impl Printer<'_> {
     pub(super) fn slot_name(&self, o: i64) -> String {
         // Another value the slot holds: named after it.
         if let Some(&(slot, k)) = self.f.slot_webs.get(&o) {
+            if k == 0 {
+                return self.slot_name(slot);
+            }
             return format!("{}_{}", self.slot_name(slot), k + 1);
         }
         if let Some(i) = self.param_slots.get(&o) {
@@ -3549,7 +4433,9 @@ impl Printer<'_> {
                     "result".into()
                 }
             } else {
-                format!("st{k}")
+                // (32-bit x86: `st1` is a register of the x87 unit.)
+                let r = if self.f.conv == crate::decompile::Conv::Cdecl32 { "ret" } else { "st" };
+                format!("{r}{k}")
             };
         }
         if let Some(n) = self.slot_renames.get(&o) {
@@ -3569,7 +4455,16 @@ impl Printer<'_> {
                 && (self.env.typedefs.contains_key(&n) || self.env.records.contains_key(&n))
                 && !crate::switches::on("KIRE_TYPE_NAMED_LOCAL_KEPT")
             {
-                return format!("{n}_2");
+                // (Not the name another has: two scopes' `addr`, a type's
+                // name too, were both `addr_2` in BusyBox's `do_iproute`.
+                // Change 977.)
+                let mut k = 2;
+                while self.slot_renames.values().any(|m| *m == format!("{n}_{k}"))
+                    || self.f.vars.values().any(|i| i.name.as_deref() == Some(format!("{n}_{k}").as_str()))
+                {
+                    k += 1;
+                }
+                return format!("{n}_{k}");
             }
             return n;
         }

@@ -80,6 +80,23 @@ does, on the inputs tried. `--jobs N` runs N functions at a time, each
 process with its own emulator (a function's verdict doesn't depend on
 the others: the same results as one at a time).
 
+### Small random functions: `randprog.py`
+
+`tools/difftest/randprog.py` writes small random C functions (sums and
+products of mixed widths, tables of structs, branches and loops, values
+kept on the stack over calls, structs passed and returned by value),
+compiles them with gcc and clang, decompiles, compiles again and runs
+both side by side: it finds wrong C of kinds no program at hand has.
+
+    python3 tools/difftest/randprog.py --kire target/release/kire --seeds 1-20
+    python3 tools/difftest/randprog.py --kire ... --seeds 7 --kind tables --keep DIR
+
+`--compiler` takes a cross compiler too (`aarch64-linux-gnu-gcc`,
+`arm-linux-gnueabihf-gcc`, `x86_64-w64-mingw32-gcc`): the functions run in
+the emulator. `--shrink N` cuts the first N failing functions of each program down to
+the lines that matter. A seed makes the same functions each time. It prints each function that
+runs differently or whose C doesn't compile, with its source.
+
 ### The readable view, run too
 
 The readable view (what `decompile` and the viewer show) is written for
@@ -224,8 +241,11 @@ precision and recall, and all pairs'.
 
 ## The hold-out set
 
-`corpus.py --holdout` builds and measures jq, zstd, nginx (gcc and clang)
-and fd (Rust) the same way, with its own baseline (`holdout.json`). These
+`corpus.py --holdout` builds and measures jq, zstd, nginx (C), jsoncpp
+(C++ with exceptions and the standard library), each with gcc and clang
+and with gcc for AArch64, and fd (Rust) the same way, with its own
+baseline (`holdout.json`). `headline.py --only arm64` (`--not arm64`)
+gives one processor's numbers, `--only jsoncpp` one program's. These
 programs are only measured: their code is never looked at while fixing
 the decompiler, so a change that only helps the corpus shows as a gap
 between the two.
@@ -259,6 +279,21 @@ asserts, not fewer, so "the same" is the weakest of the three; the
 errors are listed by kind to show what to fix. It needs `lua5.3`,
 `lua5.4` and their `luac`s (docs/test-setup.md) and runs Lua's tests in
 Lua's own VM, on Linux.
+
+**Random programs: `tools/corpus/luafuzz.py`.** Lua's tests check Lua,
+not a decompiler: they hold few of the shapes that go wrong. This writes
+random programs (ifs, loops, closures, `goto`, `and`/`or` over calls that
+print), compiles them for Lua 5.1 to 5.4 and LuaJIT with and without
+names, decompiles, and compares what both print.
+
+    tools/corpus/luafuzz.py --setup            # once: builds the five Luas
+    tools/corpus/luafuzz.py                    # seeds 1-100, all versions
+    tools/corpus/luafuzz.py --versions 5.4 --shrink 3   # cut down to the lines that matter
+    tools/corpus/luafuzz.py --cases            # small programs, one per fault met
+    tools/corpus/luafuzz.py --files DIR        # real .lua files: do they load again
+
+A seed is the same program each time. On Linux or in WSL; `--setup`
+needs git, gcc and make.
 
 WebAssembly (`--what wasm`): zlib's `minigzip`, bzip2, lz4's command
 line program and Lua's interpreter (`onelua.c`; WASI has no `setjmp`,

@@ -3,10 +3,107 @@
 
 use super::*;
 
+/// A call through a pointer cast to a function giving a number, as one
+/// giving a `float` (`w` 4) or a `double`. Change 1008,
+/// `KIRE_FLOAT_RESULT_PTR_OFF`.
+pub(super) fn through_float_pointer(call: &str, w: u8) -> Option<String> {
+    (call.starts_with("((int64_t (*)())") && !crate::switches::on("KIRE_FLOAT_RESULT_PTR_OFF"))
+        .then(|| call.replacen("int64_t", if w == 4 { "float" } else { "double" }, 1))
+}
+
 impl Printer<'_> {
+    /// A bit field given a value: `*a = (*a & ~mask) | (x & 1) << 1` as
+    /// `data->set.quiet = x`. Only where `x` can't reach other bits.
+    fn bits_put(&self, a: &Expr, w: u8, v: &Expr) -> Option<String> {
+        fn bare(mut e: &Expr) -> &Expr {
+            while let Expr::Zext(x, ..) | Expr::Sext(x, ..) | Expr::Trunc(x, _) = e {
+                e = x;
+            }
+            e
+        }
+        // (What is kept, all of it from the bytes stored to.)
+        let kept = |e: &Expr| -> Option<u64> {
+            let Expr::Bin(BinOp::And, x, m, _) = bare(e) else { return None };
+            let (Expr::Load(b, bw, false), Expr::Const(m, _)) = (bare(x), &**m) else { return None };
+            (**b == *a && *bw == w).then_some(*m)
+        };
+        if w > 8 {
+            return None;
+        }
+        let Expr::Bin(BinOp::Or | BinOp::Add, x, y, _) = bare(v) else { return None };
+        let (keep, put) = kept(x).map(|k| (k, y)).or_else(|| kept(y).map(|k| (k, x)))?;
+        let mask = !keep & (u64::MAX >> (64 - 8 * u32::from(w)));
+        let (at, n) = (mask.trailing_zeros(), mask.count_ones());
+        if mask == 0 || n > 32 || mask >> at != u64::MAX >> (64 - n) {
+            return None;
+        }
+        let ones = (1u64 << n) - 1;
+        let number = |e: &Expr| match e {
+            Expr::Const(k, _) => Some(*k),
+            _ => None,
+        };
+        // `z << at`.
+        let moved = |e: &'_ Expr| -> Option<Expr> {
+            match bare(e) {
+                Expr::Bin(BinOp::Shl, z, k, _) if number(k) == Some(u64::from(at)) => Some((**z).clone()),
+                Expr::Bin(BinOp::Mul, z, k, _) if number(k) == Some(1 << at) => Some((**z).clone()),
+                z if at == 0 => Some(z.clone()),
+                _ => None,
+            }
+        };
+        // `z & ones`, or a truth value.
+        let within = |z: &Expr| -> Option<Expr> {
+            match bare(z) {
+                Expr::Bin(BinOp::And, z, m, _) if number(m) == Some(ones) => Some((**z).clone()),
+                Expr::Bin(BinOp::And, _, m, _) if number(m).is_some_and(|m| m & !ones == 0) => Some(z.clone()),
+                Expr::Cmp(..) | Expr::LNot(_) | Expr::LAnd(..) | Expr::LOr(..) => Some(z.clone()),
+                // (A `bool enable`, put as it is.)
+                b if self.c_type(b).is_some_and(|t| matches!(t.text.as_str(), "bool" | "_Bool")) => Some(b.clone()),
+                _ => None,
+            }
+        };
+        let value = match bare(put) {
+            Expr::Const(k, _) if k & !mask == 0 => Expr::c(k >> at, 4),
+            Expr::Bin(BinOp::And, z, m, _) if number(m) == Some(mask) && at > 0 => moved(z)?,
+            y => within(&moved(y)?)?,
+        };
+        let t = self.bit_member(a, at, n, w)?;
+        Some(format!("{t} = {}", self.expr(&value, 2)))
+    }
+
     /// `name = value` with the register written at the width that matters:
     /// `eax = ...` for a 32-bit write, `al = ...` for a byte merged in.
     fn assign(&self, l: &Loc, e: &Expr) -> String {
+        // (A `float` of a struct passed in an integer's place, Win64's: that
+        // member, `xmm3 = s0.m0`, not its bits as a number. Change 1005.)
+        if let Expr::Loc(Loc::Stack(o, w @ (4 | 8))) = e
+            && *o >= crate::decompile::passes::STRUCT_PARAMS
+            && !self.f.float_slots.contains(o)
+            && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")
+            && match l {
+                Loc::Reg(q) => self.vector(*q) && self.vector_width(*q, 0) == *w,
+                Loc::Web(q, k) => self.vector(*q) && self.vector_width(*q, *k) == *w,
+                _ => false,
+            }
+        {
+            return self.assign(l, &Expr::Bits(Box::new(e.clone()), *w, true));
+        }
+        // (32-bit x86: a `double` slot copied on into a struct's bytes, `fld
+        // [esp+0x2c]; fstp [esp+0xc]`: the number it holds. Change 1007.)
+        if let Loc::Stack(o, w) = l
+            && *w == e.width()
+            && let Some(e) = self.held_float(e)
+            && let Some(t) = self.in_stack_var(*o, *w, true)
+        {
+            return format!("{t} = {}", self.expr(&e, 2));
+        }
+        // (Read from a union: the member of the variable's type.)
+        let from = match l {
+            Loc::Stack(o, _) if matches!(e, Expr::Load(..)) => self.slot_type(*o),
+            _ if matches!(e, Expr::Load(..)) => self.c_type(&Expr::Loc(*l)),
+            _ => None,
+        };
+        let _hint = self.hinted(from);
         let full = self.f.full;
         // (C that compiles: a struct of 1, 2, 4 or 8 bytes returned in a
         // register and moved into another register's variable, `mov rcx,
@@ -16,7 +113,14 @@ impl Printer<'_> {
         // `KIRE_STRUCT_RESULT_STORE_OFF`.)
         if self.ctx.compilable.get()
             && !crate::switches::on("KIRE_STRUCT_RESULT_STORE_OFF")
-            && !matches!(l, Loc::Stack(..))
+            // (Or into a slot that is a number: `int64_t var_d0`.)
+            && match l {
+                Loc::Stack(o, 4 | 8) => self
+                    .slot_type(*o)
+                    .is_none_or(|t| matches!(t.kind, crate::decompile::proto::TKind::Int | crate::decompile::proto::TKind::Uint)),
+                Loc::Stack(..) => false,
+                _ => true,
+            }
             && let Expr::Call(callee, _) = e
             && let Some(p) = self.ctx.callee_proto(callee).or_else(|| self.fn_ptr_proto(callee))
             && p.ret.kind == crate::decompile::proto::TKind::Aggregate
@@ -120,6 +224,61 @@ impl Printer<'_> {
             if let Some(f) = f {
                 let (name, _) = self.lvalue(l);
                 return format!("{name} = {f}({})", self.lvalue(v).0);
+            }
+        }
+        // (Any other scalar the register holds, kept on the stack whole
+        // (`movaps [rsp], xmm1`): the same. Change 1003,
+        // `KIRE_SCALAR_INTO_VECTOR_SLOT_OFF`.)
+        if self.ctx.compilable.get()
+            && let Loc::Stack(o, 16) = l
+            && e.is_float()
+            && let w @ (4 | 8) = e.width()
+            && self.vec_scalar(e, w, true).is_none()
+            && self.slot_type(*o).is_none_or(|t| t.text.contains("__m128"))
+            && !crate::switches::on("KIRE_SCALAR_INTO_VECTOR_SLOT_OFF")
+        {
+            let (name, _) = self.lvalue(l);
+            return format!("{name} = {}({})", if w == 8 { "__vec_f64" } else { "__vec_f32" }, self.expr(e, 0));
+        }
+        // (A call's `float`, or a pointer or a number eight bytes wide
+        // (`movq xmm1, [rsp+8]; movaps [rsp+32], xmm1`): the same. Change
+        // 1008.)
+        if let Loc::Stack(o, 16) = l
+            && let Some(t) = self.scalar_into_vector_slot(*o, e)
+        {
+            return format!("{} = {t}", self.lvalue(l).0);
+        }
+        // (A number whose bits are a float's put in a slot declared a
+        // `float`: half of a struct's register, `r13 >> 32`. Assigned, C
+        // converts it. Change 1003, `KIRE_NUMBER_INTO_FLOAT_SLOT_OFF`.)
+        if self.ctx.compilable.get()
+            && let Loc::Stack(o, w @ (4 | 8)) = l
+            && !e.is_float()
+            && !crate::switches::on("KIRE_NUMBER_INTO_FLOAT_SLOT_OFF")
+            && self
+                .declared_slot_type(*o)
+                .is_some_and(|t| t.kind == crate::decompile::proto::TKind::Float && t.size == u32::from(*w))
+        {
+            let t = if *w == 8 { "double" } else { "float" };
+            match e {
+                // (A float's bits, back.)
+                Expr::Bits(x, bw, false) if bw == w && self.is_float_slot(x) => {
+                    let v = Expr::Bits(x.clone(), *w, true);
+                    return format!("{} = {}", self.slot_name(*o), self.expr(&v, 2));
+                }
+                // (A struct's integer register.)
+                Expr::Loc(Loc::Stack(p, _))
+                    if *p >= crate::decompile::passes::STRUCT_PARAMS && !self.f.float_slots.contains(p) =>
+                {
+                    return format!("{} = __bits_{t}({})", self.slot_name(*o), self.expr(e, 0));
+                }
+                Expr::Trunc(..) | Expr::Zext(..) | Expr::Sext(..) | Expr::Not(..) => {
+                    return format!("{} = __bits_{t}({})", self.slot_name(*o), self.expr(e, 0));
+                }
+                Expr::Bin(op, ..) if !matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv) => {
+                    return format!("{} = __bits_{t}({})", self.slot_name(*o), self.expr(e, 0));
+                }
+                _ => {}
             }
         }
         // (A pointer into a variable declared a float as wide, MSVC x86
@@ -440,6 +599,9 @@ impl Printer<'_> {
                     if matches!(e, Expr::Const(0, _))
                         || matches!(e, Expr::FConst(x, _) if *x == 0.0)
                     {
+                        if self.rust_mode() {
+                            return format!("{name} = __m128::zeroed()");
+                        }
                         return format!("{name} = (__m128){{0}}");
                     }
                     let fl = e.is_float()
@@ -458,6 +620,7 @@ impl Printer<'_> {
                     let width = match e {
                         _ if let Some(w) = idiom => w,
                         _ if let Some(w) = rnd => w,
+                        _ if let Some(w) = super::vars::scalar_call(self.ctx, e) => w,
                         Expr::Loc(Loc::Reg(q)) if self.vector(*q) => self.vector_width(*q, 0),
                         Expr::Loc(Loc::Web(q, k)) if self.vector(*q) => self.vector_width(*q, *k),
                         e => e.width(),
@@ -475,11 +638,38 @@ impl Printer<'_> {
                         (8, false) => "__vec_i64",
                         _ => "__vec_i32",
                     };
-                    return format!("{name} = {f}({})", self.expr(e, 0));
+                    // (One vector's low lane, back from the slot it was kept
+                    // in: `xmm6 = __vec_f32(__lo_f32(xmm6))`. Change 1008.)
+                    let text = match e {
+                        // (Or an AArch64 intrinsic's: change 1009.)
+                        Expr::Bits(x, w @ (4 | 8), _)
+                            if matches!(&**x, Expr::Call(c, _) if matches!(&**c, Callee::Named(n) if crate::decompile::neon::helper(n).is_some()))
+                                && !crate::switches::on("KIRE_NEON_LOW_LANE_OFF") =>
+                        {
+                            self.vec_scalar(e, *w, fl)
+                        }
+                        Expr::Bits(_, w @ (4 | 8), _) => self.vec_scalar_var(e, *w, fl),
+                        _ => None,
+                    };
+                    return format!("{name} = {f}({})", text.unwrap_or_else(|| self.expr(e, 0)));
                 }
                 // A `double` (or `float`) variable given an integer's or a
                 // pointer's bits.
                 let vw = self.vector_width(r, n);
+                // (A float's own, back from an integer register or a slot:
+                // it. Change 1003, `KIRE_NUMBER_INTO_FLOAT_SLOT_OFF`.)
+                if matches!(vw, 4 | 8)
+                    && let Expr::Bits(x, bw, false) = e
+                    && *bw == vw
+                    && match &**x {
+                        Expr::Loc(Loc::Reg(q)) => self.vector(*q) && self.vector_width(*q, 0) == vw,
+                        Expr::Loc(Loc::Web(q, k)) => self.vector(*q) && self.vector_width(*q, *k) == vw,
+                        x => x.width() == vw && (x.is_float() || self.is_float_slot(x)),
+                    }
+                    && !crate::switches::on("KIRE_NUMBER_INTO_FLOAT_SLOT_OFF")
+                {
+                    return format!("{name} = {}", self.expr(x, 2));
+                }
                 if matches!(vw, 4 | 8)
                     && !e.is_float()
                     && !matches!(e, Expr::Const(..))
@@ -498,6 +688,10 @@ impl Printer<'_> {
                         // converted as a number, they were a `double`.)
                         None => {
                             matches!(e, Expr::Load(_, lw, false) if *lw == vw)
+                                // (What a function that gives a number
+                                // returned: `movq xmm0, rax`. Change 1003,
+                                // `KIRE_RESULT_BITS_AS_NUMBER`.)
+                                || matches!(e, Expr::Call(c, _) if self.gives_number(c))
                                 // (Two core registers' bits joined, 32-bit
                                 // ARM's `vmov d4, r2, r3`: `(uint64_t)lo |
                                 // (uint64_t)hi << 32`, SQLite's
@@ -538,10 +732,7 @@ impl Printer<'_> {
                 };
                 match self.vector_width(r, n) {
                     4 => {
-                        return format!(
-                            "{name} = {}f",
-                            float_text(f32::from_bits(*v as u32) as f64)
-                        );
+                        return format!("{name} = {}", single_text(f32::from_bits(*v as u32) as f64));
                     }
                     8 => return format!("{name} = {}", float_text(f64::from_bits(*v))),
                     _ => {}
@@ -606,6 +797,8 @@ impl Printer<'_> {
             let s = pt.size as i64;
             if s > 0 && v % s == 0 {
                 return match v / s {
+                    1 if self.rust_mode() => format!("{name} += 1"),
+                    -1 if self.rust_mode() => format!("{name} -= 1"),
                     1 => format!("{name}++"),
                     -1 => format!("{name}--"),
                     k if k < 0 => format!("{name} -= {}", -k),
@@ -736,10 +929,18 @@ impl Printer<'_> {
                 let s = sign_extend(v, w);
                 let ident = name.chars().all(|c| c.is_alphanumeric() || c == '_');
                 if s == 1 && ident {
-                    return format!("{name}++");
+                    return if self.rust_mode() {
+                        format!("{name} += 1")
+                    } else {
+                        format!("{name}++")
+                    };
                 }
                 if s == -1 && ident {
-                    return format!("{name}--");
+                    return if self.rust_mode() {
+                        format!("{name} -= 1")
+                    } else {
+                        format!("{name}--")
+                    };
                 }
                 if s < 0 && s > -0x10000 {
                     return format!("{name} -= {}", -s);
@@ -788,6 +989,13 @@ impl Printer<'_> {
                 && !crate::switches::on("KIRE_FLOAT_COMPOUND_KEPT")
             {
                 return format!("{name} = {}", self.expr(e, 2));
+            }
+            // (A whole vector variable: its low lane, `r14->cur_time +=
+            // __lo_f64(xmm1_2)`. Change 1006.)
+            if matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv)
+                && let Some(v) = self.vec_scalar_var(b, e.width(), true)
+            {
+                return format!("{name} {}= {v}", op.symbol());
             }
             return format!("{name} {}= {}", op.symbol(), self.expr(b, 2));
         }
@@ -901,28 +1109,88 @@ impl Printer<'_> {
         Some(format!("{} = {lit}", self.path(&p)))
     }
 
+    /// The number, pointer or float that is a member at address `a` and
+    /// `k` bytes long.
+    fn scalar_member<'e>(&self, a: &'e Expr, k: u8, floats: bool) -> Option<crate::decompile::typing::Path<'e>> {
+        use crate::decompile::typing;
+        let of = |fl| match a {
+            Expr::StackAddr(o) => typing::stack_access(self, *o, k, fl),
+            a => typing::access(self, a, k, fl),
+        };
+        of(false)
+            .or_else(|| if floats && matches!(k, 4 | 8) { of(true) } else { None })
+            .filter(|p| p.ty.size == k as u32 && p.ty.kind != crate::decompile::proto::TKind::Aggregate)
+    }
+
     /// A constant stored where no member has its width but smaller ones
-    /// fill it: the stores to them (low bytes first), or None.
+    /// fill it: the stores to them (low bytes first), or None. Sixteen
+    /// zero bytes too, and what is copied from the same members of another
+    /// struct (`*(__m128*)&a->x = *(__m128*)&b->x`), one assignment where
+    /// they are a struct of their own (`conn->keepalive = conn->created`);
+    /// change 982, `KIRE_VECTOR_MEMBERS_OFF`.
     fn split_store(&self, a: &Expr, v: &Expr, w: u8) -> Option<Vec<String>> {
-        let Expr::Const(c, _) = v else { return None };
-        if !matches!(w, 2 | 4 | 8) {
+        use crate::decompile::typing;
+        // Several bit fields set or cleared at once.
+        if let Expr::Bin(op @ (BinOp::Or | BinOp::And), x, m, _) = v
+            && let (Expr::Load(b, bw, false), Expr::Const(m, _)) = (&**x, &**m)
+            && **b == *a
+            && *bw == w
+            && w <= 8
+        {
+            let all = u64::MAX >> (64 - 8 * u32::from(w));
+            let bits = if *op == BinOp::Or { *m & all } else { !*m & all };
+            let parts = self.bit_members(a, bits, w)?;
+            return Some(
+                parts
+                    .into_iter()
+                    .map(|(t, _, n)| format!("{t} = {}", if *op == BinOp::Or { u64::MAX >> (64 - n) } else { 0 }))
+                    .collect(),
+            );
+        }
+        let members = !crate::switches::on("KIRE_VECTOR_MEMBERS_OFF");
+        let from = match v {
+            Expr::Load(b, bw, _) if *bw == w && members => Some((**b).clone()),
+            Expr::Loc(Loc::Stack(o, sw)) if *sw == w && members => Some(Expr::StackAddr(*o)),
+            _ => None,
+        };
+        let c = match v {
+            Expr::Const(c, _) if w < 16 || (*c == 0 && members) => *c,
+            Expr::FConst(x, _) if w == 16 && members && *x == 0.0 && x.is_sign_positive() => 0,
+            _ if from.is_some() => 0,
+            _ => return None,
+        };
+        if !matches!(w, 2 | 4 | 8 | 16) || (from.is_some() && w < 8) {
             return None;
         }
-        let typed = |a: &Expr, k: u8| {
-            match a {
-                Expr::StackAddr(o) => crate::decompile::typing::stack_access(self, *o, k, false),
-                a => crate::decompile::typing::access(self, a, k, false),
-            }
-            .is_some_and(|p| {
-                p.ty.size == k as u32 && p.ty.kind != crate::decompile::proto::TKind::Aggregate
+        // (C that is run beside the binary's: what is on the stack stays the
+        // bytes it is, however the slots around it are declared.)
+        if self.ctx.compilable.get()
+            && (w == 16 || from.is_some())
+            && std::iter::once(a).chain(&from).any(|e| matches!(e, Expr::StackAddr(_)))
+        {
+            return None;
+        }
+        // (A float member too: a copy and zero are its bits.)
+        if self.scalar_member(a, w, members).is_some() || from.as_ref().is_some_and(|b| w < 16 && self.scalar_member(b, w, members).is_some()) {
+            return None;
+        }
+        let last = |p: &typing::Path| {
+            p.segs.iter().rev().find_map(|s| match s {
+                typing::Seg::Field(n) => Some(n.clone()),
+                typing::Seg::Index(_) => None,
             })
         };
-        if typed(a, w) {
-            return None;
+        if let Some(b) = &from
+            && let (Some(x), Some(y)) =
+                (typing::whole_access(self, a, w.into()), typing::whole_access(self, b, w.into()))
+            && typing::same_record(&x.ty, &y.ty)
+        {
+            return Some(vec![format!("{} = {}", self.path(&x), self.path(&y))]);
         }
         let full = self.f.full;
         let at = |a: &Expr, k: u8| match a {
             Expr::StackAddr(o) => Expr::StackAddr(o + k as i64),
+            Expr::Global(g) => Expr::Global(g + k as u64),
             a => crate::decompile::simplify::simplify(Expr::bin(
                 BinOp::Add,
                 a.clone(),
@@ -930,32 +1198,133 @@ impl Printer<'_> {
                 full,
             )),
         };
-        fn go(
-            p: &Printer,
-            typed: &dyn Fn(&Expr, u8) -> bool,
-            at: &dyn Fn(&Expr, u8) -> Expr,
-            a: &Expr,
-            c: u64,
-            w: u8,
-            out: &mut Vec<String>,
-        ) -> bool {
-            if typed(a, w) {
-                out.push(p.store(a, &Expr::Const(c, w), w));
-                return true;
+        let bytes = |k: u8, n: u8| if k < 8 { mask(c >> (8 * u32::from(k)), n) } else { 0 };
+        // Copied within one object, `rep[1..3] = rep[0..2]`: from the far end
+        // where it goes up, so none is read after it is written (a
+        // history of offsets; change 988: each had been a copy of the first). Not
+        // known where from: only what can't overlap.
+        let (up, apart) = match &from {
+            Some(b) => {
+                let (x, y) = (crate::decompile::base_and_offset(a), crate::decompile::base_and_offset(b));
+                (x.0 == y.0 && x.1 > y.1, x.0 == y.0)
             }
-            if w == 1 {
-                return false;
-            }
-            let h = w / 2;
-            go(p, typed, at, a, mask(c, h), h, out)
-                && go(p, typed, at, &at(a, h), c >> (h as u32 * 8), h, out)
+            None => (false, true),
+        };
+        // The parts: where, how many bytes.
+        let mut parts: Vec<(u8, u8)> = Vec::new();
+        let mut once: Vec<String> = Vec::new();
+        // (An array's elements stay together: sixteen `a[i] = 0;` for one
+        // `memset` say no more.)
+        if w == 16
+            && from.is_none()
+            && [8, 4].iter().any(|&k| {
+                self.scalar_member(a, k, members)
+                    .is_some_and(|p| matches!(p.segs.last(), Some(typing::Seg::Index(_))))
+            })
+        {
+            return None;
         }
-        let mut out = Vec::new();
+        let mut todo = vec![(0u8, w)];
+        while let Some((k, n)) = todo.pop() {
+            let to = at(a, k);
+            if let Some(p) = self.scalar_member(&to, n, members) {
+                // (Copied: the same member of the same kind of struct, so
+                // the two are one or don't overlap.)
+                if let Some(b) = &from {
+                    let name = last(&p)?;
+                    let y = at(b, k);
+                    if last(&self.scalar_member(&y, n, members)?)? != name {
+                        return None;
+                    }
+                    // (An array's elements are one name: of the same array
+                    // for all that is known, moved along in it.)
+                    // (Two elements' members too, `{a, b}, {a, b}`: a name
+                    // twice.)
+                    if !apart && (matches!(p.segs.last(), Some(typing::Seg::Index(_))) || once.contains(&name)) {
+                        return None;
+                    }
+                    once.push(name);
+                }
+                parts.push((k, n));
+                continue;
+            }
+            // (Bytes between members: nothing to say, but in C that is
+            // run beside the binary's code.)
+            if members
+                && !self.ctx.compilable.get()
+                && k > 0
+                && bytes(k, n) == 0
+                && (0..n).all(|j| typing::between_members(self, &at(a, k + j)))
+            {
+                continue;
+            }
+            if n == 1 {
+                return None;
+            }
+            todo.push((k + n / 2, n / 2));
+            todo.push((k, n / 2));
+        }
         // Not byte by byte (eight `name[i] = 0;`).
-        (go(self, &typed, &at, a, mask(*c, w), w, &mut out)
-            && out.len() >= 2
-            && out.len() <= w as usize / 2)
-            .then_some(out)
+        let most = if w == 16 || from.is_some() { 4 } else { w as usize / 2 };
+        if parts.is_empty() || parts.len() > most || (parts.len() < 2 && w < 16 && from.is_none()) {
+            return None;
+        }
+        if up {
+            parts.reverse();
+        }
+        // (A copy, by the members themselves: `store` may write a slot as a
+        // variable of its own, beside the struct the rest of the code
+        // reads.)
+        let copied: Option<Vec<String>> = match &from {
+            Some(b) => Some(
+                parts
+                    .iter()
+                    .map(|&(k, n)| {
+                        let (x, y) = (at(a, k), at(b, k));
+                        let (x, y) = (self.scalar_member(&x, n, members)?, self.scalar_member(&y, n, members)?);
+                        (x.ty.is_float() == y.ty.is_float()).then(|| format!("{} = {}", self.path(&x), self.path(&y)))
+                    })
+                    .collect::<Option<Vec<String>>>()?,
+            ),
+            None => None,
+        };
+        // (An address read from memory a store before it may have changed,
+        // `n->next->a = 0; n->next->b = 0` where `n->next` is `n`: only
+        // one read from a member of another name.)
+        if parts.len() > 1 {
+            let put: Vec<String> = parts
+                .iter()
+                .filter_map(|&(k, n)| last(&self.scalar_member(&at(a, k), n, members)?))
+                .collect();
+            let mut safe = true;
+            for e in std::iter::once(a).chain(&from) {
+                e.walk(&mut |x| match x {
+                    Expr::Load(p, n, _) => {
+                        safe &= self.scalar_member(p, *n, members).and_then(|p| last(&p)).is_some_and(|m| !put.contains(&m));
+                    }
+                    // (A pointer in the stack area stored to.)
+                    Expr::Loc(Loc::Stack(o, n)) => {
+                        if let Expr::StackAddr(to) = a {
+                            safe &= o + i64::from(*n) <= *to || to + i64::from(w) <= *o;
+                        }
+                    }
+                    Expr::Call(..) => safe = false,
+                    _ => {}
+                });
+            }
+            if !safe {
+                return None;
+            }
+        }
+        if copied.is_some() {
+            return copied;
+        }
+        Some(parts.into_iter().map(|(k, n)| self.store(&at(a, k), &Expr::Const(bytes(k, n), n), n)).collect())
+    }
+
+    /// A stack slot that holds floating point.
+    fn is_float_slot(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Loc(Loc::Stack(o, _)) if self.f.float_slots.contains(o))
     }
 
     /// C that compiles: a small struct the function returns in a
@@ -976,24 +1345,104 @@ impl Printer<'_> {
         if et.as_ref().is_some_and(|x| x.kind == crate::decompile::proto::TKind::Aggregate) {
             return None;
         }
-        if e.width() as u32 != t.size && et.as_ref().is_none_or(|x| x.size != t.size) {
+        let same = e.width() as u32 == t.size || et.as_ref().is_some_and(|x| x.size == t.size);
+        // (Wider: its low bytes. Change 1003.)
+        if !same && ((e.width() as u32) < t.size || crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")) {
             return None;
         }
         // (Anything else through a compound literal of its width.)
-        Some(if lvalue {
+        Some(if lvalue && same {
             format!("return *({}*)&{};", t.text, self.expr(e, 16))
         } else {
             format!("return *({}*)&({}){{ {} }};", t.text, int_type(t.size as u8, false), self.expr(e, 2))
         })
     }
 
+    /// 32-bit x86, C that compiles: a stack slot, or a struct's member in
+    /// one, that C has as a `float` or a `double` of its width, as the
+    /// number it holds.
+    pub(super) fn held_float(&self, e: &Expr) -> Option<Expr> {
+        let (o, w) = match e {
+            Expr::Loc(Loc::Stack(o, w @ (4 | 8))) => (o, w),
+            Expr::Load(a, w @ (4 | 8), false) if let Expr::StackAddr(o) = &**a => (o, w),
+            _ => return None,
+        };
+        if self.f.conv != crate::decompile::Conv::Cdecl32
+            || !self.ctx.compilable.get()
+            || !crate::decompile::proto::Proto::small_structs32()
+        {
+            return None;
+        }
+        let fl = self.f.float_slots.contains(o);
+        let float = match crate::decompile::typing::stack_access(self, *o, *w, fl)
+            .filter(|p| !p.segs.is_empty())
+            .map(|p| p.ty)
+            .or_else(|| self.c_type(e))
+        {
+            Some(t) => t.kind == crate::decompile::proto::TKind::Float && t.size == u32::from(*w),
+            // (A slot nothing types, which is declared a float then.)
+            None => {
+                fl && crate::decompile::typing::Types::stack_var(self, *o).is_none()
+                    && self.slot_widths.get(o).is_some_and(|v| v.iter().all(|x| x == w))
+            }
+        };
+        float.then(|| match e {
+            Expr::Load(a, w, _) => Expr::Load(a.clone(), *w, true),
+            e => Expr::Bits(Box::new(e.clone()), *w, true),
+        })
+    }
+
     pub(super) fn store(&self, a: &Expr, v: &Expr, w: u8) -> String {
+        // (A struct's floating point register stored: as one, not its bits
+        // as a number, which a `double` slot converts. Change 1003.)
+        if let Expr::Bits(x, vw, false) = v
+            && *vw == w
+            && self.is_float_slot(x)
+            && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")
+        {
+            return self.store(a, &Expr::Bits(x.clone(), w, true), w);
+        }
+        // (32-bit x86: a `double` slot copied on, `fld [esp+0x2c]; fstp
+        // [eax+8]`: the number it holds. Change 1007.)
+        if v.width() == w
+            && let Some(v) = self.held_float(v)
+        {
+            return self.store(a, &v, w);
+        }
+        // (To or from a union: the member of the other side's type.)
+        let of = (w == self.f.full).then(|| match v {
+            Expr::Load(..) => crate::decompile::typing::access(self, a, w, false).map(|p| p.ty),
+            v => self.c_type(v),
+        });
+        let _hint = self.hinted(of.flatten());
         // (Written through a struct of one pointer: through its bits, as
         // a read is. Change 925, `KIRE_STRUCT_ADDRESS_BITS_OFF`.)
         if matches!(a, Expr::Param(..) | Expr::Loc(_))
             && let Some(Expr::Load(b, ..)) = self.struct_results_as_bits(&Expr::Load(Box::new(a.clone()), w, false))
         {
             return self.store(&b, v, w);
+        }
+        // A bit field set or cleared: `conn->bits.close = 1`.
+        if let Expr::Bin(op @ (BinOp::Or | BinOp::And), x, m, _) = v
+            && let (Expr::Load(b, bw, false), Expr::Const(m, _)) = (&**x, &**m)
+            && **b == *a
+            && *bw == w
+            && w <= 8
+        {
+            let all = u64::MAX >> (64 - 8 * u32::from(w));
+            let bits = if *op == BinOp::Or { *m & all } else { !*m & all };
+            let (at, n) = (bits.trailing_zeros(), bits.count_ones());
+            if bits != 0
+                && n <= 32
+                && bits >> at == u64::MAX >> (64 - n)
+                && let Some(t) = self.bit_member(a, at, n, w)
+            {
+                let new = if *op == BinOp::Or { (1u64 << n) - 1 } else { 0 };
+                return format!("{t} = {new}");
+            }
+        }
+        if let Some(t) = self.bits_put(a, w, v) {
+            return t;
         }
         // (A float the value is: one the IR says, or a call of a function
         // that returns one, `fstp qword [ebp-0x10]` of `sin`'s result
@@ -1119,6 +1568,15 @@ impl Printer<'_> {
                 self.expr(&Expr::Load(Box::new(a.clone()), w, fl), 0)
             );
         }
+        // (A call's `double` spilled with the register, `var_38 =
+        // __vec_f64(strtod(s, &end))`. Change 1006.)
+        if w == 16
+            && let Expr::StackAddr(o) = a
+            && let Expr::Call(c, _) = v
+            && let Some(f) = self.scalar_result_into_vector(&Loc::Stack(*o, 16), c)
+        {
+            return format!("{} = {f}({})", self.expr(&Expr::Load(Box::new(a.clone()), 16, false), 0), self.expr(v, 0));
+        }
         // C that compiles: sixteen bytes stored from a vector register
         // variable that holds a scalar (`*(__m128*)a6 = d12`, the register's
         // other uses 8 bytes wide): the scalar as a vector, its upper lane
@@ -1208,6 +1666,8 @@ impl Printer<'_> {
                 let name = self.slot_name(*o);
                 if w == self.main_width(*o) {
                     name
+                } else if self.rust_mode() {
+                    format!("*(&mut {name} as *mut {})", super::rust_type(&type_of(w, vf)))
                 } else {
                     format!("*({}*)&{name}", type_of(w, vf))
                 }
@@ -1251,7 +1711,11 @@ impl Printer<'_> {
                 if ((self.ctx.data_size)(*g).is_some_and(|s| s != w as u64) || array)
                     && !(self.ctx.is_code)(*g)
                 {
-                    format!("*({}*)&{n}", type_of(w, vf))
+                    if self.rust_mode() {
+                        format!("*(&mut {n} as *mut {})", super::rust_type(&type_of(w, vf)))
+                    } else {
+                        format!("*({}*)&{n}", type_of(w, vf))
+                    }
                 } else {
                     n
                 }
@@ -1281,17 +1745,21 @@ impl Printer<'_> {
                             },
                             _ => false,
                         });
-                self.biased_index(a, w, vf)
+                self.go_field_expr(a, w)
+                    .or_else(|| self.biased_index(a, w, vf))
                     .or_else(|| self.access_text(a, w, vf))
                     .or_else(|| self.index(a, w, vf))
                     .or_else(|| self.struct_step_bytes(a, w, fl))
-                    .unwrap_or_else(|| format!("*({}*){}", type_of(w, fl), self.expr(a, 15)))
+                    .unwrap_or_else(|| self.deref_cast(&type_of(w, fl), a, true))
             }
         };
         // Sixteen zero bytes.
         if w == 16
             && (matches!(v, Expr::Const(0, _)) || matches!(v, Expr::FConst(x, _) if *x == 0.0))
         {
+            if self.rust_mode() {
+                return format!("{target} = __m128::zeroed()");
+            }
             return format!("{target} = (__m128){{0}}");
         }
         // A float or double variable stored as a whole vector (C that
@@ -1311,6 +1779,12 @@ impl Printer<'_> {
                 8 => return format!("{target} = __vec_f64({})", self.lvalue(l).0),
                 _ => {}
             }
+        }
+        if w == 16
+            && let Expr::StackAddr(o) = a
+            && let Some(t) = self.scalar_into_vector_slot(*o, v)
+        {
+            return format!("{target} = {t}");
         }
         // A scalar stored as 16 bytes (C that compiles only).
         // (Through its widening to 16 bytes too, `Bits(load, 16)`: `ldr d0,
@@ -1417,6 +1891,9 @@ impl Printer<'_> {
             Expr::Bits(x, _, true) | Expr::Trunc(x, _) => &**x,
             e => e,
         };
+        if self.vector_slot(e) {
+            return Some(format!("{f}({})", self.expr(e, 0)));
+        }
         match e {
             // (The sign idioms print as the scalar already, `-x` and
             // `__builtin_fabs(x)`: not wrapped again, `__lo_f64(
@@ -1450,6 +1927,47 @@ impl Printer<'_> {
                 (self.vector(r) && self.vector_width(r, n) == 16)
                     .then(|| format!("{f}({})", self.lvalue(l).0))
             }
+            _ => None,
+        }
+    }
+
+    /// C that compiles: what a 16-byte stack slot, a vector, is given when
+    /// that is a call's `float` or `double`, or a pointer or a number of
+    /// eight bytes.
+    fn scalar_into_vector_slot(&self, o: i64, e: &Expr) -> Option<String> {
+        if !self.ctx.compilable.get()
+            || crate::switches::on("KIRE_SCALAR_INTO_VECTOR_SLOT_OFF")
+            || !self.slot_type(o).is_none_or(|t| t.text.contains("__m128"))
+        {
+            return None;
+        }
+        let e = match e {
+            Expr::Bits(x, 16, _) => &**x,
+            e => e,
+        };
+        match e {
+            Expr::Call(c, _) => {
+                let f = self.scalar_result_into_vector(&Loc::Stack(o, 16), c)?;
+                Some(format!("{f}({})", self.expr(e, 0)))
+            }
+            Expr::Loc(l) if l.reg_base().is_none_or(|r| !self.vector(r)) && !matches!(l, Loc::Stack(_, 16 | 32)) => {
+                let t = self.c_type(e);
+                if e.width() != 8 && t.as_ref().is_none_or(|t| t.size != 8) {
+                    return None;
+                }
+                Some(match t.map(|t| t.kind) {
+                    Some(crate::decompile::proto::TKind::Float) => format!("__vec_f64({})", self.expr(e, 0)),
+                    _ => format!("__vec_i64((int64_t){})", self.expr(e, 15)),
+                })
+            }
+            // (What was worked out, a `float`, the slot's other lanes not
+            // read: `var_80 = __vec_f32(n > 9 ? 0.1f : x)`. Change 1009,
+            // `KIRE_NEON_LOW_LANE_OFF`.)
+            e if e.is_float() && matches!(e.width(), 4 | 8) && !crate::switches::on("KIRE_NEON_LOW_LANE_OFF") => Some(format!(
+                "{}({})",
+                if e.width() == 8 { "__vec_f64" } else { "__vec_f32" },
+                self.expr(e, 0)
+            )),
             _ => None,
         }
     }
@@ -1506,11 +2024,30 @@ impl Printer<'_> {
                 crate::decompile::ir::Callee::Addr(a)
                     if crate::decompile::returns_float(self.ctx, *a) == Some(true) =>
                 {
-                    Some("__vec_f64")
+                    Some(match crate::decompile::float_result_width(self.ctx, *a) {
+                        Some(4) => "__vec_f32",
+                        _ => "__vec_f64",
+                    })
                 }
                 _ => None,
             },
         }
+    }
+
+    /// C that compiles: a vector register kept on the stack whole, 16 bytes
+    /// (`var_e8`, or `var_e8.v` of a slot used at other widths too).
+    pub(super) fn vector_slot(&self, e: &Expr) -> bool {
+        let o = match e {
+            Expr::Loc(Loc::Stack(o, 16)) => *o,
+            Expr::Load(a, 16, _) => match **a {
+                Expr::StackAddr(o) => o,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.ctx.compilable.get()
+            && !crate::switches::on("KIRE_VECTOR_SLOT_AS_SCALAR")
+            && self.slot_type(o).is_none_or(|t| t.text.contains("__m128"))
     }
 
     pub(super) fn vec_scalar_var(&self, e: &Expr, w: u8, float: bool) -> Option<String> {
@@ -1518,7 +2055,7 @@ impl Printer<'_> {
             Expr::Bits(x, ..) | Expr::Trunc(x, _) => &**x,
             e => e,
         };
-        if !matches!(x, Expr::Loc(Loc::Reg(_) | Loc::Web(..))) {
+        if !matches!(x, Expr::Loc(Loc::Reg(_) | Loc::Web(..) | Loc::Stack(_, 16))) {
             return None;
         }
         self.vec_scalar(e, w, float)
@@ -1572,6 +2109,11 @@ impl Printer<'_> {
         if let Expr::Call(c, _) = e
             && matches!(&**c, Callee::Named(n) if (n.starts_with("_mm_") && !crate::decompile::neon::sse_scalar(n)) || crate::decompile::neon::helper(n).is_some())
         {
+            return Some(format!("{f}({})", self.expr(e, 0)));
+        }
+        // (One kept on the stack whole, `var_78.v`. Change 1006,
+        // `KIRE_VECTOR_SLOT_AS_SCALAR`.)
+        if self.vector_slot(e) {
             return Some(format!("{f}({})", self.expr(e, 0)));
         }
         let Expr::Loc(l @ (Loc::Reg(_) | Loc::Web(..))) = e else {
@@ -1738,6 +2280,25 @@ impl Printer<'_> {
             }
             return;
         }
+        // A struct copied whole (`whole_stores`): `x = y`.
+        if let StmtKind::Call { callee: Callee::Named(n), args, .. } = &s.kind
+            && n == "__builtin_memcpy"
+            && let [to, from, Expr::Const(k, _)] = &args[..]
+        {
+            use crate::decompile::typing::whole_access;
+            let text = match (whole_access(self, to, *k as u32), whole_access(self, from, *k as u32)) {
+                (Some(x), Some(y)) if crate::decompile::typing::same_record(&x.ty, &y.ty) => format!("{} = {};", self.path(&x), self.path(&y)),
+                _ => format!("__builtin_memcpy({}, {}, {k});", self.expr(to, 2), self.expr(from, 2)),
+            };
+            if self.rust_mode()
+            && text == "unreachable!();"
+            && self.lines.last().is_some_and(|l| l.trim() == "unreachable!();")
+        {
+            return;
+        }
+        self.line(text, &s.addrs);
+            return;
+        }
         // A constant stored over several members at once (`int a[] = {9,
         // 3, ...}` set 8 bytes at a time): a store to each.
         let split = match &s.kind {
@@ -1809,6 +2370,16 @@ impl Printer<'_> {
                         *w,
                         self.f.float_slots.contains(o) || matches!(e, Expr::Bits(_, _, true)),
                     ) =>
+            {
+                format!("{} = {t};", self.lvalue(l).0)
+            }
+            // (A struct's floating point register given an intrinsic's
+            // result, two floats put together: `*(double*)&p =
+            // __lo_f64(_mm_unpacklo_ps(x, y))`. Change 1003.)
+            StmtKind::Assign(l @ Loc::Stack(o, w), e)
+                if matches!(*w, 4 | 8)
+                    && self.f.float_slots.contains(o)
+                    && let Some(t) = self.vec_scalar(e, *w, true) =>
             {
                 format!("{} = {t};", self.lvalue(l).0)
             }
@@ -1919,7 +2490,13 @@ impl Printer<'_> {
                         None => format!("*({}*){d} = {call};", t.declare("").trim_end()),
                     };
                     if let Some(r) = ret {
-                        self.line(text, &s.addrs);
+                        if self.rust_mode()
+            && text == "unreachable!();"
+            && self.lines.last().is_some_and(|l| l.trim() == "unreachable!();")
+        {
+            return;
+        }
+        self.line(text, &s.addrs);
                         format!("{} = {d};", self.lvalue(r).0)
                     } else {
                         text
@@ -1972,6 +2549,19 @@ impl Printer<'_> {
                                     && !crate::switches::on("KIRE_STRUCT_TAIL_PTR_OFF") =>
                             {
                                 call.replacen("int64_t", p.ret.text.trim(), 1)
+                            }
+                            // (A number another function gives, passed on as
+                            // the struct: `return *(id*)&(uint32_t){ f(x) };`.
+                            // Change 1003.)
+                            Some(p)
+                                if self.ctx.compilable.get()
+                                    && p.ret.kind == crate::decompile::proto::TKind::Aggregate
+                                    && matches!(p.ret.size, 1 | 2 | 4 | 8)
+                                    && p.ret_parts.is_empty()
+                                    && self.gives_number(callee)
+                                    && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF") =>
+                            {
+                                format!("*({}*)&({}){{ {call} }}", p.ret.text, int_type(p.ret.size as u8, false))
                             }
                             _ => call,
                         };
@@ -2030,12 +2620,35 @@ impl Printer<'_> {
                                 ),
                             }
                         }
-                        // Two results: `{a, b} = f(x)`.
-                        (_, Some(r2)) => format!(
-                            "{{{}, {}}} = {call};",
-                            ret.map(|r| self.lvalue(&r).0).unwrap_or_else(|| "_".into()),
-                            self.lvalue(r2).0
-                        ),
+                        // Two results: `(a, b) = f(x)` in Rust mode, `a, b = f(x)` in Go mode, `{a, b} = f(x)` in C mode.
+                        (_, Some(r2)) => {
+                            let lhs1 = ret.map(|r| self.lvalue(&r).0).unwrap_or_else(|| "_".into());
+                            let lhs2 = self.lvalue(r2).0;
+                            if self.rust_mode() {
+                                format!("({lhs1}, {lhs2}) = {call};")
+                            } else if self.go_mode() {
+                                format!("{lhs1}, {lhs2} = {call};")
+                            } else {
+                                format!("{{{lhs1}, {lhs2}}} = {call};")
+                            }
+                        }
+                        // (Through a pointer whose type isn't known, the
+                        // result in a vector register: `xmm0 = ((double
+                        // (*)())r13)(a, b)`, not a number, which C looks for
+                        // in rax. Change 1008.)
+                        (Some(r @ (Loc::Reg(q) | Loc::Web(q, _))), None)
+                            if self.vector(*q)
+                                && let w = self.vector_width(*q, if let Loc::Web(_, n) = r { *n } else { 0 })
+                                && matches!(w, 4 | 8 | 16)
+                                && let Some(call) = through_float_pointer(&call, w) =>
+                        {
+                            let name = self.lvalue(r).0;
+                            if w == 16 && self.ctx.compilable.get() {
+                                format!("{name} = __vec_f64({call});")
+                            } else {
+                                format!("{name} = {call};")
+                            }
+                        }
                         // C that compiles: a scalar float result into a
                         // variable that is a whole vector (`xmm0_2 =
                         // sub_18013cfb0(...)`, a `double` function: MSVC
@@ -2132,7 +2745,7 @@ impl Printer<'_> {
                                         || cn.contains("slice_error_fail")
                                 } =>
                         {
-                            format!("{call}; /* bounds check */")
+                            format!("{call}; // bounds check")
                         }
                         (None, None) => format!("{call};"),
                     }
@@ -2202,6 +2815,11 @@ impl Printer<'_> {
                 format!("goto *(void*)(uintptr_t)({});", self.expr(e, 0))
             }
             StmtKind::IndirectJump(e, _) => format!("goto *{};", self.expr(e, 15)),
+            // (A struct of one register: the variable, or put together
+            // here. Change 1003.)
+            StmtKind::Return(Some(e)) if let Some(v) = self.struct_returned(e) => {
+                format!("return {v};")
+            }
             StmtKind::Return(Some(e)) => {
                 // C that compiles: a vector variable returned as the
                 // `double` (or number) the function gives: its low lane.
@@ -2210,10 +2828,12 @@ impl Printer<'_> {
                     // (The struct the hidden pointer points at: the local
                     // itself, which C then builds where the caller's
                     // pointer points, leaving what the function doesn't
-                    // store as it was, as the binary does.)
+                    // store as it was, as the binary does. In Rust, `sret`
+                    // callees do not return the hidden pointer in `rax`, so
+                    // `rax` holds scratch; always return `{n}_value`.)
                     let n = self.param_name(0);
                     let v = self.expr(e, 15);
-                    if v == n {
+                    if self.ctx.rust || v == n {
                         format!("return {n}_value;")
                     } else {
                         format!("return *{v};")
@@ -2250,6 +2870,14 @@ impl Printer<'_> {
                             .filter(|(size, _)| matches!(size, 4 | 8))
                             .and_then(|(size, float)| self.vec_scalar(e, size as u8, float))
                         {
+                            // (A struct of two floats, in rax on Win64: 1005.)
+                            Some(v)
+                                if let Some(t) = self.f.proto.as_ref().map(|p| &p.ret).filter(|t| {
+                                    t.kind == crate::decompile::proto::TKind::Aggregate && !t.text.contains("{...}")
+                                }) =>
+                            {
+                                format!("return *({}*)&({}){{ {v} }};", t.text, int_type(t.size as u8, false))
+                            }
                             Some(v) => format!("return {v};"),
                             None => match self.struct_ret_bits(e) {
                                 Some(t) => t,
@@ -2289,6 +2917,37 @@ impl Printer<'_> {
             self.dropped.push(v.to_string());
             let addrs = s.addrs.clone();
             self.retake_line(format!("return {value};"), &addrs);
+            return;
+        }
+        // Rust `&str` literal materialized into two consecutive assignments
+        // in either order: (`ptr = 0x...; len = N;` or `len = N; ptr = 0x...;`)
+        // -> annotate `// "..."` in readability mode.
+        let text = if self.rust_mode() && !text.contains("//") && let StmtKind::Assign(_, rhs) = &s.kind {
+            if let Some(n) = self.const_u64(rhs, 0, false)
+                && (2..=4096).contains(&n)
+                && let Some(prev) = self.lines.last()
+                && let Some(addr) = prev_hex_assign(prev, self.indent)
+                && let Some(lit) = self.slice_str_at(addr, n)
+            {
+                format!("{text}  // \"{}\"", escape(&lit))
+            } else if let Some(addr) = self.const_u64(rhs, 0, false)
+                && addr > 0x1000
+                && let Some(prev) = self.lines.last()
+                && let Some(n) = prev_dec_assign(prev, self.indent)
+                && (2..=4096).contains(&n)
+                && let Some(lit) = self.slice_str_at(addr, n)
+            {
+                format!("{text}  // \"{}\"", escape(&lit))
+            } else {
+                text
+            }
+        } else {
+            text
+        };
+        if self.rust_mode()
+            && text == "unreachable!();"
+            && self.lines.last().is_some_and(|l| l.trim() == "unreachable!();")
+        {
             return;
         }
         self.line(text, &s.addrs);
@@ -2394,6 +3053,55 @@ impl Printer<'_> {
         Some((parts.join(", "), addrs))
     }
 
+    /// A landing pad's code as lines, printed aside, without the runtime's
+    /// own; region `k` taken as opened.
+    fn handler_lines(&mut self, k: usize, body: &[Node]) -> Vec<String> {
+        let save = self.lines.len();
+        let map_save = self.map.len();
+        let pending = self.pending.clone();
+        let indent = self.indent;
+        self.indent = 0;
+        // (Taken as opened first: a handler inside its own region,
+        // as gcc's in yaml-cpp's `Node::Node<char const*>`, came
+        // back here for it without end, change 693.)
+        self.tries_opened.insert(k);
+        self.nodes(body);
+        self.indent = indent;
+        let lines = self
+            .lines
+            .split_off(save)
+            .into_iter()
+            .map(|l| l.trim_end().to_string())
+            // (Not the runtime's: resuming, the exception's
+            // register copied, `exc = rax;`.)
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty()
+                    && !t.contains("Unwind_Resume(")
+                    && !t.starts_with("//")
+                    && t != "return;"
+                    && !t.ends_with(" = rax;")
+                    && !t.ends_with(" = x0;")
+            })
+            .collect();
+        self.map.truncate(map_save);
+        self.pending = pending;
+        lines
+    }
+
+    /// Does a landing pad only end the program?
+    fn only_terminates(&mut self, k: usize, body: &[Node]) -> bool {
+        if body.len() > 3 {
+            return false;
+        }
+        let lines = self.handler_lines(k, body);
+        self.tries_opened.remove(&k);
+        matches!(lines.as_slice(), [l] if {
+            let name = l.trim().split('(').next().unwrap_or("");
+            matches!(name, "__clang_call_terminate" | "_ZSt9terminatev" | "std::terminate" | "std__terminate")
+        })
+    }
+
     /// Protected ranges at a statement (its addresses): a `try` block
     /// that ends before it closed (with its clauses), one that starts at
     /// it opened. Only where each clause's code is at hand.
@@ -2420,6 +3128,23 @@ impl Printer<'_> {
             {
                 continue;
             }
+            // The end of the program for an exception that would leave a
+            // `noexcept` function (clang's `__clang_call_terminate`, GCC's
+            // `std::terminate`): no `catch` of the source's. Said in one
+            // line. Change 1010, `KIRE_NOEXCEPT_AS_CATCH`.
+            if let [(what, t)] = r.clauses.as_slice()
+                && r.pad.is_some()
+                && what == "catch (...)"
+                && !crate::switches::on("KIRE_NOEXCEPT_AS_CATCH")
+                && let Some(b) = self.handler_nodes.get(t).cloned()
+                && self.only_terminates(k, &b)
+            {
+                self.tries_opened.insert(k);
+                self.line("// noexcept: an exception going through here ends the program".into(), &[]);
+                self.dropped.push("exc".into());
+                continue;
+            }
+            let r = &self.try_regions[k];
             // Destructors run while unwinding, no catch: said in one line,
             // with their code.
             if r.clauses.iter().all(|c| c.0 == "cleanup") {
@@ -2428,37 +3153,7 @@ impl Printer<'_> {
                     .iter()
                     .flat_map(|c| self.handler_nodes.get(&c.1).cloned().unwrap_or_default())
                     .collect();
-                let save = self.lines.len();
-                let map_save = self.map.len();
-                let pending = self.pending.clone();
-                let indent = self.indent;
-                self.indent = 0;
-                // (Taken as opened first: a handler inside its own region,
-                // as gcc's in yaml-cpp's `Node::Node<char const*>`, came
-                // back here for it without end, change 693.)
-                self.tries_opened.insert(k);
-                self.nodes(&body);
-                self.indent = indent;
-                let lines: Vec<String> = self
-                    .lines
-                    .split_off(save)
-                    .into_iter()
-                    .map(|l| l.trim_end().to_string())
-                    // (Not the runtime's: resuming, the exception's
-                    // register copied, `exc = rax;`.)
-                    .filter(|l| {
-                        let t = l.trim();
-                        !t.is_empty()
-                            && !t.contains("Unwind_Resume(")
-                            && !t.starts_with("//")
-                            && t != "return;"
-                            && !t.ends_with(" = rax;")
-                            && !t.ends_with(" = x0;")
-                    })
-                    .collect();
-                self.map.truncate(map_save);
-                self.pending = pending;
-                self.tries_opened.insert(k);
+                let lines = self.handler_lines(k, &body);
                 if lines.len() <= 4
                     && lines.iter().all(|l| !l.ends_with('{') && l.trim() != "}" && !l.ends_with(':'))
                 {
@@ -2819,7 +3514,13 @@ impl Printer<'_> {
                         if cond == self.expr(c2, 0) {
                             let mut a = addrs.clone();
                             a.extend(la.iter().copied());
-                            self.line(format!("while ({cond}) {{"), &a);
+                            if self.rust_mode() {
+                                self.line(format!("while {cond} {{"), &a);
+                            } else if self.go_mode() {
+                                self.line(format!("for {cond} {{"), &a);
+                            } else {
+                                self.line(format!("while ({cond}) {{"), &a);
+                            }
                             self.indent += 1;
                             self.nodes(body);
                             self.indent -= 1;
@@ -2828,7 +3529,11 @@ impl Printer<'_> {
                             continue;
                         }
                     }
-                    self.line(format!("if ({}) {{", self.expr(c, 0)), addrs);
+                    if self.rust_mode() || self.go_mode() {
+                        self.line(format!("if {} {{", self.expr(c, 0)), addrs);
+                    } else {
+                        self.line(format!("if ({}) {{", self.expr(c, 0)), addrs);
+                    }
                     self.indent += 1;
                     self.nodes(t);
                     self.indent -= 1;
@@ -2839,7 +3544,11 @@ impl Printer<'_> {
                         && let Node::If(c2, t2, e2, a2) = &e[0]
                     {
                         // else if
-                        self.line(format!("}} else if ({}) {{", self.expr(c2, 0)), a2);
+                        if self.rust_mode() || self.go_mode() {
+                            self.line(format!("}} else if {} {{", self.expr(c2, 0)), a2);
+                        } else {
+                            self.line(format!("}} else if ({}) {{", self.expr(c2, 0)), a2);
+                        }
                         self.indent += 1;
                         self.nodes(t2);
                         self.indent -= 1;
@@ -2861,6 +3570,18 @@ impl Printer<'_> {
                     }
                 }
                 Node::Loop(LoopKind::For(c, l), body, addrs) => {
+                    if self.rust_mode() {
+                        let kind = match c {
+                            Some(c) => LoopKind::While(c.clone()),
+                            None => LoopKind::Forever,
+                        };
+                        let mut body = crate::decompile::structure::unfold(body.clone(), *l);
+                        if matches!(body.last(), Some(Node::Continue)) {
+                            body.pop();
+                        }
+                        self.nodes(&[Node::Loop(kind, body, addrs.clone())]);
+                        continue;
+                    }
                     let Some((step, mut a)) = self.step_text(*l) else {
                         // (A step that doesn't print as one expression: in
                         // the body where the loop goes round.)
@@ -2880,6 +3601,12 @@ impl Printer<'_> {
                     let init = self.for_init(&c, &step);
                     let sep = if c.is_empty() { "" } else { " " };
                     match init {
+                        Some(init) if self.go_mode() => {
+                            self.retake_line(format!("for {init};{sep}{c}; {step} {{"), &a)
+                        }
+                        None if self.go_mode() => {
+                            self.line(format!("for ;{sep}{c}; {step} {{"), &a)
+                        }
                         Some(init) => {
                             self.retake_line(format!("for ({init};{sep}{c}; {step}) {{"), &a)
                         }
@@ -2891,6 +3618,20 @@ impl Printer<'_> {
                     self.line("}".into(), &[]);
                 }
                 Node::Loop(LoopKind::DoStep(c, l), body, addrs) => {
+                    if self.rust_mode() || self.go_mode() {
+                        let mut b = crate::decompile::structure::unfold(body.clone(), *l);
+                        if matches!(b.last(), Some(Node::Continue)) {
+                            b.pop();
+                        }
+                        let head = if self.go_mode() { "for {" } else { "loop {" };
+                        self.line(head.into(), &[]);
+                        self.indent += 1;
+                        self.nodes(&b);
+                        self.line(format!("if {} {{ break; }}", self.negated_cond_text(c)), addrs);
+                        self.indent -= 1;
+                        self.line("}".into(), &[]);
+                        continue;
+                    }
                     let cond = self.expr(c, 0);
                     let Some((step, mut a)) = self.step_text(*l) else {
                         let mut b = crate::decompile::structure::unfold(body.clone(), *l);
@@ -2919,21 +3660,53 @@ impl Printer<'_> {
                 }
                 Node::Loop(kind, body, addrs) => {
                     match kind {
-                        LoopKind::Forever => self.line("while (true) {".into(), addrs),
-                        LoopKind::While(c) => {
-                            self.line(format!("while ({}) {{", self.expr(c, 0)), addrs)
+                        LoopKind::Forever => {
+                            let h = if self.rust_mode() {
+                                "loop {"
+                            } else if self.go_mode() {
+                                "for {"
+                            } else {
+                                "while (true) {"
+                            };
+                            self.line(h.into(), addrs);
                         }
-                        LoopKind::DoWhile(_) => self.line("do {".into(), &[]),
+                        LoopKind::While(c) => {
+                            if self.rust_mode() {
+                                self.line(format!("while {} {{", self.expr(c, 0)), addrs);
+                            } else if self.go_mode() {
+                                self.line(format!("for {} {{", self.expr(c, 0)), addrs);
+                            } else {
+                                self.line(format!("while ({}) {{", self.expr(c, 0)), addrs);
+                            }
+                        }
+                        LoopKind::DoWhile(_) => {
+                            let h = if self.rust_mode() {
+                                "loop {"
+                            } else if self.go_mode() {
+                                "for {"
+                            } else {
+                                "do {"
+                            };
+                            self.line(h.into(), &[]);
+                        }
                         LoopKind::For(..) | LoopKind::DoStep(..) => unreachable!(),
                     }
                     self.indent += 1;
                     self.nodes(body);
-                    self.indent -= 1;
                     match kind {
-                        LoopKind::DoWhile(c) => {
-                            self.line(format!("}} while ({});", self.expr(c, 0)), addrs)
+                        LoopKind::DoWhile(c) if self.rust_mode() || self.go_mode() => {
+                            self.line(format!("if {} {{ break; }}", self.negated_cond_text(c)), addrs);
+                            self.indent -= 1;
+                            self.line("}".into(), &[]);
                         }
-                        _ => self.line("}".into(), &[]),
+                        LoopKind::DoWhile(c) => {
+                            self.indent -= 1;
+                            self.line(format!("}} while ({});", self.expr(c, 0)), addrs);
+                        }
+                        _ => {
+                            self.indent -= 1;
+                            self.line("}".into(), &[]);
+                        }
                     }
                 }
                 Node::Switch(v, cases, addrs) => {
@@ -3109,7 +3882,12 @@ impl Printer<'_> {
                             && self.c_type(v).is_some_and(|t| t.kind == crate::decompile::proto::TKind::Pointer))
                         .then(|| format!("(intptr_t){}", self.expr(v, 15)))
                     });
-                    let head = format!("switch ({}) {{", shown.unwrap_or_else(|| self.expr(v, 0)));
+                    let sw_expr = shown.unwrap_or_else(|| self.expr(v, 0));
+                    let head = if self.go_mode() {
+                        format!("switch {sw_expr} {{")
+                    } else {
+                        format!("switch ({sw_expr}) {{")
+                    };
                     if retake {
                         if let Some((l, _)) = table_var(v0) {
                             // (The bare name, without a cast.)
@@ -3604,4 +4382,60 @@ impl Printer<'_> {
             Some(demangled)
         }
     }
+
+    /// Format the logical negation of a loop exit condition cleanly for Rust
+    /// `loop { ... if <negated> { break; } }`.
+    fn negated_cond_text(&self, c: &Expr) -> String {
+        if let Expr::Cmp(op, l, r, w) = c {
+            let neg = match op {
+                CmpOp::Eq => Some(CmpOp::Ne),
+                CmpOp::Ne => Some(CmpOp::Eq),
+                CmpOp::Lt => Some(CmpOp::Ge),
+                CmpOp::Le => Some(CmpOp::Gt),
+                CmpOp::Gt => Some(CmpOp::Le),
+                CmpOp::Ge => Some(CmpOp::Lt),
+                CmpOp::Ult => Some(CmpOp::Uge),
+                CmpOp::Ule => Some(CmpOp::Ugt),
+                CmpOp::Ugt => Some(CmpOp::Ule),
+                CmpOp::Uge => Some(CmpOp::Ult),
+                _ => None,
+            };
+            if let Some(neg) = neg {
+                return self.expr(&Expr::Cmp(neg, l.clone(), r.clone(), *w), 0);
+            }
+        }
+        format!("!({})", self.expr(c, 0))
+    }
+}
+
+/// If `line` is `<indent><lhs> = 0x<hex>;` at the given indent level, return the hex address.
+fn prev_hex_assign(line: &str, indent: usize) -> Option<u64> {
+    let spaces = indent * 4;
+    if line.len() <= spaces || !line.as_bytes()[..spaces].iter().all(|&b| b == b' ') {
+        return None;
+    }
+    let body = &line[spaces..];
+    if body.starts_with(' ') {
+        return None;
+    }
+    let (_, rhs) = body.split_once(" = 0x")?;
+    let hex = rhs.strip_suffix(';')?;
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+/// If `line` is `<indent><lhs> = <dec>;` at the given indent level, return the integer.
+fn prev_dec_assign(line: &str, indent: usize) -> Option<u64> {
+    let spaces = indent * 4;
+    if line.len() <= spaces || !line.as_bytes()[..spaces].iter().all(|&b| b == b' ') {
+        return None;
+    }
+    let body = &line[spaces..];
+    if body.starts_with(' ') {
+        return None;
+    }
+    let (_, rhs) = body.split_once(" = ")?;
+    rhs.strip_suffix(';')?.parse::<u64>().ok()
 }

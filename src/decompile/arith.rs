@@ -163,7 +163,13 @@ fn sx(v: u64, w: u8) -> i64 {
 fn eval(e: &Expr, leaf: &Expr, x: u64) -> Option<u64> {
     let r = |a: &Expr| eval(a, leaf, x);
     Some(match e {
-        e if e == leaf => x,
+        // (A parameter narrower than the register: its own bits, whatever
+        // sign the sample has. `unsigned short a` divided by 10 on 32-bit
+        // ARM had been `(int16_t)a / 10`. Change 1004.)
+        e if e == leaf => match e {
+            Expr::Param(_, w @ (1 | 2)) => mask(x, *w),
+            _ => x,
+        },
         Expr::Const(v, w) => mask(*v, *w),
         Expr::Bin(op, a, b, w) => {
             let w = *w;

@@ -1,0 +1,637 @@
+//! C++ units (`emit::is_cpp`: a function with a `catch`): the conversions C
+//! makes by itself and C++ refuses, written out. A `void*` or a number goes
+//! into any pointer in C (`encoder = param;`), a pointer into a number; the
+//! rest of the unit is the C it always was. By the text, with the types its
+//! declarations give. Change 1010, `KIRE_CPP_CASTS_OFF`.
+
+use std::collections::HashMap;
+
+fn word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The matching close of the bracket at `open`.
+fn close(b: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `a, f(b, c)` at its commas outside brackets.
+fn commas(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => i = close(b, i).unwrap_or(b.len()),
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b',' => {
+                out.push(s[from..i].trim());
+                from = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !s.trim().is_empty() {
+        out.push(s[from..].trim());
+    }
+    out
+}
+
+/// A declaration's type without its name (`struct T* p` is `struct T*`);
+/// None for an array, a function pointer, `...`.
+fn type_of(decl: &str) -> Option<String> {
+    let d = decl.trim();
+    if d.is_empty() || d.contains(['(', '[', '&', '.', ':']) {
+        return None;
+    }
+    const WORDS: &[&str] = &["int", "char", "short", "long", "unsigned", "signed", "float", "double", "void", "bool", "__int64"];
+    let name = d.rfind(|c| !word(c)).map_or(0, |i| i + 1);
+    let head = d[..name].trim_end();
+    let bare = ["const", "volatile", "struct", "union", "enum"].iter().any(|w| head == *w || head.ends_with(&format!(" {w}")));
+    let t = if name == d.len() || head.is_empty() || bare || WORDS.contains(&&d[name..]) { d } else { head };
+    Some(t.split_whitespace().collect::<Vec<_>>().join(" ").replace(" *", "*"))
+}
+
+/// The type of a parameter that points to a function: `void (*fn)(void*)`'s
+/// `void (*)(void*)`.
+fn pointed_function(p: &str) -> Option<String> {
+    let (ret, rest) = p.trim().split_once("(*")?;
+    let (name, args) = rest.split_once(")(")?;
+    (name.chars().all(word) && !name.is_empty() && !args.contains("(*") && !crate::switches::on("KIRE_CPP_FUNCTIONS_UNCAST"))
+        .then(|| format!("{ret}(*)({args}"))
+}
+
+/// A number's type: one goes into another by itself, in C++ too.
+fn number(t: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "bool", "float", "double", "size_t", "ssize_t", "HRESULT", "BOOL", "BYTE", "WORD", "DWORD", "LONG", "ULONG", "INT", "UINT",
+        "NTSTATUS",
+    ];
+    const BUILT_IN: &[&str] = &["int", "char", "short", "long", "unsigned", "signed", "__int64"];
+    let sized = t
+        .strip_suffix("_t")
+        .map(|t| t.strip_prefix('u').unwrap_or(t))
+        .and_then(|t| t.strip_prefix("int"))
+        .is_some_and(|n| matches!(n, "8" | "16" | "32" | "64" | "ptr"));
+    sized || NAMES.contains(&t) || t.split(' ').all(|w| BUILT_IN.contains(&w))
+}
+
+fn same(a: &str, b: &str) -> bool {
+    let bare = |t: &str| t.trim_start_matches("struct ").trim_start_matches("union ").to_string();
+    bare(a) == bare(b)
+}
+
+/// A function's name, its result, its parameters' types (None: not to cast
+/// to) and their declarations.
+type Head = (String, Option<String>, Vec<Option<String>>, Vec<String>);
+
+/// Whether an `a` goes into a `b` by itself.
+fn goes(a: &str, b: &str) -> bool {
+    number(a) && number(b) || same(a, b)
+}
+
+struct Unit {
+    /// The functions declared: result, parameters (None: not to cast to).
+    protos: HashMap<String, (Option<String>, Vec<Option<String>>)>,
+    vars: HashMap<String, String>,
+    /// Typedefs of pointers.
+    pointers: std::collections::HashSet<String>,
+    /// The structs' members by name: is each of that name a pointer?
+    members: HashMap<String, bool>,
+}
+
+impl Unit {
+    fn is_pointer(&self, t: &str) -> bool {
+        t.ends_with('*') || self.pointers.contains(t)
+    }
+
+    /// Whether `e` goes into a `t` without being told to.
+    fn fits(&self, t: &str, e: &str) -> bool {
+        let e = e.trim();
+        if e.starts_with('{') || e.is_empty() {
+            return true;
+        }
+        if e.contains(" ? ") && choice(e).is_some() {
+            return false;
+        }
+        let number = e.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit())
+            && e.trim_start_matches('-').chars().all(|c| word(c) || c == '.');
+        if number {
+            return e == "0" || !t.ends_with('*');
+        }
+        if e.chars().all(word) {
+            return self.vars.get(e).is_some_and(|v| goes(v, t));
+        }
+        if let Some(n) = e.strip_prefix('&')
+            && n.chars().all(word)
+        {
+            return t.strip_suffix('*').is_some_and(|t| self.vars.get(n).is_some_and(|v| same(v, t)));
+        }
+        // A cast to it, a call returning it, of all of `e`.
+        if let Some(i) = e.find('(')
+            && let Some(end) = close(e.as_bytes(), i)
+        {
+            if i == 0 && same(&e[1..end], t) {
+                let r = &e[end + 1..];
+                return r.chars().all(word) || r.starts_with('(') && close(r.as_bytes(), 0) == Some(r.len() - 1);
+            }
+            if end == e.len() - 1 && let Some((Some(r), _)) = self.protos.get(&e[..i]) {
+                return goes(r, t);
+            }
+        }
+        false
+    }
+
+    fn cast(&self, t: &str, e: &str) -> String {
+        if self.fits(t, e) {
+            return e.to_string();
+        }
+        // (A choice of a pointer and a number: each of them.)
+        if let Some((c, a, b)) = choice(e) {
+            return format!("{c} ? {} : {}", self.cast(t, a), self.cast(t, b));
+        }
+        if e == "-1" {
+            return format!("({t}){e}");
+        }
+        if e.chars().all(word) { format!("({t}){e}") } else { format!("({t})({e})") }
+    }
+
+    /// Whether `e` is a pointer: Some(its type), a function's name `""`.
+    fn pointer<'a>(&'a self, e: &str) -> Option<&'a str> {
+        let e = e.trim();
+        if e.starts_with('&') && e.len() > 1 {
+            return Some("&");
+        }
+        if !e.chars().all(word) {
+            // (A step from one, and a member: change 1012,
+            // `KIRE_CPP_MEMBERS_UNCOMPARED`.)
+            if crate::switches::on("KIRE_CPP_MEMBERS_UNCOMPARED") {
+                return None;
+            }
+            if let Some((p, n)) = e.split_once(" + ").or_else(|| e.split_once(" - "))
+                && n.chars().all(|c| word(c) || c == ' ' || c == '*')
+            {
+                return self.pointer(p);
+            }
+            let (of, m) = e.rsplit_once("->").or_else(|| e.rsplit_once('.'))?;
+            return (m.chars().all(word)
+                && of.chars().all(|c| word(c) || matches!(c, '.' | '-' | '>' | '[' | ']'))
+                && self.members.get(m) == Some(&true))
+            .then_some("->");
+        }
+        match self.vars.get(e) {
+            Some(t) => self.is_pointer(t).then_some(t.as_str()),
+            None => self.protos.contains_key(e).then_some(""),
+        }
+    }
+
+    /// A comparison of a pointer and something else, both as numbers:
+    /// `rax == (uintptr_t)f`. `s` between brackets, or its parts between
+    /// `&&` and `||`.
+    fn compared(&self, s: &str) -> String {
+        let parts = split(s, &[" && ", " || ", "; "]);
+        if parts.len() > 1 {
+            return parts.iter().map(|(t, sep)| format!("{}{sep}", self.compared(t))).collect();
+        }
+        for op in [" == ", " != ", " < ", " > ", " <= ", " >= "] {
+            let two = split(s, &[op]);
+            if let [(a, _), (b, _)] = &two[..] {
+                if a.trim() == "0" || b.trim() == "0" || a.contains(['=', '?', ',', ';']) || b.contains(['?', ',', ';']) {
+                    return s.to_string();
+                }
+                return match (self.pointer(a), self.pointer(b)) {
+                    (None, None) => s.to_string(),
+                    (Some(x), Some(y)) if x == y && !matches!(x, "&" | "->") => s.to_string(),
+                    _ => format!("(uintptr_t)({a}){op}(uintptr_t)({b})"),
+                };
+            }
+        }
+        s.to_string()
+    }
+
+    /// The calls in `s`, their arguments as the types the callee takes.
+    fn calls(&self, s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = String::with_capacity(s.len() + 16);
+        let (mut i, mut from) = (0, 0);
+        while i < b.len() {
+            match b[i] {
+                q @ (b'"' | b'\'') => {
+                    i += 1;
+                    while i < b.len() && b[i] != q {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    i += 1;
+                }
+                b'(' => {
+                    let Some(end) = close(b, i) else { break };
+                    let name = s[..i].rfind(|c| !word(c)).map_or(0, |k| k + 1);
+                    let name = &s[name..i];
+                    out.push_str(&s[from..=i]);
+                    let types = if name.is_empty() {
+                        // (`((int64_t (*)(void*, int))p)(a, b)`.)
+                        let at = out.len() - 1;
+                        out[..at].ends_with(')').then(|| through(&out[..at])).flatten()
+                    } else {
+                        self.protos.get(name).map(|p| p.1.clone())
+                    };
+                    let inner = &s[i + 1..end];
+                    match types {
+                        Some(ts) => {
+                            let args: Vec<String> = commas(inner)
+                                .iter()
+                                .enumerate()
+                                .map(|(k, a)| {
+                                    let a = self.calls(a);
+                                    match ts.get(k) {
+                                        // (A function for a pointer to one of
+                                        // another kind: `__cxa_atexit`'s.)
+                                        Some(Some(t)) if t.contains("(*)") => {
+                                            if self.protos.contains_key(a.trim()) { format!("({t}){}", a.trim()) } else { a }
+                                        }
+                                        Some(Some(t)) => self.cast(t, &a),
+                                        _ => a,
+                                    }
+                                })
+                                .collect();
+                            out.push_str(&args.join(", "));
+                        }
+                        None => {
+                            let t = self.calls(inner);
+                            out.push_str(&if t.starts_with('(') && close(t.as_bytes(), 0) == Some(t.len() - 1) { t } else { self.compared(&t) });
+                        }
+                    }
+                    from = end;
+                    i = end + 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out.push_str(&s[from..]);
+        out
+    }
+}
+
+/// The parameters of the function pointer type a call goes through, `head`
+/// up to its arguments: `((int64_t (*)(void*, int))p)`.
+fn through(head: &str) -> Option<Vec<Option<String>>> {
+    let b = head.as_bytes();
+    let open = (0..head.len()).rev().find(|&k| b[k] == b'(' && close(b, k) == Some(head.len() - 1))?;
+    let cast = head[open + 1..].strip_prefix('(')?;
+    let cast = &cast[..close(b, open + 1)?.checked_sub(open + 2)?];
+    let params = cast.find("*)(").map(|k| &cast[k + 3..])?.strip_suffix(')')?;
+    Some(if params == "..." { Vec::new() } else { commas(params).into_iter().map(type_of).collect() })
+}
+
+/// `s` at the operators `ops` outside brackets, each part with the one
+/// after it.
+fn split<'a>(s: &'a str, ops: &[&'static str]) -> Vec<(&'a str, &'static str)> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => i = close(b, i).unwrap_or(b.len()),
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b' ' | b';' => {
+                if let Some(op) = ops.iter().find(|o| s[i..].starts_with(**o)) {
+                    out.push((&s[from..i], *op));
+                    i += op.len();
+                    from = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push((&s[from..], ""));
+    out
+}
+
+/// `c ? a : b` of all of `e`, which may be in brackets.
+fn choice(e: &str) -> Option<(&str, &str, &str)> {
+    let q = split(e, &[" ? "]);
+    if q.len() < 2 {
+        return None;
+    }
+    let c = q[0].0;
+    let rest = &e[c.len() + 3..];
+    // (Another in the middle has its own ` : `.)
+    let mut depth = 0;
+    let mut at = 0;
+    for (t, op) in split(rest, &[" ? ", " : "]) {
+        at += t.len();
+        match op {
+            " ? " => depth += 1,
+            " : " if depth == 0 => return Some((c, &rest[..at], &rest[at + 3..])),
+            " : " => depth -= 1,
+            _ => {}
+        }
+        at += op.len();
+    }
+    None
+}
+
+/// The top-level ` = ` of a statement.
+fn assign(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => i = close(b, i)?,
+            b'"' | b'\'' => return None,
+            b'=' if i > 0 && b[i - 1] == b' ' && b.get(i + 1) == Some(&b' ') => return Some(i - 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `*(T*)(uint64_t[2]){a, b}`, a struct of the registers that hold it, as
+/// a block with the array: C++ has no compound literal whose address may be
+/// taken, and narrows nothing in braces. Change 1012,
+/// `KIRE_CPP_PARTS_AS_LITERAL`.
+fn parts(text: &str) -> std::borrow::Cow<'_, str> {
+    const LITERAL: &str = ")(uint64_t[";
+    if text.contains(")(uint32_t[") && !crate::switches::on("KIRE_CPP_PARTS_AS_LITERAL") {
+        // (32-bit code's: the same with its registers' width.)
+        let wide = parts_of(text, ")(uint32_t[", "uint32_t").into_owned();
+        return std::borrow::Cow::Owned(parts_of(&wide, LITERAL, "uint64_t").into_owned());
+    }
+    parts_of(text, LITERAL, "uint64_t")
+}
+
+fn parts_of<'a>(text: &'a str, literal: &str, unit: &str) -> std::borrow::Cow<'a, str> {
+    if !text.contains(literal) || crate::switches::on("KIRE_CPP_PARTS_AS_LITERAL") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 256);
+    let mut from = 0;
+    while let Some(k) = text[from..].find(literal).map(|k| from + k) {
+        let found = (|| {
+            let star = text[from..k].rfind("*(").map(|i| from + i)?;
+            let ty = text[star + 2..k].strip_suffix('*')?;
+            let count = &text[k + literal.len()..];
+            let count = &count[..count.find(']')?];
+            let brace = k + literal.len() + count.len() + 2;
+            (!ty.contains(['(', ')', ';']) && count.bytes().all(|c| c.is_ascii_digit()) && b.get(brace) == Some(&b'{')).then_some(())?;
+            let end = close(b, brace)?;
+            Some((star, ty, count, brace, end))
+        })();
+        let Some((star, ty, count, brace, end)) = found else {
+            let next = k + literal.len();
+            out.push_str(&text[from..next]);
+            from = next;
+            continue;
+        };
+        let values: Vec<String> = commas(&text[brace + 1..end]).iter().map(|v| format!("({unit})({})", parts_of(v.trim(), literal, unit))).collect();
+        out.push_str(&text[from..star]);
+        out.push_str(&format!("({{ {unit} parts_[{count}] = {{ {} }}; *({ty}*)parts_; }})", values.join(", ")));
+        from = end + 1;
+    }
+    out.push_str(&text[from..]);
+    std::borrow::Cow::Owned(out)
+}
+
+pub fn cpp_casts(text: &str) -> String {
+    if crate::switches::on("KIRE_CPP_CASTS_OFF") {
+        return text.to_string();
+    }
+    let text = &*parts(text);
+    let mut u = Unit { protos: HashMap::new(), vars: HashMap::new(), pointers: Default::default(), members: HashMap::new() };
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // (A number any member takes, but for a pointer's unlikely ones.)
+    let plain = |e: &str| {
+        let d = e.strip_prefix("0x").map_or_else(|| e.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok());
+        d.is_some_and(|v| v <= 0xffff)
+    };
+    let head = |l: &str| -> Option<Head> {
+        // (Without its attributes, `__attribute__((fastcall))`.)
+        let mut bare = l.to_string();
+        while let Some(i) = bare.find("__attribute__(") {
+            let end = close(bare.as_bytes(), i + 13)?;
+            bare.replace_range(i..=end, "");
+        }
+        let l = bare.trim_start();
+        let open = l.find('(')?;
+        let end = close(l.as_bytes(), open)?;
+        let name = l[..open].rfind(|c| !word(c)).map_or(0, |i| i + 1);
+        if name == open || name == 0 {
+            return None;
+        }
+        // (Its result, without a convention.)
+        let mut ret = l[..name].trim();
+        for w in ["__fastcall", "__stdcall", "__cdecl", "__thiscall"] {
+            ret = ret.trim_end_matches(w).trim_end();
+        }
+        let params = &l[open + 1..end];
+        let list = commas(params);
+        let types = if params == "void" { Vec::new() } else { list.iter().map(|p| type_of(p).or_else(|| pointed_function(p))).collect() };
+        let ret = (!ret.contains('(')).then(|| ret.replace(" *", "*")).filter(|r| !r.starts_with("static"));
+        Some((l[name..open].to_string(), ret, types, list.iter().map(|s| s.to_string()).collect()))
+    };
+    let code = |l: &str| !l.starts_with([' ', '\t', '#', '/', '}', '{', '*', '\n']) && !l.starts_with("typedef");
+    for l in &lines {
+        let t = l.trim_end();
+        if code(l) && t.ends_with(");") && let Some((n, r, p, _)) = head(t) {
+            u.protos.insert(n, (r, p));
+        }
+    }
+    let mut record = false;
+    for l in &lines {
+        let t = l.trim_end();
+        if let Some((ty, n)) = t.strip_prefix("typedef ").and_then(|d| d.strip_suffix(';')).and_then(|d| d.rsplit_once(' '))
+            && n.chars().all(word)
+            && u.is_pointer(ty)
+        {
+            u.pointers.insert(n.to_string());
+        }
+        if (t.starts_with("struct ") || t.starts_with("union ")) && t.ends_with('{') {
+            record = true;
+        } else if t.starts_with('}') || t == "{" {
+            record = false;
+        } else if record
+            && let Some(d) = t.trim_start().strip_suffix(';')
+            && let Some(ty) = type_of(d)
+        {
+            let n = &d[d.rfind(|c| !word(c)).map_or(0, |i| i + 1)..];
+            let p = u.is_pointer(&ty);
+            u.members.entry(n.to_string()).and_modify(|x| *x &= p).or_insert(p);
+        }
+    }
+    let mut out = String::with_capacity(text.len() + text.len() / 16);
+    let mut ret: Option<String> = None;
+    let mut body = false;
+    let mut decls = false;
+    for (k, l) in lines.iter().enumerate() {
+        let t = l.trim_end();
+        if !body {
+            if t == "{" && k > 0 && code(lines[k - 1]) && let Some((_, r, types, list)) = head(lines[k - 1].trim_end()) {
+                body = true;
+                decls = true;
+                ret = r;
+                u.vars.clear();
+                for (d, ty) in list.iter().zip(types) {
+                    if let Some(ty) = ty {
+                        let n = d.rfind(|c| !word(c)).map_or(0, |i| i + 1);
+                        u.vars.insert(d[n..].to_string(), ty);
+                    }
+                }
+            }
+            out.push_str(l);
+            continue;
+        }
+        if t == "}" {
+            body = false;
+            out.push_str(l);
+            continue;
+        }
+        if t.is_empty() {
+            decls = false;
+            out.push_str(l);
+            continue;
+        }
+        let trimmed = t.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('#') {
+            out.push_str(l);
+            continue;
+        }
+        let indent = &t[..t.len() - trimmed.len()];
+        // (A declaration's comment, `// [sp-0x18]`.)
+        let (stmt, after) = match t.rfind("; ") {
+            Some(i) if t[i + 1..].trim_start().starts_with("//") && !t.starts_with("for (") => {
+                (&t[indent.len()..i], &t[i..])
+            }
+            _ => match trimmed.strip_suffix(';') {
+                Some(s) => (s, ";"),
+                None => (trimmed, ""),
+            },
+        };
+        let flow = ["if (", "for (", "while (", "switch (", "else", "do ", "}", "case ", "goto ", "try", "catch"];
+        let new = if after.is_empty() || flow.iter().any(|w| stmt.starts_with(w)) {
+            u.calls(stmt)
+        } else if let Some(e) = stmt.strip_prefix("return ") {
+            let e = u.calls(e);
+            match &ret {
+                Some(r) if r != "void" => format!("return {}", u.cast(r, &e)),
+                _ => format!("return {e}"),
+            }
+        } else if decls && !stmt.contains(" = ") {
+            if let Some(ty) = type_of(stmt) {
+                let n = stmt.rfind(|c| !word(c)).map_or(0, |i| i + 1);
+                u.vars.insert(stmt[n..].to_string(), ty);
+            }
+            stmt.to_string()
+        } else if let Some(at) = assign(stmt) {
+            let (lhs, e) = (&stmt[..at], u.calls(&stmt[at + 3..]));
+            let known = if decls { type_of(lhs) } else { None };
+            if decls && let Some(ty) = &known {
+                let n = lhs.rfind(|c| !word(c)).map_or(0, |i| i + 1);
+                u.vars.insert(lhs[n..].to_string(), ty.clone());
+            }
+            let simple = lhs.chars().all(word);
+            match known.or_else(|| simple.then(|| u.vars.get(lhs).cloned()).flatten()) {
+                Some(ty) => format!("{lhs} = {}", u.cast(&ty, &e)),
+                // (A chain's, and what a type isn't known of: as they are;
+                // a member's by asking for it.)
+                None if decls || simple || assign(&e).is_some() || plain(&e) => format!("{lhs} = {e}"),
+                None => {
+                    let lhs = u.calls(lhs);
+                    format!("{lhs} = (__typeof__({lhs}))({e})")
+                }
+            }
+        } else {
+            u.calls(stmt)
+        };
+        out.push_str(indent);
+        out.push_str(&new);
+        out.push_str(after);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_struct_of_registers_is_a_block() {
+        assert_eq!(
+            super::parts("f(*(struct T*)(uint64_t[2]){a, g(b, 1)}, 2)"),
+            "f(({ uint64_t parts_[2] = { (uint64_t)(a), (uint64_t)(g(b, 1)) }; *(struct T*)parts_; }), 2)"
+        );
+        assert_eq!(super::parts("x = (int)(uint64_t[1]){a};"), "x = (int)(uint64_t[1]){a};");
+    }
+
+    #[test]
+    fn members_and_steps_that_are_pointers_compare_as_numbers() {
+        let u = "typedef char* chars;\nstruct S {\n    chars at;\n    int n;\n};\nint h(struct S* s, long k)\n{\n    char* c;\n    int* i;\n\n    if (k != s->at) {\n    }\n    if (c - 24 != i) {\n    }\n    if (k != s->n) {\n    }\n    return 0;\n}\n";
+        let c = super::cpp_casts(u);
+        assert!(c.contains("if ((uintptr_t)(k) != (uintptr_t)(s->at)) {"), "{c}");
+        assert!(c.contains("if ((uintptr_t)(c - 24) != (uintptr_t)(i)) {"), "{c}");
+        assert!(c.contains("if (k != s->n) {"), "{c}");
+    }
+
+    #[test]
+    fn a_loops_test_compares_as_an_ifs() {
+        let u = "int h(char* a, struct T* b)\n{\n    int k;\n\n    for (; a != b; a += 4) {\n    }\n    return 0;\n}\n";
+        let c = super::cpp_casts(u);
+        assert!(c.contains("for (; (uintptr_t)(a) != (uintptr_t)(b); a += 4) {"), "{c}");
+    }
+
+    #[test]
+    fn what_c_converts_by_itself_is_said() {
+        let u = "int __attribute__((fastcall)) f(struct T* p, int n);\nvoid* g(...);\n\nint h(void* a, long k)\n{\n    struct T* t;             // [sp-0x8]\n    long v;\n    char* s = \"a = b\";\n\n    t = a;\n    v = t;\n    v = k;\n    t->next = g(a, 1);\n    t->n = 5;\n    if (f(a, k) != 0) {\n        return ((int64_t (*)(void*, int32_t))v)(v, 2);\n    }\n    t = c ? v : t;\n    if (t == v && k != 3) {\n    }\n    return f(t, 0);\n}\n";
+        let c = super::cpp_casts(u);
+        for l in [
+            "    struct T* t;             // [sp-0x8]\n",
+            "    char* s = (char*)(\"a = b\");\n",
+            "    t = (struct T*)a;\n",
+            "    v = (long)t;\n",
+            "    v = k;\n",
+            "    t->next = (__typeof__(t->next))(g(a, 1));\n",
+            "    t->n = 5;\n",
+            "    if (f((struct T*)a, k) != 0) {\n",
+            "        return (int)(((int64_t (*)(void*, int32_t))v)((void*)v, 2));\n",
+            "    return f(t, 0);\n",
+            "    t = c ? (struct T*)v : t;\n",
+            "    if ((uintptr_t)(t) == (uintptr_t)(v) && k != 3) {\n",
+        ] {
+            assert!(c.contains(l), "{l}{c}");
+        }
+    }
+}

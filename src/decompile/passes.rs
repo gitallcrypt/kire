@@ -40,10 +40,17 @@ pub struct Func {
     pub frame: i64,
     /// Stack slots whose address is taken (kept in memory).
     pub escaped: BTreeSet<i64>,
+    /// What debug information calls registers' values (`Loc::Reg` 0, or
+    /// the web's number), most fitting first (`register_vars_into`).
+    pub debug_names: std::collections::BTreeMap<(u8, u16), String>,
     /// The values a stack slot holds in turn, as variables of their own
     /// (`split::variables`): offset given to each (far below the frame)
     /// -> the slot's offset, and the number of the value (from 1).
     pub slot_webs: std::collections::BTreeMap<i64, (i64, u16)>,
+    /// Being decompiled, not only summarized: `stack` gives the values of
+    /// different widths a slot holds in turn places of their own
+    /// (`split::slot_values_apart`).
+    pub values_apart: bool,
     /// Objects given their own offsets where they shared another's stack
     /// bytes (`split::shared_objects`): offset given -> the real one.
     pub shared_objects: std::collections::BTreeMap<i64, i64>,
@@ -123,6 +130,13 @@ pub struct Func {
     /// the call's address: where each is from the stack pointer on entry to
     /// the callee, and its size. Change 968.
     pub struct_args: HashMap<u64, Vec<(i64, u32)>>,
+    /// 32-bit x86: where the stack arguments of each call whose callee's
+    /// prototype is known end, counted as `struct_args`. Change 1007.
+    pub args_end: HashMap<u64, i64>,
+    /// 32-bit x86: the stack slots of words written for one call where
+    /// another is passed a struct (`stack`), each a variable of its own
+    /// once the calls' arguments are known (`passed_webs`).
+    pub passed: BTreeSet<i64>,
     /// The stack bytes (start, end) of structs passed by value there, the
     /// function's own and those it passes on (`stack` finds them).
     pub stack_structs: Vec<(i64, i64)>,
@@ -856,6 +870,9 @@ pub fn stack(f: &mut Func) {
     }
     saved_registers(f);
     stack_constants(f);
+    if f.values_apart {
+        super::split::slot_values_apart(f);
+    }
     // The frame: the lowest stack address used; which slots are read and
     // written with which widths, and which have their address taken.
     let mut low = 0i64;
@@ -865,7 +882,9 @@ pub fn stack(f: &mut Func) {
         for s in &b.stmts {
             if let StmtKind::Store(Expr::StackAddr(o), v, w) = &s.kind {
                 access.entry(*o).or_default().insert(*w);
-                low = low.min(*o);
+                if *o > super::split::SHARED_OBJECTS {
+                    low = low.min(*o);
+                }
                 scan(v, &mut access, &mut low, &mut escaped);
                 continue;
             }
@@ -905,22 +924,47 @@ pub fn stack(f: &mut Func) {
     // `KIRE_X64_STACK_STRUCT_ARGS_OFF`.
     let mut own: Vec<(i64, i64)> = Vec::new();
     let mut whole: Vec<(i64, i64)> = Vec::new();
-    if f.conv == Conv::SysV && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF") {
-        if let Some(p) = &f.proto {
-            let (ints, floats) = super::arg_reg_lists(f.conv);
-            for (o, pp) in p.stack_structs(f.conv, &ints, &floats).into_iter().zip(&p.params) {
-                own.extend(o.map(|o| (o, o + i64::from(pp.ty.size))));
-            }
+    if super::proto::Proto::structs_on_stack(f.conv)
+        && let Some(p) = &f.proto
+    {
+        let (ints, floats) = super::arg_reg_lists(f.conv);
+        for (o, pp) in p.stack_structs(f.conv, &ints, &floats).into_iter().zip(&p.params) {
+            own.extend(o.map(|o| (o, o + i64::from(pp.ty.size))));
         }
-        for s in f.blocks.iter().flat_map(|b| &b.stmts) {
-            if let StmtKind::Call { hints, tail, .. } = &s.kind
-                && let Some(sp) = hints.sp
-                && let Some(v) = s.addrs.iter().find_map(|a| f.struct_args.get(a))
-            {
-                let ra = if *tail { 0 } else { 8 };
-                whole.extend(v.iter().map(|&(o, n)| (sp + o - ra, sp + o - ra + i64::from(n))));
-            }
+    }
+    // (32-bit x86's too, those it passes on: change 1007. Of up to 8 bytes
+    // only one not stored whole or by its words, which are its parts, or
+    // where another is.)
+    let mut small: Vec<(i64, i64)> = Vec::new();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let StmtKind::Call { hints, tail, .. } = &s.kind
+            && let Some(sp) = hints.sp
+            && let Some(v) = s.addrs.iter().find_map(|a| f.struct_args.get(a))
+        {
+            let ra = match f.conv {
+                _ if *tail => 0,
+                Conv::SysV => 8,
+                Conv::Cdecl32 => 4,
+                _ => 0,
+            };
+            whole.extend(v.iter().filter_map(|&(o, n)| {
+                let (a, b) = (sp + o - ra, sp + o - ra + i64::from(n));
+                let parts = f.conv == Conv::Cdecl32
+                    && n <= 8
+                    && access
+                        .range(a - 15..b)
+                        .flat_map(|(&x, ws)| ws.iter().map(move |&w| (x, w)))
+                        .filter(|&(x, w)| x + i64::from(w) > a)
+                        .all(|(x, w)| w == 4 && (x - a) % 4 == 0 || w == 8 && x == a);
+                if parts {
+                    small.push((a, b));
+                }
+                (!parts).then_some((a, b))
+            }));
         }
+    }
+    while let Some(k) = small.iter().position(|&(a, b)| whole.iter().any(|&(c, d)| a < d && c < b)) {
+        whole.push(small.swap_remove(k));
     }
     // (One of its own of up to 16 bytes that no call is passed in place:
     // its eight bytes are variables where nothing overlaps them, as those
@@ -1028,6 +1072,14 @@ pub fn stack(f: &mut Func) {
     // bits, not the float converted (`vstr s0, [sp, #4]; ldr r2, [sp,
     // #4]`, ARM glibc's `frexpf`, `r2 = a2`). Change 625,
     // `KIRE_SLOT_FLOAT_BITS_OFF`.)
+    // (32-bit x86, passing structs by value: a slot given floats and, by
+    // words, a struct's bytes that are one (`var_68 = *(int32_t*)&s1.m1`,
+    // converted) holds floats. Not one only written, a call's argument.
+    // Change 1007.)
+    let mixed = f.conv == Conv::Cdecl32
+        && super::proto::Proto::small_structs32()
+        && (!f.struct_args.is_empty()
+            || f.proto.as_ref().is_some_and(|p| p.params.iter().any(|x| x.ty.kind == super::proto::TKind::Aggregate)));
     let float_stored: BTreeSet<(i64, u8)> = if crate::switches::on("KIRE_SLOT_FLOAT_BITS_OFF") {
         BTreeSet::new()
     } else {
@@ -1091,18 +1143,89 @@ pub fn stack(f: &mut Func) {
                 .get(k)
                 .is_some_and(|s| int_reads.get(k).is_some_and(|r| r.iter().all(|a| a > s)))
         };
-        fs.retain(|k| !int_stored.contains(k) && (k.0 < 0 || args_too || spill(k)));
+        // (And one given only integers that is read as a float.)
+        if mixed {
+            for e in f.blocks.iter().flat_map(|b| &b.stmts).flat_map(|s| s.exprs()) {
+                e.walk(&mut |x| {
+                    if let Expr::Load(a, w, true) = x
+                        && let Expr::StackAddr(o) = **a
+                        && o < 0
+                        && int_stored.contains(&(o, *w))
+                    {
+                        fs.insert((o, *w));
+                    }
+                });
+            }
+        }
+        fs.retain(|k| (mixed && read.contains(k) || !int_stored.contains(k)) && (k.0 < 0 || args_too || spill(k)));
         fs
     };
+    // 32-bit x86: the words a call passes where another call is passed a
+    // struct: those words, written for that call only (`mov [esp+4], eax`),
+    // not bytes of the struct (`make6(*(int32_t*)&var_64.m1, b)`).
+    let mut passed: HashSet<(usize, usize)> = HashSet::default();
+    if f.conv == Conv::Cdecl32 && !whole.is_empty() {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for (ci, s) in b.stmts.iter().enumerate() {
+                let StmtKind::Call { hints, tail: false, .. } = &s.kind else { continue };
+                let (Some(sp), Some(a)) = (hints.sp, s.addrs.iter().find(|a| f.args_end.contains_key(a))) else {
+                    continue;
+                };
+                let ends = sp + f.args_end[a] - 4;
+                let mut taken: Vec<(i64, i64)> = f
+                    .struct_args
+                    .get(a)
+                    .into_iter()
+                    .flatten()
+                    .map(|&(o, n)| (sp + o - 4, sp + o - 4 + i64::from(n.div_ceil(4) * 4)))
+                    .collect();
+                for (si, s) in b.stmts[..ci].iter().enumerate().rev() {
+                    if matches!(s.kind, StmtKind::Call { .. } | StmtKind::Asm { .. }) {
+                        break;
+                    }
+                    for e in s.exprs() {
+                        e.walk(&mut |x| {
+                            if let Expr::Load(p, w, _) = x
+                                && let Expr::StackAddr(o) = **p
+                            {
+                                taken.push((o, o + i64::from(*w)));
+                            }
+                        });
+                    }
+                    if let StmtKind::Store(Expr::StackAddr(o), _, w) = &s.kind {
+                        let (o, end) = (*o, *o + i64::from(*w));
+                        if o >= sp && end <= ends && matches!(w, 4 | 8) && !taken.iter().any(|&(x, y)| o < y && x < end) {
+                            passed.insert((bi, si));
+                        }
+                        taken.push((o, end));
+                    }
+                }
+            }
+        }
+    }
     let mut floats = BTreeSet::new();
-    for b in &mut f.blocks {
-        for s in &mut b.stmts {
+    // (Whether each is ever a float of 8 bytes.)
+    let mut doubles: BTreeSet<i64> = BTreeSet::new();
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        for (si, s) in b.stmts.iter_mut().enumerate() {
             if let StmtKind::Store(Expr::StackAddr(o), v, w) = &s.kind {
                 if v.is_float() {
                     floats.insert(*o);
+                    if *w != 4 {
+                        doubles.insert(*o);
+                    }
                 }
-                if var.get(&(*o, *w)) == Some(&true) {
-                    s.kind = StmtKind::Assign(Loc::Stack(*o, *w), v.clone());
+                let to_call = passed.contains(&(bi, si));
+                if to_call {
+                    f.passed.insert(*o);
+                }
+                if var.get(&(*o, *w)) == Some(&true) || to_call {
+                    let v = if mixed && !v.is_float() && matches!(w, 4 | 8) && float_stored.contains(&(*o, *w)) {
+                        Expr::Bits(Box::new(v.clone()), *w, true)
+                    } else {
+                        v.clone()
+                    };
+                    s.kind = StmtKind::Assign(Loc::Stack(*o, *w), v);
                 }
             }
             s.map_exprs(&mut |e| {
@@ -1111,6 +1234,9 @@ pub fn stack(f: &mut Func) {
                         Expr::StackAddr(o) => {
                             if fl {
                                 floats.insert(o);
+                                if w != 4 {
+                                    doubles.insert(o);
+                                }
                             }
                             if var.get(&(o, w)) == Some(&true) {
                                 if !fl && matches!(w, 4 | 8) && float_stored.contains(&(o, w)) {
@@ -1129,13 +1255,19 @@ pub fn stack(f: &mut Func) {
             });
         }
     }
+    // (A slot of 8 bytes, a pointer's spill, whose first 4 hold a `float`
+    // elsewhere: no `double`, `oldBandE = var_b8`. Change 1008,
+    // `KIRE_SPILL_AS_DOUBLE`.)
+    if !crate::switches::on("KIRE_SPILL_AS_DOUBLE") {
+        floats.retain(|o| doubles.contains(o) || !access.get(o).is_some_and(|w| w.contains(&8)));
+    }
     f.float_slots = floats;
     f.escaped = escaped;
 }
 
 /// Note the stack slots `e` loads, and stack addresses it uses other than
 /// as a load address (their address escapes).
-fn scan(
+pub(super) fn scan(
     e: &Expr,
     access: &mut BTreeMap<i64, BTreeSet<u8>>,
     low: &mut i64,
@@ -1145,7 +1277,9 @@ fn scan(
         Expr::Load(a, w, _) if matches!(**a, Expr::StackAddr(_)) => {
             if let Expr::StackAddr(o) = **a {
                 access.entry(o).or_default().insert(*w);
-                *low = (*low).min(o);
+                if o > super::split::SHARED_OBJECTS {
+                    *low = (*low).min(o);
+                }
             }
         }
         Expr::StackAddr(o) => {
@@ -2663,7 +2797,10 @@ pub fn summary(f: &Func, callee: &dyn Fn(u64) -> Option<Summary>) -> Summary {
     // function's saved ones: al holds how many there are).
     let mut fargs = 0;
     if let Some(entry) = live_in.first()
-        && !matches!(f.conv, Conv::Win64 | Conv::Cdecl32 | Conv::GoAmd64)
+        && !matches!(
+            f.conv,
+            Conv::Win64 | Conv::Cdecl32 | Conv::GoAmd64 | Conv::GoArm64
+        )
         && !(f.conv == Conv::SysV && al_counts_vectors(f, entry))
     {
         let (_, float_regs) = super::arg_reg_lists(f.conv);
@@ -4001,9 +4138,11 @@ pub fn call_args(
                     Some(Loc::Reg(ret_reg))
                 };
                 *ret2 = None;
-                if let Some((a, b)) = pair_locs(&p, ret_reg, fret_reg) {
+                if let Some((a, b)) = pair_locs(&p, ret_reg, fret_reg, conv == Conv::Aapcs32) {
                     *ret = Some(a);
                     *ret2 = Some(b);
+                } else if let [l] = part_regs(&p.ret_parts, ret_reg, fret_reg, conv == Conv::Aapcs32)[..] {
+                    *ret = Some(l);
                 }
                 protos.insert((bi, i), p);
                 known = true;
@@ -4242,6 +4381,24 @@ pub fn call_args(
             })
             .collect()
     };
+    // 32-bit x86's stack slots in memory that also hold floats (the bytes a
+    // call's struct is copied to): an integer passed there is read as one,
+    // not `make5(*(float*)&var_e0[48], ...)`. Change 1007.
+    let float_memory: HashSet<i64> = if conv == Conv::Cdecl32 && super::proto::Proto::small_structs32() {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .flat_map(|s| match &s.kind {
+                // (And a word that a wider store covers, `movaps [esp],
+                // xmm0` of a struct's twelve bytes and the `int` after it.)
+                StmtKind::Store(Expr::StackAddr(o), _, w @ (8 | 16)) => (*o..*o + i64::from(*w)).step_by(4).collect(),
+                StmtKind::Store(Expr::StackAddr(o), ..) if f.float_slots.contains(o) => vec![*o],
+                _ => Vec::new(),
+            })
+            .collect()
+    } else {
+        HashSet::default()
+    };
     // Stack slots given 8 bytes at once somewhere (their halves aren't
     // separate variables there).
     let wide8: HashSet<i64> = f
@@ -4279,6 +4436,7 @@ pub fn call_args(
             };
             let pr = protos.get(&(bi, i));
             let StmtKind::Call {
+                callee,
                 arg_regs,
                 args,
                 hints,
@@ -4298,6 +4456,12 @@ pub fn call_args(
             });
             let maxargs = hints.maxargs;
             if !args.is_empty() {
+                continue;
+            }
+            // (An instruction that takes nothing: `push ecx`, which only
+            // makes room, isn't its argument (`__x87_clex(a1)` in the C
+            // runtime's `_clearfp`, x86). Change 1003.)
+            if matches!(callee, Callee::Named(n) if matches!(n.as_str(), "__x87_clex" | "__debugbreak" | "__halt")) {
                 continue;
             }
             let arg_regs = arg_regs.clone();
@@ -4598,7 +4762,10 @@ pub fn call_args(
             } else if pr.is_none()
                 && let Some(k) = &known
                 && k.fargs > 0
-                && !matches!(conv, Conv::Win64 | Conv::Cdecl32 | Conv::GoAmd64)
+                && !matches!(
+                    conv,
+                    Conv::Win64 | Conv::Cdecl32 | Conv::GoAmd64 | Conv::GoArm64
+                )
             {
                 let (_, float_regs) = super::arg_reg_lists(conv);
                 // (ARM: `float`s in singles, as AAPCS gives them out;
@@ -4948,7 +5115,7 @@ pub fn call_args(
                 for (pi, l) in locs.into_iter().enumerate() {
                     // A struct passed by its address: what it points at.
                     let n_args = args.len();
-                    let by_address = p.params.get(pi).is_some_and(|x| super::proto::Proto::by_address(conv, &x.ty));
+                    let by_address = p.param_by_address(conv, pi);
                     // A 64-bit number in two registers (32-bit ARM, MIPS).
                     if let Some(Loc::Reg(r)) = l
                         && super::proto::Proto::pair64(conv, &p.params[pi].ty)
@@ -4959,14 +5126,32 @@ pub fn call_args(
                         continue;
                     }
                     if let Some(regs) = parts.get(pi).filter(|r| !r.is_empty())
-                        && p.param_parts[pi].iter().all(|t| !t.is_float())
+                        && let places = super::proto::Proto::part_places(conv, &p.param_parts[pi], p.params[pi].ty.size)
+                        && !places.is_empty()
+                        // (32-bit ARM: a word on the stack, which the
+                        // registers had no room for.)
+                        && (sp.is_some() || regs.iter().all(|r| matches!(r, Loc::Reg(_))))
                     {
+                        let held = |r: &Loc| match *r {
+                            Loc::Stack(o, w) => {
+                                let at = sp.unwrap_or(0) + o - ra;
+                                latest
+                                    .iter()
+                                    .find(|l| matches!(l, Loc::Stack(x, _) if *x == at))
+                                    .copied()
+                                    .unwrap_or(Loc::Stack(at, w))
+                            }
+                            r => r,
+                        };
                         args.push(Expr::Call(
                             Box::new(Callee::Named(format!(
                                 "{STRUCT_ARG}{}",
                                 p.params[pi].ty.text
                             ))),
-                            regs.iter().map(|r| Expr::Loc(*r)).collect(),
+                            regs.iter()
+                                .zip(places)
+                                .map(|(r, (_, w, fl))| if fl { Expr::Bits(Box::new(Expr::Loc(held(r))), w, true) } else { Expr::Loc(held(r)) })
+                                .collect(),
                         ));
                         continue;
                     }
@@ -5108,6 +5293,9 @@ pub fn call_args(
                                 Loc::Stack(_, sw) if fl && sw == w => {
                                     Expr::Bits(Box::new(Expr::Loc(slot)), w, true)
                                 }
+                                Loc::Stack(x, 4) if !fl && float_memory.contains(&x) && !latest.contains(&slot) => {
+                                    Expr::Load(Box::new(Expr::StackAddr(x)), 4, false)
+                                }
                                 _ => Expr::Loc(slot),
                             });
                         }
@@ -5138,10 +5326,29 @@ pub fn call_args(
                         // 968, `KIRE_X64_STACK_STRUCT_ARGS_OFF`.)
                         None if (conv == Conv::Cdecl32
                             && !crate::switches::on("KIRE_X86_STACK_STRUCT_ARGS_OFF")
-                            || conv == Conv::SysV && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF"))
+                            || super::proto::Proto::structs_on_stack(conv))
                             && let Some(Some(o)) = stack_structs.get(pi)
                             && let Some(sp) = sp =>
                         {
+                            // (32-bit x86, up to 8 bytes stored whole or by
+                            // its words just before: those. Change 1007.)
+                            let at = sp + o - ra;
+                            let size = p.params[pi].ty.size;
+                            let held = |x: i64, w: u8| latest.iter().find(|l| **l == Loc::Stack(x, w)).copied();
+                            let parts = match size {
+                                _ if conv != Conv::Cdecl32 || size > 8 => None,
+                                5..=8 => held(at, 8)
+                                    .map(|l| vec![l])
+                                    .or_else(|| Some(vec![held(at, 4)?, held(at + 4, 4)?])),
+                                _ => held(at, 4).map(|l| vec![l]),
+                            };
+                            if let Some(v) = parts {
+                                args.push(Expr::Call(
+                                    Box::new(Callee::Named(format!("{STRUCT_ARG}{}", p.params[pi].ty.text))),
+                                    v.into_iter().map(Expr::Loc).collect(),
+                                ));
+                                continue;
+                            }
                             args.push(Expr::Call(
                                 Box::new(Callee::Named(format!("{STRUCT_REF}{}", p.params[pi].ty.text))),
                                 vec![Expr::StackAddr(sp + o - ra)],
@@ -5149,6 +5356,24 @@ pub fn call_args(
                             continue;
                         }
                         None => args.push(Expr::Unknown("/* struct */".into())),
+                    }
+                    // (A struct of up to 8 bytes the registers had no room
+                    // for: on the stack, the struct all the same.)
+                    if super::proto::Proto::structs_on_stack(conv)
+                        && matches!(l, Some(Loc::Stack(..)))
+                        && args.len() == n_args + 1
+                        && p.params[pi].ty.kind == super::proto::TKind::Aggregate
+                        && let Some(ps) = p.param_parts.get(pi).filter(|v| v.len() == 1)
+                        && let [(_, w, fl)] =
+                            super::proto::Proto::part_places(conv, ps, p.params[pi].ty.size)[..]
+                        && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")
+                        && let Some(a) = args.pop()
+                    {
+                        args.push(Expr::Call(
+                            Box::new(Callee::Named(format!("{STRUCT_ARG}{}", p.params[pi].ty.text))),
+                            vec![if fl { Expr::Bits(Box::new(a), w, true) } else { a }],
+                        ));
+                        continue;
                     }
                     if by_address
                         && args.len() == n_args + 1
@@ -5166,6 +5391,10 @@ pub fn call_args(
                         .iter()
                         .filter_map(|a| match a {
                             Expr::Loc(l) => Some(*l),
+                            // (32-bit x86: `float_memory`.)
+                            Expr::Load(p, w, false) if conv == Conv::Cdecl32 && let Expr::StackAddr(o) = &**p => {
+                                Some(Loc::Stack(*o, *w))
+                            }
                             Expr::Call(c, v)
                                 if matches!(&**c, Callee::Named(n) if n.starts_with(STRUCT_REF))
                                     && let [Expr::Loc(l)] = v.as_slice() =>
@@ -5289,6 +5518,47 @@ pub fn call_args(
                 hints.by_proto = fixed;
                 hints.into = into;
                 hints.this_ecx = this_ecx;
+            }
+        }
+    }
+    if !f.passed.is_empty() {
+        passed_webs(f);
+    }
+}
+
+/// Each word written for one call where another is passed a struct
+/// (`Func::passed`): a variable of its own, not bytes of that struct's
+/// place, `ebx = renderer->internal` for a `renderer` pushed first and read
+/// back out of a slot that holds a `float` later. Change 1007.
+fn passed_webs(f: &mut Func) {
+    let mut fresh = f.slot_webs.keys().next().copied().unwrap_or(super::split::SLOT_WEBS);
+    let mut count: HashMap<i64, u16> = HashMap::default();
+    for b in &mut f.blocks {
+        for i in 0..b.stmts.len() {
+            let StmtKind::Assign(Loc::Stack(o, w), v) = &mut b.stmts[i].kind else { continue };
+            if !f.passed.contains(o) {
+                continue;
+            }
+            let was = Loc::Stack(*o, *w);
+            fresh -= 0x10;
+            let k = count.entry(*o).or_default();
+            *k += 1;
+            f.slot_webs.insert(fresh, (*o, *k));
+            if v.is_float() {
+                f.float_slots.insert(fresh);
+            }
+            let now = Loc::Stack(fresh, *w);
+            *o = fresh;
+            for s in &mut b.stmts[i + 1..] {
+                s.map_exprs(&mut |e| {
+                    e.map(&mut |x| match x {
+                        Expr::Loc(l) if l == was => Expr::Loc(now),
+                        x => x,
+                    })
+                });
+                if s.defs().contains(&was) || matches!(s.kind, StmtKind::Call { .. }) {
+                    break;
+                }
             }
         }
     }
@@ -5553,8 +5823,9 @@ fn dead_kept_bits_with(f: &mut Func, decided: bool) {
     }
 }
 
-/// `r = r & ~m | zext(v, w)` (an 8- or 16-bit write keeping the rest).
-/// (`bits32`: 32-bit code, whose registers' masks are 32 bits wide.)
+/// `r = r & ~m | zext(v, w)` or `r = r & ~m | k` (an 8- or 16-bit write
+/// keeping the rest). (`bits32`: 32-bit code, whose registers' masks are 32
+/// bits wide.)
 fn partial_write(st: &Stmt, bits32: bool) -> Option<(Loc, u8)> {
     let StmtKind::Assign(l @ Loc::Reg(_), Expr::Bin(BinOp::Or, k, v, _)) = &st.kind else {
         return None;
@@ -5562,7 +5833,7 @@ fn partial_write(st: &Stmt, bits32: bool) -> Option<(Loc, u8)> {
     let Expr::Bin(BinOp::And, r, m, _) = &**k else {
         return None;
     };
-    let (Expr::Loc(r), Expr::Const(m, mw), Expr::Zext(_, w, _)) = (&**r, &**m, &**v) else {
+    let (Expr::Loc(r), Expr::Const(m, mw)) = (&**r, &**m) else {
         return None;
     };
     // (The mask at the register's width: 0xffffff00 for a 32-bit one.)
@@ -5571,10 +5842,23 @@ fn partial_write(st: &Stmt, bits32: bool) -> Option<(Loc, u8)> {
     } else {
         (1u64 << (8 * *mw as u32)) - 1
     };
-    if r != l || !matches!(w, 1 | 2) || *m & all != !((1u64 << (8 * *w as u32)) - 1) & all {
+    let w = match &**v {
+        Expr::Zext(_, w, _) if matches!(w, 1 | 2) => *w,
+        Expr::Const(c, _) => {
+            if *m & all == !0xffu64 & all && *c <= 0xff {
+                1
+            } else if *m & all == !0xffffu64 & all && *c <= 0xffff {
+                2
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    if r != l || *m & all != !((1u64 << (8 * w as u32)) - 1) & all {
         return None;
     }
-    Some((*l, *w))
+    Some((*l, w))
 }
 
 /// Are the reads of `l` that the write at (bi, si) reaches all of its low
@@ -5616,9 +5900,12 @@ fn kept_bits_dead(f: &Func, bi: usize, si: usize, l: Loc, w: u8, returned: bool)
         }
         match &st.kind {
             StmtKind::Asm { reads, .. } if reads.contains(&l) => return None,
-            // (Returned: what the caller gets, all of it.)
+            // (Returned: what the caller gets, all of it; if `!returned`,
+            // the function returns at most `w` bytes of `l`, so returning
+            // `Expr::Loc(l)` does not read the kept upper bits.)
             StmtKind::Return(None) if returned => return None,
             StmtKind::Return(None) => return Some(false),
+            StmtKind::Return(Some(e)) if !returned && *e == Expr::Loc(l) => return Some(false),
             _ => {}
         }
         if !st.exprs().iter().all(|e| low(e)) {
@@ -6173,9 +6460,186 @@ pub fn params(f: &mut Func) {
     params_with(f, regs, entry)
 }
 
+/// SSE2's widening of numbers with their sign, `punpckhwd xmm4, xmm3; psrad
+/// xmm4, 16`: what xmm4 held goes to the low halves, which the shift drops,
+/// and clang leaves there whatever it was. Nothing is read of it: `xmm3`
+/// twice, as gcc writes it. (It had been a value from outside the loop, and
+/// a `double` parameter of the function: clang's Opus' `silk_interpolate`
+/// took five.) Change 1008, `KIRE_UNSET_HALVES_READ`.
+pub fn unset_halves(f: &mut Func) {
+    if crate::switches::on("KIRE_UNSET_HALVES_READ") {
+        return;
+    }
+    fn call(e: &Expr) -> Option<(&str, &[Expr])> {
+        match e {
+            Expr::Call(c, a) => match &**c {
+                Callee::Named(n) => Some((n.as_str(), &a[..])),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    for b in &mut f.blocks {
+        for i in 0..b.stmts.len() {
+            let StmtKind::Assign(d @ Loc::Reg(_), e) = &b.stmts[i].kind else { continue };
+            let Some((n, [x, y])) = call(e) else { continue };
+            let bits: u64 = match n {
+                "_mm_unpacklo_epi8" | "_mm_unpackhi_epi8" => 8,
+                "_mm_unpacklo_epi16" | "_mm_unpackhi_epi16" => 16,
+                _ => continue,
+            };
+            let me = Expr::Loc(*d);
+            if *x != me || y.count_loc(*d) > 0 {
+                continue;
+            }
+            // Its next use: a shift by those bits at least, in place (or,
+            // from bytes to 32 bits, its own words twice first).
+            let mut wide = 2 * bits;
+            let mut dropped = false;
+            for s in &b.stmts[i + 1..] {
+                let uses = s.uses().contains(d);
+                if !uses && !s.defs().contains(d) {
+                    continue;
+                }
+                let StmtKind::Assign(to, e) = &s.kind else { break };
+                if to != d {
+                    break;
+                }
+                match call(e) {
+                    Some(("_mm_unpacklo_epi16" | "_mm_unpackhi_epi16", [p, q])) if wide == 16 && *p == me && *q == me => {
+                        wide = 32;
+                    }
+                    Some((n, [p, Expr::Const(k, _)])) if *p == me => {
+                        let lanes = match n {
+                            "_mm_srai_epi16" | "_mm_srli_epi16" => 16,
+                            "_mm_srai_epi32" | "_mm_srli_epi32" => 32,
+                            _ => 0,
+                        };
+                        // (Words twice, `ab ab`: the upper of the four bytes.)
+                        dropped = lanes == wide && *k >= if wide == 2 * bits { bits } else { 24 };
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if !dropped {
+                continue;
+            }
+            let with = if matches!(y, Expr::Loc(_)) { y.clone() } else { Expr::Const(0, 16) };
+            if let StmtKind::Assign(_, Expr::Call(_, a)) = &mut b.stmts[i].kind {
+                a[0] = with;
+            }
+        }
+    }
+}
+
 /// The width of a float parameter in a vector register: 4 (a `float`)
-/// when the code reads it only as one, else 8.
+/// when the code reads what came in only as one, else 8. (By what came
+/// in, where it is and copied: change 1008,
+/// `KIRE_FLOAT_WIDTH_BY_REGISTER`.)
 fn float_width(f: &Func, r: u8) -> u8 {
+    if crate::switches::on("KIRE_FLOAT_WIDTH_BY_REGISTER") {
+        return float_width_by_register(f, r);
+    }
+    // The registers that hold what came in (copied whole, `movaps xmm1,
+    // xmm0`), at each block's start: on every path to it.
+    let n = f.blocks.len();
+    let step = |held: &mut BTreeSet<u8>, s: &Stmt| {
+        let copy = match &s.kind {
+            StmtKind::Assign(Loc::Reg(d), Expr::Loc(Loc::Reg(q))) if held.contains(q) => Some(*d),
+            _ => None,
+        };
+        for d in s.defs() {
+            if let Loc::Reg(d) = d {
+                held.remove(&d);
+            }
+        }
+        held.extend(copy);
+    };
+    let mut at: Vec<Option<BTreeSet<u8>>> = vec![None; n];
+    if n > 0 {
+        at[0] = Some(BTreeSet::from([r]));
+    }
+    let mut todo = vec![0usize];
+    while let Some(b) = todo.pop() {
+        let Some(mut held) = at.get(b).cloned().flatten() else { continue };
+        for s in &f.blocks[b].stmts {
+            step(&mut held, s);
+        }
+        for &t in f.blocks[b].succs.iter().filter(|&&t| t < n) {
+            let new = match &at[t] {
+                None => held.clone(),
+                Some(x) => x.intersection(&held).copied().collect(),
+            };
+            if at[t].as_ref() != Some(&new) {
+                at[t] = Some(new);
+                todo.push(t);
+            }
+        }
+    }
+    let mut widths: BTreeSet<u8> = BTreeSet::new();
+    for (b, held) in f.blocks.iter().zip(at) {
+        let Some(mut held) = held else { continue };
+        for s in &b.stmts {
+            if held.is_empty() {
+                break;
+            }
+            let is = |e: &Expr| matches!(e, Expr::Loc(Loc::Reg(q)) if held.contains(q));
+            for e in s.exprs() {
+                e.walk(&mut |x| match x {
+                    Expr::Bits(y, w, true) if is(y) => {
+                        widths.insert(*w);
+                    }
+                    Expr::Bin(op, a, c, w)
+                        if matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv) && (is(a) || is(c)) =>
+                    {
+                        widths.insert(*w);
+                    }
+                    Expr::FloatToFloat(y, w, _) | Expr::FloatToInt(y, w, _) if is(y) => {
+                        widths.insert(*w);
+                    }
+                    Expr::Call(c, a) if let Callee::Named(n) = &**c && a.iter().any(is) => {
+                        // (Its lanes read: all 16 bytes, a `long double` on
+                        // AArch64 (`fmov x3, v0.d[1]`). Change 625,
+                        // `KIRE_FMOV_LANE_AS_ASM`.)
+                        if n.starts_with("vgetq_lane_") || n.starts_with("vsetq_lane_") {
+                            widths.insert(16);
+                        }
+                        // (Its first four bytes in every lane, or put beside
+                        // another's: a `float`.)
+                        if matches!(n.as_str(), "_mm_unpacklo_ps" | "_mm_broadcast_ss" | "_mm256_broadcast_ss")
+                            || n == "_mm_shuffle_ps" && matches!(a.last(), Some(Expr::Const(0, _)))
+                        {
+                            widths.insert(4);
+                        }
+                    }
+                    _ => {}
+                });
+            }
+            // (Stored whole: `str q0, [sp, #16]`, a `long double` kept.
+            // AArch64 only, change 625.)
+            if r >= super::arm64::V0
+                && f.ret_regs.1 == Some(super::arm64::V0)
+                && !crate::switches::on("KIRE_FMOV_LANE_AS_ASM")
+                && matches!(&s.kind, StmtKind::Store(_, v, 16) | StmtKind::Assign(Loc::Stack(_, 16), v) if is(v))
+            {
+                widths.insert(16);
+            }
+            step(&mut held, s);
+        }
+    }
+    if widths.contains(&16) {
+        16
+    } else if widths.len() == 1 && widths.contains(&4) {
+        4
+    } else {
+        8
+    }
+}
+
+/// As before change 1008: by every read of the register up to its next
+/// value in each block, whatever it holds there by then.
+fn float_width_by_register(f: &Func, r: u8) -> u8 {
     let reg = Expr::Loc(Loc::Reg(r));
     let mut widths: BTreeSet<u8> = BTreeSet::new();
     let mut other = false;
@@ -6728,6 +7192,82 @@ pub fn struct_param_slot(i: usize) -> i64 {
     STRUCT_PARAMS + 0x10_0000 * i as i64
 }
 
+/// Is `l` read somewhere its value on entry and one the function put there
+/// both reach?
+fn entry_value_joined(f: &Func, l: Loc) -> bool {
+    // By block, what reaches its end: the entry's, another.
+    let mut out = vec![(false, false); f.blocks.len()];
+    let mut again = true;
+    let mut met = false;
+    while again {
+        again = false;
+        for (k, b) in f.blocks.iter().enumerate() {
+            let mut at = b.preds.iter().fold((k == 0, false), |a, &p| (a.0 || out[p].0, a.1 || out[p].1));
+            for s in &b.stmts {
+                if at == (true, true) && s.uses().contains(&l) {
+                    met = true;
+                }
+                if s.defs().contains(&l) {
+                    at = (false, true);
+                } else if let StmtKind::Call { clobbers, .. } = &s.kind
+                    && clobbers.contains(&l)
+                {
+                    at = (false, false);
+                }
+            }
+            if out[k] != at {
+                out[k] = at;
+                again = true;
+            }
+        }
+    }
+    met
+}
+
+/// What is at each of `there` (offset, bytes, where to) is there instead.
+fn stack_moved(f: &mut Func, there: &[(i64, i64, i64)]) {
+    let moved = |o: i64| there.iter().find(|x| (x.0..x.0 + x.1).contains(&o)).map_or(o, |x| x.2 + o - x.0);
+    for s in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        s.map_exprs(&mut |e| {
+            e.map(&mut |x| match x {
+                Expr::Loc(Loc::Stack(o, w)) => Expr::Loc(Loc::Stack(moved(o), w)),
+                Expr::StackAddr(o) => Expr::StackAddr(moved(o)),
+                x => x,
+            })
+        });
+        if let StmtKind::Assign(Loc::Stack(o, _), _) = &mut s.kind {
+            *o = moved(*o);
+        }
+    }
+    let floats: Vec<i64> = f.float_slots.iter().map(|&o| moved(o)).collect();
+    f.float_slots.extend(floats);
+}
+
+/// Are the `size` bytes of the stack at `o` written to, and only ever used
+/// by words?
+fn words_written(f: &Func, o: i64, size: i64) -> bool {
+    let inside = |x: i64| (o..o + size).contains(&x);
+    let (mut written, mut words) = (false, true);
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        for l in s.defs() {
+            if let Loc::Stack(x, w) = l
+                && inside(x)
+            {
+                written = true;
+                words &= w == 4;
+            }
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| match x {
+                Expr::Loc(Loc::Stack(x, w)) if inside(*x) => words &= *w == 4,
+                Expr::StackAddr(x) if inside(*x) => words = false,
+                _ => {}
+            });
+        }
+    }
+    written && words
+}
+
 /// Parameters from the prototype: where the calling convention puts each.
 fn proto_params(f: &mut Func, p: &super::proto::Proto) {
     let (int_regs, float_regs) = super::arg_reg_lists(f.conv);
@@ -6783,8 +7323,7 @@ fn proto_params(f: &mut Func, p: &super::proto::Proto) {
         // parameters and its bytes read as `arg_8`, `arg_14`, nothing had
         // set. Change 968, `KIRE_X64_STACK_STRUCT_ARGS_OFF`.
         if l.is_none()
-            && f.conv == Conv::SysV
-            && !crate::switches::on("KIRE_X64_STACK_STRUCT_ARGS_OFF")
+            && super::proto::Proto::structs_on_stack(f.conv)
             && let Some(Some(o)) = stack_structs.get(i)
         {
             params.push((Loc::Stack(*o, 16), f.full));
@@ -6799,6 +7338,31 @@ fn proto_params(f: &mut Func, p: &super::proto::Proto) {
         // from (`guid.data[4]`; MSVC x86 SDL3's `CreateMappingString` had
         // lost its `guid` parameter, its words read as `arg_8`...). Change
         // 638, `KIRE_X86_STACK_STRUCT_ARGS_OFF`.
+        if l.is_none()
+            && f.conv == Conv::Cdecl32
+            && !crate::switches::on("KIRE_X86_STACK_STRUCT_ARGS_OFF")
+            && let Some(Some(o)) = stack_structs.get(i)
+            && pp.ty.size > 0
+            && super::proto::Proto::small_structs32()
+            && let size = i64::from(pp.ty.size.div_ceil(4) * 4)
+            // (One whose words the function writes over, as MSVC does with
+            // a parameter's once it's done with it: a copy, as below.)
+            && !(size > 8 && pp.ty.size % 4 == 0 && pp.ty.size <= 64 && words_written(f, *o, size))
+        {
+            // (What reads its place on the stack, at any width (`fld qword
+            // ptr [esp+4]`), reads the parameter. Change 1007,
+            // `KIRE_X86_SMALL_STRUCTS_OFF`: those over 8 bytes copied word
+            // by word, which a `double` read at once wasn't put together
+            // from, those of up to 8 a number.)
+            let at = struct_param_slot(i);
+            stack_moved(f, &[(*o, size, at)]);
+            params.push((Loc::Stack(at, pp.ty.size.min(16) as u8), 4));
+            decls.push(Some((
+                pp.name.clone().unwrap_or_else(|| format!("a{}", i + 1)),
+                pp.ty.clone(),
+            )));
+            continue;
+        }
         if l.is_none()
             && f.conv == Conv::Cdecl32
             && !crate::switches::on("KIRE_X86_STACK_STRUCT_ARGS_OFF")
@@ -6882,7 +7446,7 @@ fn proto_params(f: &mut Func, p: &super::proto::Proto) {
         // A struct passed by its address (Win64's `SDL_GUID guid` in rcx):
         // its bytes in a slot of its own, the register (or stack slot) its
         // address (`guid.data[k]`, not `*(uint8_t*)(rcx + k)`).
-        if super::proto::Proto::by_address(f.conv, &pp.ty) {
+        if p.param_by_address(f.conv, i) {
             let at = struct_param_slot(i);
             let dst = match l {
                 Loc::Stack(o, _) => Loc::Stack(o, f.full),
@@ -6903,12 +7467,34 @@ fn proto_params(f: &mut Func, p: &super::proto::Proto) {
         // slot of its own, which the registers are read from (`v.size`,
         // not `(int32_t)(rdi >> 32)`).
         if let Some(regs) = parts.get(i).filter(|r| !r.is_empty())
-            && p.param_parts[i].iter().all(|t| !t.is_float())
+            && let places = super::proto::Proto::part_places(f.conv, &p.param_parts[i], pp.ty.size)
+            && !places.is_empty()
         {
             let at = struct_param_slot(i);
-            for (k, r) in regs.iter().enumerate() {
+            // (32-bit ARM: its last words on the stack, read there as they
+            // come, a `double` at once: those are the slot's. Change 1004.
+            // Win64's past the fourth, a `float` in its low half: 1005.)
+            let there: Vec<(i64, i64, i64)> = regs
+                .iter()
+                .zip(&places)
+                .filter_map(|(r, (off, ..))| match r {
+                    Loc::Stack(o, w) if !super::proto::Proto::is_rust_fat_ptr(&pp.ty) => Some((*o, i64::from(*w), at + off)),
+                    _ => None,
+                })
+                .collect();
+            if !there.is_empty() {
+                stack_moved(f, &there);
+            }
+            for (r, (o, w, fl)) in regs.iter().zip(places) {
+                if !there.is_empty() && matches!(r, Loc::Stack(..)) {
+                    continue;
+                }
+                let v = Expr::Loc(Loc::Stack(at + o, w));
+                if fl {
+                    f.float_slots.insert(at + o);
+                }
                 part_init.push(Stmt {
-                    kind: StmtKind::Assign(*r, Expr::Loc(Loc::Stack(at + 8 * k as i64, 8))),
+                    kind: StmtKind::Assign(*r, part_value(v, w, fl, f.full)),
                     addrs: Vec::new(),
                 });
             }
@@ -6933,14 +7519,37 @@ fn proto_params(f: &mut Func, p: &super::proto::Proto) {
             pp.ty.clone(),
         )));
     }
+    // (Those read where their entry value and another meet: one variable
+    // for both, as wide as the register.)
+    let joined: HashSet<Loc> = params
+        .iter()
+        .map(|p| p.0)
+        .filter(|l| matches!(l, Loc::Reg(_)) && matches!(f.conv, Conv::Aapcs32 | Conv::O32) && entry_value_joined(f, *l))
+        .collect();
     let entry_block = &mut f.blocks[0];
     let mut init: Vec<Stmt> = params
         .iter()
         .enumerate()
         .filter(|(_, (l, _))| !matches!(l, Loc::Stack(o, _) if *o >= STRUCT_PARAMS))
-        .map(|(i, (l, w))| Stmt {
-            kind: StmtKind::Assign(*l, Expr::Param(i as u32, *w)),
-            addrs: Vec::new(),
+        .map(|(i, (l, w))| {
+            let v = Expr::Param(i as u32, *w);
+            // (32-bit ARM's and MIPS's callers widen a `short` to the
+            // register, which the code then changes all of (in a loop, on
+            // one way to a use): `a += r2 * 200`
+            // with an `unsigned short a` is no sum of 16 bits. Change 1004,
+            // `KIRE_ARM_NARROW_PARAMS`.)
+            let kind = decls.get(i).and_then(|d| d.as_ref()).map(|d| d.1.kind);
+            let v = match kind {
+                Some(k @ (super::proto::TKind::Int | super::proto::TKind::Uint))
+                    if *w < 4
+                        && joined.contains(l)
+                        && !crate::switches::on("KIRE_ARM_NARROW_PARAMS") =>
+                {
+                    if k == super::proto::TKind::Int { Expr::sext(v, *w, 4) } else { Expr::zext(v, *w, 4) }
+                }
+                _ => v,
+            };
+            Stmt { kind: StmtKind::Assign(*l, v), addrs: Vec::new() }
         })
         .collect();
     init.extend(part_init);
@@ -7040,6 +7649,37 @@ pub fn returns_with_image(
             _ => {}
         }
     }
+    // clang's `push rax` that only makes room on the stack: what rax held on
+    // entry, back in it before the return (`pop rax`), is no result
+    // (`double dot2(...)` that ends in `addsd xmm0, xmm0; pop rax; ret` had
+    // returned it as a number). Change 1008, `KIRE_POPPED_ROOM_RETURNED`.
+    let room: Option<i64> = f
+        .blocks
+        .first()
+        .filter(|_| matches!(f.conv, Conv::SysV) && !crate::switches::on("KIRE_POPPED_ROOM_RETURNED"))
+        .and_then(|b| {
+            b.stmts
+                .iter()
+                .take_while(|s| !s.defs().contains(&Loc::Reg(ret)))
+                .find_map(|s| match &s.kind {
+                    StmtKind::Store(Expr::StackAddr(o), Expr::Loc(l), 8) | StmtKind::Assign(Loc::Stack(o, 8), Expr::Loc(l))
+                        if *l == Loc::Reg(ret) =>
+                    {
+                        Some(*o)
+                    }
+                    _ => None,
+                })
+        })
+        .filter(|o| {
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .filter(|s| {
+                    matches!(&s.kind, StmtKind::Store(Expr::StackAddr(p), ..) | StmtKind::Assign(Loc::Stack(p, _), _) if p == o)
+                })
+                .count()
+                == 1
+        });
     // Blocks on the way back from a return that read the integer register
     // (`p->refs++` before `return p`).
     let mut read_on_way: HashSet<usize> = HashSet::default();
@@ -7087,6 +7727,17 @@ pub fn returns_with_image(
                 _ => None,
             };
             if let Some(l) = call_ret.or_else(|| regs.iter().find(|l| defs.contains(l))) {
+                if let StmtKind::Assign(_, e) = &s.kind
+                    && *l == Loc::Reg(ret)
+                    && let Some(o) = room
+                    && match e {
+                        Expr::Loc(Loc::Stack(p, 8)) => *p == o,
+                        Expr::Load(a, 8, _) => **a == Expr::StackAddr(o),
+                        _ => false,
+                    }
+                {
+                    continue;
+                }
                 if let StmtKind::Assign(_, e) = &s.kind
                     && *l == Loc::Reg(ret)
                 {
@@ -7209,7 +7860,7 @@ pub fn returns_with_image(
     let is_param = f.params.iter().any(|(p, _)| *p == l)
         || (f.arg_regs.iter().any(|r| Loc::Reg(*r) == l)
             && liveness(f).0.first().is_some_and(|e| e.contains(&l)));
-    if !is_param && unset_on_some_path(f, l) {
+    if !is_param && !float_as_it_came(f, l) && unset_on_some_path(f, l) {
         return;
     }
     let w = match l {
@@ -7231,6 +7882,51 @@ pub fn returns_with_image(
     set_returns(f, l, w);
 }
 
+/// The vector result register, a `float` or `double` parameter's too,
+/// given another value on some paths which nothing but the return reads:
+/// `if (fabsf(x) < 8388608.0f) x = floorf(x); return x;`. (Read, it was
+/// worked out for that, `if (v < 0) v = 0; p->v = v;`, and the function
+/// returns nothing.) Such a function had been `void`. Change 1008,
+/// `KIRE_FLOAT_AS_IT_CAME_VOID`.
+fn float_as_it_came(f: &Func, l: Loc) -> bool {
+    if f.ret_regs.1.map(Loc::Reg) != Some(l)
+        || crate::switches::on("KIRE_FLOAT_AS_IT_CAME_VOID")
+        || !liveness(f).0.first().is_some_and(|e| e.contains(&l))
+    {
+        return false;
+    }
+    let mut seen: HashSet<usize> = HashSet::default();
+    let mut todo: Vec<(usize, usize)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (si, s) in b.stmts.iter().enumerate() {
+            if s.defs().contains(&l) {
+                todo.push((bi, si + 1));
+            }
+        }
+    }
+    while let Some((bi, from)) = todo.pop() {
+        let b = &f.blocks[bi];
+        let mut on = true;
+        for s in &b.stmts[from..] {
+            if s.uses().contains(&l) {
+                return false;
+            }
+            if s.defs().contains(&l) {
+                on = false;
+                break;
+            }
+        }
+        if on {
+            for &t in b.succs.iter().filter(|&&t| t < f.blocks.len()) {
+                if seen.insert(t) {
+                    todo.push((t, 0));
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Does every return give a 4-byte `float` in the vector register `r`
 /// (set in the returning block to one: `v0 = fabsf(v0:4)`, `s0 = s0 *
 /// s1`)? Not if `KIRE_FLOAT_RET_DOUBLE` (change 491: a `float` function
@@ -7241,7 +7937,7 @@ fn float4_result(f: &Func, r: u8, gives: &dyn Fn(&Callee) -> Option<(Loc, u8)>) 
     }
     let four = |e: &Expr| match e {
         Expr::Call(c, _) => matches!(&**c, Callee::Named(n)
-            if matches!(n.as_str(), "fabsf" | "sqrtf" | "__fused_maddf")
+            if matches!(n.as_str(), "fabsf" | "sqrtf" | "__fused_maddf" | "__builtin_fmaxf" | "__builtin_fminf")
                 || (n.starts_with("__rnd_") && n.ends_with('f'))),
         e => e.is_float() && e.width() == 4,
     };
@@ -7250,6 +7946,66 @@ fn float4_result(f: &Func, r: u8, gives: &dyn Fn(&Callee) -> Option<(Loc, u8)>) 
     let call4 = |c: &Callee| {
         gives(c) == Some((Loc::Reg(r), 4)) && !crate::switches::on("KIRE_FLOAT_CALL_RESULT_OFF")
     };
+    // (Where the value returned was given, in whatever block, through
+    // copies: the return comes after the stack protector's check. A
+    // `float` somewhere and nothing else known anywhere: nothing said of
+    // what another function gives, or of what was there on entry. Change
+    // 1008, `KIRE_FLOAT_RET_IN_BLOCK`.)
+    if !crate::switches::on("KIRE_FLOAT_RET_IN_BLOCK") {
+        let mut any = false;
+        let mut seen: BTreeSet<(usize, u8)> = BTreeSet::new();
+        let mut todo: Vec<(usize, usize, u8)> = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            match b.stmts.last().map(|s| &s.kind) {
+                Some(StmtKind::Return(None)) => todo.push((bi, b.stmts.len(), r)),
+                Some(StmtKind::Call { callee, tail: true, .. }) => any |= call4(callee),
+                _ => {}
+            }
+        }
+        // (Each place once: a sign changed round a loop.)
+        let mut done: BTreeSet<(usize, usize, u8)> = BTreeSet::new();
+        while let Some((bi, end, reg)) = todo.pop() {
+            if !done.insert((bi, end, reg)) {
+                continue;
+            }
+            let b = &f.blocks[bi];
+            let Some(si) = b.stmts[..end].iter().rposition(|s| s.defs().contains(&Loc::Reg(reg))) else {
+                for &p in b.preds.iter().filter(|&&p| p < f.blocks.len()) {
+                    if seen.insert((p, reg)) {
+                        todo.push((p, f.blocks[p].stmts.len(), reg));
+                    }
+                }
+                continue;
+            };
+            match &b.stmts[si].kind {
+                StmtKind::Assign(_, Expr::Loc(Loc::Reg(q))) => todo.push((bi, si, *q)),
+                StmtKind::Assign(_, Expr::Const(0, _)) => {}
+                StmtKind::Assign(_, Expr::FConst(v, _)) if *v == 0.0 => {}
+                StmtKind::Assign(_, e) if four(e) => any = true,
+                // (Its sign changed, `xorps`, which compilers use for a
+                // `double` too.)
+                StmtKind::Assign(_, Expr::Call(c, args))
+                    if matches!(&**c, Callee::Named(n) if matches!(n.as_str(),
+                        "_mm_xor_ps" | "_mm_and_ps" | "_mm_or_ps" | "_mm_andnot_ps")) =>
+                {
+                    for a in args {
+                        match a {
+                            Expr::Loc(Loc::Reg(q)) => todo.push((bi, si, *q)),
+                            a => any |= four(a),
+                        }
+                    }
+                }
+                StmtKind::Call { callee, ret: Some(l), .. } if *l == Loc::Reg(reg) => match gives(callee) {
+                    Some((_, 4)) => any = true,
+                    Some(_) => return false,
+                    None => {}
+                },
+                StmtKind::Call { .. } => {}
+                _ => return false,
+            }
+        }
+        return any;
+    }
     let mut any = false;
     for b in &f.blocks {
         match b.stmts.last().map(|s| &s.kind) {
@@ -7417,9 +8173,10 @@ pub const STRUCT_LOCALS: i64 = 0x5000_0000;
 
 /// Each return: the registers' bytes stored in the result variable, which
 /// is returned.
-fn struct_return(f: &mut Func, a: Loc, b: Loc, size: u8) {
-    f.returns = Some((a, 8));
-    f.returns2 = Some((b, 8));
+fn struct_return(f: &mut Func, regs: &[Loc], places: &[(i64, u8, bool)], size: u8) {
+    f.returns = Some((regs[0], places[0].1));
+    f.returns2 = regs.get(1).map(|l| (*l, places[1].1));
+    f.float_slots.extend(places.iter().filter(|x| x.2).map(|x| STRUCT_LOCALS + x.0));
     for blk in &mut f.blocks {
         let mut i = 0;
         while i < blk.stmts.len() {
@@ -7427,19 +8184,26 @@ fn struct_return(f: &mut Func, a: Loc, b: Loc, size: u8) {
                 let addrs = blk.stmts[i].addrs.clone();
                 blk.stmts[i].kind =
                     StmtKind::Return(Some(Expr::Loc(Loc::Stack(STRUCT_LOCALS, size))));
-                for (k, l) in [a, b].into_iter().enumerate().rev() {
+                for (l, &(o, w, fl)) in regs.iter().zip(places).rev() {
+                    let v = Expr::Loc(*l);
                     blk.stmts.insert(
                         i,
                         Stmt {
                             kind: StmtKind::Assign(
-                                Loc::Stack(STRUCT_LOCALS + 8 * k as i64, 8),
-                                Expr::Loc(l),
+                                Loc::Stack(STRUCT_LOCALS + o, w),
+                                if fl {
+                                    Expr::Bits(Box::new(v), w, true)
+                                } else if w < 8 {
+                                    Expr::trunc(v, w)
+                                } else {
+                                    v
+                                },
                             ),
                             addrs: addrs.clone(),
                         },
                     );
                 }
-                i += 2;
+                i += regs.len();
             }
             i += 1;
         }
@@ -7451,40 +8215,152 @@ fn struct_return(f: &mut Func, a: Loc, b: Loc, size: u8) {
 /// (`st1 = val_num(c);`).
 pub fn struct_results(f: &mut Func, proto: &dyn Fn(&Callee) -> Option<super::proto::Proto>) {
     let mut n = 1;
+    let (int, fret) = f.ret_regs;
+    let full = f.full;
+    let conv = f.conv;
     for blk in &mut f.blocks {
         let mut i = 0;
         while i < blk.stmts.len() {
             if let StmtKind::Call {
                 callee,
                 ret: ret @ Some(_),
-                ret2: ret2 @ Some(_),
+                ret2,
                 tail: false,
                 ..
             } = &mut blk.stmts[i].kind
                 && let Some(p) = proto(callee)
                 && p.ret_struct
-                && p.ret_parts.iter().all(|t| !t.is_float())
+                // (Three or four, AArch64's floating point aggregates: change
+                // 1004.)
+                && let regs = match p.ret_parts.len() {
+                    3.. => part_regs(&p.ret_parts, int, fret, conv == Conv::Aapcs32),
+                    _ => ret.iter().chain(ret2.iter()).copied().collect::<Vec<Loc>>(),
+                }
+                && let places = super::proto::Proto::part_places(conv, &p.ret_parts, p.ret.size)
+                && places.len() == regs.len()
             {
+                // (32-bit ARM's and MIPS's 64-bit products are in the
+                // fourth.)
+                if n == 4 && full == 4 {
+                    n += 1;
+                }
                 let at = STRUCT_LOCALS + 0x40 * n;
                 n += 1;
-                let (a, b) = (ret.unwrap(), ret2.unwrap());
                 // (Two halves, as the registers are read after.)
-                *ret = Some(Loc::Stack(at, 8));
-                *ret2 = Some(Loc::Stack(at + 8, 8));
+                *ret = Some(Loc::Stack(at, places[0].1));
+                *ret2 = places.get(1).map(|x| Loc::Stack(at + x.0, x.1));
+                // (More: two halves that hold them all.)
+                if places.len() > 2 {
+                    let half = places[0].1 * 2;
+                    *ret = Some(Loc::Stack(at, half));
+                    *ret2 = Some(Loc::Stack(
+                        at + i64::from(half),
+                        places[2..].iter().map(|x| x.1).sum(),
+                    ));
+                }
+                f.float_slots.extend(places.iter().filter(|x| x.2).map(|x| at + x.0));
                 let addrs = blk.stmts[i].addrs.clone();
-                for (k, l) in [a, b].into_iter().enumerate() {
+                for (k, (l, &(o, w, fl))) in regs.iter().zip(&places).enumerate() {
+                    let v = Expr::Loc(Loc::Stack(at + o, w));
                     blk.stmts.insert(
                         i + 1 + k,
                         Stmt {
-                            kind: StmtKind::Assign(l, Expr::Loc(Loc::Stack(at + 8 * k as i64, 8))),
+                            kind: StmtKind::Assign(*l, part_value(v, w, fl, full)),
                             addrs: addrs.clone(),
                         },
                     );
                 }
-                i += 2;
+                i += regs.len();
             }
             i += 1;
         }
+    }
+}
+
+/// Two floats passed in one register, the first put there by an
+/// instruction that keeps the rest of it (`movaps xmm0, [k]; cvtsi2ss
+/// xmm0, ebx`: the second from the constant): both. A scalar's lifted form
+/// says only the first; where all eight bytes go to a struct, the value the
+/// register had before is needed too. Change 1003,
+/// `KIRE_KEPT_LANES_OFF`.
+pub fn kept_lanes(f: &mut Func) {
+    if f.conv != Conv::SysV || crate::switches::on("KIRE_KEPT_LANES_OFF") {
+        return;
+    }
+    // Where all eight bytes of a register go to a struct.
+    let mut wanted: Vec<(usize, usize, Loc)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (i, s) in b.stmts.iter().enumerate() {
+            let mut whole = |e: &Expr| {
+                if let Expr::Bits(x, 8, true) = e
+                    && let Expr::Loc(l @ Loc::Reg(_)) = **x
+                {
+                    wanted.push((bi, i, l));
+                }
+            };
+            match &s.kind {
+                StmtKind::Call { args, .. } => {
+                    for a in args {
+                        if let Expr::Call(c, parts) = a
+                            && matches!(&**c, Callee::Named(n) if n.starts_with(STRUCT_ARG))
+                        {
+                            parts.iter().for_each(&mut whole);
+                        }
+                    }
+                }
+                StmtKind::Assign(Loc::Stack(o, 8), e) if *o >= STRUCT_LOCALS => whole(e),
+                _ => {}
+            }
+        }
+    }
+    // The last writes on the ways there: a scalar's, over what was there.
+    let mut found: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (bi, i, l) in wanted {
+        let mut seen: HashSet<usize> = HashSet::default();
+        let mut work = vec![(bi, i)];
+        while let Some((b, end)) = work.pop() {
+            let last = |end: usize| (0..end).rev().find(|&j| f.blocks[b].stmts[j].defs().contains(&l));
+            match last(end) {
+                Some(j) => {
+                    if let StmtKind::Assign(_, e) = &f.blocks[b].stmts[j].kind
+                        && e.is_float()
+                        && e.width() == 4
+                        && !matches!(e, Expr::Load(..) | Expr::FConst(..))
+                        // (Not over zeros, `pxor xmm0, xmm0` just before.)
+                        && !last(j).is_some_and(|k| {
+                            matches!(&f.blocks[b].stmts[k].kind,
+                                StmtKind::Assign(_, Expr::Const(0, _)) | StmtKind::Assign(_, Expr::FConst(0.0, _)))
+                        })
+                    {
+                        found.insert((b, j));
+                    }
+                }
+                None => {
+                    for &p in &f.blocks[b].preds {
+                        if seen.insert(p) {
+                            work.push((p, f.blocks[p].stmts.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (b, j) in found {
+        if let StmtKind::Assign(l, e) = &mut f.blocks[b].stmts[j].kind {
+            let v = std::mem::replace(e, Expr::Const(0, 4));
+            *e = Expr::Call(Box::new(Callee::Named("_mm_move_ss".into())), vec![Expr::Loc(*l), v]);
+        }
+    }
+}
+
+/// A struct's part as the register that brings it holds it.
+fn part_value(v: Expr, w: u8, float: bool, full: u8) -> Expr {
+    if float {
+        Expr::Bits(Box::new(v), w, true)
+    } else if w < full {
+        Expr::Zext(Box::new(v), w, full)
+    } else {
+        v
     }
 }
 
@@ -7500,23 +8376,31 @@ pub const STRUCT_REF: &str = "__structref ";
 /// Where a result in two registers (`ret_parts`) comes back: integer parts
 /// in the integer return registers, floating point ones in the float
 /// ones, in order.
-pub fn pair_locs(p: &super::proto::Proto, ret_reg: u8, fret_reg: Option<u8>) -> Option<(Loc, Loc)> {
-    let [a, b] = p.ret_parts.as_slice() else {
-        return None;
-    };
+pub fn pair_locs(p: &super::proto::Proto, ret_reg: u8, fret_reg: Option<u8>, arm32: bool) -> Option<(Loc, Loc)> {
+    match part_regs(&p.ret_parts, ret_reg, fret_reg, arm32)[..] {
+        [a, b] => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// The registers a result's parts come back in, in order (none where one
+/// can't be told). `arm32`: `float`s in the singles, s0 on.
+pub fn part_regs(parts: &[super::proto::CType], ret_reg: u8, fret_reg: Option<u8>, arm32: bool) -> Vec<Loc> {
     let (mut ni, mut nf) = (0u8, 0u8);
-    let mut next = |t: &super::proto::CType| -> Option<Loc> {
-        if t.is_float() {
-            let r = fret_reg? + nf;
-            nf += 1;
+    parts
+        .iter()
+        .map(|t| {
+            let (r, n) = if t.is_float() {
+                let first = if arm32 && t.size == 4 { super::arm32::S0 } else { fret_reg? };
+                (first + nf, &mut nf)
+            } else {
+                (int_ret_reg(ret_reg, ni, fret_reg), &mut ni)
+            };
+            *n += 1;
             Some(Loc::Reg(r))
-        } else {
-            let r = int_ret_reg(ret_reg, ni, fret_reg);
-            ni += 1;
-            Some(Loc::Reg(r))
-        }
-    };
-    Some((next(a)?, next(b)?))
+        })
+        .collect::<Option<Vec<Loc>>>()
+        .unwrap_or_default()
 }
 
 /// The `k`th integer result register: rax, rdx (x0, x1 on AArch64).
@@ -7716,7 +8600,13 @@ pub fn pair_by_code(f: &Func, callee_pair: &dyn Fn(&Callee) -> bool) -> bool {
 /// The functions whose second result (rdx after rax, x1 after x0) the
 /// code reads after calling them.
 pub fn second_result_reads(f: &Func) -> Vec<u64> {
-    let second = Loc::Reg(int_ret_reg(f.ret_regs.0, 1, f.ret_regs.1));
+    let second = Loc::Reg(
+        if f.conv == Conv::GoAmd64 && f.ret_regs.0 == super::x86::RAX {
+            super::x86::RBX
+        } else {
+            int_ret_reg(f.ret_regs.0, 1, f.ret_regs.1)
+        },
+    );
     let mut out = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         for (i, s) in b.stmts.iter().enumerate() {
@@ -8230,11 +9120,40 @@ pub fn proto_returns(f: &mut Func) {
         return;
     }
     let (ret, fret) = f.ret_regs;
+    // ARM's hidden result pointer (x8; r0) comes back nowhere: what is
+    // returned is what it points at, whatever the result register holds
+    // (`return *a;`, `a` whatever was last in x0). Change 1004,
+    // `KIRE_ARM_RESULT_IN_X0`.
+    if p.returns_in_memory(f.conv)
+        && matches!(f.conv, Conv::Aapcs64 | Conv::Aapcs32)
+        && !crate::switches::on("KIRE_ARM_RESULT_IN_X0")
+    {
+        let full = f.full;
+        for s in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+            if let StmtKind::Return(None) = s.kind {
+                s.kind = StmtKind::Return(Some(Expr::Param(0, full)));
+            }
+        }
+        // (A jump on to another that returns so gives its result back.)
+        f.returns = Some((Loc::Reg(ret), full));
+        return;
+    }
     if super::proto::Proto::pair64(f.conv, &p.ret) || x86_pair64(f.conv, &p.ret) {
         pair_return(f);
         return;
     }
-    if let Some((a, b)) = pair_locs(&p, ret, fret) {
+    // A C struct in registers (rax:rdx, xmm0, one of each): its bytes
+    // written to a variable of its type, which is returned (`result.ptr =
+    // p; return result;`).
+    if p.ret_struct {
+        let regs = part_regs(&p.ret_parts, ret, fret, f.conv == Conv::Aapcs32);
+        let places = super::proto::Proto::part_places(f.conv, &p.ret_parts, p.ret.size);
+        if !regs.is_empty() && regs.len() == places.len() {
+            struct_return(f, &regs, &places, p.ret.size.min(32) as u8);
+            return;
+        }
+    }
+    if let Some((a, b)) = pair_locs(&p, ret, fret, f.conv == Conv::Aapcs32) {
         let full = f.full;
         let width = |t: &super::proto::CType| -> u8 {
             match t.size {
@@ -8242,13 +9161,6 @@ pub fn proto_returns(f: &mut Func) {
                 _ => full,
             }
         };
-        if p.ret_struct && p.ret_parts.iter().all(|t| !t.is_float()) {
-            // A C struct in rax:rdx: its bytes written to a variable of
-            // its type, which is returned (`result.ptr = p; return
-            // result;`).
-            struct_return(f, a, b, p.ret.size.min(16) as u8);
-            return;
-        }
         set_returns(f, a, width(&p.ret_parts[0]));
         add_second_return(f, b, width(&p.ret_parts[1]));
         return;
@@ -8831,7 +9743,7 @@ fn reaches(f: &Func, b: usize, i: usize, l: Loc) -> bool {
 }
 
 /// Does some path from the entry to a return never write `l`?
-fn unset_on_some_path(f: &Func, l: Loc) -> bool {
+pub(crate) fn unset_on_some_path(f: &Func, l: Loc) -> bool {
     let mut seen = HashSet::default();
     let mut work: Vec<usize> = f
         .blocks
@@ -9190,7 +10102,7 @@ pub fn propagate(f: &mut Func) {
 
 /// Blocks something executes (reached from the entry or another entry of
 /// the function: landing pads, other entry points), and those entries.
-fn executed(f: &Func) -> (Vec<bool>, Vec<bool>) {
+pub(super) fn executed(f: &Func) -> (Vec<bool>, Vec<bool>) {
     let n = f.blocks.len();
     let mut live = vec![false; n];
     let mut roots = vec![false; n];
@@ -9554,13 +10466,19 @@ fn dead_code(f: &mut Func) -> bool {
                     continue;
                 }
                 StmtKind::Call { ret, ret2, .. } => {
+                    // (Three or four numbers of a struct in two halves: any
+                    // of them read. Change 1004.)
+                    let read = |l: &Loc| match l {
+                        Loc::Stack(o, _) if *o >= STRUCT_LOCALS => live_overlaps(&live, *l),
+                        l => live.contains(l),
+                    };
                     if let Some(r) = *ret
-                        && !live.contains(&r)
+                        && !read(&r)
                     {
                         *ret = None;
                     }
                     if let Some(r) = *ret2
-                        && !live.contains(&r)
+                        && !read(&r)
                     {
                         *ret2 = None;
                     }
@@ -12416,8 +13334,62 @@ pub(crate) fn no_result_stand_in(n: &str) -> bool {
     ["__movs", "__stos", "__back_", "__writefs", "__writegs"]
         .iter()
         .any(|p| n.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())))
+        // (AArch64's stores too, `vst2q_u32(p, a, b)`: change 1009.)
+        || (n.starts_with("vst")
+            && super::neon::helper(n).is_some()
+            && !crate::switches::on("KIRE_ARM64_FLOAT_LANES_AS_ASM"))
         || matches!(
             n,
             "__x87_setcw" | "__x87_clex" | "__setmxcsr" | "__writeeflags" | "__fastfail" | "__debugbreak" | "__halt"
         )
+}
+
+/// A number times a constant built of its own multiples, as `lea` makes
+/// them (`(i + i * 2) * 8`, `(i * 3) << 3`): one multiplication, `i * 24`,
+/// which the size of what is indexed says. (Not `i + i * 2` alone.) After the divisions and remainders are
+/// read, which are built the same way. Change 993, `KIRE_SCALED_SUMS_KEEP`.
+pub fn scaled_sums(f: &mut Func) {
+    if crate::switches::on("KIRE_SCALED_SUMS_KEEP") {
+        return;
+    }
+    fn times(e: &Expr) -> (&Expr, u64) {
+        match e {
+            Expr::Bin(BinOp::Mul, x, k, _) => match **k {
+                Expr::Const(k, _) => (&**x, k),
+                _ => (e, 1),
+            },
+            Expr::Bin(BinOp::Shl, x, k, _) => match **k {
+                Expr::Const(k, _) if k < 16 => (&**x, 1 << k),
+                _ => (e, 1),
+            },
+            e => (e, 1),
+        }
+    }
+    let full = f.full;
+    let one = |e: Expr| -> Expr {
+        let Expr::Bin(op, _, _, w) = &e else { return e };
+        if *w != full {
+            return e;
+        }
+        let made = |x: &Expr, k: u64| Expr::Bin(BinOp::Mul, Box::new(x.clone()), Box::new(Expr::Const(k, *w)), *w);
+        match op {
+            BinOp::Mul | BinOp::Shl => {
+                let (x, k) = times(&e);
+                // (`i + i * 2` under it: three of them.)
+                let (y, j) = match x {
+                    Expr::Bin(BinOp::Add, p, q, _) => {
+                        let ((y, i), (z, j)) = (times(p), times(q));
+                        let plain = !matches!(y, Expr::Const(..)) && !y.reads_memory();
+                        if y == z && plain && i < 1 << 20 && j < 1 << 20 { (y, i + j) } else { (x, 1) }
+                    }
+                    x => times(x),
+                };
+                if k > 1 && j > 1 && !j.is_power_of_two() && j < 1 << 20 && k < 1 << 20 { made(y, j * k) } else { e }
+            }
+            _ => e,
+        }
+    };
+    for s in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        s.map_exprs(&mut |e| e.map(&mut |x| one(x)));
+    }
 }

@@ -191,6 +191,10 @@ pub struct LuaProto {
     pub last_line_defined: u32,
     pub num_params: u8,
     pub is_vararg: bool,
+    /// Lua 5.1 `VARARG_NEEDSARG` (`is_vararg & 4 != 0`): implicit `arg` table at register `num_params`.
+    pub needs_arg: bool,
+    /// LuaJIT 2.1 `BCDUMP_F_FR2` (`flags & 0x08 != 0`): 2-slot frame link (call args start at `A + 2`).
+    pub is_fr2: bool,
     pub max_stack_size: u8,
     /// File offset where `code` words begin in the `.luac` file (used as Kire VA).
     pub code_offset: u64,
@@ -532,7 +536,9 @@ fn parse_proto(r: &mut Reader<'_>, version: LuaVersion, parent_src: &str) -> Res
         None
     };
     let num_params = r.u8()?;
-    let is_vararg = r.u8()? != 0;
+    let is_vararg_byte = r.u8()?;
+    let is_vararg = is_vararg_byte != 0;
+    let needs_arg = version == LuaVersion::V51 && (is_vararg_byte & 4) != 0;
     let max_stack_size = r.u8()?;
 
     // Instructions
@@ -720,6 +726,8 @@ fn parse_proto(r: &mut Reader<'_>, version: LuaVersion, parent_src: &str) -> Res
         last_line_defined,
         num_params,
         is_vararg,
+        needs_arg,
+        is_fr2: false,
         max_stack_size,
         code_offset,
         code,

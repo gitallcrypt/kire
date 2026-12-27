@@ -70,6 +70,8 @@ fn own_name(proto: &LuaProto, base: String) -> String {
 fn reg_var(proto: &LuaProto, r: u8) -> String {
     if r < proto.num_params {
         own_name(proto, format!("a{r}"))
+    } else if proto.needs_arg && r == proto.num_params {
+        "arg".to_string()
     } else {
         own_name(proto, format!("v{r}"))
     }
@@ -163,7 +165,17 @@ fn do_blocks(proto: &LuaProto, version: LuaVersion, insns: &[Insn]) -> HashMap<u
         // (A jump from outside into it would go to a label the block
         // hides: no block. Its first instruction is labelled before `do`.)
         let jumps_in = insns.iter().enumerate().any(|(k, i)| {
-            (k < b || k >= end) && bytecode::jump_target(i, version).is_some_and(|t| t > b && t < end)
+            if k >= b && k < end {
+                return false;
+            }
+            let tgt = bytecode::jump_target(i, version).or_else(|| {
+                if i.op == Op::LFalseSkip || (i.op == Op::LoadBool && i.c != 0) {
+                    Some(k + 2)
+                } else {
+                    None
+                }
+            });
+            tgt.is_some_and(|t| t > b && t < end)
         });
         if !jumps_in {
             starts.entry(b).or_default().push(end);
@@ -750,15 +762,85 @@ fn condition_at(
     let mut start = pc;
     loop {
         let mut q = start;
-        while q < end && q - start < 24 && is_operand_insn(&insns[q], version) {
-            // (An operand given to a named local is a statement; a
-            // metamethod's fallback names its operand, writes nothing.)
-            if !matches!(insns[q].op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg)
-                && local_name_at(proto, insns[q].a, q + 1).is_some()
-            {
-                break;
+        while q < end && q - start < 24 {
+            if is_operand_insn(&insns[q], version) || (!nodes.is_empty() && insns[q].op == Op::Closure) {
+                // (An operand given to a named local is a statement; a
+                // metamethod's fallback names its operand, writes nothing.)
+                if !matches!(insns[q].op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg)
+                    && local_name_at(proto, insns[q].a, q + 1).is_some()
+                {
+                    break;
+                }
+                q += 1;
+                continue;
             }
-            q += 1;
+            // Inline 3-insn `and`/`or` operand value: `TEST/TESTSET r; JMP +1; rhs -> r`.
+            if !nodes.is_empty()
+                && q + 2 < end
+                && matches!(insns[q].op, Op::Test | Op::TestSet)
+                && insns[q + 1].op == Op::Jmp
+                && bytecode::jump_target(&insns[q + 1], version) == Some(q + 3)
+                && is_operand_insn(&insns[q + 2], version)
+                && insns[q + 2].a == insns[q].a
+            {
+                q += 3;
+                continue;
+            }
+            // Inline 4-insn boolean operand value (e.g. `(b < a) ~= true`, `a[2 < 1] == 10`):
+            // `cmp; JMP +1; LOADBOOL/LFALSESKIP; LOADBOOL/LOADTRUE` followed by an operand/test.
+            if !nodes.is_empty()
+                && q + 4 < end
+                && matches!(
+                    insns[q].op,
+                    Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test
+                )
+                && insns[q + 1].op == Op::Jmp
+                && bytecode::jump_target(&insns[q + 1], version) == Some(q + 3)
+                && (insns[q + 2].op == Op::LFalseSkip || (insns[q + 2].op == Op::LoadBool && insns[q + 2].b == 0 && insns[q + 2].c != 0))
+                && (insns[q + 3].op == Op::LoadTrue || (insns[q + 3].op == Op::LoadBool && insns[q + 3].b != 0 && insns[q + 3].c == 0))
+                && insns[q + 2].a == insns[q + 3].a
+                && matches!(
+                    insns[q + 4].op,
+                    Op::Eq | Op::EqK | Op::EqI | Op::Lt | Op::Le | Op::Not | Op::GetTable | Op::GetField | Op::GetI
+                )
+            {
+                q += 4;
+                continue;
+            }
+            // Inline 6-insn `(cmp and/or K)` operand value (e.g. `(2 < 3 and 4) == 4` in Lua 5.1):
+            // `cmp; JMP +2; LOADK/operand; JMP +2; LOADBOOL(0,1); LOADBOOL(1,0)` followed by cmp.
+            if !nodes.is_empty()
+                && q + 6 < end
+                && matches!(insns[q].op, Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI)
+                && insns[q + 1].op == Op::Jmp
+                && bytecode::jump_target(&insns[q + 1], version) == Some(q + 4)
+                && is_operand_insn(&insns[q + 2], version)
+                && insns[q + 3].op == Op::Jmp
+                && bytecode::jump_target(&insns[q + 3], version) == Some(q + 6)
+                && (insns[q + 4].op == Op::LFalseSkip || (insns[q + 4].op == Op::LoadBool && insns[q + 4].b == 0 && insns[q + 4].c != 0))
+                && (insns[q + 5].op == Op::LoadTrue || (insns[q + 5].op == Op::LoadBool && insns[q + 5].b != 0 && insns[q + 5].c == 0))
+                && insns[q + 4].a == insns[q + 5].a
+                && matches!(
+                    insns[q + 6].op,
+                    Op::Eq | Op::EqK | Op::EqI | Op::Lt | Op::Le | Op::Not | Op::GetTable | Op::GetField | Op::GetI
+                )
+            {
+                q += 6;
+                continue;
+            }
+            // Inline 3-insn `cmp; JMP +1; rhs` (e.g. `(2 < 3 and 4) == 4` in Lua 5.1).
+            if !nodes.is_empty()
+                && q + 3 < end
+                && matches!(insns[q].op, Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI)
+                && insns[q + 1].op == Op::Jmp
+                && bytecode::jump_target(&insns[q + 1], version) == Some(q + 3)
+                && is_operand_insn(&insns[q + 2], version)
+                && matches!(insns[q + 3].op, Op::Eq | Op::EqK | Op::EqI | Op::Lt | Op::Le | Op::Not | Op::GetTable | Op::Add | Op::Sub)
+            {
+                q += 3;
+                continue;
+            }
+            break;
         }
         if q + 1 >= end
             || insns[q + 1].op != Op::Jmp
@@ -802,6 +884,25 @@ fn condition_at(
         if backward || exits.len() != 2 {
             continue;
         }
+        // Reject if any proper prefix `run[..m]` reconverges completely at
+        // `run[m].start` (every path through `run[..m]` lands at `run[m].start`),
+        // meaning `run[..m]` is a separate degenerate expression before `run[m..]`.
+        let mut splits = false;
+        for m in 1..k {
+            let next_start = run[m].start;
+            let prefix_reconverges = run[..m].iter().enumerate().all(|(idx, n)| {
+                let fall = if idx + 1 < m { run[idx + 1].start } else { next_start };
+                let ok_t = |t: usize| t == next_start || (idx + 1..m).any(|p| run[p].start == t);
+                ok_t(fall) && ok_t(n.taken)
+            });
+            if prefix_reconverges {
+                splits = true;
+                break;
+            }
+        }
+        if splits {
+            continue;
+        }
         exits.sort_unstable();
         let (lo, hi) = (exits[0], exits[1]);
         // A value: `false` then `true` into one register.
@@ -820,6 +921,8 @@ fn condition_at(
             && is_false(&insns[lo])
             && is_true(&insns[hi])
             && insns[lo].a == insns[hi].a
+            && !label_wanted(lo)
+            && !label_wanted(hi)
         {
             CondUse::Value { reg: insns[lo].a, at: lo }
         } else if exits.contains(&fall_last) {
@@ -840,13 +943,16 @@ fn condition_at(
         // variables elsewhere.
         let temps = match used {
             CondUse::Value { reg, .. } => run[1..].iter().all(|n| {
-                (n.start..n.test).all(|q| matches!(insns[q].op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg) || insns[q].a >= reg)
+                (n.start..n.test).all(|q| {
+                    matches!(insns[q].op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg | Op::Jmp | Op::Eq | Op::Lt | Op::Le)
+                        || insns[q].a >= reg
+                })
             }),
             CondUse::Branch { .. } => false,
         };
         for (i, n) in run.iter().enumerate() {
             if i > 0 {
-                if (n.start..n.test).any(label_wanted) {
+                if (n.start..=n.test + 1).any(label_wanted) {
                     ok = false;
                     break;
                 }
@@ -990,16 +1096,40 @@ fn vtree_text(t: &VTree) -> Option<String> {
         VTree::Ite(c, a, b) => (c, a, b),
     };
     // `c1 ? (c2 ? x : y) : y` is `(c1 and c2) ? x : y`; `c1 ? x : (c2 ? x : y)`
-    // is `(c1 or c2) ? x : y`.
-    if let VTree::Ite(c2, a2, b2) = &**a
-        && **b2 == **b
-    {
-        return vtree_text(&VTree::Ite(Cond::And(Box::new(c.clone()), Box::new(c2.clone())), a2.clone(), b.clone()));
+    // is `(c1 or c2) ? x : y`; and the two mirror cases with `c1` negated:
+    // `c1 ? (c2 ? x : y) : x` is `(not c1 or c2) ? x : y`;
+    // `c1 ? y : (c2 ? x : y)` is `(not c1 and c2) ? x : y`.
+    if let VTree::Ite(c2, a2, b2) = &**a {
+        if **b2 == **b {
+            return vtree_text(&VTree::Ite(
+                Cond::And(Box::new(c.clone()), Box::new(c2.clone())),
+                a2.clone(),
+                b.clone(),
+            ));
+        }
+        if **a2 == **b {
+            return vtree_text(&VTree::Ite(
+                Cond::Or(Box::new(c.clone().not()), Box::new(c2.clone())),
+                a2.clone(),
+                b2.clone(),
+            ));
+        }
     }
-    if let VTree::Ite(c2, a2, b2) = &**b
-        && **a2 == **a
-    {
-        return vtree_text(&VTree::Ite(Cond::Or(Box::new(c.clone()), Box::new(c2.clone())), a.clone(), b2.clone()));
+    if let VTree::Ite(c2, a2, b2) = &**b {
+        if **a2 == **a {
+            return vtree_text(&VTree::Ite(
+                Cond::Or(Box::new(c.clone()), Box::new(c2.clone())),
+                a.clone(),
+                b2.clone(),
+            ));
+        }
+        if **b2 == **a {
+            return vtree_text(&VTree::Ite(
+                Cond::And(Box::new(c.clone().not()), Box::new(c2.clone())),
+                a2.clone(),
+                b2.clone(),
+            ));
+        }
     }
     let x = vtree_text(a)?;
     let y = vtree_text(b)?;
@@ -1010,12 +1140,33 @@ fn vtree_text(t: &VTree) -> Option<String> {
         Cond::Atom(s) => Some(s.clone()),
         _ => None,
     };
-    // `x ? x : y` is `x or y`; `x ? y : x` is `x and y`.
+    fn cond_ends_with_or_atom(c: &Cond, name: &str) -> bool {
+        match c {
+            Cond::Atom(s) => s == name,
+            Cond::Or(_, r) => cond_ends_with_or_atom(r, name),
+            _ => false,
+        }
+    }
+    fn cond_ends_with_and_atom(c: &Cond, name: &str) -> bool {
+        match c {
+            Cond::Atom(s) => s == name,
+            Cond::And(_, r) => cond_ends_with_and_atom(r, name),
+            _ => false,
+        }
+    }
+    // `x ? x : y` is `x or y`; `(c1 and x) ? x : y` is `(c1 and x) or y`.
+    // `x ? y : x` is `x and y`; `(c1 or y) ? x : y` is `(c1 or y) and x`.
     if atom(c).as_deref() == Some(x.as_str()) {
         return Some(binop(&x, "or", &y));
     }
     if atom(c).as_deref() == Some(y.as_str()) {
         return Some(binop(&y, "and", &x));
+    }
+    if cond_ends_with_and_atom(c, &x) {
+        return Some(binop(&c.text(), "or", &y));
+    }
+    if cond_ends_with_or_atom(c, &y) {
+        return Some(binop(&c.text(), "and", &x));
     }
     // `(c and x) ? x : y` is `c and x or y`.
     if let Cond::And(c1, c2) = c
@@ -1118,7 +1269,11 @@ fn value_at(
     // Its register: the one the last instruction before `p` gives a value,
     // or a `TESTSET` there gives one (`max = c and math.max(max, k) or max`:
     // `TESTSET max r; JMP p`).
-    let last = if insns[p - 1].op == Op::ExtraArg { p.checked_sub(2)? } else { p - 1 };
+    let last = if matches!(insns[p - 1].op, Op::ExtraArg | Op::MmBin | Op::MmBinI | Op::MmBinK) {
+        p.checked_sub(2)?
+    } else {
+        p - 1
+    };
     let li = &insns[last];
     let testset_last = li.op == Op::Jmp
         && bytecode::jump_target(li, version) == Some(p)
@@ -1133,7 +1288,9 @@ fn value_at(
     } else {
         li.a
     };
-    // (A named local written in it is a statement, not a value.)
+    // (A named local — or in stripped code, any live register `!= reg` read
+    // after `p` — written inside `pc..p` means this is a statement block,
+    // not a single-value expression for `reg`.)
     for (k, i) in insns.iter().enumerate().take(p).skip(pc) {
         let writes_a = !matches!(
             i.op,
@@ -1157,7 +1314,11 @@ fn value_at(
                 | Op::MmBinI
                 | Op::MmBinK
         );
-        if writes_a && local_name_at(proto, i.a, k + 1).is_some() && i.a != reg {
+        if writes_a
+            && i.a != reg
+            && (local_name_at(proto, i.a, k + 1).is_some()
+                || (proto.local_vars.is_empty() && read_later(proto, version, p - 1, i.a)))
+        {
             return None;
         }
     }
@@ -1175,7 +1336,9 @@ fn value_at(
         None
     };
     let mut budget = 400usize;
-    let tree = value_tree(proto, version, insns, pc, p, reg, before, regs.clone(), declared, materialized, &mut budget)?;
+    let mut val_mat = materialized.clone();
+    val_mat.remove(&reg);
+    let tree = value_tree(proto, version, insns, pc, p, reg, before, regs.clone(), declared, &val_mat, &mut budget)?;
     if !matches!(tree, VTree::Ite(..)) {
         return None;
     }
@@ -1537,9 +1700,18 @@ fn decompile_proto_lines(proto: &LuaProto, version: LuaVersion, indent: &str) ->
     };
     let (mut lines, used) = pass(HashSet::new());
     if !used.is_empty() {
-        lines = pass(used).0;
+        let (lines2, used2) = pass(used.clone());
+        if used2.is_subset(&used) {
+            lines = lines2;
+        } else {
+            let all: HashSet<usize> = used.union(&used2).copied().collect();
+            lines = pass(all).0;
+        }
     }
     polish_lua_lines(&mut lines);
+    if version == LuaVersion::V51 {
+        polish_lua51_forward_gotos(&mut lines);
+    }
     if top {
         DONE.with(|d| d.borrow_mut().clear());
     } else {
@@ -1566,6 +1738,44 @@ fn decompile_proto_lines_once(proto: &LuaProto, version: LuaVersion, indent: &st
     }
 
     let mut out = Vec::new();
+    // In Lua 5.1, `local a, b` at the start of a function omits `LOADNIL`
+    // because the VM zero-initializes stack slots on entry (`start_pc == 0`).
+    if version == LuaVersion::V51 {
+        let first_reg = if proto.needs_arg { proto.num_params + 1 } else { proto.num_params };
+        if !proto.local_vars.is_empty() {
+            for r in first_reg..proto.max_stack_size {
+                if let Some(name) = local_name_at(proto, r, 0)
+                    && declared_locals.insert(name.clone())
+                {
+                    out.push(format!("{indent}local {name} = nil"));
+                    regs.insert(r, RegState::local(name));
+                }
+            }
+        } else {
+            // Stripped Lua 5.1: any register >= `first_reg` that is read before
+            // being written starts as an uninitialized `local vR = nil` (otherwise
+            // it would accidentally resolve to an outer chunk's local or global).
+            for r in first_reg..proto.max_stack_size {
+                let mut read_before_write = false;
+                for ins in &insns {
+                    if reg_use_in(proto, ins, r, version) == RegUse::Reads {
+                        read_before_write = true;
+                        break;
+                    }
+                    if writes_reg(ins, r, version) {
+                        break;
+                    }
+                }
+                if read_before_write {
+                    let vname = reg_var(proto, r);
+                    if declared_locals.insert(vname.clone()) {
+                        out.push(format!("{indent}local {vname} = nil"));
+                        regs.insert(r, RegState::local(vname));
+                    }
+                }
+            }
+        }
+    }
     emit_range(
         proto,
         version,
@@ -1614,11 +1824,32 @@ fn return_last_in_block(mut lines: Vec<String>) -> Vec<String> {
         }
     }
     // A statement that starts with `(` (`(Message or print)("x")`) would
-    // continue the one before as a call: `;` first.
-    for l in &mut lines {
-        let ind = indent_of(l);
-        if l[ind..].starts_with('(') {
-            l.insert(ind, ';');
+    // continue the one before as a call: `;` first (5.2+), or `;` at the end
+    // of the previous statement in Lua 5.1 (which has no empty `;` statement).
+    let is_v51 = VERSION.with(|v| v.get()) == Some(LuaVersion::V51);
+    for i in 0..lines.len() {
+        let ind = indent_of(&lines[i]);
+        if lines[i][ind..].starts_with('(') {
+            if is_v51 {
+                if i > 0 {
+                    let prev = lines[i - 1].trim();
+                    let needs_semi = !prev.is_empty()
+                        && !prev.starts_with("--")
+                        && !prev.ends_with(';')
+                        && !prev.ends_with("::")
+                        && !prev.ends_with(" then")
+                        && !prev.ends_with(" do")
+                        && prev != "do"
+                        && prev != "else"
+                        && prev != "repeat"
+                        && !prev.ends_with("function()");
+                    if needs_semi {
+                        lines[i - 1].push(';');
+                    }
+                }
+            } else {
+                lines[i].insert(ind, ';');
+            }
         }
     }
     lines
@@ -1639,16 +1870,30 @@ fn collapse_elseif(lines: Vec<String>) -> Vec<String> {
                 if let Some(rel_end) = lines[i + 2..].iter().position(|l| l == &end_line) {
                     let outer_end = i + 2 + rel_end;
                     if outer_end > i + 2 && lines[outer_end - 1] == inner_end_line {
-                        out.push(format!("{indent}elseif {cond_then}"));
-                        // Dedent inner lines by 4 spaces and recurse
-                        let mut inner: Vec<String> = lines[i + 2..outer_end - 1]
-                            .iter()
-                            .map(|l| l.strip_prefix("    ").unwrap_or(l).to_string())
-                            .collect();
-                        inner.push(end_line);
-                        out.extend(collapse_elseif(inner));
-                        i = outer_end + 1;
-                        continue;
+                        // Verify `lines[outer_end - 1]` actually closes `lines[i + 1]`
+                        // (not a later statement such as `K[#K + 1] = function() end`).
+                        let mut d = 1i32;
+                        let mut single_if = true;
+                        for (k, l) in lines.iter().enumerate().take(outer_end - 1).skip(i + 2) {
+                            d += lua_block_delta(l.trim());
+                            if d <= 0 {
+                                let _ = k;
+                                single_if = false;
+                                break;
+                            }
+                        }
+                        if single_if && d == 1 {
+                            out.push(format!("{indent}elseif {cond_then}"));
+                            // Dedent inner lines by 4 spaces and recurse
+                            let mut inner: Vec<String> = lines[i + 2..outer_end - 1]
+                                .iter()
+                                .map(|l| l.strip_prefix("    ").unwrap_or(l).to_string())
+                                .collect();
+                            inner.push(end_line);
+                            out.extend(collapse_elseif(inner));
+                            i = outer_end + 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1813,17 +2058,26 @@ fn reg_use_in(proto: &LuaProto, i: &Insn, r: u8, version: LuaVersion) -> RegUse 
     reg_use(i, r, version)
 }
 
-/// Whether register `r` is read after `pc` before it's written again, as
-/// far as the code runs straight on (a jump or test ends the look: not
-/// known, taken as not read).
+/// Whether register `r` is read on any reachable path after `pc` before it
+/// is overwritten (bounded DFS over `successors`).
 fn read_later(proto: &LuaProto, version: LuaVersion, pc: usize, r: u8) -> bool {
-    for k in pc + 1..proto.code.len().min(pc + 256) {
-        let i = bytecode::decode_insn(k, proto.code[k], version);
-        match reg_use_in(proto, &i, r, version) {
-            RegUse::Reads => return true,
-            RegUse::Writes | RegUse::Stops => return false,
-            RegUse::Neither => {}
+    let mut todo: Vec<usize> = vec![pc + 1];
+    let mut seen: HashSet<usize> = HashSet::new();
+    while let Some(k) = todo.pop() {
+        if k >= proto.code.len() || !seen.insert(k) {
+            continue;
         }
+        if seen.len() > 2048 {
+            return true;
+        }
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if reg_use_in(proto, &i, r, version) == RegUse::Reads {
+            return true;
+        }
+        if writes_reg(&i, r, version) {
+            continue;
+        }
+        todo.extend(successors(&i, version));
     }
     false
 }
@@ -1859,7 +2113,14 @@ fn assign_reg(
             val.to_string()
         }
     };
-    if let Some(lname) = local_name_at(proto, reg, pc + 1).or_else(|| local_name_at(proto, reg, pc)) {
+    let existing_loop_var = regs
+        .get(&reg)
+        .filter(|st| st.expr == format!("i{reg}") && declared.contains(&st.expr))
+        .map(|st| st.expr.clone());
+    if let Some(lname) = local_name_at(proto, reg, pc + 1)
+        .or_else(|| local_name_at(proto, reg, pc))
+        .or(existing_loop_var)
+    {
         write_first(proto, regs, declared, out, indent, &lname, pc, Some(reg));
         let e = indent_multiline(&expr, indent);
         if declared.insert(lname.clone()) {
@@ -1907,11 +2168,12 @@ fn write_first(
     let mut stale: Vec<u8> = regs
         .iter()
         .filter(|(r, st)| {
+            let undeclared_local = local_name_at(proto, **r, pc).is_none_or(|n| !declared.contains(&n));
             Some(**r) != except
                 && st.closure_proto.is_none()
                 && st.method_self.is_none()
                 && st.expr != reg_var(proto, **r)
-                && local_name_at(proto, **r, pc).is_none()
+                && undeclared_local
                 // (`_ENV` given another table: every global read so far,
                 // written as a bare name, reads it.)
                 && (name == "_ENV" || reads_name(&read_reg(proto, regs, **r, pc), name))
@@ -1922,8 +2184,8 @@ fn write_first(
         .collect();
     stale.sort_unstable();
     for r in stale {
-        let vname = reg_var(proto, r);
-        if regs.get(&r).is_some_and(|st| st.expr == vname) {
+        let vname = local_name_at(proto, r, pc).unwrap_or_else(|| reg_var(proto, r));
+        if regs.get(&r).is_some_and(|st| st.expr == vname) && declared.contains(&vname) {
             // (Written already, by the step for one written before it.)
             continue;
         }
@@ -2087,6 +2349,7 @@ fn writes_reg(i: &Insn, r: u8, version: LuaVersion) -> bool {
     match i.op {
         Op::ForPrep | Op::ForLoop => return r >= i.a && r <= i.a.saturating_add(3),
         Op::TForCall => return r > i.a.saturating_add(2),
+        Op::TForLoop if version == LuaVersion::V51 => return r > i.a.saturating_add(2),
         _ => {}
     }
     match reg_use(i, r, version) {
@@ -2259,6 +2522,219 @@ fn declared_var(proto: &LuaProto, r: u8, expr: &str) -> bool {
     expr == reg_var(proto, r)
 }
 
+/// Wrap a stripped `do ... end` block for upvalue-captured registers `>= close_a`
+/// when `Op::Close` (Lua 5.4) or `Op::Jmp A>0, 0` (Lua 5.3) closes them, so later
+/// reuse of those registers in the outer scope doesn't overwrite captured upvalues.
+#[allow(clippy::too_many_arguments)]
+fn close_upval_block(
+    proto: &LuaProto,
+    close_a: u8,
+    indent: &str,
+    open_upvals: &mut Vec<(u8, usize)>,
+    out_at: &mut HashMap<usize, usize>,
+    regs: &mut HashMap<u8, RegState>,
+    declared: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let closed: Vec<(u8, usize)> = open_upvals
+        .iter()
+        .copied()
+        .filter(|(r, at)| *r >= close_a && *at < out.len())
+        .collect();
+    open_upvals.retain(|(r, _)| *r < close_a);
+    let Some(mut at) = closed.iter().map(|(_, a)| *a).min() else {
+        return;
+    };
+    if out[at..].iter().any(|l| l.lines().any(|l| l.trim_start().starts_with("::"))) {
+        return;
+    }
+    // Verify `out[at..]` is block-balanced at `indent` (never crosses an `else`/`elseif`
+    // or leaves an unclosed block before `end`).
+    {
+        let mut d = 0i32;
+        for line in &out[at..] {
+            for sub in line.lines() {
+                let st = sub.trim();
+                if d == 0 && (st == "else" || st.starts_with("elseif ")) {
+                    return;
+                }
+                d += lua_block_delta(st);
+                if d < 0 {
+                    return;
+                }
+            }
+        }
+        if d != 0 {
+            return;
+        }
+    }
+    // Ensure every closed upvalue register's defining line inside `out[at..]`
+    // starts with `local ` so it shadows any earlier outer declaration.
+    for &(r, r_at) in &closed {
+        let vname = reg_var(proto, r);
+        let plain = format!("{indent}{vname} = ");
+        if let Some(rest) = out[r_at].strip_prefix(&plain) {
+            out[r_at] = format!("{indent}local {vname} = {rest}");
+        }
+    }
+    // Hoist any `local vK = ...` or bare `local vK` (e.g. hoisted from a nested
+    // `do ... end`) for outer registers `K < close_a` out of the `do ... end`
+    // block so they stay visible after `end`.
+    let mut hoisted: Vec<String> = Vec::new();
+    let mut remove_idxs: Vec<usize> = Vec::new();
+    let local_prefix = format!("{indent}local ");
+    for (idx, l) in out.iter_mut().enumerate().skip(at) {
+        if let Some(rest) = l.strip_prefix(&local_prefix) {
+            if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                let lhs_trim = lhs.trim();
+                let outer_reg = lhs_trim
+                    .strip_prefix('v')
+                    .and_then(|d| d.parse::<u8>().ok())
+                    .is_some_and(|r| r < close_a);
+                if outer_reg {
+                    hoisted.push(format!("{indent}local {lhs_trim}"));
+                    *l = format!("{indent}{lhs_trim} = {rhs}");
+                }
+            } else {
+                let lhs_trim = rest.trim();
+                let outer_reg = lhs_trim
+                    .strip_prefix('v')
+                    .and_then(|d| d.parse::<u8>().ok())
+                    .is_some_and(|r| r < close_a);
+                if outer_reg {
+                    hoisted.push(format!("{indent}local {lhs_trim}"));
+                    remove_idxs.push(idx);
+                }
+            }
+        }
+    }
+    for idx in remove_idxs.into_iter().rev() {
+        out.remove(idx);
+    }
+    for l in &mut out[at..] {
+        *l = l
+            .lines()
+            .map(|l| if l.is_empty() { String::new() } else { format!("    {l}") })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let shift = hoisted.len() + 1;
+    if !hoisted.is_empty() {
+        let n = hoisted.len();
+        out.splice(at..at, hoisted);
+        at += n;
+    }
+    out.insert(at, format!("{indent}do"));
+    out.push(format!("{indent}end"));
+    for n in out_at.values_mut().filter(|n| **n > at.saturating_sub(shift - 1)) {
+        *n += shift;
+    }
+    // Bump any surviving outer `open_upvals` indices that were at or after `at`.
+    for (_, u_at) in open_upvals.iter_mut() {
+        if *u_at >= at.saturating_sub(shift - 1) {
+            *u_at += shift;
+        }
+    }
+    for r in close_a..=proto.max_stack_size {
+        regs.remove(&r);
+        declared.remove(&reg_var(proto, r));
+    }
+}
+
+/// In stripped bytecode, a register closed by `CLOSE` (or Lua 5.3 `JMP` with
+/// `A > 0`) inside a loop and captured as an `instack` upvalue by a `CLOSURE`
+/// inside that loop is a per-iteration `local` variable. Removing it from
+/// `declared` ensures its first assignment inside the loop emits `local vR = ...`
+/// so each iteration gets a fresh upvalue cell instead of mutating an outer one.
+fn unscope_closed_loop_upvalues(
+    proto: &LuaProto,
+    version: LuaVersion,
+    insns: &[Insn],
+    from: usize,
+    to: usize,
+    declared: &mut HashSet<String>,
+) {
+    if !proto.local_vars.is_empty() || version == LuaVersion::V51 || from > to {
+        return;
+    }
+    let slice = &insns[from..=to.min(insns.len().saturating_sub(1))];
+    let min_close = slice
+        .iter()
+        .filter_map(|i| {
+            if i.op == Op::Close {
+                Some(i.a)
+            } else if version == LuaVersion::V53 && i.op == Op::Jmp && i.a > 0 {
+                Some(i.a - 1)
+            } else {
+                None
+            }
+        })
+        .min();
+    let Some(min_close) = min_close else {
+        return;
+    };
+    let mut captured: HashSet<u8> = HashSet::new();
+    for i in slice {
+        if i.op == Op::Closure
+            && let Some(child) = proto.protos.get(i.bx as usize)
+        {
+            for u in &child.upvalues {
+                if u.instack && u.idx >= min_close {
+                    captured.insert(u.idx);
+                }
+            }
+        }
+    }
+    for r in captured {
+        // Only unscope if `r` is written before it is read in this loop body
+        // (and not read after the loop).
+        let mut written_first = false;
+        for i in slice {
+            if reg_use_in(proto, i, r, version) == RegUse::Reads {
+                break;
+            }
+            if writes_reg(i, r, version) {
+                written_first = true;
+                break;
+            }
+        }
+        if written_first && !read_later(proto, version, to, r) {
+            declared.remove(&reg_var(proto, r));
+        }
+    }
+}
+
+/// Flush any register holding a deferred table constructor (`table_elems.is_some()`)
+/// before entering a loop, so table mutations inside the loop aren't folded into
+/// the loop's cloned `body_regs` and discarded on loop exit.
+fn flush_deferred_tables(
+    proto: &LuaProto,
+    version: LuaVersion,
+    regs: &mut HashMap<u8, RegState>,
+    declared: &mut HashSet<String>,
+    out: &mut Vec<String>,
+    indent: &str,
+    pc: usize,
+) {
+    if NO_NAMES.with(|n| n.get()) {
+        return;
+    }
+    let cur_insn = proto.code.get(pc).map(|&w| bytecode::decode_insn(pc, w, version));
+    let mut pending: Vec<u8> = regs
+        .iter()
+        .filter(|(r, st)| {
+            st.table_elems.is_some()
+                && cur_insn.as_ref().is_none_or(|ci| !writes_reg(ci, **r, version))
+                && read_later(proto, version, pc, **r)
+        })
+        .map(|(&r, _)| r)
+        .collect();
+    pending.sort_unstable();
+    for r in pending {
+        table_written_out(proto, regs, declared, out, indent, r, pc);
+    }
+}
+
 /// The table being built in register `t` written out to its variable
 /// (`local v13 = { ... }`), so what follows stores into it.
 #[allow(clippy::too_many_arguments)]
@@ -2338,6 +2814,7 @@ fn successors(i: &Insn, version: LuaVersion) -> Vec<usize> {
         Op::Jmp => target.into_iter().collect(),
         Op::ForPrep if version != LuaVersion::V54 => target.into_iter().collect(),
         Op::TForPrep => target.into_iter().collect(),
+        Op::TForLoop if version == LuaVersion::V51 => vec![next, next + 1],
         Op::ForPrep | Op::ForLoop | Op::TForLoop => {
             let mut v = vec![next];
             v.extend(target);
@@ -2357,8 +2834,160 @@ fn successors(i: &Insn, version: LuaVersion) -> Vec<usize> {
 /// test before (`read_again`), where it can stand in its reader. A
 /// constructor of more than 50 values loads each batch into the same
 /// registers: as variables, every batch read the last one's values.
+/// Whether the `CLOSURE` instruction at `closure_pc` captures register `r` as
+/// an `instack` upvalue (works for Lua 5.1 pseudo-`MOVE` upvals and 5.2–5.4).
+fn closure_captures_reg(proto: &LuaProto, version: LuaVersion, closure_pc: usize, r: u8) -> bool {
+    let ci = bytecode::decode_insn(closure_pc, proto.code[closure_pc], version);
+    if ci.op != Op::Closure {
+        return false;
+    }
+    let Some(child) = proto.protos.get(ci.bx as usize) else {
+        return false;
+    };
+    if version == LuaVersion::V51 {
+        let nups = child.upvalues.len();
+        (1..=nups).any(|k| {
+            proto.code.get(closure_pc + k).is_some_and(|&w| {
+                let pi = bytecode::decode_insn(closure_pc + k, w, version);
+                pi.op == Op::Move && pi.b == r as u16
+            })
+        })
+    } else {
+        child.upvalues.iter().any(|u| u.instack && u.idx == r)
+    }
+}
+
 fn const_kept(proto: &LuaProto, version: LuaVersion, pc: usize, r: u8) -> bool {
-    read_again(proto, version, pc, r)
+    if read_again(proto, version, pc, r) {
+        return true;
+    }
+    let ever_captured = if version == LuaVersion::V51 {
+        (0..proto.code.len()).any(|k| closure_captures_reg(proto, version, k, r))
+    } else {
+        proto
+            .protos
+            .iter()
+            .any(|p| p.upvalues.iter().any(|u| u.instack && u.idx == r))
+    };
+    if !ever_captured {
+        return false;
+    }
+    // Check if an earlier CLOSURE already captured `r` as an upvalue.
+    let captured_earlier = (0..pc).any(|k| closure_captures_reg(proto, version, k, r));
+    // Scan forward to the first read or write of `r`:
+    // - If a CLOSURE captures `r`, the constant cannot be inlined into it.
+    // - If `r` was already captured by an earlier closure and a side-effecting
+    //   instruction (call, table/global access) runs before `r` is read, that
+    //   closure may mutate `r`, so `r` must be materialized as a variable.
+    let mut saw_effect = false;
+    for k in pc + 1..proto.code.len().min(pc + 256) {
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if i.op == Op::Closure && closure_captures_reg(proto, version, k, r) {
+            return true;
+        }
+        match reg_use_in(proto, &i, r, version) {
+            RegUse::Reads => {
+                if i.op == Op::Closure {
+                    return true;
+                }
+                return captured_earlier && saw_effect;
+            }
+            RegUse::Writes | RegUse::Stops => return false,
+            RegUse::Neither => {
+                if matches!(
+                    i.op,
+                    Op::Call
+                        | Op::TailCall
+                        | Op::SetTable
+                        | Op::SetField
+                        | Op::SetI
+                        | Op::SetTabUp
+                        | Op::SetGlobal
+                        | Op::GetTable
+                        | Op::GetField
+                        | Op::GetI
+                        | Op::GetTabUp
+                        | Op::GetGlobal
+                ) {
+                    saw_effect = true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `GETTABUP` / `GETGLOBAL` / `GETUPVAL` into register `r` at `pc`
+/// (within `emit_range`'s current `..end` slice) should materialize as a
+/// variable assignment rather than staying an inline temporary expression.
+fn global_load_kept(
+    proto: &LuaProto,
+    version: LuaVersion,
+    pc: usize,
+    end: usize,
+    r: u8,
+    already_var: bool,
+) -> bool {
+    let open = |i: &Insn| {
+        matches!(i.op, Op::Call | Op::TailCall | Op::Return | Op::SetList) && i.b == 0 && r > i.a
+    };
+    let mut todo: Vec<usize> = vec![pc + 1];
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut reader: Option<usize> = None;
+    let mut saw_effect_before_read = false;
+    while let Some(k) = todo.pop() {
+        if k >= proto.code.len() || !seen.insert(k) {
+            continue;
+        }
+        if seen.len() > 2048 {
+            return true;
+        }
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if i.op == Op::Closure && closure_captures_reg(proto, version, k, r) {
+            return true;
+        }
+        if !open(&i) && reg_use_in(proto, &i, r, version) == RegUse::Reads {
+            // Read outside the current structured block (`pc + 1 .. end`) means
+            // the value escapes a branch/loop and must be materialized before
+            // the branch's local `regs` map is discarded.
+            if k < pc || k >= end {
+                return true;
+            }
+            if let Some(prev) = reader {
+                if prev != k {
+                    return true;
+                }
+            } else {
+                reader = Some(k);
+            }
+            if writes_reg(&i, r, version) {
+                continue;
+            }
+        } else if writes_reg(&i, r, version) {
+            continue;
+        } else if reader.is_none()
+            && matches!(
+                i.op,
+                Op::Call
+                    | Op::TailCall
+                    | Op::SetTable
+                    | Op::SetField
+                    | Op::SetI
+                    | Op::SetTabUp
+                    | Op::SetGlobal
+            )
+        {
+            saw_effect_before_read = true;
+        }
+        todo.extend(successors(&i, version));
+    }
+    if already_var && (reader.is_none() || saw_effect_before_read) {
+        let captured_earlier = (0..pc).any(|k| closure_captures_reg(proto, version, k, r));
+        if captured_earlier {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the table being built in register `r` gets more of its
@@ -2417,6 +3046,10 @@ fn emit_range(
     VERSION.with(|v| v.set(Some(version)));
     // The `<close>` variables open here: register and line.
     let mut tbcs: Vec<(u8, usize)> = Vec::new();
+    // Stripped mode: registers captured as `instack` upvalues by a `CLOSURE`
+    // here, paired with the `out` line index where each was assigned. Closed
+    // into a `do ... end` block on `Op::Close` (5.4) or `Op::Jmp A>0,0` (5.3).
+    let mut open_upvals: Vec<(u8, usize)> = Vec::new();
     // The lines written by the time each instruction was reached (after
     // its label): a loop back to it must run them all again.
     let mut out_at: HashMap<usize, usize> = HashMap::new();
@@ -2469,7 +3102,7 @@ fn emit_range(
         if !NO_NAMES.with(|n| n.get()) {
             for (reg, name) in locals_starting_at(proto, pc) {
                 if let Some(st) = regs.get(&reg)
-                    && st.expr != name
+                    && (st.expr != name || !declared.contains(&name))
                 {
                     let v = read_reg(proto, regs, reg, pc);
                     let kw = if declared.insert(name.clone()) { "local " } else { "" };
@@ -2479,7 +3112,9 @@ fn emit_range(
             }
         }
         if let Some(&last) = back_to.get(&pc) {
+            flush_deferred_tables(proto, version, regs, declared, out, indent, pc);
             loop_values_first(proto, version, insns, pc, last, None, regs, declared, out, indent);
+            unscope_closed_loop_upvalues(proto, version, insns, pc, last, declared);
         }
         if label_here(pc) {
             // A loop by a `goto` back, its jump back not a test's: `while
@@ -2549,11 +3184,13 @@ fn emit_range(
                     format!(", {step}")
                 };
                 loop_values_first(proto, version, insns, pc + 1, forloop_pc, Some(a), regs, declared, out, indent);
+                flush_deferred_tables(proto, version, regs, declared, out, indent, pc);
                 out.push(format!("{indent}for {ivar} = {init}, {limit}{step_str} do"));
                 let mut body_regs = regs.clone();
                 body_regs.insert(a + 3, RegState::local(ivar.clone()));
                 let mut body_decl = declared.clone();
                 body_decl.insert(ivar);
+                unscope_closed_loop_upvalues(proto, version, insns, pc + 1, body_end.saturating_sub(1), &mut body_decl);
                 emit_range(
                     proto,
                     version,
@@ -2599,8 +3236,29 @@ fn emit_range(
         };
         if let Some((a, tfor_pc, nvars, after_loop)) = gen_for {
             loop_values_first(proto, version, insns, pc + 1, after_loop.min(end).saturating_sub(1), Some(a), regs, declared, out, indent);
-            let iter_expr = read_reg(proto, regs, a, pc);
+            let iter_first = read_reg(proto, regs, a, pc);
+            let iter_expr = if !iter_first.is_empty()
+                && iter_first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && (regs.contains_key(&(a + 1)) || regs.contains_key(&(a + 2)))
+            {
+                let n_ctrl = if version == LuaVersion::V54 { 4 } else { 3 };
+                let mut parts = vec![iter_first];
+                for k in 1..n_ctrl {
+                    if regs.contains_key(&(a + k)) {
+                        parts.push(read_reg(proto, regs, a + k, pc));
+                    } else {
+                        parts.push("nil".into());
+                    }
+                }
+                while parts.len() > 1 && parts.last().is_some_and(|s| s == "nil") {
+                    parts.pop();
+                }
+                parts.join(", ")
+            } else {
+                iter_first
+            };
             let base_var = if version == LuaVersion::V54 { a + 4 } else { a + 3 };
+            flush_deferred_tables(proto, version, regs, declared, out, indent, pc);
             let mut vars = Vec::new();
             let mut body_regs = regs.clone();
             let mut body_decl = declared.clone();
@@ -2611,6 +3269,7 @@ fn emit_range(
                 body_decl.insert(vn.clone());
                 vars.push(vn);
             }
+            unscope_closed_loop_upvalues(proto, version, insns, pc + 1, tfor_pc.saturating_sub(1), &mut body_decl);
             let after_loop = after_loop.min(end);
             out.push(format!("{indent}for {} in {iter_expr} do", vars.join(", ")));
             emit_range(
@@ -2641,19 +3300,31 @@ fn emit_range(
             && insns[pc + 1].op == Op::Jmp
             && let Some((reg, expr, p)) = value_at(proto, version, insns, pc, end, materialized, regs, declared)
         {
-            let at = if insns[p - 1].op == Op::ExtraArg { p - 2 } else { p - 1 };
-            assign_reg(proto, regs, declared, out, indent, reg, expr, at, false);
+            let at = if matches!(insns[p - 1].op, Op::ExtraArg | Op::MmBin | Op::MmBinI | Op::MmBinK) {
+                p - 2
+            } else {
+                p - 1
+            };
+            let already_var = regs
+                .get(&reg)
+                .is_some_and(|st| st.expr == reg_var(proto, reg) && declared.contains(&st.expr));
+            let mat = proto.local_vars.is_empty()
+                && materialized.contains(&reg)
+                && (already_var || (has_call(&expr) && read_again(proto, version, at, reg)));
+            assign_reg(proto, regs, declared, out, indent, reg, expr, at, mat);
             pc = p;
             continue;
         }
 
         // 2b. Short-circuit `or` / `and` via `TESTSET A B k; JMP skip; <load rhs into A>`
         // or `TEST A k; JMP skip; <load rhs into A>` (e.g. `step or 1`, `self.items[name] or 0`).
+        // Do not swallow `pc + 2` if a jump targets it directly (`label_wanted(pc + 2)`).
         if matches!(insn.op, Op::TestSet | Op::Test)
             && pc + 2 < end
             && insns[pc + 1].op == Op::Jmp
             && let Some(skip_pc) = bytecode::jump_target(&insns[pc + 1], version)
             && skip_pc == pc + 3
+            && !label_wanted(pc + 2)
         {
             let rhs_insn = &insns[pc + 2];
             let dst = insn.a;
@@ -2688,6 +3359,13 @@ fn emit_range(
             if let Some(rhs) = rhs_opt {
                 let lhs = read_reg(proto, regs, lhs_reg, pc);
                 let op_word = if is_or { "or" } else { "and" };
+                let chained_test = insns
+                    .get(skip_pc)
+                    .is_some_and(|n| matches!(n.op, Op::Test | Op::TestSet) && n.a == dst);
+                let mat = !chained_test
+                    && proto.local_vars.is_empty()
+                    && materialized.contains(&dst)
+                    && read_again(proto, version, pc + 2, dst);
                 assign_reg(
                     proto,
                     regs,
@@ -2697,11 +3375,40 @@ fn emit_range(
                     dst,
                     format!("({lhs} {op_word} {rhs})"),
                     pc + 2,
-                    false,
+                    mat,
                 );
                 pc = skip_pc;
                 continue;
             }
+        }
+
+        // 2c. Standalone `TESTSET A B k; JMP target`: when `R[B]`'s truthiness
+        // matches `k`, assign `R[A] = R[B]` and jump to `target` (never drop
+        // the assignment even if fallthrough also jumps to `target`, e.g.
+        // `v = k and k .. v or v` in a loop).
+        if insn.op == Op::TestSet
+            && insn.a != insn.b as u8
+            && pc + 1 < end
+            && insns[pc + 1].op == Op::Jmp
+            && let Some(tgt) = bytecode::jump_target(&insns[pc + 1], version)
+        {
+            let dst = local_name_at(proto, insn.a, pc + 2)
+                .unwrap_or_else(|| reg_var(proto, insn.a));
+            // Flush any deferred expression/call reading `dst` before `TestSet` mutates it.
+            write_first(proto, regs, declared, out, indent, &dst, pc, Some(insn.a));
+            let src = read_reg(proto, regs, insn.b as u8, pc);
+            let k = if version == LuaVersion::V54 { insn.k } else { insn.c != 0 };
+            let cond = if k { src.clone() } else { format!("not ({src})") };
+            if Some(tgt) == break_target {
+                out.push(format!("{indent}if {cond} then {dst} = {src}; break end"));
+            } else if tgt != pc + 2 {
+                note_goto(tgt);
+                out.push(format!("{indent}if {cond} then {dst} = {src}; goto L_{tgt} end"));
+            } else {
+                out.push(format!("{indent}if {cond} then {dst} = {src} end"));
+            }
+            pc += 2;
+            continue;
         }
 
         // 3. Conditional branch (`EQ`/`LT`/`LE`/`EQK`/`EQI`/`LTI`/`LEI`/`GTI`/`GEI`/`TEST` followed by `JMP`),
@@ -2714,28 +3421,51 @@ fn emit_range(
             let (body, skip_pc) = match cl.used {
                 CondUse::Value { reg, at } => {
                     // `r = <tests>` (`LFALSESKIP r`, `LOADTRUE r`).
-                    assign_reg(proto, regs, declared, out, indent, reg, cl.cond.text(), at + 1, false);
+                    let mat = proto.local_vars.is_empty()
+                        && materialized.contains(&reg)
+                        && read_again(proto, version, at + 1, reg);
+                    assign_reg(proto, regs, declared, out, indent, reg, cl.cond.text(), at + 1, mat);
                     pc = at + 2;
                     continue;
                 }
                 CondUse::Branch { body, other } => (body, other),
             };
             let cond = cl.cond.text();
+            let is_uncond_jmp_at = |idx: usize| -> bool {
+                insns[idx].op == Op::Jmp
+                    && !(idx > body
+                        && matches!(
+                            insns[idx - 1].op,
+                            Op::Test
+                                | Op::TestSet
+                                | Op::Eq
+                                | Op::Lt
+                                | Op::Le
+                                | Op::EqK
+                                | Op::EqI
+                                | Op::LtI
+                                | Op::LeI
+                                | Op::GtI
+                                | Op::GeI
+                        ))
+            };
             // Check for `while (cond) do ... end`: `insns[skip_pc - 1]` is
             // `JMP` back to where the condition starts being worked out:
             // nothing written since (`goto doagain` to a loop's start
             // further up is no `while`).
             if skip_pc > body
                 && skip_pc <= end
-                && insns[skip_pc - 1].op == Op::Jmp
+                && is_uncond_jmp_at(skip_pc - 1)
                 && let Some(back) = bytecode::jump_target(&insns[skip_pc - 1], version)
                 && back <= pc
                 && back >= start
                 && out_at.get(&back) == Some(&out.len())
             {
+                flush_deferred_tables(proto, version, regs, declared, out, indent, pc);
                 out.push(format!("{indent}while {cond} do"));
                 let mut body_regs = regs.clone();
                 let mut body_decl = declared.clone();
+                unscope_closed_loop_upvalues(proto, version, insns, body, skip_pc.saturating_sub(1), &mut body_decl);
                 emit_range(
                     proto,
                     version,
@@ -2756,12 +3486,48 @@ fn emit_range(
             }
 
             // Check for `if cond then ... [else ...] end`
-            if skip_pc > body && skip_pc <= end {
-                // Check if `insns[skip_pc - 1]` is a forward `JMP` to `else_end` (`if/else`).
-                let else_end = if insns[skip_pc - 1].op == Op::Jmp
+            // Never form a block that traps a label jumped to from outside
+            // that block (Lua forbids `goto` into a nested block).
+            // Jumps inside `pc..body` targeting `lo` are the condition itself
+            // entering this block, not external jumps into the middle of it.
+            let has_ext_entry = |lo: usize, hi: usize| -> bool {
+                for (q, ins) in insns.iter().enumerate() {
+                    if q >= lo && q < hi {
+                        continue;
+                    }
+                    let tgt = bytecode::jump_target(ins, version).or_else(|| {
+                        if ins.op == Op::LFalseSkip || (ins.op == Op::LoadBool && ins.c != 0) {
+                            Some(q + 2)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(t) = tgt
+                        && t >= lo
+                        && t < hi
+                    {
+                        if q >= pc && q < body && t == lo {
+                            continue;
+                        }
+                        return true;
+                    }
+                }
+                false
+            };
+            if skip_pc > body
+                && skip_pc <= end
+                && !has_ext_entry(body, skip_pc)
+                && !(insn.op == Op::TestSet && body == pc + 2 && insn.a != insn.b as u8)
+            {
+                // Check if `insns[skip_pc - 1]` is an unconditional forward `JMP`
+                // to `else_end` (`if/else`), not a conditional jump's JMP half and
+                // not jumping solely over outer `CLOSE` instructions.
+                let else_end = if is_uncond_jmp_at(skip_pc - 1)
                     && let Some(ee) = bytecode::jump_target(&insns[skip_pc - 1], version)
                     && ee > skip_pc
                     && ee <= end
+                    && !insns[skip_pc..ee].iter().all(|i| i.op == Op::Close)
+                    && !has_ext_entry(skip_pc, ee)
                 {
                     Some(ee)
                 } else {
@@ -2790,6 +3556,9 @@ fn emit_range(
                     out,
                 );
                 if let Some(ee) = else_end {
+                    if label_here(skip_pc - 1) {
+                        out.push(format!("{indent}    ::L_{}::", skip_pc - 1));
+                    }
                     out.push(format!("{indent}else"));
                     let mut else_regs = regs.clone();
                     let mut else_decl = declared.clone();
@@ -2815,16 +3584,26 @@ fn emit_range(
                     continue;
                 }
             }
-            // Fallback: single-line `if <to the other> then break / goto end`
+            // Fallback: single-line `if <to the other> then [dst = src;] break / goto end`
             let other_cond = cl.cond_other.text();
+            let ts_assign = if insn.op == Op::TestSet && body == pc + 2 && insn.a != insn.b as u8 {
+                let dst = local_name_at(proto, insn.a, pc + 2)
+                    .unwrap_or_else(|| reg_var(proto, insn.a));
+                // Flush any deferred expression/call reading `dst` before `TestSet` mutates it.
+                write_first(proto, regs, declared, out, indent, &dst, pc, Some(insn.a));
+                let src = read_reg(proto, regs, insn.b as u8, pc);
+                format!("{dst} = {src}; ")
+            } else {
+                String::new()
+            };
             if Some(skip_pc) == break_target {
-                out.push(format!("{indent}if {other_cond} then break end"));
+                out.push(format!("{indent}if {other_cond} then {ts_assign}break end"));
                 pc = body;
                 continue;
             }
             if skip_pc != body {
                 note_goto(skip_pc);
-                out.push(format!("{indent}if {other_cond} then goto L_{skip_pc} end"));
+                out.push(format!("{indent}if {other_cond} then {ts_assign}goto L_{skip_pc} end"));
                 pc = body;
                 continue;
             }
@@ -2833,6 +3612,24 @@ fn emit_range(
         // 4. Unconditional `JMP`
         if insn.op == Op::Jmp {
             if let Some(tgt) = bytecode::jump_target(insn, version) {
+                // Lua 5.3 encodes `CLOSE (A - 1)` as `JMP A, 0` (`tgt == pc + 1`).
+                if version == LuaVersion::V53
+                    && insn.a > 0
+                    && tgt == pc + 1
+                    && proto.local_vars.is_empty()
+                    && !NO_NAMES.with(|n| n.get())
+                {
+                    close_upval_block(
+                        proto,
+                        insn.a - 1,
+                        indent,
+                        &mut open_upvals,
+                        &mut out_at,
+                        regs,
+                        declared,
+                        out,
+                    );
+                }
                 // (To a `do` block's end with statements still before it:
                 // `goto` the label after the block.)
                 let out_of_do = tgt == end && !trailing_only(insns, pc + 1, end);
@@ -2841,6 +3638,20 @@ fn emit_range(
                 } else if tgt != pc + 1 && (tgt != end || out_of_do) {
                     note_goto(tgt);
                     out.push(format!("{indent}goto L_{tgt}"));
+                } else if tgt == end && pc + 1 < end {
+                    // Skipping to `end` over trailing-only instructions (e.g. an
+                    // unreachable `break` from `if nil then break end`): advance
+                    // directly to `end` instead of falling through into them.
+                    let any_target = (pc + 1..end).any(|k| {
+                        label_wanted(k) || insns.iter().any(|i| bytecode::jump_target(i, version) == Some(k))
+                    });
+                    if any_target {
+                        note_goto(tgt);
+                        out.push(format!("{indent}goto L_{tgt}"));
+                    } else {
+                        pc = end;
+                        continue;
+                    }
                 }
             }
             pc += 1;
@@ -2851,10 +3662,40 @@ fn emit_range(
         let force_mat = proto.local_vars.is_empty() && materialized.contains(&insn.a);
         match insn.op {
             Op::Move => {
+                // If `insn.a` is a named local (or loop var), flush any deferred
+                // expression reading it BEFORE reading `insn.b`, so if `write_first`
+                // materializes `insn.b` we read its variable name rather than
+                // duplicating a call expression.
+                if insn.a != insn.b as u8
+                    && !NO_NAMES.with(|n| n.get())
+                    && let Some(lname) = local_name_at(proto, insn.a, pc + 1)
+                        .or_else(|| local_name_at(proto, insn.a, pc))
+                        .or_else(|| {
+                            regs.get(&insn.a)
+                                .filter(|st| st.expr == format!("i{}", insn.a) && declared.contains(&st.expr))
+                                .map(|st| st.expr.clone())
+                        })
+                {
+                    write_first(proto, regs, declared, out, indent, &lname, pc, Some(insn.a));
+                }
                 let src = read_reg(proto, regs, insn.b as u8, pc);
+                let captured_dst = version != LuaVersion::V51
+                    && proto
+                        .protos
+                        .iter()
+                        .any(|p| p.upvalues.iter().any(|u| u.instack && u.idx == insn.a));
+                let already_var = regs
+                    .get(&insn.a)
+                    .is_some_and(|st| st.expr == reg_var(proto, insn.a) && declared.contains(&st.expr));
+                let merge_edge = already_var
+                    && (label_wanted(pc + 1)
+                        || insns.iter().any(|i| bytecode::jump_target(i, version) == Some(pc + 1)));
+                let is_simple_ref = src.split('.').all(is_lua_ident);
                 let mat = if force_mat
+                    && !captured_dst
+                    && !merge_edge
                     && !read_again(proto, version, pc, insn.a)
-                    && is_lua_ident(&src)
+                    && is_simple_ref
                     && !move_src_clobbered(proto, version, pc, insn.a, insn.b as u8)
                 {
                     false
@@ -2932,17 +3773,53 @@ fn emit_range(
                 }
             }
             Op::LoadFalse | Op::LFalseSkip => {
-                let keep = insn.op == Op::LoadFalse && force_mat && const_kept(proto, version, pc, insn.a);
+                let next_targeted = insn.op == Op::LFalseSkip
+                    && pc + 1 < end
+                    && (label_wanted(pc + 1)
+                        || insns.iter().any(|i| bytecode::jump_target(i, version) == Some(pc + 1)));
+                let keep = next_targeted || (insn.op == Op::LoadFalse && force_mat && const_kept(proto, version, pc, insn.a));
                 assign_reg(proto, regs, declared, out, indent, insn.a, "false".into(), pc, keep);
+                if insn.op == Op::LFalseSkip && pc + 1 < end {
+                    if next_targeted {
+                        note_goto(pc + 2);
+                        out.push(format!("{indent}goto L_{}", pc + 2));
+                    } else {
+                        pc += 2;
+                        continue;
+                    }
+                }
             }
             Op::LoadTrue => {
-                let keep = force_mat && const_kept(proto, version, pc, insn.a);
+                let after_skip = pc > 0
+                    && insns[pc - 1].op == Op::LFalseSkip
+                    && insns[pc - 1].a == insn.a;
+                let keep = after_skip || (force_mat && const_kept(proto, version, pc, insn.a));
                 assign_reg(proto, regs, declared, out, indent, insn.a, "true".into(), pc, keep);
             }
             Op::LoadBool => {
                 let v = if insn.b != 0 { "true" } else { "false" };
-                let keep = insn.c == 0 && force_mat && const_kept(proto, version, pc, insn.a);
+                let next_targeted = insn.c != 0
+                    && pc + 1 < end
+                    && (label_wanted(pc + 1)
+                        || insns.iter().any(|i| bytecode::jump_target(i, version) == Some(pc + 1)));
+                let after_skip = insn.c == 0
+                    && pc > 0
+                    && insns[pc - 1].op == Op::LoadBool
+                    && insns[pc - 1].c != 0
+                    && insns[pc - 1].a == insn.a;
+                let keep = next_targeted
+                    || after_skip
+                    || (insn.c == 0 && force_mat && const_kept(proto, version, pc, insn.a));
                 assign_reg(proto, regs, declared, out, indent, insn.a, v.into(), pc, keep);
+                if insn.c != 0 && pc + 1 < end {
+                    if next_targeted {
+                        note_goto(pc + 2);
+                        out.push(format!("{indent}goto L_{}", pc + 2));
+                    } else {
+                        pc += 2;
+                        continue;
+                    }
+                }
             }
             Op::LoadNil => {
                 let end_r = if version == LuaVersion::V51 {
@@ -2958,7 +3835,15 @@ fn emit_range(
             }
             Op::GetUpval => {
                 let uv = upval_name(proto, insn.b as usize);
-                assign_reg(proto, regs, declared, out, indent, insn.a, uv, pc, false);
+                let already_var = regs
+                    .get(&insn.a)
+                    .is_some_and(|st| st.expr == reg_var(proto, insn.a) && declared.contains(&st.expr));
+                let merge_edge = already_var
+                    && (label_wanted(pc + 1)
+                        || insns.iter().any(|i| bytecode::jump_target(i, version) == Some(pc + 1)));
+                let mat = force_mat
+                    && (merge_edge || global_load_kept(proto, version, pc, end, insn.a, already_var));
+                assign_reg(proto, regs, declared, out, indent, insn.a, uv, pc, mat);
             }
             Op::SetUpval => {
                 let uv = upval_name(proto, insn.b as usize);
@@ -2975,7 +3860,15 @@ fn emit_range(
                         _ => c.format_lua(),
                     })
                     .unwrap_or_else(|| format!("G[{}]", insn.bx));
-                assign_reg(proto, regs, declared, out, indent, insn.a, name, pc, false);
+                let already_var = regs
+                    .get(&insn.a)
+                    .is_some_and(|st| st.expr == reg_var(proto, insn.a) && declared.contains(&st.expr));
+                let merge_edge = already_var
+                    && (label_wanted(pc + 1)
+                        || insns.iter().any(|i| bytecode::jump_target(i, version) == Some(pc + 1)));
+                let mat = force_mat
+                    && (merge_edge || global_load_kept(proto, version, pc, end, insn.a, already_var));
+                assign_reg(proto, regs, declared, out, indent, insn.a, name, pc, mat);
             }
             Op::SetGlobal => {
                 let name = proto
@@ -3012,7 +3905,17 @@ fn emit_range(
                         .unwrap_or_else(|| format!("{uv}[K[{}]]", insn.c - 256)),
                     _ => format_index_expr(&uv, &read_reg(proto, regs, insn.c as u8, pc)),
                 };
-                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, false);
+                let already_var = regs
+                    .get(&insn.a)
+                    .is_some_and(|st| st.expr == reg_var(proto, insn.a) && declared.contains(&st.expr));
+                let merge_edge = already_var
+                    && (label_wanted(pc + 1)
+                        || insns.iter().any(|i| bytecode::jump_target(i, version) == Some(pc + 1)));
+                let mat = force_mat
+                    && (insn.a < proto.num_params
+                        || merge_edge
+                        || global_load_kept(proto, version, pc, end, insn.a, already_var));
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::SetTabUp => {
                 let uv = upval_name(proto, insn.a as usize);
@@ -3065,11 +3968,19 @@ fn emit_range(
                 let tbl = read_reg(proto, regs, insn.b as u8, pc);
                 let key = read_rk(proto, regs, insn.c, version, pc);
                 let expr = format_index_expr(&tbl, &key);
-                let mat = force_mat && read_again(proto, version, pc, insn.a);
+                let mat = force_mat && (insn.a < proto.num_params || read_again(proto, version, pc, insn.a));
                 assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::GetI => {
                 let tbl = read_reg(proto, regs, insn.b as u8, pc);
+                let already_var = regs
+                    .get(&insn.a)
+                    .is_some_and(|st| st.expr == reg_var(proto, insn.a) && declared.contains(&st.expr));
+                let mat = force_mat
+                    && (insn.a < proto.num_params
+                        || (insn.a == insn.b as u8
+                            && regs.get(&insn.a).is_some_and(|s| s.expr == reg_var(proto, insn.a)))
+                        || global_load_kept(proto, version, pc, end, insn.a, already_var));
                 assign_reg(
                     proto,
                     regs,
@@ -3079,7 +3990,7 @@ fn emit_range(
                     insn.a,
                     format!("{}[{}]", prefix_expr(&tbl), insn.c),
                     pc,
-                    false,
+                    mat,
                 );
             }
             Op::GetField => {
@@ -3089,7 +4000,15 @@ fn emit_range(
                     .get(insn.c as usize)
                     .map(|c| format_index(&tbl, c))
                     .unwrap_or_else(|| format!("{}[K[{}]]", prefix_expr(&tbl), insn.c));
-                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, false);
+                let already_var = regs
+                    .get(&insn.a)
+                    .is_some_and(|st| st.expr == reg_var(proto, insn.a) && declared.contains(&st.expr));
+                let mat = force_mat
+                    && (insn.a < proto.num_params
+                        || (insn.a == insn.b as u8
+                            && regs.get(&insn.a).is_some_and(|s| s.expr == reg_var(proto, insn.a)))
+                        || global_load_kept(proto, version, pc, end, insn.a, already_var));
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::SetTable => {
                 if regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some()) {
@@ -3155,18 +4074,28 @@ fn emit_range(
                     };
                     out.push(format!("{indent}{} = {val}", format_index_expr(&tbl, &key)));
                 }
-                if force_mat
-                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                if regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
                     && !still_built(proto, version, pc, insn.a)
-                    && read_again(proto, version, pc, insn.a)
+                    && ((force_mat && read_again(proto, version, pc, insn.a))
+                        || !read_later(proto, version, pc, insn.a))
                 {
                     table_written_out(proto, regs, declared, out, indent, insn.a, pc);
                 }
             }
             Op::SetI => {
-                if !insn.k
-                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
-                    && store_reads_changed(proto, regs, version, pc, insn.a, &[insn.c as u8])
+                // If the table constructor already has positional array elements
+                // (from SETLIST), folding `[1] = v` into it would be overwritten
+                // by SETLIST in Lua's evaluation order: flush the table first.
+                let collides_array = insn.b >= 1
+                    && regs.get(&insn.a).is_some_and(|s| {
+                        s.table_elems
+                            .as_ref()
+                            .is_some_and(|el| el.iter().any(|e| !e.contains(" = ")))
+                    });
+                if collides_array
+                    || (!insn.k
+                        && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                        && store_reads_changed(proto, regs, version, pc, insn.a, &[insn.c as u8]))
                 {
                     table_written_out(proto, regs, declared, out, indent, insn.a, pc);
                 }
@@ -3199,10 +4128,10 @@ fn emit_range(
                     };
                     out.push(format!("{indent}{}[{}] = {val}", prefix_expr(&tbl), insn.b));
                 }
-                if force_mat
-                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                if regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
                     && !still_built(proto, version, pc, insn.a)
-                    && read_again(proto, version, pc, insn.a)
+                    && ((force_mat && read_again(proto, version, pc, insn.a))
+                        || !read_later(proto, version, pc, insn.a))
                 {
                     table_written_out(proto, regs, declared, out, indent, insn.a, pc);
                 }
@@ -3265,10 +4194,10 @@ fn emit_range(
                         .unwrap_or_else(|| format!("{}[K[{}]]", prefix_expr(&tbl), insn.b));
                     out.push(format!("{indent}{lhs} = {val}"));
                 }
-                if force_mat
-                    && regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
+                if regs.get(&insn.a).is_some_and(|s| s.table_elems.is_some())
                     && !still_built(proto, version, pc, insn.a)
-                    && read_again(proto, version, pc, insn.a)
+                    && ((force_mat && read_again(proto, version, pc, insn.a))
+                        || !read_later(proto, version, pc, insn.a))
                 {
                     table_written_out(proto, regs, declared, out, indent, insn.a, pc);
                 }
@@ -3279,9 +4208,23 @@ fn emit_range(
                     version == LuaVersion::V54
                         && insns.get(pc + 1).is_some_and(|n| n.op == Op::ExtraArg),
                 );
-                let next_is_setlist = insns
-                    .get(pc + 1 + extra..=(pc + 8 + extra).min(end.saturating_sub(1)))
-                    .is_some_and(|s| s.iter().any(|n| n.op == Op::SetList && n.a == insn.a));
+                let next_is_setlist = {
+                    let lo = pc + 1 + extra;
+                    let hi = (lo + 64).min(end);
+                    let mut found = false;
+                    for n in &insns[lo..hi] {
+                        if n.op == Op::SetList && n.a == insn.a {
+                            found = true;
+                            break;
+                        }
+                        if writes_reg(n, insn.a, version)
+                            || matches!(n.op, Op::Jmp | Op::Return | Op::Return0 | Op::Return1 | Op::TailCall)
+                        {
+                            break;
+                        }
+                    }
+                    found
+                };
                 let has_local = local_name_at(proto, insn.a, pc + 1 + extra).is_some();
                 // (A register used again, stripped: a variable, unless its
                 // constructor goes on, `SETLIST` after many values; written
@@ -3318,7 +4261,11 @@ fn emit_range(
                 }
                 let mut items = Vec::new();
                 for k in 1..=count {
-                    items.push(read_reg(proto, regs, insn.a + k as u8, pc));
+                    let r = insn.a + k as u8;
+                    items.push(read_reg(proto, regs, r, pc));
+                    if regs.get(&r).is_some_and(|st| st.table_elems.is_some()) {
+                        regs.remove(&r);
+                    }
                 }
                 if let Some(st) = regs.get_mut(&insn.a)
                     && let Some(elems) = &mut st.table_elems
@@ -3329,6 +4276,42 @@ fn emit_range(
                     // where each reads it.)
                     if force_mat && !still_built(proto, version, pc, insn.a) && read_again(proto, version, pc, insn.a) {
                         table_written_out(proto, regs, declared, out, indent, insn.a, pc);
+                    }
+                } else if !items.is_empty() {
+                    let tbl = read_reg(proto, regs, insn.a, pc);
+                    let base: usize = match version {
+                        LuaVersion::V54 => {
+                            if insn.k {
+                                insns
+                                    .get(pc + 1)
+                                    .filter(|n| n.op == Op::ExtraArg)
+                                    .map_or(insn.c as usize, |n| n.ax as usize)
+                            } else {
+                                insn.c as usize
+                            }
+                        }
+                        _ => {
+                            let batch = if insn.c == 0 {
+                                insns
+                                    .get(pc + 1)
+                                    .filter(|n| n.op == Op::ExtraArg)
+                                    .map_or(1, |n| n.ax as usize)
+                            } else {
+                                insn.c as usize
+                            };
+                            batch.saturating_sub(1) * 50
+                        }
+                    };
+                    let n_items = items.len();
+                    for (idx, item) in items.into_iter().enumerate() {
+                        if insn.b == 0 && idx + 1 == n_items {
+                            let start_pos = base + idx + 1;
+                            out.push(format!(
+                                "{indent}do (function(...) for _i = 1, select(\"#\", ...) do {tbl}[{start_pos} + _i - 1] = select(_i, ...) end end)({item}) end"
+                            ));
+                        } else {
+                            out.push(format!("{indent}{tbl}[{}] = {item}", base + idx + 1));
+                        }
                     }
                 }
             }
@@ -3378,7 +4361,9 @@ fn emit_range(
                 let sym = bin_op_str(insn.op);
                 let lhs = read_rk(proto, regs, insn.b, version, pc);
                 let rhs = read_rk(proto, regs, insn.c, version, pc);
-                assign_reg(proto, regs, declared, out, indent, insn.a, binop(&lhs, sym, &rhs), pc, force_mat);
+                let expr = binop(&lhs, sym, &rhs);
+                let mat = force_mat && !can_defer_expr(proto, version, pc, end, insn.a, &expr);
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::AddI | Op::ShrI | Op::ShlI => {
                 let sym = match insn.op {
@@ -3404,7 +4389,8 @@ fn emit_range(
                     _ if flip => binop(&imm, sym, &lhs),
                     _ => binop(&lhs, sym, &imm),
                 };
-                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, force_mat);
+                let mat = force_mat && !can_defer_expr(proto, version, pc, end, insn.a, &expr);
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::AddK
             | Op::SubK
@@ -3426,7 +4412,8 @@ fn emit_range(
                 // (`MMBINK ... k`: the constant was on the left, `5.2 + b`.)
                 let flip = insns.get(pc + 1).is_some_and(|n| n.op == Op::MmBinK && n.k);
                 let expr = if flip { binop(&rhs, sym, &lhs) } else { binop(&lhs, sym, &rhs) };
-                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, force_mat);
+                let mat = force_mat && !can_defer_expr(proto, version, pc, end, insn.a, &expr);
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::Unm | Op::BNot | Op::Not | Op::Len => {
                 let prefix = match insn.op {
@@ -3436,23 +4423,40 @@ fn emit_range(
                     _ => "#",
                 };
                 let v = read_reg(proto, regs, insn.b as u8, pc);
-                assign_reg(proto, regs, declared, out, indent, insn.a, unop(prefix, &v), pc, force_mat);
+                let expr = unop(prefix, &v);
+                let mat = force_mat && !can_defer_expr(proto, version, pc, end, insn.a, &expr);
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::Concat => {
                 let parts: Vec<String> = if version == LuaVersion::V54 {
                     (0..insn.b as u8)
-                        .map(|k| read_reg(proto, regs, insn.a + k, pc))
+                        .map(|k| {
+                            let r = insn.a + k;
+                            let v = read_reg(proto, regs, r, pc);
+                            if regs.get(&r).is_some_and(|st| st.table_elems.is_some()) {
+                                regs.remove(&r);
+                            }
+                            v
+                        })
                         .collect()
                 } else {
                     (insn.b as u8..=insn.c as u8)
-                        .map(|r| read_reg(proto, regs, r, pc))
+                        .map(|r| {
+                            let v = read_reg(proto, regs, r, pc);
+                            if regs.get(&r).is_some_and(|st| st.table_elems.is_some()) {
+                                regs.remove(&r);
+                            }
+                            v
+                        })
                         .collect()
                 };
                 let parts: Vec<String> = parts
                     .iter()
                     .map(|e| operand(e, bin_prec("..").unwrap_or(9), false, false))
                     .collect();
-                assign_reg(proto, regs, declared, out, indent, insn.a, parts.join(" .. "), pc, force_mat);
+                let expr = parts.join(" .. ");
+                let mat = force_mat && !can_defer_expr(proto, version, pc, end, insn.a, &expr);
+                assign_reg(proto, regs, declared, out, indent, insn.a, expr, pc, mat);
             }
             Op::Closure => {
                 let pidx = insn.bx as usize;
@@ -3524,6 +4528,26 @@ fn emit_range(
                         if let Some(name) = name {
                             UPNAMES.with(|u| u.borrow_mut().insert((child as *const LuaProto as usize, i), name));
                         }
+                        if instack
+                            && proto.local_vars.is_empty()
+                            && !NO_NAMES.with(|n| n.get())
+                            && !open_upvals.iter().any(|(r, _)| *r == uv_idx)
+                        {
+                            let vname = reg_var(proto, uv_idx);
+                            let p1 = format!("{indent}local {vname} = ");
+                            let p2 = format!("{indent}{vname} = ");
+                            for idx in (0..out.len()).rev() {
+                                let l = &out[idx];
+                                if l.starts_with(&p1) || l.starts_with(&p2) {
+                                    open_upvals.push((uv_idx, idx));
+                                    break;
+                                }
+                                let t = l.trim_start();
+                                if t.starts_with("::") {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 let expr = if let Some(child) = proto.protos.get(pidx) {
@@ -3542,8 +4566,12 @@ fn emit_range(
                     && let Some(lname) = local_name_at(proto, insn.a, next_pc)
                     && let Some(child) = proto.protos.get(pidx)
                 {
-                    declared.insert(lname.clone());
-                    emit_named_function(child, version, &lname, indent, true, out);
+                    let first = declared.insert(lname.clone());
+                    if first {
+                        emit_named_function(child, version, &lname, indent, true, out);
+                    } else {
+                        out.push(format!("{indent}{lname} = {}", format_inline_closure(child, version, indent)));
+                    }
                     regs.insert(insn.a, RegState::local(lname));
                 } else if (self_named || (force_mat && !next_is_set && read_again(proto, version, pc + upval_skip, insn.a)))
                     && let Some(child) = proto.protos.get(pidx)
@@ -3560,16 +4588,34 @@ fn emit_range(
             }
             Op::Call | Op::TailCall => {
                 let call_expr = format_call(proto, regs, insn, pc, last_vararg_reg);
+                // Clear deferred table constructors in argument registers consumed by
+                // this call so they cannot be flushed a second time later.
+                let arg_end = if insn.b == 0 {
+                    last_vararg_reg.filter(|&t| t > insn.a).map_or(insn.a + 1, |t| t + 1)
+                } else {
+                    insn.a.saturating_add(insn.b as u8)
+                };
+                for r in insn.a.saturating_add(1)..arg_end {
+                    if regs.get(&r).is_some_and(|st| st.table_elems.is_some()) {
+                        regs.remove(&r);
+                    }
+                }
                 last_vararg_reg = None;
-                let next_is_tfor = insns.get(pc + 1).is_some_and(|n| {
-                    n.op == Op::TForPrep
-                        || (n.op == Op::Jmp
-                            && bytecode::jump_target(n, version).is_some_and(|t| {
-                                insns
-                                    .get(t)
-                                    .is_some_and(|ti| matches!(ti.op, Op::TForCall | Op::TForLoop))
-                            }))
-                });
+                let next_is_tfor = insn.c != 1
+                    && insns.get(pc + 1).is_some_and(|n| {
+                        (n.op == Op::TForPrep && n.a == insn.a)
+                            || (n.op == Op::Jmp
+                                && bytecode::jump_target(n, version).is_some_and(|t| {
+                                    insns
+                                        .get(t)
+                                        .is_some_and(|ti| matches!(ti.op, Op::TForCall | Op::TForLoop) && ti.a == insn.a)
+                                }))
+                    });
+                if version == LuaVersion::V51
+                    && (call_expr.starts_with("module(") || call_expr.starts_with("setfenv("))
+                {
+                    write_first(proto, regs, declared, out, indent, "_ENV", pc, None);
+                }
                 if insn.op == Op::TailCall {
                     out.push(format!("{indent}return {call_expr}"));
                     // Skip the dead verifier `RETURN` immediately following `TAILCALL`.
@@ -3586,8 +4632,24 @@ fn emit_range(
                     // 0 return values -> statement call
                     out.push(format!("{indent}{call_expr}"));
                 } else if insn.c == 2 {
-                    // 1 return value
-                    assign_reg(proto, regs, declared, out, indent, insn.a, call_expr, pc, force_mat);
+                    // 1 return value: if the very next instruction (inside this block)
+                    // immediately moves this register and it isn't read again, defer by
+                    // 1 step to avoid `v10 = f(x); v4 = v10`. (Do NOT forward into
+                    // `Return1`, since `return f()` is multi-return whereas `CALL c=2`
+                    // + `RETURN1` adjusts to 1 result.)
+                    let imm_forward = force_mat
+                        && pc + 1 < end
+                        && insn.a >= proto.num_params
+                        && !read_again(proto, version, pc, insn.a)
+                        && (version == LuaVersion::V51
+                            || !proto
+                                .protos
+                                .iter()
+                                .any(|p| p.upvalues.iter().any(|u| u.instack && u.idx == insn.a)))
+                        && insns.get(pc + 1).is_some_and(|n| {
+                            n.op == Op::Move && n.b == insn.a as u16 && n.a != insn.a
+                        });
+                    assign_reg(proto, regs, declared, out, indent, insn.a, call_expr, pc, force_mat && !imm_forward);
                 } else if insn.c == 0 {
                     // Variable return values passed into an enclosing CALL/RETURN
                     regs.insert(insn.a, RegState::temp(call_expr));
@@ -3615,7 +4677,10 @@ fn emit_range(
                 out.push(format!("{indent}return"));
             }
             Op::Return1 => {
-                let v = read_reg(proto, regs, insn.a, pc);
+                let mut v = read_reg(proto, regs, insn.a, pc);
+                if v == "..." || (v.ends_with(')') && !v.starts_with('(') && expr_prec(&v) == ATOM_PREC) {
+                    v = format!("({v})");
+                }
                 out.push(format!("{indent}return {v}"));
             }
             Op::Return => {
@@ -3629,9 +4694,14 @@ fn emit_range(
                     out.push(format!("{indent}return {}", vals.join(", ")));
                 } else {
                     let n = (insn.b - 1) as u8;
-                    let vals: Vec<String> = (0..n)
+                    let mut vals: Vec<String> = (0..n)
                         .map(|k| read_reg(proto, regs, insn.a + k, pc))
                         .collect();
+                    if let Some(last) = vals.last_mut()
+                        && (last == "..." || (last.ends_with(')') && !last.starts_with('(') && expr_prec(last) == ATOM_PREC))
+                    {
+                        *last = format!("({last})");
+                    }
                     out.push(format!("{indent}return {}", vals.join(", ")));
                 }
             }
@@ -3691,6 +4761,7 @@ fn emit_range(
                 let k = tbcs.iter().position(|t| t.0 >= insn.a).unwrap_or(0);
                 let (first, at) = tbcs[k];
                 tbcs.truncate(k);
+                open_upvals.retain(|(r, _)| *r < insn.a);
                 // (Not where a `goto` may come in from outside.)
                 if !out[at..].iter().any(|l| l.lines().any(|l| l.trim_start().starts_with("::"))) {
                     for l in &mut out[at..] {
@@ -3705,7 +4776,102 @@ fn emit_range(
                         regs.remove(&r);
                         declared.remove(&reg_var(proto, r));
                     }
+                } else {
+                    // Even when a label prevented wrapping in `do ... end`, `<close>`
+                    // variables are const in Lua 5.4: remove them from `declared` so
+                    // any subsequent reuse of the register emits a fresh `local vN = ...`
+                    // instead of an illegal assignment to a const variable.
+                    for r in first..=proto.max_stack_size {
+                        regs.remove(&r);
+                        declared.remove(&reg_var(proto, r));
+                    }
                 }
+            }
+            Op::Close
+                if version == LuaVersion::V54
+                    && proto.local_vars.is_empty()
+                    && !NO_NAMES.with(|n| n.get())
+                    && (open_upvals.iter().any(|(r, _)| *r >= insn.a)
+                        || insns[..pc].iter().any(|ci| {
+                            ci.op == Op::Closure
+                                && proto
+                                    .protos
+                                    .get(ci.bx as usize)
+                                    .is_some_and(|p| p.upvalues.iter().any(|u| u.instack && u.idx >= insn.a))
+                        })) =>
+            {
+                // Also detect registers `>= insn.a` captured as `instack` upvalues by
+                // closures emitted inside nested blocks (`for`/`while`/`if`) before `pc`
+                // whose `emit_range` had its own local `open_upvals`.
+                for ci in &insns[..pc] {
+                    if ci.op != Op::Closure {
+                        continue;
+                    }
+                    let Some(child) = proto.protos.get(ci.bx as usize) else {
+                        continue;
+                    };
+                    for u in &child.upvalues {
+                        if u.instack
+                            && u.idx >= insn.a
+                            && !open_upvals.iter().any(|(r, _)| *r == u.idx)
+                        {
+                            let vname = reg_var(proto, u.idx);
+                            let p1 = format!("{indent}local {vname} = ");
+                            let p2 = format!("{indent}{vname} = ");
+                            for idx in (0..out.len()).rev() {
+                                let l = &out[idx];
+                                if let Some(rhs) = l.strip_prefix(&p1).or_else(|| l.strip_prefix(&p2)) {
+                                    // Only close a fresh binding (`!reads_name(rhs, &vname)`),
+                                    // never a loop-counter update like `v1 = v1 + 1`, and verify
+                                    // `vname` is actually referenced inside a `function(...)` body
+                                    // emitted in `out[idx + 1..]`.
+                                    let mut in_fn = 0i32;
+                                    let mut read_in_fn = false;
+                                    for al in &out[idx + 1..] {
+                                        if al.contains("function(") && al.contains('\n') {
+                                            if reads_name(al, &vname) {
+                                                read_in_fn = true;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        let at = al.trim();
+                                        if in_fn > 0 && reads_name(al, &vname) {
+                                            read_in_fn = true;
+                                            break;
+                                        }
+                                        let is_fn_open = !at.ends_with(" end")
+                                            && (at.contains("function(")
+                                                || at.starts_with("function ")
+                                                || at.starts_with("local function "));
+                                        if is_fn_open {
+                                            in_fn += 1;
+                                        } else if in_fn > 0 {
+                                            in_fn += lua_block_delta(at);
+                                        }
+                                    }
+                                    if !reads_name(rhs, &vname) && read_in_fn {
+                                        open_upvals.push((u.idx, idx));
+                                    }
+                                    break;
+                                }
+                                if l.trim_start().starts_with("::") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                close_upval_block(
+                    proto,
+                    insn.a,
+                    indent,
+                    &mut open_upvals,
+                    &mut out_at,
+                    regs,
+                    declared,
+                    out,
+                );
             }
             Op::MmBin | Op::MmBinI | Op::MmBinK | Op::VarArgPrep | Op::Close | Op::ExtraArg => {
                 // Metadata / metamethod / upvalue-closing hints — no direct Lua statement.
@@ -3776,11 +4942,46 @@ fn format_call(
     } else if insn.b > arg_start as u16 {
         let count = insn.b as u8 - arg_start;
         for k in 0..count {
-            args.push(read_reg(proto, regs, insn.a + arg_start + k, pc));
+            let mut arg = read_reg(proto, regs, insn.a + arg_start + k, pc);
+            // Fixed argument count (`insn.b != 0`): if the last argument is a
+            // bare call or `...`, wrap in `(...)` so Lua adjusts it to 1 value
+            // instead of expanding multiple return values.
+            if k + 1 == count && is_bare_call(&arg) {
+                arg = format!("({arg})");
+            }
+            args.push(arg);
         }
     }
     let callee = if is_method { callee } else { prefix_expr(&callee) };
     format!("{callee}({})", args.join(", "))
+}
+
+/// Whether `s` is a bare multi-return expression (`f(...)`, `t.f(...)`, `t:m(...)`,
+/// or `...`) with no top-level operator (which would already adjust to 1 value).
+fn is_bare_call(s: &str) -> bool {
+    let s = s.trim();
+    if s == "..." {
+        return true;
+    }
+    if !s.ends_with(')') || s.starts_with('(') || s.starts_with('#') || s.starts_with('-') || s.starts_with("not ") {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut saw_call_paren = false;
+    for b in s.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                if depth == 0 && b == b'(' {
+                    saw_call_paren = true;
+                }
+                depth += 1;
+            }
+            b')' | b']' | b'}' => depth -= 1,
+            b' ' | b'\t' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    saw_call_paren && depth == 0
 }
 
 /// Lua 5.4's metamethod events in `MMBIN*`'s `C` (ltm.h's `TMS`).
@@ -3853,27 +5054,27 @@ fn decode_cond(
                 }
                 Op::EqI => {
                     let a = read_reg(proto, regs, insn.a, pc);
-                    let imm = insn.sb().to_string();
+                    let imm = if insn.c != 0 { format!("{}.0", insn.sb()) } else { insn.sb().to_string() };
                     Some(binop(&a, if neg { "~=" } else { "==" }, &imm))
                 }
                 Op::LtI => {
                     let a = read_reg(proto, regs, insn.a, pc);
-                    let imm = insn.sb().to_string();
+                    let imm = if insn.c != 0 { format!("{}.0", insn.sb()) } else { insn.sb().to_string() };
                     Some(if neg { unop("not ", &binop(&a, "<", &imm)) } else { binop(&a, "<", &imm) })
                 }
                 Op::LeI => {
                     let a = read_reg(proto, regs, insn.a, pc);
-                    let imm = insn.sb().to_string();
+                    let imm = if insn.c != 0 { format!("{}.0", insn.sb()) } else { insn.sb().to_string() };
                     Some(if neg { unop("not ", &binop(&a, "<=", &imm)) } else { binop(&a, "<=", &imm) })
                 }
                 Op::GtI => {
                     let a = read_reg(proto, regs, insn.a, pc);
-                    let imm = insn.sb().to_string();
+                    let imm = if insn.c != 0 { format!("{}.0", insn.sb()) } else { insn.sb().to_string() };
                     Some(if neg { unop("not ", &binop(&a, ">", &imm)) } else { binop(&a, ">", &imm) })
                 }
                 Op::GeI => {
                     let a = read_reg(proto, regs, insn.a, pc);
-                    let imm = insn.sb().to_string();
+                    let imm = if insn.c != 0 { format!("{}.0", insn.sb()) } else { insn.sb().to_string() };
                     Some(if neg { unop("not ", &binop(&a, ">=", &imm)) } else { binop(&a, ">=", &imm) })
                 }
                 Op::Test => {
@@ -3960,7 +5161,28 @@ fn lua_count_goto(lines: &[String], label: &str) -> usize {
         .count()
 }
 
+/// True if any `::L_N::` label inside `lines[lo..hi]` is targeted by a `goto L_N`
+/// outside `lines[lo..hi]`. Used to prevent polish passes from wrapping a slice
+/// in a new `if`/`else`/`repeat` block that would make an outer `goto` illegal.
+fn lua_slice_has_external_label(lines: &[String], lo: usize, hi: usize) -> bool {
+    for l in &lines[lo..hi] {
+        if let Some(lbl) = l
+            .trim()
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            && (lua_count_goto(&lines[..lo], lbl) > 0 || lua_count_goto(&lines[hi..], lbl) > 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn lua_block_delta(trimmed: &str) -> i32 {
+    if trimmed.contains('\n') {
+        return trimmed.lines().map(|l| lua_block_delta(l.trim())).sum();
+    }
     let mut d = 0i32;
     if (trimmed.starts_with("if ") && trimmed.ends_with(" then"))
         || (trimmed.starts_with("while ") && trimmed.ends_with(" do"))
@@ -3970,7 +5192,12 @@ fn lua_block_delta(trimmed: &str) -> i32 {
         || (trimmed.starts_with("function ") && !trimmed.ends_with(" end"))
         || (trimmed.starts_with("local function ") && !trimmed.ends_with(" end"))
         || (trimmed.contains("= function(") && !trimmed.ends_with(" end"))
-        || (trimmed.ends_with("function()") || trimmed.contains("function(") && !trimmed.ends_with(" end") && !trimmed.ends_with(" end)"))
+        || (trimmed.ends_with("function()")
+            || trimmed.contains("function(")
+                && !trimmed.ends_with(" end")
+                && !trimmed.ends_with(" end)")
+                && !trimmed.contains(" end,")
+                && !trimmed.contains(" end)"))
     {
         // Note: inline `if c then ... end` on one line has delta 0.
         if !(trimmed.starts_with("if ") && trimmed.ends_with(" end"))
@@ -3979,10 +5206,44 @@ fn lua_block_delta(trimmed: &str) -> i32 {
             d += 1;
         }
     }
-    if trimmed == "end" || trimmed == "end)" || trimmed.starts_with("until ") {
+    if trimmed == "end"
+        || trimmed.starts_with("end)")
+        || trimmed.starts_with("end,")
+        || trimmed.starts_with("end ")
+        || trimmed.starts_with("end}")
+        || trimmed.starts_with("until ")
+    {
         d -= 1;
     }
     d
+}
+
+fn has_top_level_and_or(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            _ if depth == 0 && (bytes[i..].starts_with(b" and ") || bytes[i..].starts_with(b" or ")) => {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn negate_lua_cond(cond: &str) -> String {
@@ -4009,7 +5270,9 @@ fn negate_lua_cond(cond: &str) -> String {
                 return rest[1..rest.len() - 1].to_string();
             }
         }
-        return rest.to_string();
+        if !has_top_level_and_or(rest) {
+            return rest.to_string();
+        }
     }
     // Single top-level comparison (no top-level `and` / `or`).
     let bytes = c.as_bytes();
@@ -4052,17 +5315,2512 @@ fn negate_lua_cond(cond: &str) -> String {
     unop("not ", c)
 }
 
-fn polish_lua_lines(lines: &mut Vec<String>) {
-    polish_empty_then(lines);
-    for _ in 0..16 {
-        let mut changed = false;
+/// Fold `::L_X:: do ... end goto L_X` into `while true do ... end`, and
+/// `::L_X:: do ... if <cond> then goto L_X end end` into `repeat ... until <not cond>`.
+/// Especially important for Lua 5.1 (which has no `goto` / `::label::`), and
+/// cleans up `do`-wrapped loops in all Lua versions.
+fn polish_do_loop_gotos(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 2 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_"))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        // Allow prefix statements (including balanced nested blocks, even earlier
+        // unrelated `do ... end` blocks) between `::L_X::` and the `{ind}do ... {ind}end`
+        // that actually ends with `goto L_X`.
+        let back_goto = format!("goto {lbl}");
+        let mut do_idx = None;
+        let mut pre_depth = 0i32;
+        let mut pre_stack: Vec<bool> = Vec::new();
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            let lind = lua_leading_spaces(l).len();
+            if lind < ind.len() {
+                break;
+            }
+            let t = l.trim();
+            if pre_depth == 0 {
+                if l == &format!("{ind}do") {
+                    // Check whether this `do ... end` (or the line right after it)
+                    // carries `goto L_X`; if not, skip over it as part of the prefix.
+                    let mut dd = 1i32;
+                    let mut de = None;
+                    for (m, ml) in lines.iter().enumerate().skip(k + 1) {
+                        dd += lua_block_delta(ml.trim());
+                        if dd == 0 && ml == &format!("{ind}end") {
+                            de = Some(m);
+                            break;
+                        }
+                    }
+                    if let Some(m) = de {
+                        let has_back = lines.get(m + 1).is_some_and(|nl| nl == &format!("{ind}{back_goto}"))
+                            || (m > k + 1 && lines[m - 1].ends_with(&format!(" then {back_goto} end")));
+                        if has_back {
+                            do_idx = Some(k);
+                            break;
+                        }
+                    }
+                }
+                if t.starts_with("::") || t == "else" || t.starts_with("elseif ") || t == "end" || t.starts_with("until ") {
+                    break;
+                }
+            }
+            if !pre_stack.iter().any(|&b| b)
+                && (t == "break" || t == "do break end" || t.ends_with(" then break end") || t.contains("; break end"))
+            {
+                break;
+            }
+            pre_depth += lua_block_delta(t);
+            if pre_depth < 0 {
+                break;
+            }
+            update_loop_stack(&mut pre_stack, t);
+        }
+        let Some(di) = do_idx else {
+            i += 1;
+            continue;
+        };
+        // Find matching `{ind}end` for `{ind}do` at `di`.
+        let mut depth = 1i32;
+        let mut end_idx = None;
+        for (k, l) in lines.iter().enumerate().skip(di + 1) {
+            let t = l.trim();
+            depth += lua_block_delta(t);
+            if depth == 0 && l == &format!("{ind}end") {
+                end_idx = Some(k);
+                break;
+            }
+        }
+        let Some(e) = end_idx else {
+            i += 1;
+            continue;
+        };
+        let back_goto = format!("goto {lbl}");
+        // Case 1: `::L_X:: [prefix...] do ... if <cond> then goto L_X end end` -> `repeat ... until <not cond>`
+        let inner_ind = format!("{ind}    ");
+        if e > di + 1
+            && let Some(cond) = lines[e - 1]
+                .strip_prefix(&format!("{inner_ind}if "))
+                .and_then(|s| s.strip_suffix(&format!(" then {back_goto} end")))
+                .map(str::to_string)
+            && lua_count_goto(lines, &lbl) == 1
+            && !lua_slice_has_external_label(lines, i + 1, di)
+        {
+            let exit_lbl = lines.get(e + 1).and_then(|l| {
+                l.strip_prefix(&format!("{ind}::"))
+                    .and_then(|s| s.strip_suffix("::"))
+                    .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+                    .map(str::to_string)
+            });
+            let until_cond = negate_lua_cond(&cond);
+            let mut rep = Vec::with_capacity(e - i + 1);
+            rep.push(format!("{ind}repeat"));
+            for l in &lines[i + 1..di] {
+                rep.push(format!("    {l}"));
+            }
+            let mut inner_loop = 0i32;
+            for l in &lines[di + 1..e - 1] {
+                let mut line = l.clone();
+                if let Some(ref elbl) = exit_lbl {
+                    let exit_goto = format!("goto {elbl}");
+                    let t = line.trim().to_string();
+                    if (t.starts_with("while ") && t.ends_with(" do"))
+                        || (t.starts_with("for ") && t.ends_with(" do"))
+                        || t == "repeat"
+                    {
+                        inner_loop += 1;
+                    }
+                    if inner_loop == 0 {
+                        if t == exit_goto {
+                            let li = lua_leading_spaces(&line).to_string();
+                            line = format!("{li}break");
+                        } else if line.contains(&format!(" then {exit_goto} end")) {
+                            line = line.replace(&format!(" then {exit_goto} end"), " then break end");
+                        }
+                    }
+                    if inner_loop > 0 && (t == "end" || t.starts_with("until ")) {
+                        inner_loop -= 1;
+                    }
+                }
+                rep.push(line);
+            }
+            rep.push(format!("{ind}until {until_cond}"));
+            lines.splice(i..=e, rep);
+            if let Some(elbl) = exit_lbl
+                && lua_count_goto(lines, &elbl) == 0
+                && let Some(pos) = lines.iter().position(|l| l == &format!("{ind}::{elbl}::"))
+            {
+                lines.remove(pos);
+            }
+            return true;
+        }
+        // Case 2: `::L_X:: do ... end goto L_X [::L_Y::]` -> `while true do ... end`
+        if di == i + 1
+            && e + 1 < lines.len()
+            && lines[e + 1] == format!("{ind}{back_goto}")
+            && lua_count_goto(lines, &lbl) == 1
+            && !lua_slice_has_external_label(lines, i + 1, di)
+        {
+            // If an exit label `::L_Y::` immediately follows `goto L_X`, turn
+            // any `goto L_Y` directly inside this loop (at depth 0 relative to
+            // the loop body) into `break`.
+            let exit_lbl = lines.get(e + 2).and_then(|l| {
+                l.strip_prefix(&format!("{ind}::"))
+                    .and_then(|s| s.strip_suffix("::"))
+                    .filter(|s| s.starts_with("L_"))
+                    .map(str::to_string)
+            });
+            lines[i + 1] = format!("{ind}while true do");
+            if let Some(ref elbl) = exit_lbl {
+                let exit_goto = format!("goto {elbl}");
+                let mut inner_loop = 0i32;
+                for l in lines.iter_mut().take(e).skip(i + 2) {
+                    let t = l.trim().to_string();
+                    if (t.starts_with("while ") && t.ends_with(" do"))
+                        || (t.starts_with("for ") && t.ends_with(" do"))
+                        || t == "repeat"
+                    {
+                        inner_loop += 1;
+                    }
+                    if inner_loop == 0 {
+                        if t == exit_goto {
+                            let li = lua_leading_spaces(l).to_string();
+                            *l = format!("{li}break");
+                        } else if l.contains(&format!(" then {exit_goto} end")) {
+                            *l = l.replace(&format!(" then {exit_goto} end"), " then break end");
+                        }
+                    }
+                    if inner_loop > 0 && (t == "end" || t.starts_with("until ")) {
+                        inner_loop -= 1;
+                    }
+                }
+            }
+            lines.remove(e + 1);
+            lines.remove(i);
+            // If the exit label is now unreferenced, remove it too.
+            if let Some(elbl) = exit_lbl
+                && lua_count_goto(lines, &elbl) == 0
+                && let Some(pos) = lines.iter().position(|l| l == &format!("{ind}::{elbl}::"))
+            {
+                lines.remove(pos);
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Update a block-nesting stack (`true` = loop block, `false` = non-loop block)
+/// for a single trimmed Lua statement line.
+fn update_loop_stack(stack: &mut Vec<bool>, t: &str) {
+    let delta = lua_block_delta(t);
+    if delta > 0 {
+        let is_loop = (t.starts_with("while ") && t.ends_with(" do"))
+            || (t.starts_with("for ") && t.ends_with(" do"))
+            || t == "repeat";
+        for _ in 0..delta {
+            stack.push(is_loop);
+        }
+    } else if delta < 0 {
+        for _ in 0..(-delta) {
+            stack.pop();
+        }
+    }
+}
+
+/// Returns true if the `end` at `end_pos` closes an `if` or `do` block
+/// (so falling through past `end` reaches `end_pos + 1`), and false for
+/// `while`/`for`/`function` blocks.
+fn lua_end_falls_through(lines: &[String], end_pos: usize) -> bool {
+    let mut d = 1i32;
+    let mut k = end_pos;
+    while k > 0 {
+        k -= 1;
+        let t = lines[k].trim();
+        d -= lua_block_delta(t);
+        if d == 0 {
+            return t == "do" || (t.starts_with("if ") && t.ends_with(" then"));
+        }
+    }
+    false
+}
+
+/// Starting at `pos` (just after a block or branch body), walk past any closing
+/// `end` lines (of `if`/`do` blocks), `until true` lines, or remaining
+/// `else`/`elseif` branches of enclosing `if` chains.
+/// If the first statement reached is a `::L_N::` label, return its name.
+fn lua_tail_label_after(lines: &[String], mut pos: usize) -> Option<String> {
+    while pos < lines.len() {
+        let l = &lines[pos];
+        let t = l.trim();
+        if t.is_empty() {
+            pos += 1;
+            continue;
+        }
+        if t == "end" {
+            if !lua_end_falls_through(lines, pos) {
+                return None;
+            }
+            pos += 1;
+            continue;
+        }
+        if t == "until true" {
+            pos += 1;
+            continue;
+        }
+        if t == "else" || t.starts_with("elseif ") {
+            let mut d = 1i32;
+            let mut k = pos + 1;
+            let mut found_end = None;
+            while k < lines.len() {
+                let kt = lines[k].trim();
+                if !(d == 1 && (kt == "else" || kt.starts_with("elseif "))) {
+                    d += lua_block_delta(kt);
+                    if d == 0 && kt == "end" {
+                        found_end = Some(k);
+                        break;
+                    }
+                    if d < 0 {
+                        return None;
+                    }
+                }
+                k += 1;
+            }
+            if let Some(e) = found_end {
+                pos = e + 1;
+                continue;
+            }
+            return None;
+        }
+        return t
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string);
+    }
+    None
+}
+
+/// Rewrite `goto L_exit` inside a `repeat ... until`, `while ... do ... end`, or
+/// `for ... do ... end` loop into `break` when `::L_exit::` immediately follows
+/// the loop (or the closing `else`/`end` lines of enclosing `if` blocks).
+fn polish_loop_exit_gotos(lines: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let t = lines[i][ind.len()..].trim();
+        let is_repeat = t == "repeat";
+        let is_do_loop = (t.starts_with("while ") || t.starts_with("for ")) && t.ends_with(" do");
+        if !is_repeat && !is_do_loop {
+            i += 1;
+            continue;
+        }
+        // Find matching `until ...` or `end` at `ind`.
+        let mut depth = 1i32;
+        let mut loop_end = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && lua_leading_spaces(l).len() == ind.len() {
+                loop_end = Some(k);
+                break;
+            }
+        }
+        let Some(le) = loop_end else {
+            i += 1;
+            continue;
+        };
+        let Some(elbl) = lua_tail_label_after(lines, le + 1) else {
+            i += 1;
+            continue;
+        };
+        let exit_goto = format!("goto {elbl}");
+        let mut stack: Vec<bool> = Vec::new();
+        let mut did = false;
+        for line in &mut lines[i + 1..le] {
+            let lt = line.trim().to_string();
+            let in_inner_loop = stack.iter().any(|&b| b);
+            if !in_inner_loop {
+                if lt == exit_goto {
+                    let li = lua_leading_spaces(line).to_string();
+                    *line = format!("{li}break");
+                    did = true;
+                } else if line.contains(&format!(" then {exit_goto} end")) {
+                    *line = line.replace(&format!(" then {exit_goto} end"), " then break end");
+                    did = true;
+                } else if line.contains(&format!("; {exit_goto} end")) {
+                    *line = line.replace(&format!("; {exit_goto} end"), "; break end");
+                    did = true;
+                }
+            }
+            update_loop_stack(&mut stack, &lt);
+        }
+        if did {
+            changed = true;
+            if lua_count_goto(lines, &elbl) == 0
+                && let Some(pos) = lines.iter().position(|l| l.trim() == format!("::{elbl}::"))
+            {
+                lines.remove(pos);
+            }
+        }
+        i += 1;
+    }
+    changed
+}
+
+/// Rewrite `::L_X::; <body...>; if C1 then <pre1>; if C2 then ... if Ck then goto L_X end ... end end`
+/// (a `repeat ... until` with short-circuiting `or` conditions that contain calls or
+/// temporaries) into a flat `while true do <body>; if not C1 then break end; <pre1>; ... end`.
+fn polish_nested_if_back_goto_to_while(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 3 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        let total_gotos = lua_count_goto(lines, &lbl);
+        if total_gotos == 0 {
+            i += 1;
+            continue;
+        }
+        let target_suffix = format!(" then goto {lbl} end");
+        // Find the LAST `if Ck then goto L_X end` after `i` within this block.
+        let mut goto_line = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            let kind = lua_leading_spaces(l).len();
+            if kind < ind.len() {
+                break;
+            }
+            if l.ends_with(&target_suffix) && l[kind..].starts_with("if ") {
+                goto_line = Some(k);
+            }
+        }
+        let Some(g) = goto_line else {
+            i += 1;
+            continue;
+        };
+        let leaf_ind_len = lua_leading_spaces(&lines[g]).len();
+        if leaf_ind_len <= ind.len() || !(leaf_ind_len - ind.len()).is_multiple_of(4) {
+            i += 1;
+            continue;
+        }
+        let nesting = (leaf_ind_len - ind.len()) / 4;
+        if g + nesting >= lines.len() {
+            i += 1;
+            continue;
+        }
+        // Verify lines[g+1..=g+nesting] are purely closing `end` lines stepping out to `ind`.
+        let mut ends_ok = true;
+        for step in 1..=nesting {
+            let expected_ind = leaf_ind_len - step * 4;
+            if lines[g + step] != format!("{}end", " ".repeat(expected_ind)) {
+                ends_ok = false;
+                break;
+            }
+        }
+        if !ends_ok {
+            i += 1;
+            continue;
+        }
+        let e = g + nesting;
+
+        // Walk backwards from `g` tracking block depth to find the exact `nesting`
+        // enclosing `if <cond> then` headers (skipping any closed sibling blocks).
+        let mut if_headers: Vec<(usize, String)> = Vec::with_capacity(nesting);
+        let mut target_ind = leaf_ind_len - 4;
+        let mut cur = g;
+        let mut bdepth = 0i32;
+        let mut headers_ok = true;
+        while cur > i + 1 {
+            cur -= 1;
+            let l = &lines[cur];
+            let lind = lua_leading_spaces(l).len();
+            let t = l[lind..].trim();
+            if lind < target_ind {
+                headers_ok = false;
+                break;
+            }
+            if bdepth == 0 && lind == target_ind {
+                if t == "else" || t.starts_with("elseif ") {
+                    headers_ok = false;
+                    break;
+                }
+                if let Some(cond) = t.strip_prefix("if ").and_then(|s| s.strip_suffix(" then")) {
+                    if_headers.push((cur, cond.to_string()));
+                    if if_headers.len() == nesting {
+                        break;
+                    }
+                    target_ind -= 4;
+                    continue;
+                }
+                headers_ok = false;
+                break;
+            }
+            // Going backwards: `end`/`until` increases depth, openers decrease depth.
+            bdepth -= lua_block_delta(t);
+            if bdepth < 0 {
+                headers_ok = false;
+                break;
+            }
+        }
+        if !headers_ok || if_headers.len() != nesting {
+            i += 1;
+            continue;
+        }
+        if_headers.reverse();
+        let if_start = if_headers[0].0;
+        // All `goto L_X` in the function must lie inside `i+1..=g`.
+        if lua_count_goto(&lines[i + 1..=g], &lbl) != total_gotos {
+            i += 1;
+            continue;
+        }
+
+        // Ensure no `break` at loop depth 0 inside `i+1..=e`, and no external labels.
+        let mut stack: Vec<bool> = Vec::new();
+        let mut has_outer_break = false;
+        for l in &lines[i + 1..=e] {
+            let t = l.trim();
+            let in_inner_loop = stack.iter().any(|&b| b);
+            if !in_inner_loop
+                && (t == "break" || t == "do break end" || t.ends_with(" then break end") || t.contains("; break end"))
+            {
+                has_outer_break = true;
+                break;
+            }
+            update_loop_stack(&mut stack, t);
+        }
+        if has_outer_break || lua_slice_has_external_label(lines, i + 1, e + 1) {
+            i += 1;
+            continue;
+        }
+
+        // Hoist any top-level `local` declared in `i+1..if_start` that is read
+        // after `e` (before being overwritten) to right above `while true do`.
+        // Reject only if a `local function` or `<close>` variable leaks.
+        let mut local_leaks_unhoistable = false;
+        let mut scope_end = lines.len();
+        for (k, after) in lines.iter().enumerate().skip(e + 1) {
+            let aind = lua_leading_spaces(after).len();
+            let at = after.trim();
+            if aind < ind.len()
+                || (aind == ind.len()
+                    && (at == "end" || at == "else" || at.starts_with("elseif ") || at.starts_with("until ")))
+            {
+                scope_end = k;
+                break;
+            }
+        }
+        let mut loop_locals: HashSet<String> = HashSet::new();
+        for l in &lines[i + 1..if_start] {
+            if lua_leading_spaces(l).len() == ind.len()
+                && let Some(rest) = l[ind.len()..].strip_prefix("local ")
+                && !rest.starts_with("function ")
+                && !rest.contains(" <close>")
+            {
+                let lhs = rest.split_once(" = ").map_or(rest, |(l, _)| l);
+                for v in lhs.split(',').map(str::trim) {
+                    if is_lua_ident(v) {
+                        loop_locals.insert(v.to_string());
+                    }
+                }
+            }
+        }
+        let mut leaking_vars: HashSet<String> = HashSet::new();
+        let mut redeclare_after_lines: Vec<usize> = Vec::new();
+        for l in &lines[i + 1..if_start] {
+            if lua_leading_spaces(l).len() == ind.len()
+                && let Some(rest) = l[ind.len()..].strip_prefix("local ")
+            {
+                let is_unhoistable = rest.starts_with("function ") || rest.contains(" <close>");
+                let lhs = rest
+                    .strip_prefix("function ")
+                    .and_then(|s| s.split('(').next())
+                    .or_else(|| rest.split('=').next())
+                    .unwrap_or("");
+                for var in lhs.split(',') {
+                    let vn = var.trim();
+                    if is_lua_ident(vn) {
+                        for (off, after) in lines[e + 1..scope_end].iter().enumerate() {
+                            let at = after.trim();
+                            if lua_leading_spaces(after).len() == ind.len() {
+                                if let Some(lrest) = at.strip_prefix("local ")
+                                    && !lrest.starts_with("function ")
+                                {
+                                    let (alhs, arhs) = lrest.split_once(" = ").unwrap_or((lrest, ""));
+                                    if alhs.split(',').any(|av| av.trim() == vn) && !reads_name(arhs, vn) {
+                                        break;
+                                    }
+                                }
+                                // If `vn` is purely overwritten on the LHS of an assignment at `{ind}`
+                                // whose LHS vars are all loop-locals (not read on RHS), re-declare
+                                // that assignment with `local ` instead of hoisting `vn` out of the
+                                // loop (which would break per-iteration upvalue capture and/or leak
+                                // into outer-scope variables of the same name).
+                                if !at.starts_with("local ")
+                                    && let Some((alhs, arhs)) = at.split_once(" = ")
+                                    && alhs.split(',').all(|av| {
+                                        let t = av.trim();
+                                        is_lua_ident(t) && loop_locals.contains(t) && !reads_name(arhs, t)
+                                    })
+                                    && alhs.split(',').any(|av| av.trim() == vn)
+                                {
+                                    let line_idx = e + 1 + off;
+                                    if !redeclare_after_lines.contains(&line_idx) {
+                                        redeclare_after_lines.push(line_idx);
+                                    }
+                                    break;
+                                }
+                            }
+                            if reads_name(after, vn) {
+                                if is_unhoistable {
+                                    local_leaks_unhoistable = true;
+                                } else {
+                                    leaking_vars.insert(vn.to_string());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if local_leaks_unhoistable {
+            i += 1;
+            continue;
+        }
+        // Apply `local ` prefix to pure post-loop overwrite lines (whose LHS are all loop-locals).
+        for &ridx in &redeclare_after_lines {
+            if !lines[ridx].starts_with(&format!("{ind}local ")) {
+                let body = &lines[ridx][ind.len()..];
+                lines[ridx] = format!("{ind}local {body}");
+            }
+        }
+        let mut already_decl: HashSet<String> = HashSet::new();
+        if !leaking_vars.is_empty() {
+            let mut m = i;
+            while m > 0 {
+                m -= 1;
+                let ml = &lines[m];
+                let mind = lua_leading_spaces(ml);
+                if mind.len() < ind.len() {
+                    // Also include enclosing `for` loop variables and `function(...)`
+                    // parameters so hoisting never shadows them inside the block.
+                    let mt = ml.trim();
+                    if let Some(rest) = mt.strip_prefix("for ")
+                        && let Some(vars) = rest.split_once(" = ").or_else(|| rest.split_once(" in ")).map(|(v, _)| v)
+                    {
+                        for v in vars.split(',').map(str::trim) {
+                            if is_lua_ident(v) {
+                                already_decl.insert(v.to_string());
+                            }
+                        }
+                    } else if let Some(pstart) = mt.find("function")
+                        && let Some(open) = mt[pstart..].find('(')
+                        && let Some(close) = mt[pstart + open + 1..].find(')')
+                    {
+                        let params = &mt[pstart + open + 1..pstart + open + 1 + close];
+                        for v in params.split(',').map(str::trim) {
+                            if is_lua_ident(v) {
+                                already_decl.insert(v.to_string());
+                            }
+                        }
+                    }
+                    break;
+                }
+                if mind.len() == ind.len()
+                    && let Some(rest) = ml.strip_prefix(&format!("{ind}local "))
+                    && !rest.starts_with("function ")
+                {
+                    let lhs = rest.split_once(" = ").map_or(rest, |(l, _)| l);
+                    for v in lhs.split(',').map(str::trim) {
+                        if is_lua_ident(v) {
+                            already_decl.insert(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let leaf_cond = lines[g][leaf_ind_len..]
+            .strip_prefix("if ")
+            .and_then(|s| s.strip_suffix(&target_suffix))
+            .unwrap()
+            .to_string();
+        let exit_lbl = lua_tail_label_after(lines, e + 1);
+
+        let rewrite_exit = |mut line: String, stack: &mut Vec<bool>| -> String {
+            let t = line.trim().to_string();
+            if let Some(ref elbl) = exit_lbl {
+                let exit_goto = format!("goto {elbl}");
+                let in_inner_loop = stack.iter().any(|&b| b);
+                if !in_inner_loop {
+                    if t == exit_goto {
+                        let li = lua_leading_spaces(&line).to_string();
+                        line = format!("{li}break");
+                    } else if line.contains(&format!(" then {exit_goto} end")) {
+                        line = line.replace(&format!(" then {exit_goto} end"), " then break end");
+                    } else if line.contains(&format!("; {exit_goto} end")) {
+                        line = line.replace(&format!("; {exit_goto} end"), "; break end");
+                    }
+                }
+            }
+            update_loop_stack(stack, &t);
+            line
+        };
+
+        let mut hoisted: Vec<String> = Vec::new();
+        let mut pre_body: Vec<String> = Vec::with_capacity(if_start - (i + 1));
+        for l in &lines[i + 1..if_start] {
+            if !leaking_vars.is_empty()
+                && lua_leading_spaces(l).len() == ind.len()
+                && let Some(rest) = l.strip_prefix(&format!("{ind}local "))
+                && !rest.starts_with("function ")
+                && !rest.contains(" <close>")
+            {
+                if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                    let lhs_trim = lhs.trim();
+                    if lhs_trim.split(',').all(|v| is_lua_ident(v.trim()))
+                        && lhs_trim.split(',').any(|v| leaking_vars.contains(v.trim()))
+                    {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        pre_body.push(format!("{ind}{lhs_trim} = {rhs}"));
+                        continue;
+                    }
+                } else {
+                    let lhs_trim = rest.trim();
+                    if !lhs_trim.is_empty()
+                        && lhs_trim.split(',').all(|v| is_lua_ident(v.trim()))
+                        && lhs_trim.split(',').any(|v| leaking_vars.contains(v.trim()))
+                    {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        continue;
+                    }
+                }
+            }
+            pre_body.push(l.clone());
+        }
+
+        let mut rep = Vec::with_capacity(hoisted.len() + e - i + 3);
+        rep.extend(hoisted);
+        if total_gotos > 1 {
+            // Keep `::L_X::` right before `while true do` so `polish_while_gotos`
+            // can eliminate the remaining `if C then goto L_X end` continue jumps.
+            rep.push(format!("{ind}::{lbl}::"));
+        }
+        rep.push(format!("{ind}while true do"));
+        let mut rstack: Vec<bool> = Vec::new();
+        for l in pre_body {
+            rep.push(rewrite_exit(format!("    {l}"), &mut rstack));
+        }
+        for (idx, (hdr_line, cond)) in if_headers.iter().enumerate() {
+            let neg = negate_lua_cond(cond);
+            rep.push(format!("{ind}    if {neg} then break end"));
+            let seg_end = if idx + 1 < if_headers.len() {
+                if_headers[idx + 1].0
+            } else {
+                g
+            };
+            let strip_spaces = idx * 4;
+            for l in &lines[*hdr_line + 1..seg_end] {
+                let reindented = if l.len() >= strip_spaces && l.as_bytes()[..strip_spaces].iter().all(|&b| b == b' ') {
+                    l[strip_spaces..].to_string()
+                } else {
+                    l.clone()
+                };
+                rep.push(rewrite_exit(reindented, &mut rstack));
+            }
+        }
+        let neg_leaf = negate_lua_cond(&leaf_cond);
+        rep.push(format!("{ind}    if {neg_leaf} then break end"));
+        rep.push(format!("{ind}end"));
+
+        lines.splice(i..=e, rep);
+        if let Some(elbl) = exit_lbl
+            && lua_count_goto(lines, &elbl) == 0
+            && let Some(pos) = lines.iter().position(|l| l.trim() == format!("::{elbl}::"))
+        {
+            lines.remove(pos);
+        }
+        return true;
+    }
+    false
+}
+
+/// Lua 5.1 does not support `goto` / `::label::`. For any remaining forward
+/// `goto L_X ... ::L_X::` where all jumps to `L_X` are at loop-nesting depth 0
+/// inside the same enclosing block (and no outer `break` would be captured),
+/// wrap the span in `repeat ... until true` and replace `goto L_X` with `break`.
+fn polish_lua51_forward_gotos(lines: &mut Vec<String>) {
+    for _ in 0..64 {
+        let mut changed = polish_lua51_one_forward_goto(lines);
+        if !changed && polish_lua51_top_if_goto(lines) {
+            changed = true;
+        }
+        if !changed && polish_lua51_lift_loop_goto(lines) {
+            changed = true;
+        }
+        if !changed && polish_lua51_lift_if_goto(lines) {
+            changed = true;
+        }
+        if !changed && polish_lua51_back_goto_to_while(lines) {
+            changed = true;
+        }
+        if !changed && polish_lua51_repeat_back_goto_to_while(lines) {
+            changed = true;
+        }
         if polish_while_gotos(lines) {
+            changed = true;
+        }
+        if polish_do_loop_gotos(lines) {
+            changed = true;
+        }
+        if polish_if_goto_to_while(lines) {
+            changed = true;
+        }
+        if polish_goto_while_loop(lines) {
             changed = true;
         }
         if polish_repeat_until(lines) {
             changed = true;
         }
+        if polish_nested_if_back_goto_to_while(lines) {
+            changed = true;
+        }
+        if polish_loop_exit_gotos(lines) {
+            changed = true;
+        }
+        if polish_if_tail_goto_to_else(lines) {
+            changed = true;
+        }
+        if polish_if_goto_skip(lines) {
+            changed = true;
+        }
+        if polish_merge_consecutive_if_gotos(lines) {
+            changed = true;
+        }
+        let before_dead = lines.len();
+        polish_dead_after_goto(lines);
+        if lines.len() != before_dead {
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    polish_dead_after_goto(lines);
+    polish_nonfinal_break(lines);
+    polish_unused_labels(lines);
+}
+
+/// Lua 5.1 helper: lower a direct `{ind}if C then goto L_X end` followed by a
+/// balanced span ending at `{ind}::L_X::` (even if the span contains outer `break`
+/// statements or additional `goto L_X`s, which block `repeat ... until true`) into:
+/// ```lua
+/// <hoisted locals if read after ::L_X::>
+/// if not (C) then
+///     <span...>
+/// end
+/// ```
+fn polish_lua51_top_if_goto(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let rest_line = &lines[i][ind.len()..];
+        // Drop a bare `goto L_X` immediately before `::L_X::`.
+        if let Some(lbl) = rest_line
+            .strip_prefix("goto ")
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            && lines[i + 1] == format!("{ind}::{lbl}::")
+        {
+            lines.remove(i);
+            return true;
+        }
+        let Some(rest) = rest_line.strip_prefix("if ") else {
+            i += 1;
+            continue;
+        };
+        let Some((cond, lbl)) = rest
+            .split_once(" then goto ")
+            .and_then(|(c, r)| r.strip_suffix(" end").map(|l| (c.to_string(), l.to_string())))
+        else {
+            i += 1;
+            continue;
+        };
+        if !lbl.starts_with("L_") || !lbl[2..].bytes().all(|b| b.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let lbl_line = format!("{ind}::{lbl}::");
+        // Scan forward at block depth 0 for `{ind}::{lbl}::` within the same enclosing block.
+        let mut depth = 0i32;
+        let mut target = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            let kind = lua_leading_spaces(l).len();
+            let t = l.trim();
+            if depth == 0 {
+                if l == &lbl_line {
+                    target = Some(k);
+                    break;
+                }
+                if kind < ind.len() {
+                    break;
+                }
+                if kind == ind.len()
+                    && (t == "end" || t == "else" || t.starts_with("elseif ") || t.starts_with("until "))
+                {
+                    break;
+                }
+            }
+            depth += lua_block_delta(t);
+            if depth < 0 {
+                break;
+            }
+        }
+        let Some(end_k) = target else {
+            i += 1;
+            continue;
+        };
+        if end_k == i + 1 {
+            lines[i] = format!("{ind}if {cond} then end");
+            if lua_count_goto(lines, &lbl) == 0 {
+                lines.remove(end_k);
+            }
+            return true;
+        }
+        if lua_slice_has_external_label(lines, i + 1, end_k) {
+            i += 1;
+            continue;
+        }
+        // Check which top-level `local` declarations at `{ind}` in `i+1..end_k`
+        // are read after `end_k` (within the enclosing scope) so we only hoist what leaks.
+        let mut scope_end = lines.len();
+        for (k, after) in lines.iter().enumerate().skip(end_k + 1) {
+            let aind = lua_leading_spaces(after).len();
+            let at = after.trim();
+            if aind < ind.len()
+                || (aind == ind.len()
+                    && (at == "end" || at == "else" || at.starts_with("elseif ") || at.starts_with("until ")))
+            {
+                scope_end = k;
+                break;
+            }
+        }
+        let mut unhoistable_leak = false;
+        let mut leaking_vars: HashSet<String> = HashSet::new();
+        for l in &lines[i + 1..end_k] {
+            if let Some(lrest) = l.strip_prefix(&format!("{ind}local ")) {
+                let is_unhoistable = lrest.starts_with("function ") || lrest.contains(" <close>");
+                let lhs = lrest
+                    .strip_prefix("function ")
+                    .and_then(|s| s.split('(').next())
+                    .or_else(|| lrest.split('=').next())
+                    .unwrap_or("");
+                for v in lhs.split(',') {
+                    let vn = v.trim();
+                    if is_lua_ident(vn) {
+                        for after in &lines[end_k + 1..scope_end] {
+                            let at = after.trim();
+                            if lua_leading_spaces(after).len() == ind.len()
+                                && let Some(alrest) = at.strip_prefix("local ")
+                                && !alrest.starts_with("function ")
+                            {
+                                let (alhs, arhs) = alrest.split_once(" = ").unwrap_or((alrest, ""));
+                                if alhs.split(',').any(|av| av.trim() == vn) && !reads_name(arhs, vn) {
+                                    break;
+                                }
+                            }
+                            if reads_name(after, vn) {
+                                if is_unhoistable {
+                                    unhoistable_leak = true;
+                                } else {
+                                    leaking_vars.insert(vn.to_string());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if unhoistable_leak {
+            i += 1;
+            continue;
+        }
+        let mut already_decl: HashSet<String> = HashSet::new();
+        if !leaking_vars.is_empty() {
+            let mut m = i;
+            while m > 0 {
+                m -= 1;
+                let ml = &lines[m];
+                let mind = lua_leading_spaces(ml);
+                if mind.len() < ind.len() {
+                    break;
+                }
+                if mind.len() == ind.len()
+                    && let Some(lrest) = ml.strip_prefix(&format!("{ind}local "))
+                    && !lrest.starts_with("function ")
+                {
+                    let lhs = lrest.split_once(" = ").map_or(lrest, |(l, _)| l);
+                    for v in lhs.split(',').map(str::trim) {
+                        if is_lua_ident(v) {
+                            already_decl.insert(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut hoisted: Vec<String> = Vec::new();
+        let mut body: Vec<String> = Vec::with_capacity(end_k - (i + 1));
+        for l in &lines[i + 1..end_k] {
+            if !leaking_vars.is_empty()
+                && lua_leading_spaces(l).len() == ind.len()
+                && let Some(lrest) = l.strip_prefix(&format!("{ind}local "))
+                && !lrest.starts_with("function ")
+                && !lrest.contains(" <close>")
+            {
+                if let Some((lhs, rhs)) = lrest.split_once(" = ") {
+                    let lhs_trim = lhs.trim();
+                    if lhs_trim.split(',').all(|v| is_lua_ident(v.trim()))
+                        && lhs_trim.split(',').any(|v| leaking_vars.contains(v.trim()))
+                    {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        body.push(format!("{ind}{lhs_trim} = {rhs}"));
+                        continue;
+                    }
+                } else {
+                    let lhs_trim = lrest.trim();
+                    if !lhs_trim.is_empty()
+                        && lhs_trim.split(',').all(|v| is_lua_ident(v.trim()))
+                        && lhs_trim.split(',').any(|v| leaking_vars.contains(v.trim()))
+                    {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        continue;
+                    }
+                }
+            }
+            body.push(l.clone());
+        }
+        let neg = negate_lua_cond(&cond);
+        let mut rep = Vec::with_capacity(hoisted.len() + body.len() + 2);
+        rep.extend(hoisted);
+        rep.push(format!("{ind}if {neg} then"));
+        for l in body {
+            if l.contains('\n') {
+                rep.push(format!("    {}", l.replace('\n', "\n    ")));
+            } else {
+                rep.push(format!("    {l}"));
+            }
+        }
+        rep.push(format!("{ind}end"));
+        lines.splice(i..end_k, rep);
+        if lua_count_goto(lines, &lbl) == 0
+            && let Some(pos) = lines.iter().position(|l| l == &lbl_line)
+        {
+            lines.remove(pos);
+        }
+        return true;
+    }
+    false
+}
+
+/// Lua 5.1 helper: lift a forward `goto L_X` that sits inside a loop
+/// (`for`/`while`/`repeat ... until <cond>`) one loop level outward when
+/// `::L_X::` lies strictly after the loop's end:
+/// ```lua
+/// local _b = false
+/// <loop with `goto L_X` -> `_b = true; break`>
+/// if _b then goto L_X end
+/// ```
+/// Subsequent fixpoint passes then turn `if _b then goto L_X end` into `break`
+/// (if exiting an outer loop) or `if not _b then <rest> end` (if exiting an `if`).
+fn polish_lua51_lift_loop_goto(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let t = lines[i][ind.len()..].trim();
+        let is_loop = (t.starts_with("while ") && t.ends_with(" do"))
+            || (t.starts_with("for ") && t.ends_with(" do"))
+            || t == "repeat";
+        if !is_loop {
+            i += 1;
+            continue;
+        }
+        // Find matching `end` / `until ...` at `ind`.
+        let mut depth = 1i32;
+        let mut loop_end = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && lua_leading_spaces(l).len() == ind.len() {
+                loop_end = Some(k);
+                break;
+            }
+        }
+        let Some(le) = loop_end else {
+            i += 1;
+            continue;
+        };
+        // Find a `goto L_X` at loop depth 0 inside `i+1..le` whose `::L_X::` is after `le`.
+        let mut stack: Vec<bool> = Vec::new();
+        let mut found_lbl: Option<String> = None;
+        for l in &lines[i + 1..le] {
+            let lt = l.trim();
+            if !stack.iter().any(|&b| b)
+                && let Some(pos) = l.find("goto L_")
+            {
+                let rest = &l[pos + 5..];
+                let lbl: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if lbl.starts_with("L_")
+                    && lbl[2..].bytes().all(|b| b.is_ascii_digit())
+                    && !(i > 0 && lines[i - 1].trim() == format!("::{lbl}::"))
+                    && lines[..i]
+                        .iter()
+                        .chain(&lines[le + 1..])
+                        .any(|al| al.trim() == format!("::{lbl}::"))
+                {
+                    found_lbl = Some(lbl);
+                    break;
+                }
+            }
+            update_loop_stack(&mut stack, lt);
+        }
+        let Some(lbl) = found_lbl else {
+            i += 1;
+            continue;
+        };
+        let needle = format!("goto {lbl}");
+        let mut flag = "_b".to_string();
+        let mut n = 1usize;
+        while lines.iter().any(|l| reads_name(l, &flag)) {
+            flag = format!("_b{n}");
+            n += 1;
+        }
+        let mut stack2: Vec<bool> = Vec::new();
+        let mut rep: Vec<String> = Vec::with_capacity(le - i + 4);
+        rep.push(format!("{ind}local {flag} = false"));
+        rep.push(lines[i].clone());
+        let mut did = false;
+        for l in &lines[i + 1..le] {
+            let lt = l.trim();
+            if !stack2.iter().any(|&b| b) {
+                if lt == needle {
+                    let li = lua_leading_spaces(l);
+                    rep.push(format!("{li}{flag} = true"));
+                    rep.push(format!("{li}break"));
+                    did = true;
+                    update_loop_stack(&mut stack2, lt);
+                    continue;
+                } else if l.contains(&format!(" then {needle} end")) {
+                    rep.push(l.replace(&format!(" then {needle} end"), &format!(" then {flag} = true; break end")));
+                    did = true;
+                    update_loop_stack(&mut stack2, lt);
+                    continue;
+                } else if l.contains(&format!("; {needle} end")) {
+                    rep.push(l.replace(&format!("; {needle} end"), &format!("; {flag} = true; break end")));
+                    did = true;
+                    update_loop_stack(&mut stack2, lt);
+                    continue;
+                }
+            }
+            rep.push(l.clone());
+            update_loop_stack(&mut stack2, lt);
+        }
+        if !did {
+            i += 1;
+            continue;
+        }
+        rep.push(lines[le].clone());
+        rep.push(format!("{ind}if {flag} then {needle} end"));
+        lines.splice(i..=le, rep);
+        return true;
+    }
+    false
+}
+
+/// Merge consecutive `{ind}if C1 then goto L_X end` and
+/// `{ind}if C2 then goto L_X end` targeting the same label into
+/// `{ind}if C1 or C2 then goto L_X end`.
+fn polish_merge_consecutive_if_gotos(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]);
+        if lua_leading_spaces(&lines[i + 1]).len() == ind.len()
+            && let Some(r1) = lines[i][ind.len()..].strip_prefix("if ")
+            && let Some((c1, l1)) = r1
+                .split_once(" then goto ")
+                .and_then(|(c, r)| r.strip_suffix(" end").map(|l| (c, l)))
+            && let Some(r2) = lines[i + 1][ind.len()..].strip_prefix("if ")
+            && let Some((c2, l2)) = r2
+                .split_once(" then goto ")
+                .and_then(|(c, r)| r.strip_suffix(" end").map(|l| (c, l)))
+            && l1 == l2
+            && l1.starts_with("L_")
+            && l1[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let combined = format!("{ind}if {} or {} then goto {l1} end", c1, c2);
+            lines[i] = combined;
+            lines.remove(i + 1);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Lua 5.1 helper: turn a balanced `{ind}::L_X:: ... {ind}goto L_X` (when `L_X`
+/// has no other jumps) into `while true do ... end`. If the body contains any
+/// loop-depth-0 `break` (targeting an enclosing loop), preserve it via a boolean
+/// flag (`local _b = false; while true do ... _b = true; break ... end; if _b then break end`).
+fn polish_lua51_back_goto_to_while(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        if lua_count_goto(lines, &lbl) != 1 {
+            i += 1;
+            continue;
+        }
+        let back_line = format!("{ind}goto {lbl}");
+        let mut depth = 0i32;
+        let mut end_idx = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            let t = l.trim();
+            if depth == 0 {
+                if l == &back_line {
+                    end_idx = Some(k);
+                    break;
+                }
+                if lua_leading_spaces(l).len() < ind.len() {
+                    break;
+                }
+                if lua_leading_spaces(l).len() == ind.len()
+                    && (t == "end" || t == "else" || t.starts_with("elseif ") || t.starts_with("until "))
+                {
+                    break;
+                }
+            }
+            depth += lua_block_delta(t);
+            if depth < 0 {
+                break;
+            }
+        }
+        let Some(j) = end_idx else {
+            i += 1;
+            continue;
+        };
+        if lua_slice_has_external_label(lines, i + 1, j) {
+            i += 1;
+            continue;
+        }
+        let mut stack: Vec<bool> = Vec::new();
+        let mut has_outer_break = false;
+        for l in &lines[i + 1..j] {
+            let t = l.trim();
+            if !stack.iter().any(|&b| b)
+                && (t == "break" || t == "do break end" || t.ends_with(" then break end") || t.contains("; break end"))
+            {
+                has_outer_break = true;
+                break;
+            }
+            update_loop_stack(&mut stack, t);
+        }
+        // Hoist any top-level `local` in `i+1..j` that is read after `j`.
+        let mut scope_end = lines.len();
+        for (k, after) in lines.iter().enumerate().skip(j + 1) {
+            let aind = lua_leading_spaces(after).len();
+            let at = after.trim();
+            if aind < ind.len()
+                || (aind == ind.len()
+                    && (at == "end" || at == "else" || at.starts_with("elseif ") || at.starts_with("until ")))
+            {
+                scope_end = k;
+                break;
+            }
+        }
+        let mut unhoistable = false;
+        let mut leaking: HashSet<String> = HashSet::new();
+        for l in &lines[i + 1..j] {
+            if let Some(lrest) = l.strip_prefix(&format!("{ind}local ")) {
+                let bad = lrest.starts_with("function ") || lrest.contains(" <close>");
+                let lhs = lrest
+                    .strip_prefix("function ")
+                    .and_then(|s| s.split('(').next())
+                    .or_else(|| lrest.split('=').next())
+                    .unwrap_or("");
+                for v in lhs.split(',').map(str::trim) {
+                    if is_lua_ident(v) && lines[j + 1..scope_end].iter().any(|a| reads_name(a, v)) {
+                        if bad {
+                            unhoistable = true;
+                        } else {
+                            leaking.insert(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if unhoistable {
+            i += 1;
+            continue;
+        }
+        let mut hoisted: Vec<String> = Vec::new();
+        let mut body_src: Vec<String> = Vec::with_capacity(j - (i + 1));
+        for l in &lines[i + 1..j] {
+            if !leaking.is_empty()
+                && lua_leading_spaces(l).len() == ind.len()
+                && let Some(lrest) = l.strip_prefix(&format!("{ind}local "))
+                && !lrest.starts_with("function ")
+                && !lrest.contains(" <close>")
+                && let Some((lhs, rhs)) = lrest.split_once(" = ")
+            {
+                let lt = lhs.trim();
+                if lt.split(',').all(|v| is_lua_ident(v.trim())) && lt.split(',').any(|v| leaking.contains(v.trim())) {
+                    hoisted.push(format!("{ind}local {lt}"));
+                    body_src.push(format!("{ind}{lt} = {rhs}"));
+                    continue;
+                }
+            }
+            body_src.push(l.clone());
+        }
+        let mut rep = Vec::with_capacity(hoisted.len() + body_src.len() + 4);
+        rep.extend(hoisted);
+        let flag = if has_outer_break {
+            let mut f = "_b".to_string();
+            let mut n = 1usize;
+            while lines.iter().any(|l| reads_name(l, &f)) {
+                f = format!("_b{n}");
+                n += 1;
+            }
+            rep.push(format!("{ind}local {f} = false"));
+            Some(f)
+        } else {
+            None
+        };
+        rep.push(format!("{ind}while true do"));
+        let mut stack2: Vec<bool> = Vec::new();
+        for l in body_src {
+            let t = l.trim().to_string();
+            if let Some(ref f) = flag
+                && !stack2.iter().any(|&b| b)
+            {
+                if t == "break" || t == "do break end" {
+                    let li = lua_leading_spaces(&l);
+                    rep.push(format!("    {li}{f} = true"));
+                    rep.push(format!("    {li}break"));
+                    update_loop_stack(&mut stack2, &t);
+                    continue;
+                } else if l.contains(" then break end") {
+                    rep.push(format!("    {}", l.replace(" then break end", &format!(" then {f} = true; break end"))));
+                    update_loop_stack(&mut stack2, &t);
+                    continue;
+                } else if l.contains("; break end") {
+                    rep.push(format!("    {}", l.replace("; break end", &format!("; {f} = true; break end"))));
+                    update_loop_stack(&mut stack2, &t);
+                    continue;
+                }
+            }
+            if l.contains('\n') {
+                rep.push(format!("    {}", l.replace('\n', "\n    ")));
+            } else {
+                rep.push(format!("    {l}"));
+            }
+            update_loop_stack(&mut stack2, &t);
+        }
+        rep.push(format!("{ind}end"));
+        if let Some(f) = flag {
+            rep.push(format!("{ind}if {f} then break end"));
+        }
+        lines.splice(i..=j, rep);
+        return true;
+    }
+    false
+}
+
+/// Lua 5.1 helper: turn `{ind}::L_X::; {ind}repeat <body...>; {ind}    goto L_X; {ind}until true`
+/// into `{ind}[::L_X::;] {ind}while true do <body...> {ind}end`. Because `break`
+/// exits both `repeat ... until true` and `while true do ... end` to the exact same
+/// target, this is semantically identical and lets `polish_while_gotos` eliminate
+/// any remaining `goto L_X` inside the loop.
+fn polish_lua51_repeat_back_goto_to_while(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 3 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        if lines[i + 1] != format!("{ind}repeat") {
+            i += 1;
+            continue;
+        }
+        let mut depth = 1i32;
+        let mut rep_end = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 2) {
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}until true") {
+                rep_end = Some(k);
+                break;
+            }
+            if depth < 0 {
+                break;
+            }
+        }
+        let Some(re) = rep_end else {
+            i += 1;
+            continue;
+        };
+        if re > i + 2 && lines[re - 1] == format!("{ind}    goto {lbl}") {
+            lines[i + 1] = format!("{ind}while true do");
+            lines[re] = format!("{ind}end");
+            lines.remove(re - 1);
+            if lua_count_goto(lines, &lbl) == 0 {
+                lines.remove(i);
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Lua 5.1 helper: lift a forward `goto L_X` inside an `if ... then ... end`
+/// block (when that block couldn't be wrapped in `repeat ... until true`, e.g.
+/// because it contains an outer `break`) one `if`-level outward:
+/// ```lua
+/// local _b = false
+/// if ... then
+///     ...
+///     if C then
+///         _b = true
+///     else
+///         <rest of branch>
+///     end
+/// end
+/// if _b then goto L_X end
+/// ```
+fn polish_lua51_lift_if_goto(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let t = lines[i][ind.len()..].trim();
+        if !(t == "do" || (t.starts_with("if ") && t.ends_with(" then"))) {
+            i += 1;
+            continue;
+        }
+        // Find matching `end` at `ind`.
+        let mut depth = 1i32;
+        let mut if_end = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}end") {
+                if_end = Some(k);
+                break;
+            }
+        }
+        let Some(ie) = if_end else {
+            i += 1;
+            continue;
+        };
+        let branch_ind = format!("{ind}    ");
+        // Find a direct child line at `branch_ind` inside `i+1..ie` that is
+        // `if C then [assign; ]goto L_X end` (or bare `goto L_X`) whose `::L_X::` is outside `i..=ie`.
+        struct LiftHit {
+            line: usize,
+            lbl: String,
+            cond: Option<(String, Option<String>)>,
+        }
+        let mut hit: Option<LiftHit> = None;
+        for (k, l) in lines.iter().enumerate().take(ie).skip(i + 1) {
+            if lua_leading_spaces(l).len() != branch_ind.len() {
+                continue;
+            }
+            let lt = &l[branch_ind.len()..];
+            if let Some(rest) = lt.strip_prefix("if ")
+                && let Some((cond, lbl)) = rest
+                    .split_once(" then goto ")
+                    .and_then(|(c, r)| r.strip_suffix(" end").map(|l| (c.to_string(), l.to_string())))
+                && lbl.starts_with("L_")
+                && lbl[2..].bytes().all(|b| b.is_ascii_digit())
+                && lines[..i]
+                    .iter()
+                    .chain(&lines[ie + 1..])
+                    .any(|al| al.trim() == format!("::{lbl}::"))
+            {
+                hit = Some(LiftHit { line: k, lbl, cond: Some((cond, None)) });
+                break;
+            }
+            if let Some(rest) = lt.strip_prefix("if ")
+                && let Some((head, lbl)) = rest
+                    .rsplit_once("; goto ")
+                    .and_then(|(h, r)| r.strip_suffix(" end").map(|l| (h, l.to_string())))
+                && let Some((cond, assign)) = head.split_once(" then ")
+                && lbl.starts_with("L_")
+                && lbl[2..].bytes().all(|b| b.is_ascii_digit())
+                && lines[..i]
+                    .iter()
+                    .chain(&lines[ie + 1..])
+                    .any(|al| al.trim() == format!("::{lbl}::"))
+            {
+                hit = Some(LiftHit {
+                    line: k,
+                    lbl,
+                    cond: Some((cond.to_string(), Some(assign.to_string()))),
+                });
+                break;
+            }
+            if let Some(lbl) = lt
+                .strip_prefix("goto ")
+                .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string)
+                && lines[..i]
+                    .iter()
+                    .chain(&lines[ie + 1..])
+                    .any(|al| al.trim() == format!("::{lbl}::"))
+            {
+                hit = Some(LiftHit { line: k, lbl, cond: None });
+                break;
+            }
+        }
+        let Some(LiftHit { line: g, lbl, cond: cond_opt }) = hit else {
+            i += 1;
+            continue;
+        };
+        // Find where the branch containing `g` ends (next line at `ind` that is `else`/`elseif`/`end`).
+        let mut branch_end = ie;
+        for (k, l) in lines.iter().enumerate().take(ie + 1).skip(g + 1) {
+            if lua_leading_spaces(l).len() == ind.len() {
+                let lt = l.trim();
+                if lt == "end" || lt == "else" || lt.starts_with("elseif ") {
+                    branch_end = k;
+                    break;
+                }
+            }
+        }
+        if lua_slice_has_external_label(lines, g + 1, branch_end) {
+            i += 1;
+            continue;
+        }
+        let mut flag = "_b".to_string();
+        let mut n = 1usize;
+        while lines.iter().any(|l| reads_name(l, &flag)) {
+            flag = format!("_b{n}");
+            n += 1;
+        }
+        let mut rep: Vec<String> = Vec::with_capacity(ie - i + 6);
+        rep.push(format!("{ind}local {flag} = false"));
+        rep.extend_from_slice(&lines[i..g]);
+        if let Some((cond, assign_opt)) = cond_opt {
+            if g + 1 == branch_end {
+                if let Some(assign) = assign_opt {
+                    rep.push(format!("{branch_ind}if {cond} then {assign}; {flag} = true end"));
+                } else {
+                    rep.push(format!("{branch_ind}if {cond} then {flag} = true end"));
+                }
+            } else {
+                rep.push(format!("{branch_ind}if {cond} then"));
+                if let Some(assign) = assign_opt {
+                    rep.push(format!("{branch_ind}    {assign}"));
+                }
+                rep.push(format!("{branch_ind}    {flag} = true"));
+                rep.push(format!("{branch_ind}else"));
+                for l in &lines[g + 1..branch_end] {
+                    rep.push(format!("    {l}"));
+                }
+                rep.push(format!("{branch_ind}end"));
+            }
+        } else {
+            rep.push(format!("{branch_ind}{flag} = true"));
+        }
+        rep.extend_from_slice(&lines[branch_end..=ie]);
+        rep.push(format!("{ind}if {flag} then goto {lbl} end"));
+        lines.splice(i..=ie, rep);
+        return true;
+    }
+    false
+}
+
+fn polish_lua51_one_forward_goto(lines: &mut Vec<String>) -> bool {
+    for cur_j in 0..lines.len() {
+        let j = cur_j;
+        let ind = lua_leading_spaces(&lines[j]).to_string();
+        let Some(lbl) = lines[j][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let needle = format!("goto {lbl}");
+        let mut goto_indices = Vec::new();
+        for (k, l) in lines.iter().enumerate() {
+            let mut s = l.as_str();
+            while let Some(pos) = s.find(&needle) {
+                let after = &s[pos + needle.len()..];
+                if !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                    goto_indices.push(k);
+                    break;
+                }
+                s = after;
+            }
+        }
+        if goto_indices.is_empty() {
+            lines.remove(j);
+            return true;
+        }
+        // Only handle strictly forward jumps to `::L_X::`.
+        if goto_indices.iter().any(|&k| k >= j) {
+            continue;
+        }
+        let earliest = goto_indices[0];
+        // If every `goto L_X` lives inside an `if`/`elseif`/`else` branch whose
+        // closing `end`/`else`/`elseif` reaches `::L_X::` directly via
+        // `lua_tail_label_after`, lower inside that inner branch (`eff_ind`,
+        // `eff_end`) instead of walking out to `::L_X::`'s outer indent!
+        let mut eff_ind = ind.clone();
+        let mut eff_end = j;
+        let mut drop_label_at_end = true;
+        {
+            let mut try_ind_len = lua_leading_spaces(&lines[earliest]).len();
+            while try_ind_len > ind.len() {
+                let try_ind = " ".repeat(try_ind_len);
+                // Walk back from `earliest` to the start of the enclosing statement at `try_ind`.
+                let mut s = earliest;
+                while s > 0 {
+                    let hl = &lines[s];
+                    let hind = lua_leading_spaces(hl);
+                    if hind.len() > try_ind_len {
+                        s -= 1;
+                        continue;
+                    }
+                    if hind.len() == try_ind_len && (hl.trim() == "else" || hl.trim().starts_with("elseif ")) {
+                        s -= 1;
+                        continue;
+                    }
+                    break;
+                }
+                if lua_leading_spaces(&lines[s]).len() == try_ind_len {
+                    // Find where the branch containing `s` (at indent `try_ind_len`) ends.
+                    let mut be = None;
+                    for (k, l) in lines.iter().enumerate().take(j + 1).skip(s) {
+                        let kl = lua_leading_spaces(l).len();
+                        if kl < try_ind_len {
+                            be = Some(k);
+                            break;
+                        }
+                    }
+                    if let Some(b_end) = be
+                        && goto_indices.iter().all(|&gk| gk >= s && gk < b_end)
+                        && lua_tail_label_after(lines, b_end).as_deref() == Some(lbl.as_str())
+                    {
+                        eff_ind = try_ind;
+                        eff_end = b_end;
+                        drop_label_at_end = false;
+                        break;
+                    }
+                }
+                if try_ind_len < 4 {
+                    break;
+                }
+                try_ind_len -= 4;
+            }
+        }
+        // All lines between `earliest` and `eff_end` must stay inside the same enclosing block.
+        if lines[earliest..eff_end].iter().any(|l| lua_leading_spaces(l).len() < eff_ind.len()) {
+            continue;
+        }
+        // Walk `start_stmt` back to the enclosing statement at `{eff_ind}`.
+        let mut start_stmt = earliest;
+        while start_stmt > 0 {
+            let hl = &lines[start_stmt];
+            let hind = lua_leading_spaces(hl);
+            if hind.len() > eff_ind.len() {
+                start_stmt -= 1;
+                continue;
+            }
+            if hind.len() == eff_ind.len() {
+                let ht = hl.trim();
+                if ht == "else" || ht.starts_with("elseif ") {
+                    start_stmt -= 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if lua_leading_spaces(&lines[start_stmt]).len() != eff_ind.len() {
+            continue;
+        }
+        if lua_slice_has_external_label(lines, start_stmt, eff_end) {
+            continue;
+        }
+        // Verify `lines[start_stmt..eff_end]` is block-balanced so wrapping it in
+        // `repeat ... until true` (or splitting at `guard_end`) never crosses an
+        // unclosed `if`/`for`/`while`/`do` block.
+        {
+            let mut bd = 0i32;
+            let mut balanced_span = true;
+            for l in &lines[start_stmt..eff_end] {
+                let lt = l.trim();
+                if bd == 0 && (lt == "else" || lt.starts_with("elseif ")) {
+                    balanced_span = false;
+                    break;
+                }
+                bd += lua_block_delta(lt);
+                if bd < 0 {
+                    balanced_span = false;
+                    break;
+                }
+            }
+            if !balanced_span || bd != 0 {
+                continue;
+            }
+        }
+        let ind = eff_ind;
+        let j = eff_end;
+        // Check that every `goto L_X` in `start_stmt..j` is at loop depth 0
+        // and no `break` at loop depth 0 would be captured by `repeat ... until true`.
+        let mut stack: Vec<bool> = Vec::new();
+        let mut safe = true;
+        for (k, l) in lines.iter().enumerate().take(j).skip(start_stmt) {
+            let t = l.trim();
+            let in_inner_loop = stack.iter().any(|&b| b);
+            if goto_indices.contains(&k) && in_inner_loop {
+                safe = false;
+                break;
+            }
+            if !in_inner_loop
+                && (t == "break" || t == "do break end" || t.ends_with(" then break end") || t.contains("; break end"))
+            {
+                safe = false;
+                break;
+            }
+            update_loop_stack(&mut stack, t);
+        }
+        // If `repeat ... until true` was blocked ONLY by an outer `break` in the
+        // tail `guard_end+1..j` (not by `goto L_X` inside an inner loop or a `break`
+        // inside `start_stmt..=guard_end`), split at `guard_end` (the end of the
+        // top-level statement containing the last `goto L_X`):
+        //   local _j = false
+        //   repeat <start_stmt..=guard_end with `goto L_X` -> `_j = true; break`> until true
+        //   if not _j then <guard_end+1..j> end
+        // When there is a single tail `if C then goto L_X end`, skip the `repeat` wrapper.
+        if !safe {
+            let last_g = *goto_indices.last().unwrap();
+            // Walk forward from `start_stmt` over top-level statements until we pass `last_g`.
+            let mut guard_end = start_stmt;
+            let mut gd = lua_block_delta(lines[start_stmt].trim());
+            while (gd > 0 || guard_end < last_g) && guard_end + 1 < j {
+                guard_end += 1;
+                gd += lua_block_delta(lines[guard_end].trim());
+            }
+            if gd == 0 && guard_end >= last_g && guard_end + 1 < j && !lua_slice_has_external_label(lines, guard_end + 1, j) {
+                let mut gstack: Vec<bool> = Vec::new();
+                let mut guard_ok = true;
+                for (k, l) in lines.iter().enumerate().take(guard_end + 1).skip(start_stmt) {
+                    let t = l.trim();
+                    let in_loop = gstack.iter().any(|&b| b);
+                    if goto_indices.contains(&k) && in_loop {
+                        guard_ok = false;
+                        break;
+                    }
+                    if !in_loop
+                        && (t == "break" || t == "do break end" || t.ends_with(" then break end") || t.contains("; break end"))
+                    {
+                        guard_ok = false;
+                        break;
+                    }
+                    update_loop_stack(&mut gstack, t);
+                }
+                if guard_ok && !lua_slice_has_external_label(lines, start_stmt, guard_end + 1) {
+                    let single_tail = goto_indices.len() == 1
+                        && lines[last_g + 1..=guard_end].iter().all(|l| l.trim() == "end")
+                        && lines[last_g].trim().starts_with("if ")
+                        && lines[last_g].ends_with(&format!(" then {needle} end"));
+                    let mut already_decl: HashSet<String> = HashSet::new();
+                    let mut m = start_stmt;
+                    while m > 0 {
+                        m -= 1;
+                        let ml = &lines[m];
+                        let mind = lua_leading_spaces(ml);
+                        if mind.len() < ind.len() {
+                            break;
+                        }
+                        if mind.len() == ind.len()
+                            && let Some(rest) = ml.strip_prefix(&format!("{ind}local "))
+                            && !rest.starts_with("function ")
+                        {
+                            let lhs = rest.split_once(" = ").map_or(rest, |(l, _)| l);
+                            for v in lhs.split(',').map(str::trim) {
+                                if is_lua_ident(v) {
+                                    already_decl.insert(v.to_string());
+                                }
+                            }
+                        }
+                    }
+                    let hoist_locals_from = |slice: &[String], already: &mut HashSet<String>, hoisted: &mut Vec<String>| -> Vec<String> {
+                        let mut out_body = Vec::with_capacity(slice.len());
+                        for l in slice {
+                            if lua_leading_spaces(l).len() == ind.len()
+                                && let Some(rest) = l.strip_prefix(&format!("{ind}local "))
+                                && !rest.starts_with("function ")
+                                && !rest.contains(" <close>")
+                            {
+                                if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                                    let lhs_trim = lhs.trim();
+                                    if lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                                        let to_hoist: Vec<&str> = lhs_trim
+                                            .split(',')
+                                            .map(str::trim)
+                                            .filter(|v| already.insert((*v).to_string()))
+                                            .collect();
+                                        if !to_hoist.is_empty() {
+                                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                                        }
+                                        out_body.push(format!("{ind}{lhs_trim} = {rhs}"));
+                                        continue;
+                                    }
+                                } else {
+                                    let lhs_trim = rest.trim();
+                                    if !lhs_trim.is_empty() && lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                                        let to_hoist: Vec<&str> = lhs_trim
+                                            .split(',')
+                                            .map(str::trim)
+                                            .filter(|v| already.insert((*v).to_string()))
+                                            .collect();
+                                        if !to_hoist.is_empty() {
+                                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            out_body.push(l.clone());
+                        }
+                        out_body
+                    };
+                    let mut hoisted: Vec<String> = Vec::new();
+                    let guard_body = if single_tail {
+                        lines[start_stmt..=guard_end].to_vec()
+                    } else {
+                        hoist_locals_from(&lines[start_stmt..=guard_end], &mut already_decl, &mut hoisted)
+                    };
+                    let tail_body = hoist_locals_from(&lines[guard_end + 1..j], &mut already_decl, &mut hoisted);
+                    let mut flag = "_j".to_string();
+                    let mut n = 1usize;
+                    while lines.iter().any(|l| reads_name(l, &flag)) {
+                        flag = format!("_j{n}");
+                        n += 1;
+                    }
+                    let mut rep = Vec::with_capacity(hoisted.len() + j - start_stmt + 6);
+                    rep.extend(hoisted);
+                    rep.push(format!("{ind}local {flag} = false"));
+                    if single_tail {
+                        for (off, l) in guard_body.into_iter().enumerate() {
+                            if start_stmt + off == last_g {
+                                rep.push(l.replace(&format!(" then {needle} end"), &format!(" then {flag} = true end")));
+                            } else {
+                                rep.push(l);
+                            }
+                        }
+                    } else {
+                        rep.push(format!("{ind}repeat"));
+                        for l in guard_body {
+                            let t = l.trim();
+                            if t == needle {
+                                let li = lua_leading_spaces(&l);
+                                rep.push(format!("    {li}{flag} = true"));
+                                rep.push(format!("    {li}break"));
+                            } else if l.contains(&format!(" then {needle} end")) {
+                                rep.push(format!("    {}", l.replace(&format!(" then {needle} end"), &format!(" then {flag} = true; break end"))));
+                            } else if l.contains(&format!("; {needle} end")) {
+                                rep.push(format!("    {}", l.replace(&format!("; {needle} end"), &format!("; {flag} = true; break end"))));
+                            } else {
+                                rep.push(format!("    {l}"));
+                            }
+                        }
+                        rep.push(format!("{ind}until true"));
+                    }
+                    rep.push(format!("{ind}if not {flag} then"));
+                    for l in tail_body {
+                        rep.push(format!("    {l}"));
+                    }
+                    rep.push(format!("{ind}end"));
+                    if drop_label_at_end {
+                        lines.splice(start_stmt..=j, rep);
+                    } else {
+                        lines.splice(start_stmt..j, rep);
+                        if lua_count_goto(lines, &lbl) == 0
+                            && let Some(pos) = lines.iter().position(|l| l.trim() == format!("::{lbl}::"))
+                        {
+                            lines.remove(pos);
+                        }
+                    }
+                    return true;
+                }
+            }
+            // General flag-break out of a single-shot `repeat ... until true` block:
+            // when all `goto L_X` sit inside a `{ind}repeat ... {ind}until true` at
+            // `start_stmt..=rep_end` (not inside any deeper loop inside that `repeat`),
+            // rewrite each `goto L_X` to `_j = true; break` and guard `rep_end+1..j`
+            // with `if not _j then ... end`.
+            if lines[start_stmt] == format!("{ind}repeat") {
+                let mut rd = 1i32;
+                let mut rep_end = None;
+                for (k, l) in lines.iter().enumerate().take(j).skip(start_stmt + 1) {
+                    rd += lua_block_delta(l.trim());
+                    if rd == 0 && l == &format!("{ind}until true") {
+                        rep_end = Some(k);
+                        break;
+                    }
+                }
+                if let Some(re) = rep_end
+                    && re + 1 < j
+                    && goto_indices.iter().all(|&gk| gk > start_stmt && gk < re)
+                    && !lua_slice_has_external_label(lines, re + 1, j)
+                {
+                    let mut rstack: Vec<bool> = Vec::new();
+                    let mut all_top_of_rep = true;
+                    for (k, l) in lines.iter().enumerate().take(re).skip(start_stmt + 1) {
+                        if goto_indices.contains(&k) && rstack.iter().any(|&b| b) {
+                            all_top_of_rep = false;
+                            break;
+                        }
+                        update_loop_stack(&mut rstack, l.trim());
+                    }
+                    if all_top_of_rep {
+                        let mut already_decl: HashSet<String> = HashSet::new();
+                        let mut m = start_stmt;
+                        while m > 0 {
+                            m -= 1;
+                            let ml = &lines[m];
+                            let mind = lua_leading_spaces(ml);
+                            if mind.len() < ind.len() {
+                                break;
+                            }
+                            if mind.len() == ind.len()
+                                && let Some(rest) = ml.strip_prefix(&format!("{ind}local "))
+                                && !rest.starts_with("function ")
+                            {
+                                let lhs = rest.split_once(" = ").map_or(rest, |(l, _)| l);
+                                for v in lhs.split(',').map(str::trim) {
+                                    if is_lua_ident(v) {
+                                        already_decl.insert(v.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        let mut hoisted: Vec<String> = Vec::new();
+                        let mut tail_body: Vec<String> = Vec::with_capacity(j - (re + 1));
+                        for l in &lines[re + 1..j] {
+                            if lua_leading_spaces(l).len() == ind.len()
+                                && let Some(rest) = l.strip_prefix(&format!("{ind}local "))
+                                && !rest.starts_with("function ")
+                                && !rest.contains(" <close>")
+                            {
+                                if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                                    let lhs_trim = lhs.trim();
+                                    if lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                                        let to_hoist: Vec<&str> = lhs_trim
+                                            .split(',')
+                                            .map(str::trim)
+                                            .filter(|v| already_decl.insert((*v).to_string()))
+                                            .collect();
+                                        if !to_hoist.is_empty() {
+                                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                                        }
+                                        tail_body.push(format!("{ind}{lhs_trim} = {rhs}"));
+                                        continue;
+                                    }
+                                } else {
+                                    let lhs_trim = rest.trim();
+                                    if !lhs_trim.is_empty() && lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                                        let to_hoist: Vec<&str> = lhs_trim
+                                            .split(',')
+                                            .map(str::trim)
+                                            .filter(|v| already_decl.insert((*v).to_string()))
+                                            .collect();
+                                        if !to_hoist.is_empty() {
+                                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            tail_body.push(l.clone());
+                        }
+                        let mut flag = "_j".to_string();
+                        let mut n = 1usize;
+                        while lines.iter().any(|l| reads_name(l, &flag)) {
+                            flag = format!("_j{n}");
+                            n += 1;
+                        }
+                        let mut rep = Vec::with_capacity(hoisted.len() + j - start_stmt + 4);
+                        rep.extend(hoisted);
+                        rep.push(format!("{ind}local {flag} = false"));
+                        for (idx, l) in lines.iter().enumerate().take(re + 1).skip(start_stmt) {
+                            if goto_indices.contains(&idx) {
+                                let t = l.trim();
+                                if t == needle {
+                                    let li = lua_leading_spaces(l);
+                                    rep.push(format!("{li}{flag} = true"));
+                                    rep.push(format!("{li}break"));
+                                } else if l.contains(&format!(" then {needle} end")) {
+                                    rep.push(l.replace(&format!(" then {needle} end"), &format!(" then {flag} = true; break end")));
+                                } else if l.contains(&format!("; {needle} end")) {
+                                    rep.push(l.replace(&format!("; {needle} end"), &format!("; {flag} = true; break end")));
+                                } else {
+                                    rep.push(l.clone());
+                                }
+                            } else {
+                                rep.push(l.clone());
+                            }
+                        }
+                        rep.push(format!("{ind}if not {flag} then"));
+                        for l in tail_body {
+                            rep.push(format!("    {l}"));
+                        }
+                        rep.push(format!("{ind}end"));
+                        if drop_label_at_end {
+                            lines.splice(start_stmt..=j, rep);
+                        } else {
+                            lines.splice(start_stmt..j, rep);
+                            if lua_count_goto(lines, &lbl) == 0
+                                && let Some(pos) = lines.iter().position(|l| l.trim() == format!("::{lbl}::"))
+                            {
+                                lines.remove(pos);
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Collect already-declared locals at `{ind}` before `start_stmt` in this block.
+        let mut already_decl: HashSet<String> = HashSet::new();
+        {
+            let mut m = start_stmt;
+            while m > 0 {
+                m -= 1;
+                let ml = &lines[m];
+                let mind = lua_leading_spaces(ml);
+                if mind.len() < ind.len() {
+                    // Also include enclosing `for` loop variables and `function(...)`
+                    // parameters so hoisting never shadows them inside the block.
+                    let mt = ml.trim();
+                    if let Some(rest) = mt.strip_prefix("for ")
+                        && let Some(vars) = rest.split_once(" = ").or_else(|| rest.split_once(" in ")).map(|(v, _)| v)
+                    {
+                        for v in vars.split(',').map(str::trim) {
+                            if is_lua_ident(v) {
+                                already_decl.insert(v.to_string());
+                            }
+                        }
+                    } else if let Some(pstart) = mt.find("function")
+                        && let Some(open) = mt[pstart..].find('(')
+                        && let Some(close) = mt[pstart + open + 1..].find(')')
+                    {
+                        let params = &mt[pstart + open + 1..pstart + open + 1 + close];
+                        for v in params.split(',').map(str::trim) {
+                            if is_lua_ident(v) {
+                                already_decl.insert(v.to_string());
+                            }
+                        }
+                    }
+                    break;
+                }
+                if mind.len() == ind.len()
+                    && let Some(rest) = ml.strip_prefix(&format!("{ind}local "))
+                    && !rest.starts_with("function ")
+                {
+                    let lhs = rest.split_once(" = ").map_or(rest, |(l, _)| l);
+                    for v in lhs.split(',') {
+                        let vt = v.trim();
+                        if is_lua_ident(vt) {
+                            already_decl.insert(vt.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hoist top-level `local` declarations inside `start_stmt..j` above `repeat`
+        // so they remain visible after `until true`.
+        let mut hoisted: Vec<String> = Vec::new();
+        let mut body_lines: Vec<String> = Vec::with_capacity(j - start_stmt);
+        for l in &lines[start_stmt..j] {
+            if lua_leading_spaces(l).len() == ind.len()
+                && let Some(rest) = l.strip_prefix(&format!("{ind}local "))
+                && !rest.starts_with("function ")
+                && !rest.contains(" <close>")
+            {
+                if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                    let lhs_trim = lhs.trim();
+                    if lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        body_lines.push(format!("{ind}{lhs_trim} = {rhs}"));
+                        continue;
+                    }
+                } else {
+                    let lhs_trim = rest.trim();
+                    if !lhs_trim.is_empty() && lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        continue;
+                    }
+                }
+            }
+            body_lines.push(l.clone());
+        }
+
+        let mut rep = Vec::with_capacity(hoisted.len() + body_lines.len() + 2);
+        rep.extend(hoisted);
+        rep.push(format!("{ind}repeat"));
+        for mut line in body_lines {
+            let t = line.trim();
+            if t == needle {
+                let li = lua_leading_spaces(&line).to_string();
+                line = format!("{li}break");
+            } else if line.contains(&format!(" then {needle} end")) {
+                line = line.replace(&format!(" then {needle} end"), " then break end");
+            } else if line.contains(&format!("; {needle} end")) {
+                line = line.replace(&format!("; {needle} end"), "; break end");
+            }
+            rep.push(format!("    {line}"));
+        }
+        rep.push(format!("{ind}until true"));
+        if drop_label_at_end {
+            lines.splice(start_stmt..=j, rep);
+        } else {
+            lines.splice(start_stmt..j, rep);
+            if lua_count_goto(lines, &lbl) == 0
+                && let Some(pos) = lines.iter().position(|l| l.trim() == format!("::{lbl}::"))
+            {
+                lines.remove(pos);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Rewrite `::L_X::; if C1 then <pre1>; [if C2 then ...;] <body>; goto L_X; end ... end`
+/// (1 or more nested plain `if`s with no `else`/`elseif` and no outer `break` at loop
+/// depth 0) into `while C1 do <pre1>; [if not C2 then break end; ...] <body> end`.
+fn polish_if_goto_to_while(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 3 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        if !lines[i + 1].starts_with(&format!("{ind}if ")) || !lines[i + 1].ends_with(" then") {
+            i += 1;
+            continue;
+        }
+        // Find matching `{ind}end` for `{ind}if C1 then`.
+        let mut depth = 1i32;
+        let mut if_end = None;
+        let mut has_else = false;
+        for (k, l) in lines.iter().enumerate().skip(i + 2) {
+            if depth == 1 && (l == &format!("{ind}else") || l.starts_with(&format!("{ind}elseif "))) {
+                has_else = true;
+            }
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}end") {
+                if_end = Some(k);
+                break;
+            }
+        }
+        let Some(ie) = if_end else {
+            i += 1;
+            continue;
+        };
+        if has_else || ie <= i + 2 {
+            i += 1;
+            continue;
+        }
+        // Walk backwards from `ie` over closing `end` lines to find the leaf `goto L_X`.
+        let mut g = ie - 1;
+        while g > i + 1 && lines[g].trim() == "end" {
+            g -= 1;
+        }
+        let leaf_ind_len = lua_leading_spaces(&lines[g]).len();
+        if lines[g].trim() != format!("goto {lbl}")
+            || leaf_ind_len <= ind.len()
+            || !(leaf_ind_len - ind.len()).is_multiple_of(4)
+        {
+            i += 1;
+            continue;
+        }
+        let nesting = (leaf_ind_len - ind.len()) / 4;
+        if g + nesting != ie {
+            i += 1;
+            continue;
+        }
+        // Verify lines[g+1..=ie] are purely closing `end` lines stepping out to `ind`.
+        let mut ends_ok = true;
+        for step in 1..=nesting {
+            let expected_ind = leaf_ind_len - step * 4;
+            if lines[g + step] != format!("{}end", " ".repeat(expected_ind)) {
+                ends_ok = false;
+                break;
+            }
+        }
+        if !ends_ok {
+            i += 1;
+            continue;
+        }
+        // Walk backwards from `g` tracking block depth to find the exact `nesting`
+        // enclosing `if <cond> then` headers (all plain `if`, no `else`/`elseif`).
+        let mut if_headers: Vec<(usize, String)> = Vec::with_capacity(nesting);
+        let mut target_ind = leaf_ind_len - 4;
+        let mut cur = g;
+        let mut bdepth = 0i32;
+        let mut headers_ok = true;
+        while cur > i {
+            cur -= 1;
+            let l = &lines[cur];
+            let lind = lua_leading_spaces(l).len();
+            let t = l[lind..].trim();
+            if lind < target_ind {
+                headers_ok = false;
+                break;
+            }
+            if bdepth == 0 && lind == target_ind {
+                if t == "else" || t.starts_with("elseif ") {
+                    headers_ok = false;
+                    break;
+                }
+                if let Some(cond) = t.strip_prefix("if ").and_then(|s| s.strip_suffix(" then")) {
+                    if_headers.push((cur, cond.to_string()));
+                    if if_headers.len() == nesting {
+                        break;
+                    }
+                    target_ind -= 4;
+                    continue;
+                }
+                headers_ok = false;
+                break;
+            }
+            bdepth -= lua_block_delta(t);
+            if bdepth < 0 {
+                headers_ok = false;
+                break;
+            }
+        }
+        if !headers_ok || if_headers.len() != nesting || if_headers.last().unwrap().0 != i + 1 {
+            i += 1;
+            continue;
+        }
+        if_headers.reverse();
+
+        // Ensure no outer `break` at loop depth 0 inside `i+2..g`.
+        let mut stack: Vec<bool> = Vec::new();
+        let mut has_outer_break = false;
+        for l in &lines[i + 2..g] {
+            let t = l.trim();
+            if !stack.iter().any(|&b| b)
+                && (t == "break" || t == "do break end" || t.ends_with(" then break end") || t.contains("; break end"))
+            {
+                has_outer_break = true;
+                break;
+            }
+            update_loop_stack(&mut stack, t);
+        }
+        if has_outer_break || lua_slice_has_external_label(lines, i + 2, ie) {
+            i += 1;
+            continue;
+        }
+
+        let total_gotos = lua_count_goto(lines, &lbl);
+        let mut rep: Vec<String> = Vec::with_capacity(ie - i + 2);
+        if total_gotos > 1 {
+            rep.push(format!("{ind}::{lbl}::"));
+        }
+        rep.push(format!("{ind}while {} do", if_headers[0].1));
+        for (idx, (hdr_line, _)) in if_headers.iter().enumerate() {
+            if idx > 0 {
+                let neg = negate_lua_cond(&if_headers[idx].1);
+                rep.push(format!("{ind}    if {neg} then break end"));
+            }
+            let seg_end = if idx + 1 < if_headers.len() {
+                if_headers[idx + 1].0
+            } else {
+                g
+            };
+            let strip_spaces = idx * 4;
+            for l in &lines[*hdr_line + 1..seg_end] {
+                if l.len() >= strip_spaces && l.as_bytes()[..strip_spaces].iter().all(|&b| b == b' ') {
+                    rep.push(l[strip_spaces..].to_string());
+                } else {
+                    rep.push(l.clone());
+                }
+            }
+        }
+        rep.push(format!("{ind}end"));
+        lines.splice(i..=ie, rep);
+        return true;
+    }
+    false
+}
+
+/// Rewrite `::L_X::; if C then (break | goto L_OUT) end; <body...>; goto L_X`
+/// into `while not C do <body...> end; (break | goto L_OUT)` when no outer
+/// `break` or leaking local sits in `<body>`.
+fn polish_goto_while_loop(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 3 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        let Some(rest) = lines[i + 1].strip_prefix(&format!("{ind}if ")) else {
+            i += 1;
+            continue;
+        };
+        let exit_action = if let Some(c) = rest.strip_suffix(" then break end") {
+            Some((c.to_string(), "break".to_string()))
+        } else if let Some((c, out_lbl)) = rest
+            .split_once(" then goto ")
+            .and_then(|(c, r)| r.strip_suffix(" end").map(|l| (c.to_string(), l.to_string())))
+            && out_lbl.starts_with("L_")
+            && out_lbl[2..].bytes().all(|b| b.is_ascii_digit())
+            && out_lbl != lbl
+        {
+            Some((c, format!("goto {out_lbl}")))
+        } else {
+            None
+        };
+        let Some((cond, exit_stmt)) = exit_action else {
+            i += 1;
+            continue;
+        };
+        // Find matching `{ind}goto L_X` at the same block depth after `i + 1`.
+        let mut depth = 0i32;
+        let mut back_idx = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 2) {
+            if depth == 0 && l == &format!("{ind}goto {lbl}") {
+                back_idx = Some(k);
+                break;
+            }
+            if lua_leading_spaces(l).len() < ind.len() {
+                break;
+            }
+            depth += lua_block_delta(l.trim());
+            if depth < 0 {
+                break;
+            }
+        }
+        let Some(bi) = back_idx else {
+            i += 1;
+            continue;
+        };
+        if bi <= i + 2 || lua_slice_has_external_label(lines, i + 2, bi) {
+            i += 1;
+            continue;
+        }
+        // Ensure no outer `break` at loop depth 0 in `i+2..bi`, and no leaking local.
+        let mut stack: Vec<bool> = Vec::new();
+        let mut ok = true;
+        for l in &lines[i + 2..bi] {
+            let t = l.trim();
+            if !stack.iter().any(|&b| b)
+                && (t == "break" || t == "do break end" || t.ends_with(" then break end") || t.contains("; break end"))
+            {
+                ok = false;
+                break;
+            }
+            update_loop_stack(&mut stack, t);
+        }
+        if !ok {
+            i += 1;
+            continue;
+        }
+        let mut leaks = false;
+        for l in &lines[i + 2..bi] {
+            if lua_leading_spaces(l).len() == ind.len()
+                && let Some(lrest) = l[ind.len()..].strip_prefix("local ")
+            {
+                let lhs = lrest
+                    .strip_prefix("function ")
+                    .and_then(|s| s.split('(').next())
+                    .or_else(|| lrest.split('=').next())
+                    .unwrap_or("");
+                for v in lhs.split(',').map(str::trim) {
+                    if is_lua_ident(v) && lines[bi + 1..].iter().any(|al| reads_name(al, v)) {
+                        leaks = true;
+                        break;
+                    }
+                }
+            }
+            if leaks {
+                break;
+            }
+        }
+        if leaks {
+            i += 1;
+            continue;
+        }
+        let total_gotos = lua_count_goto(lines, &lbl);
+        let neg = negate_lua_cond(&cond);
+        let mut rep = Vec::with_capacity(bi - i + 2);
+        if total_gotos > 1 {
+            rep.push(format!("{ind}::{lbl}::"));
+        }
+        rep.push(format!("{ind}while {neg} do"));
+        for l in &lines[i + 2..bi] {
+            rep.push(format!("    {l}"));
+        }
+        rep.push(format!("{ind}end"));
+        rep.push(format!("{ind}{exit_stmt}"));
+        lines.splice(i..=bi, rep);
+        return true;
+    }
+    false
+}
+
+fn polish_lua_lines(lines: &mut Vec<String>) {
+    polish_empty_then(lines);
+    polish_dead_after_goto(lines);
+    for _ in 0..16 {
+        let mut changed = false;
+        if polish_while_gotos(lines) {
+            changed = true;
+        }
+        if polish_if_goto_to_while(lines) {
+            changed = true;
+        }
+        if polish_goto_while_loop(lines) {
+            changed = true;
+        }
+        if polish_repeat_until(lines) {
+            changed = true;
+        }
+        if polish_nested_if_back_goto_to_while(lines) {
+            changed = true;
+        }
+        if polish_do_loop_gotos(lines) {
+            changed = true;
+        }
+        if polish_repeat_until(lines) {
+            changed = true;
+        }
+        if polish_nested_if_back_goto_to_while(lines) {
+            changed = true;
+        }
+        if polish_if_goto_to_while(lines) {
+            changed = true;
+        }
+        if polish_goto_while_loop(lines) {
+            changed = true;
+        }
+        if polish_repeat_until(lines) {
+            changed = true;
+        }
+        if polish_nested_if_back_goto_to_while(lines) {
+            changed = true;
+        }
+        if polish_loop_exit_gotos(lines) {
+            changed = true;
+        }
         if polish_else_if(lines) {
+            changed = true;
+        }
+        if polish_if_goto_skip(lines) {
+            changed = true;
+        }
+        if polish_merge_consecutive_if_gotos(lines) {
+            changed = true;
+        }
+        if polish_if_tail_goto_to_else(lines) {
+            changed = true;
+        }
+        if polish_or_guard_goto(lines) {
+            changed = true;
+        }
+        if polish_or_cond_flag(lines) {
+            changed = true;
+        }
+        if polish_continue_break_goto(lines) {
             changed = true;
         }
         if !changed {
@@ -4070,9 +7828,1252 @@ fn polish_lua_lines(lines: &mut Vec<String>) {
         }
     }
     polish_empty_then(lines);
+    polish_dead_after_goto(lines);
     polish_do_return(lines);
+    polish_unused_labels(lines);
+    for _ in 0..6 {
+        if !polish_goto_over_local(lines) {
+            break;
+        }
+    }
+    polish_nonfinal_break(lines);
     fold_lua_string_char(lines);
     fold_lua_const_concat(lines);
+}
+
+/// Lua 5.1 and LuaJIT require `break` to be the last statement of its block.
+/// When another statement follows `break` in the same block, wrap it as
+/// `do break end` (valid in Lua 5.1 through 5.4 and LuaJIT).
+fn polish_nonfinal_break(lines: &mut [String]) {
+    for i in 0..lines.len() {
+        let ind = lua_leading_spaces(&lines[i]);
+        if &lines[i][ind.len()..] != "break" {
+            continue;
+        }
+        let next = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
+        let is_end = next.is_none_or(|nl| {
+            let nind = lua_leading_spaces(nl);
+            let nt = nl.trim();
+            nind.len() < ind.len()
+                && (nt == "end"
+                    || nt == "else"
+                    || nt.starts_with("elseif ")
+                    || nt.starts_with("until "))
+        });
+        if !is_end {
+            lines[i] = format!("{ind}do break end");
+        }
+    }
+}
+
+/// Rewrite `if <cond> then goto L_X end; <rest of branch>` into
+/// `if <not cond> then <rest of branch> end` when `::L_X::` is immediately
+/// after the enclosing `if/elseif/else ... end` chain.
+fn polish_if_goto_skip(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 2 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        if ind.len() < 4 {
+            i += 1;
+            continue;
+        }
+        // Also handle bare `{ind}goto L_X` at the very end of an `if`/`elseif`/`else`
+        // branch when `::L_X::` is reached immediately after the enclosing `if` chain(s).
+        if let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("goto ")
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        {
+            let outer_ind = &ind[..ind.len() - 4];
+            if let Some(next) = lines.get(i + 1)
+                && lua_leading_spaces(next).len() == outer_ind.len()
+                && (next.trim() == "end"
+                    || next.trim() == "else"
+                    || next.trim().starts_with("elseif ")
+                    || next.trim() == "until true")
+                && lua_tail_label_after(lines, i + 1).as_deref() == Some(lbl.as_str())
+            {
+                lines.remove(i);
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        // Handle `{ind}if <cond> then <assign>; goto L_X end` at the very end of an
+        // `if`/`elseif`/`else` branch when `::L_X::` is reached immediately after.
+        if let Some(rest) = lines[i].strip_prefix(&format!("{ind}if "))
+            && let Some((head, lbl)) = rest
+                .rsplit_once("; goto ")
+                .and_then(|(h, l)| l.strip_suffix(" end").map(|l| (h.to_string(), l.to_string())))
+            && lbl.starts_with("L_")
+            && lbl[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let outer_ind = &ind[..ind.len() - 4];
+            if let Some(next) = lines.get(i + 1)
+                && lua_leading_spaces(next).len() == outer_ind.len()
+                && (next.trim() == "end"
+                    || next.trim() == "else"
+                    || next.trim().starts_with("elseif ")
+                    || next.trim() == "until true")
+                && lua_tail_label_after(lines, i + 1).as_deref() == Some(lbl.as_str())
+            {
+                lines[i] = format!("{ind}if {head} end");
+                return true;
+            }
+        }
+        let Some(rest) = lines[i].strip_prefix(&format!("{ind}if ")) else {
+            i += 1;
+            continue;
+        };
+        let Some((cond, after_then)) = rest.split_once(" then goto ") else {
+            i += 1;
+            continue;
+        };
+        let Some(lbl) = after_then.strip_suffix(" end") else {
+            i += 1;
+            continue;
+        };
+        if !lbl.starts_with("L_") || !lbl[2..].bytes().all(|b| b.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let cond = cond.to_string();
+        let lbl = lbl.to_string();
+        let outer_ind = &ind[..ind.len() - 4];
+        // Find where this branch ends (first line at `outer_ind` that closes the
+        // enclosing block: `elseif`/`else`/`end`/`until true`, stopping on any other `until`).
+        let mut branch_end = None;
+        let mut depth = 0i32;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            let kind = lua_leading_spaces(l).len();
+            let t = l.trim();
+            if depth == 0 && kind < outer_ind.len() {
+                break;
+            }
+            if depth == 0 && kind == outer_ind.len() {
+                if t == "end" || t == "else" || t.starts_with("elseif ") || t == "until true" {
+                    branch_end = Some(k);
+                    break;
+                }
+                if t.starts_with("until ") {
+                    break;
+                }
+            }
+            depth += lua_block_delta(t);
+            if depth < 0 {
+                break;
+            }
+        }
+        let Some(be) = branch_end else {
+            i += 1;
+            continue;
+        };
+        // Check if `::L_X::` is reached directly after the enclosing `if/elseif/else` chain(s).
+        if lua_tail_label_after(lines, be).as_deref() == Some(lbl.as_str()) {
+            if be == i + 1 {
+                // Tail `if C then goto L_X end` jumping right past the enclosing `end`
+                // is a no-op; keep `if C then end` to preserve any side effects in `C`.
+                lines[i] = format!("{ind}if {cond} then end");
+                return true;
+            }
+            if !lua_slice_has_external_label(lines, i + 1, be) {
+                let neg = negate_lua_cond(&cond);
+                let mut replacement = Vec::with_capacity(be - i + 2);
+                replacement.push(format!("{ind}if {neg} then"));
+                for l in &lines[i + 1..be] {
+                    replacement.push(format!("    {l}"));
+                }
+                replacement.push(format!("{ind}end"));
+                lines.splice(i..be, replacement);
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Rewrite `if C then <body...>; goto L_X end; <tail...>; ::L_X::` (where `::L_X::`
+/// is reached right after `<tail...>` and any closing `else`/`end` lines) into
+/// `if C then <body...> else <tail...> end`.
+fn polish_if_tail_goto_to_else(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 3 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(rest) = lines[i][ind.len()..].strip_prefix("if ") else {
+            i += 1;
+            continue;
+        };
+        if !rest.ends_with(" then") {
+            i += 1;
+            continue;
+        }
+        let mut depth = 1i32;
+        let mut if_end = None;
+        let mut has_else = false;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            if depth == 1 && (l == &format!("{ind}else") || l.starts_with(&format!("{ind}elseif "))) {
+                has_else = true;
+            }
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}end") {
+                if_end = Some(k);
+                break;
+            }
+        }
+        let Some(ie) = if_end else {
+            i += 1;
+            continue;
+        };
+        if has_else || ie < i + 2 {
+            i += 1;
+            continue;
+        }
+        let Some(lbl) = lines[ie - 1]
+            .strip_prefix(&format!("{ind}    goto "))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        // Find the end of the block containing `i` at indent `ind` (or `::L_X::` at `ind`).
+        let mut blk_end = None;
+        let mut d = 0i32;
+        for (k, l) in lines.iter().enumerate().skip(ie + 1) {
+            let kind = lua_leading_spaces(l).len();
+            let t = l.trim();
+            if d == 0 && kind < ind.len() {
+                blk_end = Some(k);
+                break;
+            }
+            if d == 0
+                && kind == ind.len()
+                && (t == format!("::{lbl}::")
+                    || t == "end"
+                    || t == "else"
+                    || t.starts_with("elseif ")
+                    || t.starts_with("until "))
+            {
+                blk_end = Some(k);
+                break;
+            }
+            d += lua_block_delta(t);
+            if d < 0 {
+                blk_end = Some(k);
+                break;
+            }
+        }
+        let Some(be) = blk_end else {
+            i += 1;
+            continue;
+        };
+        if be <= ie + 1 {
+            i += 1;
+            continue;
+        }
+        if lua_tail_label_after(lines, be).as_deref() == Some(lbl.as_str())
+            && !lua_slice_has_external_label(lines, ie + 1, be)
+        {
+            // Also make sure no `local` declared at `{ind}` in `ie+1..be` is read after `be`.
+            let mut leaks = false;
+            for l in &lines[ie + 1..be] {
+                if lua_leading_spaces(l).len() == ind.len()
+                    && let Some(lrest) = l[ind.len()..].strip_prefix("local ")
+                {
+                    let lhs = lrest
+                        .strip_prefix("function ")
+                        .and_then(|s| s.split('(').next())
+                        .or_else(|| lrest.split('=').next())
+                        .unwrap_or("");
+                    for v in lhs.split(',').map(str::trim) {
+                        if is_lua_ident(v) && lines[be..].iter().any(|al| reads_name(al, v)) {
+                            leaks = true;
+                            break;
+                        }
+                    }
+                }
+                if leaks {
+                    break;
+                }
+            }
+            if !leaks {
+                let tail: Vec<String> = lines[ie + 1..be].iter().map(|s| format!("    {s}")).collect();
+                let mut rep = Vec::with_capacity(tail.len() + 2);
+                rep.push(format!("{ind}else"));
+                rep.extend(tail);
+                rep.push(format!("{ind}end"));
+                lines.splice(ie - 1..be, rep);
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Rewrite short-circuit `or` condition diamonds with calls/setup:
+/// ```lua
+/// if C1 then
+///     <setup>
+///     if C2 then goto L_T end
+/// end
+/// [<more-setup...>]
+/// if C3 then goto L_E end
+/// ::L_T::
+/// <then-body>
+/// [goto L_END]
+/// ::L_E::
+/// [<else-body>
+/// ::L_END::]
+/// ```
+/// into clean `if _c [or not C3] then <then-body> [else <else-body>] end` with zero `goto`s.
+fn polish_or_cond_flag(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 4 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(rest) = lines[i][ind.len()..].strip_prefix("if ") else {
+            i += 1;
+            continue;
+        };
+        if !rest.ends_with(" then") {
+            i += 1;
+            continue;
+        }
+        let inner = format!("{ind}    ");
+        // Find matching `{ind}end` for `{ind}if C1 then`.
+        let mut depth = 1i32;
+        let mut end_idx = None;
+        let mut has_else = false;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            if depth == 1 && (l == &format!("{ind}else") || l.starts_with(&format!("{ind}elseif "))) {
+                has_else = true;
+            }
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}end") {
+                end_idx = Some(k);
+                break;
+            }
+        }
+        let Some(e) = end_idx else {
+            i += 1;
+            continue;
+        };
+        if has_else || e <= i + 2 {
+            i += 1;
+            continue;
+        }
+        // Check that `lines[e - 1]` is `{inner}if C2 then goto L_T end`.
+        let Some((c2, lbl_t)) = lines[e - 1]
+            .strip_prefix(&format!("{inner}if "))
+            .and_then(|s| s.split_once(" then goto "))
+            .and_then(|(c, l)| l.strip_suffix(" end").map(|l| (c.to_string(), l.to_string())))
+            .filter(|(_, l)| l.starts_with("L_") && l[2..].bytes().all(|b| b.is_ascii_digit()))
+        else {
+            i += 1;
+            continue;
+        };
+        if lua_count_goto(lines, &lbl_t) != 1 {
+            i += 1;
+            continue;
+        }
+        // Find `{ind}::{lbl_t}::` shortly after `e` at the same block depth.
+        let mut lt = None;
+        let mut d = 0i32;
+        for (k, l) in lines.iter().enumerate().skip(e + 1) {
+            if d == 0 && l == &format!("{ind}::{lbl_t}::") {
+                lt = Some(k);
+                break;
+            }
+            d += lua_block_delta(l.trim());
+            if d < 0 || lua_leading_spaces(l).len() < ind.len() {
+                break;
+            }
+        }
+        let Some(lt) = lt else {
+            i += 1;
+            continue;
+        };
+        if lt <= e + 1 {
+            i += 1;
+            continue;
+        }
+        // `lines[lt - 1]` must be `{ind}if C3 then goto L_E end`.
+        let Some((c3, lbl_e)) = lines[lt - 1]
+            .strip_prefix(&format!("{ind}if "))
+            .and_then(|s| s.split_once(" then goto "))
+            .and_then(|(c, l)| l.strip_suffix(" end").map(|l| (c.to_string(), l.to_string())))
+            .filter(|(_, l)| l.starts_with("L_") && l[2..].bytes().all(|b| b.is_ascii_digit()))
+        else {
+            i += 1;
+            continue;
+        };
+        // All `goto L_E` in the function must be inside `e+1..lt` (and at `{ind}` as
+        // `if ... then goto L_E end` with no labels inside `e+1..lt`).
+        if lua_slice_has_external_label(lines, e + 1, lt) {
+            i += 1;
+            continue;
+        }
+        let mut mid_gotos = 0usize;
+        let mut mid_ok = true;
+        for l in &lines[e + 1..lt] {
+            if l.contains(&format!("goto {lbl_e}")) {
+                if l.starts_with(&format!("{ind}if ")) && l.ends_with(&format!(" then goto {lbl_e} end")) {
+                    mid_gotos += 1;
+                } else {
+                    mid_ok = false;
+                    break;
+                }
+            } else if l.contains("goto ") || l.trim().starts_with("::") {
+                mid_ok = false;
+                break;
+            }
+        }
+        if !mid_ok || mid_gotos == 0 || mid_gotos != lua_count_goto(lines, &lbl_e) {
+            i += 1;
+            continue;
+        }
+        // Find `{ind}::{lbl_e}::` after `lt` at the same block depth.
+        let mut le = None;
+        let mut d2 = 0i32;
+        for (k, l) in lines.iter().enumerate().skip(lt + 1) {
+            if d2 == 0 && l == &format!("{ind}::{lbl_e}::") {
+                le = Some(k);
+                break;
+            }
+            d2 += lua_block_delta(l.trim());
+            if d2 < 0 || lua_leading_spaces(l).len() < ind.len() {
+                break;
+            }
+        }
+        let Some(le) = le else {
+            i += 1;
+            continue;
+        };
+        // Check for optional `else` block (`{ind}goto L_END` at `le - 1` and `{ind}::L_END::` later).
+        let mut else_end: Option<usize> = None;
+        if le > lt + 1
+            && let Some(elbl) = lines[le - 1]
+                .strip_prefix(&format!("{ind}goto "))
+                .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string)
+            && lua_count_goto(lines, &elbl) == 1
+        {
+            let mut ed = 0i32;
+            for (k, l) in lines.iter().enumerate().skip(le + 1) {
+                if ed == 0 && l == &format!("{ind}::{elbl}::") {
+                    if !lua_slice_has_external_label(lines, le + 1, k) {
+                        else_end = Some(k);
+                    }
+                    break;
+                }
+                ed += lua_block_delta(l.trim());
+                if ed < 0 || lua_leading_spaces(l).len() < ind.len() {
+                    break;
+                }
+            }
+        }
+        let then_end = if else_end.is_some() { le - 1 } else { le };
+        if lua_slice_has_external_label(lines, lt + 1, then_end) {
+            i += 1;
+            continue;
+        }
+        let after_all = else_end.map_or(le + 1, |ee| ee + 1);
+        // Ensure no top-level `local` inside `e+1..lt`, `lt+1..then_end`, or `else` leaks past `after_all`.
+        let mut leaks = false;
+        let check_leaks = |slice: &[String], after: &[String]| -> bool {
+            for l in slice {
+                if lua_leading_spaces(l).len() == ind.len()
+                    && let Some(lrest) = l[ind.len()..].strip_prefix("local ")
+                {
+                    let lhs = lrest
+                        .strip_prefix("function ")
+                        .and_then(|s| s.split('(').next())
+                        .or_else(|| lrest.split('=').next())
+                        .unwrap_or("");
+                    for v in lhs.split(',').map(str::trim) {
+                        if is_lua_ident(v) && after.iter().any(|al| reads_name(al, v)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        if check_leaks(&lines[e + 1..lt], &lines[lt + 1..])
+            || check_leaks(&lines[lt + 1..then_end], &lines[after_all..])
+            || else_end.is_some_and(|ee| check_leaks(&lines[le + 1..ee], &lines[after_all..]))
+        {
+            leaks = true;
+        }
+        if leaks {
+            i += 1;
+            continue;
+        }
+
+        // Pick a fresh boolean flag name.
+        let mut flag = "_c".to_string();
+        let mut n = 1usize;
+        while lines.iter().any(|l| reads_name(l, &flag)) {
+            flag = format!("_c{n}");
+            n += 1;
+        }
+
+        let mut rep = Vec::with_capacity(after_all - i + 4);
+        rep.push(format!("{ind}local {flag} = false"));
+        rep.push(lines[i].clone());
+        rep.extend_from_slice(&lines[i + 1..e - 1]);
+        rep.push(format!("{inner}if {c2} then {flag} = true end"));
+        rep.push(format!("{ind}end"));
+
+        if lt == e + 2 {
+            // Simple case: single `if C3 then goto L_E end` between `end` and `::L_T::`.
+            let neg_c3 = negate_lua_cond(&c3);
+            let rhs = if has_top_level_and_or(&neg_c3) {
+                format!("({neg_c3})")
+            } else {
+                neg_c3
+            };
+            rep.push(format!("{ind}if {flag} or {rhs} then"));
+        } else {
+            // Multi-statement fallback between `end` and `::L_T::`: wrap in `if not _c then ... end`.
+            // Convert each `if Cm then goto L_E end` into nested `if not Cm then ... end` setting `_c = true` at the leaf.
+            rep.push(format!("{ind}if not {flag} then"));
+            let mut open_ifs = 0usize;
+            for l in &lines[e + 1..lt] {
+                let pad = "    ".repeat(open_ifs + 1);
+                if let Some(cm) = l
+                    .strip_prefix(&format!("{ind}if "))
+                    .and_then(|s| s.strip_suffix(&format!(" then goto {lbl_e} end")))
+                {
+                    let neg_cm = negate_lua_cond(cm);
+                    rep.push(format!("{ind}{pad}if {neg_cm} then"));
+                    open_ifs += 1;
+                } else {
+                    rep.push(format!("{pad}{l}"));
+                }
+            }
+            let leaf_pad = "    ".repeat(open_ifs + 1);
+            rep.push(format!("{ind}{leaf_pad}{flag} = true"));
+            for d_close in (1..=open_ifs).rev() {
+                let pad = "    ".repeat(d_close);
+                rep.push(format!("{ind}{pad}end"));
+            }
+            rep.push(format!("{ind}end"));
+            rep.push(format!("{ind}if {flag} then"));
+        }
+
+        for l in &lines[lt + 1..then_end] {
+            rep.push(format!("    {l}"));
+        }
+        if let Some(ee) = else_end {
+            rep.push(format!("{ind}else"));
+            for l in &lines[le + 1..ee] {
+                rep.push(format!("    {l}"));
+            }
+            rep.push(format!("{ind}end"));
+            lines.splice(i..=ee, rep);
+        } else {
+            rep.push(format!("{ind}end"));
+            lines.splice(i..=le, rep);
+        }
+        return true;
+    }
+    false
+}
+
+/// Rewrite `if <C> then <setup>; if <C> then goto L_X end end; <body...>; ::L_X::`
+/// (e.g. `if os.setlocale("a") or os.setlocale("b") then <body> end` in stripped
+/// bytecode) into `if <C> then <setup> end; if <not C> then <body...> end` when
+/// `L_X` has only that single goto reference and no local in `<body>` leaks past `::L_X::`.
+fn polish_or_guard_goto(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 4 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        let Some(cond) = lines[i]
+            .strip_prefix(&format!("{ind}if "))
+            .and_then(|s| s.strip_suffix(" then"))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        let inner = format!("{ind}    ");
+        // Find matching `{ind}end` for `{ind}if <cond> then`.
+        let mut depth = 1i32;
+        let mut end_idx = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}end") {
+                end_idx = Some(k);
+                break;
+            }
+        }
+        let Some(e) = end_idx else {
+            i += 1;
+            continue;
+        };
+        if e <= i + 2 {
+            i += 1;
+            continue;
+        }
+        // Check that `lines[e - 1]` is `{inner}if <cond> then goto L_X end`.
+        let Some(lbl) = lines[e - 1]
+            .strip_prefix(&format!("{inner}if {cond} then goto "))
+            .and_then(|s| s.strip_suffix(" end"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        if lua_count_goto(lines, &lbl) != 1 {
+            i += 1;
+            continue;
+        }
+        // Find `{ind}::{lbl}::` at the same block depth after `e`.
+        let mut bdepth = 0i32;
+        let mut lbl_idx = None;
+        for (k, l) in lines.iter().enumerate().skip(e + 1) {
+            if bdepth == 0 && l == &format!("{ind}::{lbl}::") {
+                lbl_idx = Some(k);
+                break;
+            }
+            bdepth += lua_block_delta(l.trim());
+            if bdepth < 0 {
+                break;
+            }
+        }
+        let Some(li) = lbl_idx else {
+            i += 1;
+            continue;
+        };
+        if li == e + 1 {
+            i += 1;
+            continue;
+        }
+        // Don't wrap `e+1..li` if a `local` declared there is read after `li`.
+        let mut leaks = false;
+        for l in &lines[e + 1..li] {
+            if let Some(rest) = l.strip_prefix(&format!("{ind}local ")) {
+                let lhs = rest.split('=').next().unwrap_or("");
+                for v in lhs.split(',') {
+                    let vn = v.trim();
+                    if is_lua_ident(vn) && lines[li + 1..].iter().any(|after| reads_name(after, vn)) {
+                        leaks = true;
+                        break;
+                    }
+                }
+            }
+            if leaks {
+                break;
+            }
+        }
+        if leaks {
+            i += 1;
+            continue;
+        }
+        // Check for optional `else` block: `lines[li - 1]` is `{ind}goto L_Y` and
+        // `{ind}::L_Y::` appears later at the same block depth.
+        let mut else_end: Option<(usize, String)> = None;
+        if li > e + 1
+            && let Some(elbl) = lines[li - 1]
+                .strip_prefix(&format!("{ind}goto "))
+                .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string)
+            && lua_count_goto(lines, &elbl) == 1
+        {
+            let mut edepth = 0i32;
+            for (k, l) in lines.iter().enumerate().skip(li + 1) {
+                if edepth == 0 && l == &format!("{ind}::{elbl}::") {
+                    if !lua_slice_has_external_label(lines, li + 1, k) {
+                        else_end = Some((k, elbl));
+                    }
+                    break;
+                }
+                edepth += lua_block_delta(l.trim());
+                if edepth < 0 {
+                    break;
+                }
+            }
+        }
+        let neg = negate_lua_cond(&cond);
+        let body_end = if else_end.is_some() { li - 1 } else { li };
+        if lua_slice_has_external_label(lines, e + 1, body_end) {
+            i += 1;
+            continue;
+        }
+        let mut replacement = Vec::with_capacity(li - i + 4);
+        replacement.push(lines[i].clone());
+        replacement.extend_from_slice(&lines[i + 1..e - 1]);
+        replacement.push(format!("{ind}end"));
+        replacement.push(format!("{ind}if {neg} then"));
+        for l in &lines[e + 1..body_end] {
+            replacement.push(format!("    {l}"));
+        }
+        if let Some((ee, _)) = else_end {
+            replacement.push(format!("{ind}else"));
+            for l in &lines[li + 1..ee] {
+                replacement.push(format!("    {l}"));
+            }
+            replacement.push(format!("{ind}end"));
+            lines.splice(i..=ee, replacement);
+        } else {
+            replacement.push(format!("{ind}end"));
+            lines.splice(i..=li, replacement);
+        }
+        return true;
+    }
+    false
+}
+
+/// Rewrite `if C1 then <pre>; if C2 then goto L_X end end; [end;] break; ::L_X::`
+/// (a `repeat ... until` continue-guard inside a `while true do` loop) into
+/// `if C1 then <pre>; if not C2 then break end else break end` and drop `break; ::L_X::`.
+fn polish_continue_break_goto(lines: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i + 4 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]).to_string();
+        if !lines[i].starts_with(&format!("{ind}if ")) || !lines[i].ends_with(" then") {
+            i += 1;
+            continue;
+        }
+        let inner = format!("{ind}    ");
+        let mut depth = 1i32;
+        let mut end_idx = None;
+        for (k, l) in lines.iter().enumerate().skip(i + 1) {
+            if depth == 1 && (l == &format!("{ind}else") || l.starts_with(&format!("{ind}elseif "))) {
+                break;
+            }
+            depth += lua_block_delta(l.trim());
+            if depth == 0 && l == &format!("{ind}end") {
+                end_idx = Some(k);
+                break;
+            }
+        }
+        let Some(e) = end_idx else {
+            i += 1;
+            continue;
+        };
+        if e <= i + 1 {
+            i += 1;
+            continue;
+        }
+        let Some(rest) = lines[e - 1].strip_prefix(&format!("{inner}if ")) else {
+            i += 1;
+            continue;
+        };
+        let Some((c2, after)) = rest.split_once(" then goto ") else {
+            i += 1;
+            continue;
+        };
+        let Some(lbl) = after
+            .strip_suffix(" end")
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        else {
+            i += 1;
+            continue;
+        };
+        if lua_count_goto(lines, &lbl) != 1 {
+            i += 1;
+            continue;
+        }
+        let c2 = c2.to_string();
+        // Check either `{ind}break; {ind}::{lbl}::` at `e + 1, e + 2` OR
+        // `{outer}end; {outer}break; {outer}::{lbl}::` at `e + 1, e + 2, e + 3`.
+        if e + 2 < lines.len()
+            && lines[e + 1] == format!("{ind}break")
+            && lines[e + 2] == format!("{ind}::{lbl}::")
+        {
+            let neg_c2 = negate_lua_cond(&c2);
+            lines.remove(e + 2);
+            lines.remove(e + 1);
+            lines[e - 1] = format!("{inner}if {neg_c2} then break end");
+            lines.splice(e..e, [format!("{ind}else"), format!("{inner}break")]);
+            return true;
+        } else if ind.len() >= 4
+            && e + 3 < lines.len()
+            && lines[e + 1] == format!("{}end", &ind[..ind.len() - 4])
+            && lines[e + 2] == format!("{}break", &ind[..ind.len() - 4])
+            && lines[e + 3] == format!("{}::{lbl}::", &ind[..ind.len() - 4])
+        {
+            // Verify the outer block ending at `e + 1` is a plain `if ... then`
+            // without `else`/`elseif` so we can preserve the outer `break` as `else break`.
+            let outer_ind = &ind[..ind.len() - 4];
+            let mut od = 0i32;
+            let mut outer_is_plain_if = false;
+            let mut k = i;
+            while k > 0 {
+                k -= 1;
+                let kl = &lines[k];
+                let kind = lua_leading_spaces(kl).len();
+                let kt = kl.trim();
+                if od == 0 && kind == outer_ind.len() {
+                    if kt == "else" || kt.starts_with("elseif ") {
+                        break;
+                    }
+                    if kt.starts_with("if ") && kt.ends_with(" then") {
+                        outer_is_plain_if = true;
+                    }
+                    break;
+                }
+                od -= lua_block_delta(kt);
+                if od < 0 {
+                    break;
+                }
+            }
+            if outer_is_plain_if {
+                let neg_c2 = negate_lua_cond(&c2);
+                let outer_else = format!("{outer_ind}else");
+                let outer_brk = format!("{ind}break");
+                lines.remove(e + 3);
+                lines.remove(e + 2);
+                lines.splice(e + 1..e + 1, [outer_else, outer_brk]);
+                lines[e - 1] = format!("{inner}if {neg_c2} then break end");
+                lines.splice(e..e, [format!("{ind}else"), format!("{inner}break")]);
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Remove no-op `goto L_X` immediately followed by `::L_X::` at the same indent,
+/// trailing `goto L_X` at the end of an `if`/`elseif`/`else` branch jumping to
+/// `::L_X::` right after that chain's `end`, and any unreferenced `::L_X::` labels.
+fn polish_unused_labels(lines: &mut Vec<String>) {
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let ind = lua_leading_spaces(&lines[i]);
+        if let Some(lbl) = lines[i][ind.len()..]
+            .strip_prefix("goto ")
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+        {
+            if lines[i + 1] == format!("{ind}::{lbl}::") {
+                lines.remove(i);
+                continue;
+            }
+            // Trailing `goto L_X` right before `elseif`/`else`/`end` of an enclosing
+            // `if/elseif/else` chain whose `end` is immediately followed by `::L_X::`.
+            if ind.len() >= 4 {
+                let outer_ind = &ind[..ind.len() - 4];
+                let next_t = lines[i + 1].trim();
+                if lua_leading_spaces(&lines[i + 1]).len() == outer_ind.len()
+                    && (next_t == "end" || next_t == "else" || next_t.starts_with("elseif "))
+                {
+                    let mut chain_end = i + 1;
+                    while chain_end < lines.len() {
+                        if lua_leading_spaces(&lines[chain_end]).len() == outer_ind.len()
+                            && lines[chain_end].trim() == "end"
+                        {
+                            break;
+                        }
+                        chain_end += 1;
+                    }
+                    if lines.get(chain_end + 1).is_some_and(|l| l == &format!("{outer_ind}::{lbl}::")) {
+                        lines.remove(i);
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < lines.len() {
+        let t = lines[k].trim();
+        if let Some(lbl) = t
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+            && lua_count_goto(lines, &lbl) == 0
+        {
+            lines.remove(k);
+            continue;
+        }
+        k += 1;
+    }
+}
+
+/// Post-process LuaJIT decompiled lines: wrap non-terminal `return` statements
+/// in `do return ... end`, drop dead jumps after `goto`, and hoist `local`
+/// declarations above forward `goto` targets so LuaJIT parses cleanly.
+pub(super) fn polish_luajit_lines(lines: &mut Vec<String>) {
+    for i in 0..lines.len().saturating_sub(1) {
+        let ind = lua_leading_spaces(&lines[i]).len();
+        let t = lines[i][ind..].trim();
+        if t == "return" || t.starts_with("return ") {
+            let next = &lines[i + 1];
+            let nt = next.trim();
+            let ends_block = nt == "end"
+                || nt == "else"
+                || nt.starts_with("elseif ")
+                || nt.starts_with("until ")
+                || nt.starts_with("end)")
+                || nt.starts_with("end,")
+                || nt.starts_with("end ");
+            if lua_leading_spaces(next).len() == ind && !ends_block {
+                lines[i] = format!("{}do {t} end", &lines[i][..ind]);
+            }
+        }
+    }
+    polish_dead_after_goto(lines);
+    for _ in 0..8 {
+        if !polish_goto_over_local(lines) {
+            break;
+        }
+    }
+}
+
+/// Remove unreachable single-line `goto L_...` or `break` statements after an
+/// unconditional `goto L_...` at the same indent (including across unreachable
+/// straight-line statements like `error(...)`, stopping at labels or block
+/// boundaries). Dead jumps emitted by Lua around `goto`/block exits can
+/// otherwise trigger "jumps into the scope of local" or "no visible label".
+fn polish_dead_after_goto(lines: &mut Vec<String>) {
+    let is_uncond_goto = |s: &str| {
+        s.strip_prefix("goto L_")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let ind_len = lua_leading_spaces(&lines[i]).len();
+        let trimmed = lines[i][ind_len..].trim();
+        let is_terminator = is_uncond_goto(trimmed)
+            || trimmed == "return"
+            || trimmed.starts_with("return ")
+            || (trimmed.starts_with("do return") && trimmed.ends_with(" end"))
+            || trimmed == "break"
+            || trimmed == "do break end";
+        if is_terminator {
+            // If `lines[i]` is an unconditional `goto L_N` and the entire remainder
+            // of this block up to its closing `end`/`else`/`elseif`/`until` contains
+            // no `::L_::` labels and is block-balanced, all those trailing statements
+            // are unreachable dead code (and their locals cannot escape past the closer).
+            if is_uncond_goto(trimmed) {
+                let mut d = 0i32;
+                let mut has_lbl = false;
+                let mut blk_end = None;
+                for (k, l) in lines.iter().enumerate().skip(i + 1) {
+                    let kind = lua_leading_spaces(l).len();
+                    let kt = l.trim();
+                    if kt.starts_with("::") {
+                        has_lbl = true;
+                        break;
+                    }
+                    if d == 0
+                        && (kind < ind_len
+                            || (kind == ind_len
+                                && (kt == "end" || kt == "else" || kt.starts_with("elseif ") || kt.starts_with("until "))))
+                    {
+                        blk_end = Some(k);
+                        break;
+                    }
+                    d += lua_block_delta(kt);
+                    if d < 0 {
+                        break;
+                    }
+                }
+                if !has_lbl && d == 0 && let Some(be) = blk_end && be > i + 1 {
+                    lines.drain(i + 1..be);
+                    i += 1;
+                    continue;
+                }
+            }
+            let mut j = i + 1;
+            while j < lines.len() {
+                let nind_len = lua_leading_spaces(&lines[j]).len();
+                if nind_len != ind_len {
+                    break;
+                }
+                let nt = lines[j][nind_len..].trim();
+                if nt.starts_with("::")
+                    || nt == "end"
+                    || nt == "else"
+                    || nt.starts_with("elseif ")
+                    || nt.starts_with("until ")
+                {
+                    break;
+                }
+                if nt == "break"
+                    || nt == "do break end"
+                    || is_uncond_goto(nt)
+                    || (nt.starts_with("if ") && nt.ends_with(" end"))
+                {
+                    lines.remove(j);
+                    continue;
+                }
+                // Drop unreachable balanced nested blocks (`if`/`do`/`for`/`while`/`repeat`)
+                // after an unconditional terminator if they contain no `::L_N::` labels.
+                let is_stmt_block = nt == "do"
+                    || nt == "repeat"
+                    || (nt.starts_with("if ") && nt.ends_with(" then"))
+                    || ((nt.starts_with("while ") || nt.starts_with("for ")) && nt.ends_with(" do"));
+                if is_stmt_block {
+                    let mut d = 1i32;
+                    let mut k = j + 1;
+                    let mut has_label = false;
+                    while k < lines.len() && d > 0 {
+                        let kt = lines[k].trim();
+                        if kt.starts_with("::") {
+                            has_label = true;
+                            break;
+                        }
+                        d += lua_block_delta(kt);
+                        k += 1;
+                    }
+                    if !has_label
+                        && d == 0
+                        && k > j + 1
+                        && lua_leading_spaces(&lines[k - 1]).len() == ind_len
+                        && (lines[k - 1].trim() == "end" || lines[k - 1].trim().starts_with("until "))
+                    {
+                        lines.drain(j..k);
+                        continue;
+                    }
+                    break;
+                }
+                if nt.starts_with("if ")
+                    || nt.starts_with("for ")
+                    || nt.starts_with("while ")
+                    || nt == "do"
+                    || nt == "repeat"
+                    || nt.starts_with("function ")
+                    || nt.starts_with("local function ")
+                {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Lua rejects any `goto L_X` (whether at the same block level or inside a
+/// nested `if`/`while`/`for` block) that jumps forward over a `local v = ...`
+/// whose scope continues past `::L_X::`. For every `::L_X::`, find the earliest
+/// forward `goto L_X` in the same enclosing block and hoist any `local`
+/// declarations between them above that statement.
+fn polish_goto_over_local(lines: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let mut j = 0;
+    while j < lines.len() {
+        let ind = lua_leading_spaces(&lines[j]).to_string();
+        let Some(lbl) = lines[j][ind.len()..]
+            .strip_prefix("::")
+            .and_then(|s| s.strip_suffix("::"))
+            .filter(|s| s.starts_with("L_"))
+            .map(str::to_string)
+        else {
+            j += 1;
+            continue;
+        };
+        let needle = format!("goto {lbl}");
+        // Walk backwards within the enclosing block (indent >= ind.len()) to find
+        // the earliest line containing `goto L_X`.
+        let mut earliest_goto: Option<usize> = None;
+        let mut k = j;
+        while k > 0 {
+            k -= 1;
+            let l = &lines[k];
+            let lind = lua_leading_spaces(l);
+            if lind.len() < ind.len() {
+                break;
+            }
+            if let Some(pos) = l.find(&needle) {
+                let after = &l[pos + needle.len()..];
+                if !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                    earliest_goto = Some(k);
+                }
+            }
+        }
+        let Some(mut hoist_at) = earliest_goto else {
+            j += 1;
+            continue;
+        };
+        // If `earliest_goto` is inside a nested block, walk back to the top-level
+        // statement at `{ind}` that starts that block (never stopping on `else`/`elseif`).
+        while hoist_at > 0 {
+            let hl = &lines[hoist_at];
+            let hind = lua_leading_spaces(hl);
+            if hind.len() > ind.len() {
+                hoist_at -= 1;
+                continue;
+            }
+            if hind.len() == ind.len() {
+                let ht = hl.trim();
+                if ht == "else" || ht.starts_with("elseif ") {
+                    hoist_at -= 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if lua_leading_spaces(&lines[hoist_at]).len() != ind.len() {
+            j += 1;
+            continue;
+        }
+        // Collect local names already declared at `{ind}` earlier in this block
+        // so hoisting a `local a, b = ...` never shadows an existing local.
+        let mut already_decl: HashSet<String> = HashSet::new();
+        {
+            let mut m = hoist_at;
+            while m > 0 {
+                m -= 1;
+                let ml = &lines[m];
+                let mind = lua_leading_spaces(ml);
+                if mind.len() < ind.len() {
+                    // Also include enclosing `for` loop variables and `function(...)`
+                    // parameters so hoisting never shadows them inside the block.
+                    let mt = ml.trim();
+                    if let Some(rest) = mt.strip_prefix("for ")
+                        && let Some(vars) = rest.split_once(" = ").or_else(|| rest.split_once(" in ")).map(|(v, _)| v)
+                    {
+                        for v in vars.split(',').map(str::trim) {
+                            if is_lua_ident(v) {
+                                already_decl.insert(v.to_string());
+                            }
+                        }
+                    } else if let Some(pstart) = mt.find("function")
+                        && let Some(open) = mt[pstart..].find('(')
+                        && let Some(close) = mt[pstart + open + 1..].find(')')
+                    {
+                        let params = &mt[pstart + open + 1..pstart + open + 1 + close];
+                        for v in params.split(',').map(str::trim) {
+                            if is_lua_ident(v) {
+                                already_decl.insert(v.to_string());
+                            }
+                        }
+                    }
+                    break;
+                }
+                if mind.len() == ind.len()
+                    && let Some(rest) = ml.strip_prefix(&format!("{ind}local "))
+                    && !rest.starts_with("function ")
+                {
+                    let lhs = rest.split_once(" = ").map_or(rest, |(l, _)| l);
+                    for v in lhs.split(',') {
+                        let vt = v.trim();
+                        if is_lua_ident(vt) {
+                            already_decl.insert(vt.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // Scan top-level lines at `{ind}` strictly between `hoist_at` and `j`.
+        let mut hoisted: Vec<String> = Vec::new();
+        let mut remove_idxs: Vec<usize> = Vec::new();
+        let mut any_rewritten = false;
+        for (idx, l) in lines.iter_mut().enumerate().take(j).skip(hoist_at + 1) {
+            if lua_leading_spaces(l).len() == ind.len()
+                && let Some(rest) = l.strip_prefix(&format!("{ind}local "))
+                && !rest.starts_with("function ")
+                && !rest.contains(" <close>")
+            {
+                if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                    let lhs_trim = lhs.trim();
+                    if lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        *l = format!("{ind}{lhs_trim} = {rhs}");
+                        any_rewritten = true;
+                    }
+                } else {
+                    let lhs_trim = rest.trim();
+                    if !lhs_trim.is_empty() && lhs_trim.split(',').all(|v| is_lua_ident(v.trim())) {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        remove_idxs.push(idx);
+                        any_rewritten = true;
+                    }
+                }
+            }
+        }
+        if any_rewritten {
+            for idx in remove_idxs.into_iter().rev() {
+                lines.remove(idx);
+                j -= 1;
+            }
+            let n = hoisted.len();
+            if n > 0 {
+                lines.splice(hoist_at..hoist_at, hoisted);
+            }
+            j += n + 1;
+            changed = true;
+            continue;
+        }
+        j += 1;
+    }
+    changed
+}
+
+/// Whether a pure arithmetic/unary/concat expression assigned to `dst` in
+/// stripped mode can be safely deferred into its single immediate reader
+/// without changing evaluation order or clobbering any referenced variable.
+fn can_defer_expr(proto: &LuaProto, version: LuaVersion, pc: usize, end: usize, dst: u8, expr: &str) -> bool {
+    if dst < proto.num_params || expr.len() > 80 || expr.contains('\n') || expr.contains('(') {
+        return false;
+    }
+    if version != LuaVersion::V51
+        && proto
+            .protos
+            .iter()
+            .any(|p| p.upvalues.iter().any(|u| u.instack && u.idx == dst))
+    {
+        return false;
+    }
+    if read_again(proto, version, pc, dst) {
+        return false;
+    }
+    for k in pc + 1..end.min(proto.code.len()).min(pc + 32) {
+        let i = bytecode::decode_insn(k, proto.code[k], version);
+        if matches!(i.op, Op::MmBin | Op::MmBinI | Op::MmBinK | Op::ExtraArg) {
+            continue;
+        }
+        match reg_use_in(proto, &i, dst, version) {
+            RegUse::Reads => return true,
+            RegUse::Writes | RegUse::Stops => return false,
+            RegUse::Neither => {}
+        }
+        // Any side effect or write to a variable referenced in `expr` blocks deferral.
+        if matches!(
+            i.op,
+            Op::Call
+                | Op::TailCall
+                | Op::SetUpval
+                | Op::SetTabUp
+                | Op::SetGlobal
+                | Op::SetTable
+                | Op::SetField
+                | Op::SetI
+                | Op::Close
+                | Op::Tbc
+        ) {
+            return false;
+        }
+        if writes_reg(&i, i.a, version) && reads_name(expr, &reg_var(proto, i.a)) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether `R(src)` may be overwritten or mutated before `R(dst)`'s single read.
@@ -4325,13 +9326,59 @@ fn polish_while_gotos(lines: &mut Vec<String>) -> bool {
             k += 1;
         }
 
+        // 1b. If a `repeat ... until true` block sits in tail position of `while ... end`,
+        // any `goto L_H` at loop depth 0 inside it can become `break` (exiting `repeat`
+        // immediately reaches `while`'s `end` and loops back to `L_H`).
+        if w_end > i + 2 && lines[w_end - 1] == format!("{body_ind}until true") {
+            let mut d = 1i32;
+            let mut rep_start = None;
+            let mut r = w_end - 1;
+            while r > i + 1 {
+                r -= 1;
+                let t = lines[r].trim();
+                d -= lua_block_delta(t);
+                if d == 0 && lines[r] == format!("{body_ind}repeat") {
+                    rep_start = Some(r);
+                    break;
+                }
+            }
+            if let Some(rs) = rep_start {
+                let mut stack: Vec<bool> = Vec::new();
+                let mut did = false;
+                for line in &mut lines[rs + 1..w_end - 1] {
+                    let lt = line.trim().to_string();
+                    if !stack.iter().any(|&b| b) {
+                        if lt == goto_stmt {
+                            let li = lua_leading_spaces(line).to_string();
+                            *line = format!("{li}break");
+                            did = true;
+                        } else if line.contains(&format!(" then {goto_stmt} end")) {
+                            *line = line.replace(&format!(" then {goto_stmt} end"), " then break end");
+                            did = true;
+                        } else if line.contains(&format!("; {goto_stmt} end")) {
+                            *line = line.replace(&format!("; {goto_stmt} end"), "; break end");
+                            did = true;
+                        }
+                    }
+                    update_loop_stack(&mut stack, &lt);
+                }
+                if did {
+                    changed = true;
+                }
+            }
+        }
+
         // 2. Rewrite `if C then goto L_H end` or `if C then ... goto L_H end`
-        // in any tail-positioned block inside the while body (top-level or nested `else`).
+        // in any tail-positioned block inside the while body (top-level or nested `else`,
+        // never inside a nested inner loop).
+        let mut wstack: Vec<bool> = Vec::new();
         let mut k = i + 2;
         while k < w_end {
             let line = &lines[k];
             let k_ind = lua_leading_spaces(line).to_string();
-            if k_ind.len() < body_ind.len() {
+            let in_inner_loop = wstack.iter().any(|&b| b);
+            update_loop_stack(&mut wstack, line.trim());
+            if in_inner_loop || k_ind.len() < body_ind.len() {
                 k += 1;
                 continue;
             }
@@ -4362,10 +9409,27 @@ fn polish_while_gotos(lines: &mut Vec<String>) -> bool {
                 }
                 blk_end = fe;
             }
+            // Tail `goto L_H` or `if C then goto L_H end` at the very end of the
+            // `while` body is a no-op (falling off the end already loops back to `L_H`).
+            if k + 1 == blk_end {
+                if line == &format!("{k_ind}{goto_stmt}") {
+                    lines.remove(k);
+                    changed = true;
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix(&format!("{k_ind}if "))
+                    && let Some(cond) = rest.strip_suffix(&format!(" then {goto_stmt} end"))
+                {
+                    lines[k] = format!("{k_ind}if {cond} then end");
+                    changed = true;
+                    break;
+                }
+            }
             // Single-line `if C then goto L_H end`
             if let Some(rest) = line.strip_prefix(&format!("{k_ind}if "))
                 && let Some(cond) = rest.strip_suffix(&format!(" then {goto_stmt} end"))
                 && k + 1 < blk_end
+                && !lua_slice_has_external_label(lines, k + 1, blk_end)
             {
                 let neg = negate_lua_cond(cond);
                 let tail: Vec<String> = lines[k + 1..blk_end].iter().map(|s| format!("    {s}")).collect();
@@ -4402,6 +9466,7 @@ fn polish_while_gotos(lines: &mut Vec<String>) -> bool {
                     && ie >= k + 2
                     && lines[ie - 1] == format!("{k_ind}    {goto_stmt}")
                     && ie + 1 < blk_end
+                    && !lua_slice_has_external_label(lines, ie + 1, blk_end)
                 {
                     // Remove trailing `goto L_H`, turn `end` into `else`, indent tail, add `end`.
                     let tail: Vec<String> = lines[ie + 1..blk_end].iter().map(|s| format!("    {s}")).collect();
@@ -4430,7 +9495,7 @@ fn polish_while_gotos(lines: &mut Vec<String>) -> bool {
 
 fn polish_repeat_until(lines: &mut Vec<String>) -> bool {
     let mut i = 0;
-    while i + 2 < lines.len() {
+    while i + 1 < lines.len() {
         let ind = lua_leading_spaces(&lines[i]).to_string();
         let Some(lbl) = lines[i][ind.len()..]
             .strip_prefix("::")
@@ -4466,32 +9531,88 @@ fn polish_repeat_until(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         };
-        if j <= i + 1 {
+        if j < i + 1 {
             i += 1;
             continue;
         }
-        // Safety: make sure no `local X` declared at `{ind}` inside `i+1..j` is read after `j`.
-        let mut local_leaks = false;
-        for l in &lines[i + 1..j] {
-            if let Some(rest) = l.strip_prefix(&format!("{ind}local ")) {
-                let lhs = rest.split('=').next().unwrap_or("");
-                for v in lhs.split(',') {
-                    let vn = v.trim();
-                    if is_lua_ident(vn)
-                        && lines[j + 1..].iter().any(|after| reads_name(after, vn))
-                    {
-                        local_leaks = true;
-                        break;
-                    }
-                }
-            }
-            if local_leaks {
+        // Safety: hoist any top-level `local X` declared at `{ind}` inside `i+1..j`
+        // that is read after `j` (before being overwritten) to right above `repeat`.
+        // Reject only if a `local function` or `<close>` variable leaks.
+        let mut unhoistable_leak = false;
+        let mut leaking_vars: HashSet<String> = HashSet::new();
+        let mut scope_end = lines.len();
+        for (k, after) in lines.iter().enumerate().skip(j + 1) {
+            let aind = lua_leading_spaces(after).len();
+            let at = after.trim();
+            if aind < ind.len()
+                || (aind == ind.len() && (at == "end" || at == "else" || at.starts_with("elseif ") || at.starts_with("until ")))
+            {
+                scope_end = k;
                 break;
             }
         }
-        if local_leaks {
+        for l in &lines[i + 1..j] {
+            if let Some(rest) = l.strip_prefix(&format!("{ind}local ")) {
+                let is_unhoistable = rest.starts_with("function ") || rest.contains(" <close>");
+                let lhs = rest
+                    .strip_prefix("function ")
+                    .and_then(|s| s.split('(').next())
+                    .or_else(|| rest.split('=').next())
+                    .unwrap_or("");
+                for v in lhs.split(',') {
+                    let vn = v.trim();
+                    if is_lua_ident(vn) {
+                        for after in &lines[j + 1..scope_end] {
+                            let at = after.trim();
+                            // If `vn` is cleanly redeclared or reassigned at `{ind}` before being read, it doesn't leak.
+                            if lua_leading_spaces(after).len() == ind.len()
+                                && let Some(lrest) = at.strip_prefix("local ")
+                                && !lrest.starts_with("function ")
+                            {
+                                let (alhs, arhs) = lrest.split_once(" = ").unwrap_or((lrest, ""));
+                                if alhs.split(',').any(|av| av.trim() == vn) && !reads_name(arhs, vn) {
+                                    break;
+                                }
+                            }
+                            if reads_name(after, vn) {
+                                if is_unhoistable {
+                                    unhoistable_leak = true;
+                                } else {
+                                    leaking_vars.insert(vn.to_string());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if unhoistable_leak || lua_slice_has_external_label(lines, i + 1, j) {
             i += 1;
             continue;
+        }
+        let mut already_decl: HashSet<String> = HashSet::new();
+        if !leaking_vars.is_empty() {
+            let mut m = i;
+            while m > 0 {
+                m -= 1;
+                let ml = &lines[m];
+                let mind = lua_leading_spaces(ml);
+                if mind.len() < ind.len() {
+                    break;
+                }
+                if mind.len() == ind.len()
+                    && let Some(rest) = ml.strip_prefix(&format!("{ind}local "))
+                    && !rest.starts_with("function ")
+                {
+                    let lhs = rest.split_once(" = ").map_or(rest, |(l, _)| l);
+                    for v in lhs.split(',').map(str::trim) {
+                        if is_lua_ident(v) {
+                            already_decl.insert(v.to_string());
+                        }
+                    }
+                }
+            }
         }
         let cond = lines[j]
             .strip_prefix(&format!("{ind}if "))
@@ -4499,13 +9620,96 @@ fn polish_repeat_until(lines: &mut Vec<String>) -> bool {
             .unwrap()
             .to_string();
         let until_cond = negate_lua_cond(&cond);
-        let mut rep = Vec::with_capacity(j - i + 1);
-        rep.push(format!("{ind}repeat"));
+        // If `::L_exit::` immediately follows `j` at `{ind}`, rewrite any
+        // `goto L_exit` inside this `repeat` body (outside nested loops) to `break`.
+        let exit_lbl = lines.get(j + 1).and_then(|l| {
+            l.strip_prefix(&format!("{ind}::"))
+                .and_then(|s| s.strip_suffix("::"))
+                .filter(|s| s.starts_with("L_") && s[2..].bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string)
+        });
+        let mut hoisted: Vec<String> = Vec::new();
+        let mut body_src: Vec<String> = Vec::with_capacity(j - (i + 1));
         for l in &lines[i + 1..j] {
-            rep.push(format!("    {l}"));
+            if !leaking_vars.is_empty()
+                && lua_leading_spaces(l).len() == ind.len()
+                && let Some(rest) = l.strip_prefix(&format!("{ind}local "))
+                && !rest.starts_with("function ")
+                && !rest.contains(" <close>")
+            {
+                if let Some((lhs, rhs)) = rest.split_once(" = ") {
+                    let lhs_trim = lhs.trim();
+                    if lhs_trim.split(',').all(|v| is_lua_ident(v.trim()))
+                        && lhs_trim.split(',').any(|v| leaking_vars.contains(v.trim()))
+                    {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        body_src.push(format!("{ind}{lhs_trim} = {rhs}"));
+                        continue;
+                    }
+                } else {
+                    let lhs_trim = rest.trim();
+                    if !lhs_trim.is_empty()
+                        && lhs_trim.split(',').all(|v| is_lua_ident(v.trim()))
+                        && lhs_trim.split(',').any(|v| leaking_vars.contains(v.trim()))
+                    {
+                        let to_hoist: Vec<&str> = lhs_trim
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| already_decl.insert((*v).to_string()))
+                            .collect();
+                        if !to_hoist.is_empty() {
+                            hoisted.push(format!("{ind}local {}", to_hoist.join(", ")));
+                        }
+                        continue;
+                    }
+                }
+            }
+            body_src.push(l.clone());
+        }
+        let mut rep = Vec::with_capacity(hoisted.len() + body_src.len() + 2);
+        rep.extend(hoisted);
+        rep.push(format!("{ind}repeat"));
+        let mut inner_loop = 0i32;
+        for l in &body_src {
+            let mut line = format!("    {l}");
+            if let Some(ref elbl) = exit_lbl {
+                let exit_goto = format!("goto {elbl}");
+                let t = line.trim().to_string();
+                if (t.starts_with("while ") && t.ends_with(" do"))
+                    || (t.starts_with("for ") && t.ends_with(" do"))
+                    || t == "repeat"
+                {
+                    inner_loop += 1;
+                }
+                if inner_loop == 0 {
+                    if t == exit_goto {
+                        let li = lua_leading_spaces(&line).to_string();
+                        line = format!("{li}break");
+                    } else if line.contains(&format!(" then {exit_goto} end")) {
+                        line = line.replace(&format!(" then {exit_goto} end"), " then break end");
+                    }
+                }
+                if inner_loop > 0 && (t == "end" || t.starts_with("until ")) {
+                    inner_loop -= 1;
+                }
+            }
+            rep.push(line);
         }
         rep.push(format!("{ind}until {until_cond}"));
         lines.splice(i..=j, rep);
+        if let Some(elbl) = exit_lbl
+            && lua_count_goto(lines, &elbl) == 0
+            && let Some(pos) = lines.iter().position(|l| l == &format!("{ind}::{elbl}::"))
+        {
+            lines.remove(pos);
+        }
         return true;
     }
     false
@@ -4577,7 +9781,7 @@ mod tests {
         // and the second not taken for it.
         let dec = decompiled(include_bytes!("../../tests/fixtures/lua/close54s.luac"));
         for want in [
-            "    do\n        local v0_2 <close> = v1(\"z\")\n    end\n    local v0_2 = #v0\n",
+            "    do\n        local v0_2 <close> = v1(\"z\")\n    end\n    v0[#v0 + 1] = \"between\"\n",
             "    local v0_2 <close> = v1(\"y\")\n    return 10\n",
         ] {
             assert!(dec.contains(want), "{want}\n{dec}");
@@ -4634,14 +9838,14 @@ mod tests {
         let dec = decompiled(include_bytes!("../../tests/fixtures/lua/values54s.luac"));
         for want in [
             "assert(v15 == v13 and select(\"#\", table.unpack(v10)) == v13)",
-            "assert(v15 == 3 and v10[1] == v13 - 2)",
+            "assert(#v10 == 3 and v10[1] == v13 - 2)",
             "table.move({ 10, 20, 30 }, 1, 3, 2)",
             // (A call's value read only further on, where it is made.)
             "local v0, v1, v2, v3 = ...\nlocal v5 = v1 and v2.c or v3(v0)\n",
             // (A loop's variable set before it, not `while not nil do`.)
             "v20 = nil\nwhile not v20 do\n    v20 = 0\nend",
             // (A function's upvalue by the name its maker gives it.)
-            "    local v0 = v21 + 1\n    v21 = v0\n    return v21\n",
+            "    v21 = v21 + 1\n    return v21\n",
             // (A table of more than 8 values keeps them.)
             "#{ nil, nil, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }",
             // (Constants in their readers.)
@@ -4653,7 +9857,7 @@ mod tests {
             "    if not a0 then\n        a0 = function(a0)",
             // (A function and a table read more than once: their variables,
             // not one made again where each reads it.)
-            "    local v1 = { n = v2, ... }\n    local v3 = #v1\n    v2 = v1.n + v3\n",
+            "    local v1 = { n = v2, ... }\n    return v1.n + #v1\n",
             "print(v26({ v26 }, v26, 2))",
             // (60 values in two batches in the same registers: each value,
             // not the variable the next batch gives another.)
@@ -4791,5 +9995,194 @@ mod tests {
         let dec = decompile_chunk(&parsed);
         assert!(dec.contains("LuaJIT 2.1"), "{dec}");
         assert!(dec.contains("print") && dec.contains("\"Hello LuaJIT\""), "{dec}");
+    }
+
+    #[test]
+    fn polish_dead_after_goto_removes_unreachable_jumps() {
+        let mut lines = vec![
+            "goto L_382".to_string(),
+            "goto L_402".to_string(),
+            "::L_382::".to_string(),
+            "local v8 <close> = x".to_string(),
+            "if not v8 then goto L_402 end".to_string(),
+            "::L_402::".to_string(),
+        ];
+        polish_dead_after_goto(&mut lines);
+        assert_eq!(
+            lines,
+            vec![
+                "goto L_382",
+                "::L_382::",
+                "local v8 <close> = x",
+                "if not v8 then goto L_402 end",
+                "::L_402::",
+            ]
+        );
+    }
+
+    #[test]
+    fn luafuzz_regression_polish_guards() {
+        // 1. negate_lua_cond must not strip `not ` from `not a and b`.
+        assert_eq!(negate_lua_cond("not a and b"), "not (not a and b)");
+        assert_eq!(negate_lua_cond("not a"), "a");
+        assert_eq!(negate_lua_cond("not (a and b)"), "a and b");
+
+        // 2. polish_nonfinal_break wraps non-terminal `break` in `do break end`.
+        let mut brk = vec![
+            "repeat".to_string(),
+            "    break".to_string(),
+            "    local x = 1".to_string(),
+            "until x == 1".to_string(),
+            "while true do".to_string(),
+            "    break".to_string(),
+            "end".to_string(),
+        ];
+        polish_nonfinal_break(&mut brk);
+        assert_eq!(brk[1], "    do break end");
+        assert_eq!(brk[5], "    break");
+
+        // 3. polish_goto_over_local scans past sibling `if/else/end` and never shadows
+        //    already-declared locals when hoisting multi-var declarations.
+        let mut hoisted = vec![
+            "local v1 = 2".to_string(),
+            "if not (v0 < v1) then goto L_52 end".to_string(),
+            "if cond then".to_string(),
+            "    return".to_string(),
+            "else".to_string(),
+            "    v0 = 1".to_string(),
+            "end".to_string(),
+            "local v1, v2 = f()".to_string(),
+            "::L_52::".to_string(),
+        ];
+        assert!(polish_goto_over_local(&mut hoisted));
+        assert!(hoisted.contains(&"local v2".to_string()), "{hoisted:?}");
+        assert!(!hoisted.contains(&"local v1, v2".to_string()), "{hoisted:?}");
+        assert!(hoisted.contains(&"v1, v2 = f()".to_string()), "{hoisted:?}");
+
+        // 4. lua_slice_has_external_label distinguishes internal vs external jumps.
+        let lbls = vec![
+            "goto L_10".to_string(),
+            "::L_10::".to_string(),
+            "::L_20::".to_string(),
+            "goto L_20".to_string(),
+        ];
+        assert!(lua_slice_has_external_label(&lbls, 1, 4));
+        assert!(!lua_slice_has_external_label(&lbls, 2, 4));
+
+        // 5. polish_or_cond_flag turns short-circuit `or` diamonds into flag-based `if/else`.
+        let mut or_diamond = vec![
+            "if v3 < 1 then".to_string(),
+            "    v3 = f(a1)".to_string(),
+            "    if v3 == 2 then goto L_16 end".to_string(),
+            "end".to_string(),
+            "if not a2 then goto L_20 end".to_string(),
+            "::L_16::".to_string(),
+            "print(\"yes\")".to_string(),
+            "goto L_23".to_string(),
+            "::L_20::".to_string(),
+            "print(\"no\")".to_string(),
+            "::L_23::".to_string(),
+        ];
+        assert!(polish_or_cond_flag(&mut or_diamond));
+        let joined = or_diamond.join("\n");
+        assert!(!joined.contains("goto"), "{joined}");
+        assert!(joined.contains("if _c or a2 then"), "{joined}");
+        assert!(joined.contains("else"), "{joined}");
+
+        // 6. polish_nested_if_back_goto_to_while flattens nested `repeat ... until A or B` loops.
+        let mut nested_loop = vec![
+            "::L_0::".to_string(),
+            "if not (2 <= x2) then".to_string(),
+            "    local v0 = n(x3)".to_string(),
+            "    if not (v0 <= 1) then goto L_0 end".to_string(),
+            "end".to_string(),
+        ];
+        assert!(polish_nested_if_back_goto_to_while(&mut nested_loop));
+        let loop_text = nested_loop.join("\n");
+        assert!(!loop_text.contains("goto"), "{loop_text}");
+        assert!(loop_text.contains("while true do"), "{loop_text}");
+
+        // 7. lua_block_delta stays 0 on multi-line inline closures so polish_repeat_until matches.
+        assert_eq!(lua_block_delta("local f = function(a)\n    return a\nend"), 0);
+        let mut rep_closure = vec![
+            "::L_1::".to_string(),
+            "local f = function(a)\n    return a\nend".to_string(),
+            "if a < 1 then goto L_1 end".to_string(),
+        ];
+        assert!(polish_repeat_until(&mut rep_closure));
+        assert!(rep_closure.join("\n").contains("repeat"), "{rep_closure:?}");
+
+        // 8. lua_tail_label_after does not walk past a `while`/`for` `end`, and
+        // polish_if_goto_skip stops at `until true` instead of wrapping it inside `if`.
+        let loop_tail = vec![
+            "while c do".to_string(),
+            "    for i = 1, 3 do".to_string(),
+            "    end".to_string(),
+            "end".to_string(),
+            "::L_9::".to_string(),
+        ];
+        assert_eq!(lua_tail_label_after(&loop_tail, 3), None);
+        let mut until_guard = vec![
+            "repeat".to_string(),
+            "    if a then goto L_41 end".to_string(),
+            "    x = 1".to_string(),
+            "until true".to_string(),
+            "if b then".to_string(),
+            "    y = 2".to_string(),
+            "end".to_string(),
+            "::L_41::".to_string(),
+        ];
+        assert!(!polish_if_goto_skip(&mut until_guard));
+
+        // 9. Lua 5.1 top-level `if C then goto L end` lowers around outer `break`,
+        // `polish_lua51_back_goto_to_while` preserves outer `break` with a flag, and
+        // `polish_lua51_lift_if_goto` lifts `if C then assign; goto L end`.
+        let mut top_if = vec![
+            "    if a then goto L_10 end".to_string(),
+            "    if b then break end".to_string(),
+            "    ::L_10::".to_string(),
+        ];
+        assert!(polish_lua51_top_if_goto(&mut top_if));
+        let top_if_s = top_if.join("\n");
+        assert!(!top_if_s.contains("goto"), "{top_if_s}");
+        assert!(top_if_s.contains("if not a then"), "{top_if_s}");
+
+        let mut back_brk = vec![
+            "    ::L_5::".to_string(),
+            "    if done then break end".to_string(),
+            "    x = x + 1".to_string(),
+            "    goto L_5".to_string(),
+        ];
+        assert!(polish_lua51_back_goto_to_while(&mut back_brk));
+        let back_s = back_brk.join("\n");
+        assert!(!back_s.contains("goto"), "{back_s}");
+        assert!(back_s.contains("while true do"), "{back_s}");
+        assert!(back_s.contains("if _b then break end"), "{back_s}");
+
+        let mut lift_assign = vec![
+            "if a then".to_string(),
+            "    if x then v = x; goto L_20 end".to_string(),
+            "end".to_string(),
+            "y = 1".to_string(),
+            "::L_20::".to_string(),
+        ];
+        assert!(polish_lua51_lift_if_goto(&mut lift_assign));
+        let lift_s = lift_assign.join("\n");
+        assert!(lift_s.contains("v = x; _b = true end"), "{lift_s}");
+        assert!(lift_s.contains("if _b then goto L_20 end"), "{lift_s}");
+
+        // 10. polish_lua51_repeat_back_goto_to_while turns `::L:: repeat ... goto L until true`
+        // into `while true do ... end`.
+        let mut rep_while = vec![
+            "    ::L_3::".to_string(),
+            "    repeat".to_string(),
+            "        if done then break end".to_string(),
+            "        goto L_3".to_string(),
+            "    until true".to_string(),
+        ];
+        assert!(polish_lua51_repeat_back_goto_to_while(&mut rep_while));
+        let rw_s = rep_while.join("\n");
+        assert!(!rw_s.contains("goto"), "{rw_s}");
+        assert!(rw_s.contains("while true do"), "{rw_s}");
     }
 }

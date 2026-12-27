@@ -151,7 +151,7 @@ fn a_chain_of_two_thousand_calls_decompiles() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("void runtime.callbackasm("), "{text}");
+    assert!(text.contains("func runtime.callbackasm("), "{text}");
     assert!(
         text.matches("runtime.callbackasm1(").count() >= 1000,
         "{text}"

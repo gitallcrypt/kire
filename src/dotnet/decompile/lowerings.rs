@@ -100,6 +100,7 @@ fn recover_in_block(
     recover_cached_delegates_and_closures(stmts);
     recover_interpolated_string_handler(stmts);
     recover_null_ops_and_is_pattern(stmts);
+    recover_spilled_temp_diamonds(stmts, local_names, local_types);
     recover_string_switch(stmts);
 }
 
@@ -889,6 +890,23 @@ fn rewrite_expr(obj: &Obj, asm: &Assembly, e: &mut Expr, depth: usize) {
         _ => {}
     }
 
+    // 0. Strip explicit `string.op_Implicit(x)` and `new ReadOnlySpan<char>(ref c)` emitted by
+    //    .NET 8 `string.Concat(ReadOnlySpan<char>, ReadOnlySpan<char>)` for `str + char`.
+    if let Expr::Call {
+        owner,
+        name,
+        args,
+        is_static: true,
+        ..
+    } = e
+        && (owner == "string" || owner == "String")
+        && name == "op_Implicit"
+        && args.len() == 1
+    {
+        *e = args.remove(0);
+        return;
+    }
+
     // 1. `string.Concat(a, b, c)` OR `string.Concat(new string[] { a, b, c })` -> `a + b + c`
     if let Expr::Call {
         owner,
@@ -911,7 +929,17 @@ fn rewrite_expr(obj: &Obj, asm: &Assembly, e: &mut Expr, depth: usize) {
             None
         };
         if let Some(parts) = parts {
-            let mut iter = parts.into_iter();
+            let mut iter = parts.into_iter().map(|p| match p {
+                Expr::NewObj { ty, mut args }
+                    if ty == "ReadOnlySpan<char>" && args.len() == 1 =>
+                {
+                    match args.remove(0) {
+                        Expr::Ref(inner) => *inner,
+                        other => other,
+                    }
+                }
+                other => other,
+            });
             let mut acc = iter.next().unwrap();
             for next in iter {
                 acc = Expr::Binary(BinOp::Add, Box::new(acc), Box::new(next));
@@ -1209,7 +1237,11 @@ fn clean_compiler_field_name(name: &str) -> String {
     {
         return rest[..end].to_string();
     }
-    name.to_string()
+    // `<>s__3` / `<>u__1` -> `cs_s__3` (valid C# identifier)
+    if let Some(rest) = name.strip_prefix("<>") {
+        return format!("cs_{rest}");
+    }
+    name.replace(['<', '>'], "_")
 }
 
 fn rewrite_sm_fields(stmts: &mut [Stmt]) {
@@ -1448,6 +1480,71 @@ fn transform_async_stmts(stmts: &mut Vec<Stmt>) {
         if !changed {
             break;
         }
+    }
+
+    // 2b. Drop dead state-machine resume blocks that became unreachable once Step 2
+    //     stripped the state-dispatch `if`/`switch`, and drop `goto`s to the post-`try`
+    //     `SetResult` label (which Step 1 already appended as `return val;`).
+    {
+        let mut defined_labels = std::collections::HashSet::new();
+        let mut used_gotos = std::collections::HashSet::new();
+        for s in &flattened {
+            match s {
+                Stmt::Label(l) => {
+                    defined_labels.insert(*l);
+                }
+                Stmt::Goto { target, .. } => {
+                    used_gotos.insert(*target);
+                }
+                _ => {}
+            }
+        }
+        let mut cleaned = Vec::with_capacity(flattened.len());
+        let mut skipping_dead = false;
+        let mut prev_terminated = false;
+        for s in flattened {
+            if skipping_dead {
+                match &s {
+                    Stmt::Label(l) if used_gotos.contains(l) => {
+                        skipping_dead = false;
+                        prev_terminated = false;
+                        cleaned.push(s);
+                    }
+                    Stmt::Return { .. } => {
+                        // Trailing `return` appended from post-`try` `SetResult`.
+                        skipping_dead = false;
+                        prev_terminated = true;
+                        cleaned.push(s);
+                    }
+                    Stmt::Goto { .. } | Stmt::Throw { .. } => {
+                        // End of the dead resume block; resume normal emission after it.
+                        skipping_dead = false;
+                        prev_terminated = true;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if let Stmt::Label(l) = &s
+                && prev_terminated
+                && !used_gotos.contains(l)
+            {
+                skipping_dead = true;
+                continue;
+            }
+            if let Stmt::Goto { target, .. } = &s
+                && !defined_labels.contains(target)
+            {
+                prev_terminated = true;
+                continue;
+            }
+            prev_terminated = matches!(
+                s,
+                Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Goto { .. }
+            );
+            cleaned.push(s);
+        }
+        flattened = cleaned;
     }
 
     // 3. Replace `awaiter = expr.GetAwaiter(); ... awaiter.GetResult()` with `await expr`
@@ -1986,9 +2083,9 @@ fn recover_cached_delegates_and_closures(stmts: &mut Vec<Stmt>) {
         i += 1;
     }
 
-    // 2. Dead `<>c__DisplayClass*` allocations:
-    //    `v = new ...<>c__DisplayClass... { f1 = e1, ... };` where `v` is never read again.
-    //    Emit `var f1 = e1;` for captured locals (skipping `param = param` parameter captures).
+    // 2. `<>c__DisplayClass*` closure allocations:
+    //    Unwrap `v.field` accesses in subsequent statements to plain local `Expr::Temp(field)`,
+    //    then remove the `v = new ...<>c__DisplayClass...` allocation once `v` is no longer referenced.
     let mut j = 0;
     while j < stmts.len() {
         let closure = match &stmts[j] {
@@ -2004,26 +2101,279 @@ fn recover_cached_delegates_and_closures(stmts: &mut Vec<Stmt>) {
             } if ty.contains("<>c__DisplayClass") => Some((lhs.clone(), Vec::new(), *offset)),
             _ => None,
         };
-        if let Some((lhs, inits, off)) = closure
-            && !stmts[j + 1..].iter().any(|st| stmt_contains_expr(st, &lhs))
-        {
-            let mut hoisted = Vec::new();
-            for (fname, val) in inits {
-                if matches!(&val, Expr::Arg(_, pname) if pname == &fname) {
-                    continue;
-                }
-                hoisted.push(Stmt::Assign {
-                    lhs: Expr::Temp(fname),
-                    rhs: val,
-                    offset: off,
-                });
+        if let Some((lhs, inits, off)) = closure {
+            // Rewrite `lhs.field` -> `Expr::Temp(field)` across subsequent statements so mutated
+            // captured variables (like `v0.factor = 10; ... v0.factor = 100;`) unwrap cleanly.
+            for st in &mut stmts[j + 1..] {
+                unwrap_display_fields_stmt(st, &lhs);
             }
-            let n = hoisted.len();
-            stmts.splice(j..=j, hoisted);
-            j += n;
-            continue;
+            if !stmts[j + 1..].iter().any(|st| stmt_contains_expr(st, &lhs)) {
+                let mut hoisted = Vec::new();
+                for (fname, val) in inits {
+                    if matches!(&val, Expr::Arg(_, pname) if pname == &fname) {
+                        continue;
+                    }
+                    hoisted.push(Stmt::Assign {
+                        lhs: Expr::Temp(fname),
+                        rhs: val,
+                        offset: off,
+                    });
+                }
+                let n = hoisted.len();
+                stmts.splice(j..=j, hoisted);
+                j += n;
+                continue;
+            }
         }
         j += 1;
+    }
+}
+
+fn unwrap_display_fields_stmt(s: &mut Stmt, disp: &Expr) {
+    match s {
+        Stmt::Assign { lhs, rhs, .. } => {
+            unwrap_display_fields_expr(lhs, disp);
+            unwrap_display_fields_expr(rhs, disp);
+        }
+        Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+            unwrap_display_fields_expr(expr, disp);
+        }
+        Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
+            unwrap_display_fields_expr(e, disp);
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            unwrap_display_fields_expr(cond, disp);
+            for x in then_body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+            for x in else_body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+            unwrap_display_fields_expr(cond, disp);
+            for x in body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(x) = init {
+                unwrap_display_fields_stmt(x, disp);
+            }
+            unwrap_display_fields_expr(cond, disp);
+            if let Some(x) = step {
+                unwrap_display_fields_stmt(x, disp);
+            }
+            for x in body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        Stmt::ForEach { iterable, body, .. } => {
+            unwrap_display_fields_expr(iterable, disp);
+            for x in body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        Stmt::Using { resource, body, .. } => {
+            unwrap_display_fields_expr(resource, disp);
+            for x in body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        Stmt::Lock { obj, body, .. } => {
+            unwrap_display_fields_expr(obj, disp);
+            for x in body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        Stmt::Switch {
+            expr,
+            cases,
+            default,
+            ..
+        } => {
+            unwrap_display_fields_expr(expr, disp);
+            for (_, b) in cases {
+                for x in b {
+                    unwrap_display_fields_stmt(x, disp);
+                }
+            }
+            for x in default {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        Stmt::Try {
+            body,
+            catches,
+            finally_body,
+            fault_body,
+            ..
+        } => {
+            for x in body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+            for (_, _, _, cb) in catches {
+                for x in cb {
+                    unwrap_display_fields_stmt(x, disp);
+                }
+            }
+            for x in finally_body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+            for x in fault_body {
+                unwrap_display_fields_stmt(x, disp);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn unwrap_display_fields_expr(e: &mut Expr, disp: &Expr) {
+    if let Expr::Field(obj, fname) = e
+        && obj.as_ref() == disp
+    {
+        *e = Expr::Temp(fname.clone());
+        return;
+    }
+    match e {
+        Expr::Ref(x)
+        | Expr::Out(x)
+        | Expr::Deref(x)
+        | Expr::Field(x, _)
+        | Expr::ArrayLen(x)
+        | Expr::Unary(_, x)
+        | Expr::Cast(_, x)
+        | Expr::As(x, _)
+        | Expr::Is(x, _)
+        | Expr::NewArr { len: x, .. }
+        | Expr::Await(x)
+        | Expr::IsPattern(x, _, _) => unwrap_display_fields_expr(x, disp),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            unwrap_display_fields_expr(a, disp);
+            unwrap_display_fields_expr(b, disp);
+        }
+        Expr::Ternary(c, a, b) => {
+            unwrap_display_fields_expr(c, disp);
+            unwrap_display_fields_expr(a, disp);
+            unwrap_display_fields_expr(b, disp);
+        }
+        Expr::Call { target: t, args, .. } => {
+            if let Some(recv) = t {
+                unwrap_display_fields_expr(recv, disp);
+            }
+            for a in args {
+                unwrap_display_fields_expr(a, disp);
+            }
+        }
+        Expr::NullCondCall { target: t, args, .. } => {
+            unwrap_display_fields_expr(t, disp);
+            for a in args {
+                unwrap_display_fields_expr(a, disp);
+            }
+        }
+        Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+            for a in args {
+                unwrap_display_fields_expr(a, disp);
+            }
+        }
+        Expr::ObjInit { args, inits, .. } => {
+            for a in args {
+                unwrap_display_fields_expr(a, disp);
+            }
+            for (_, v) in inits {
+                unwrap_display_fields_expr(v, disp);
+            }
+        }
+        Expr::CollInit { args, elems, .. } => {
+            for a in args {
+                unwrap_display_fields_expr(a, disp);
+            }
+            for el in elems {
+                unwrap_display_fields_expr(el, disp);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sink spilled stack-temp diamonds (`if (c) { s_X = e1; } else { ...; s_X = e2; } dst = s_X;`)
+/// directly into `dst = e1` / `dst = e2` (coercing `0`/`1` to `false`/`true` when `dst` is `bool`).
+fn recover_spilled_temp_diamonds(
+    stmts: &mut Vec<Stmt>,
+    local_names: &[String],
+    local_types: &[String],
+) {
+    let mut i = 0;
+    while i + 1 < stmts.len() {
+        let sink = if let Stmt::Assign {
+            lhs: dst_lhs,
+            rhs: Expr::Temp(tname),
+            ..
+        } = &stmts[i + 1]
+            && let Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } = &stmts[i]
+            && let Some(Stmt::Assign {
+                lhs: Expr::Temp(tn1),
+                ..
+            }) = then_body.last()
+            && let Some(Stmt::Assign {
+                lhs: Expr::Temp(tn2),
+                ..
+            }) = else_body.last()
+            && tn1 == tname
+            && tn2 == tname
+        {
+            let is_bool_dst = match dst_lhs {
+                Expr::Local(idx, _) => local_types.get(*idx as usize).is_some_and(|t| t == "bool"),
+                Expr::Temp(n) => local_names
+                    .iter()
+                    .position(|ln| ln == n)
+                    .and_then(|idx| local_types.get(idx))
+                    .is_some_and(|t| t == "bool"),
+                _ => false,
+            };
+            Some((dst_lhs.clone(), is_bool_dst))
+        } else {
+            None
+        };
+        if let Some((dst_lhs, is_bool_dst)) = sink {
+            if let Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } = &mut stmts[i]
+            {
+                for body in [then_body, else_body] {
+                    if let Some(Stmt::Assign { lhs, rhs, .. }) = body.last_mut() {
+                        *lhs = dst_lhs.clone();
+                        if is_bool_dst {
+                            match rhs {
+                                Expr::Int(0) => *rhs = Expr::Bool(false),
+                                Expr::Int(1) => *rhs = Expr::Bool(true),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            stmts.remove(i + 1);
+            continue;
+        }
+        i += 1;
     }
 }
 
@@ -2327,7 +2677,13 @@ fn recover_interpolated_string_handler(stmts: &mut Vec<Stmt>) {
                     && name == "AppendFormatted"
                     && !args.is_empty() =>
                 {
-                    parts.push(InterpPart::Expr(args[0].clone()));
+                    if let Some(Expr::Str(fmt)) = args.get(1)
+                        && !fmt.is_empty()
+                    {
+                        parts.push(InterpPart::Formatted(args[0].clone(), fmt.clone()));
+                    } else {
+                        parts.push(InterpPart::Expr(args[0].clone()));
+                    }
                     k += 1;
                 }
                 _ => break,
@@ -2787,14 +3143,33 @@ fn transform_iterator_stmts(stmts: &mut Vec<Stmt>) {
                 }
             }
             if let Some(p) = if_pos {
-                let step_stmts = unwrapped[u + 1..p].to_vec();
+                let mut step_stmts = unwrapped[u + 1..p].to_vec();
                 if let Stmt::If {
-                    cond,
+                    mut cond,
                     mut then_body,
                     offset,
                     ..
                 } = unwrapped[p].clone()
                 {
+                    // If `step_stmts` ends with `v = expr;` that computes the loop condition `v`
+                    // (emitted in Debug builds), inline `expr` into `while (expr)` so the first
+                    // iteration tests the real condition instead of `default(bool)`.
+                    if let Some(Stmt::Assign {
+                        lhs: Expr::Local(_, cname),
+                        rhs,
+                        ..
+                    }) = step_stmts.last()
+                    {
+                        if matches!(&cond, Expr::Local(_, ln) if ln == cname) {
+                            cond = rhs.clone();
+                            step_stmts.pop();
+                        } else if let Expr::Unary(UnOp::LogNot, inner) = &cond
+                            && matches!(inner.as_ref(), Expr::Local(_, ln) if ln == cname)
+                        {
+                            cond = rhs.clone().negate();
+                            step_stmts.pop();
+                        }
+                    }
                     then_body.pop(); // remove `goto L;`
                     then_body.extend(step_stmts);
                     folded.push(Stmt::While {

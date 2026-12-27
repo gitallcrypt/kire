@@ -10,6 +10,7 @@
 //! Formats: Go 1.2–1.15, 1.16–1.17, 1.18–1.19 and 1.20+ (see Go's
 //! `debug/gosym`).
 
+use crate::hmap::HashMap;
 use crate::model::Obj;
 
 #[derive(Clone, Debug)]
@@ -437,4 +438,622 @@ pub fn build_info(obj: &Obj) -> Option<BuildInfo> {
         }
     }
     Some(info)
+}
+
+// ---------------------------------------------------------------------------
+// Go runtime reflection metadata (`internal/abi.Type`, `StructType`, `itab`)
+// ---------------------------------------------------------------------------
+
+/// `internal/abi.Kind` (Go 1.7–1.24+).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GoTypeKind {
+    Invalid = 0,
+    Bool = 1,
+    Int = 2,
+    Int8 = 3,
+    Int16 = 4,
+    Int32 = 5,
+    Int64 = 6,
+    Uint = 7,
+    Uint8 = 8,
+    Uint16 = 9,
+    Uint32 = 10,
+    Uint64 = 11,
+    Uintptr = 12,
+    Float32 = 13,
+    Float64 = 14,
+    Complex64 = 15,
+    Complex128 = 16,
+    Array = 17,
+    Chan = 18,
+    Func = 19,
+    Interface = 20,
+    Map = 21,
+    Pointer = 22,
+    Slice = 23,
+    String = 24,
+    Struct = 25,
+    UnsafePointer = 26,
+}
+
+impl GoTypeKind {
+    fn from_byte(b: u8) -> Self {
+        match b & 0x1f {
+            1 => Self::Bool,
+            2 => Self::Int,
+            3 => Self::Int8,
+            4 => Self::Int16,
+            5 => Self::Int32,
+            6 => Self::Int64,
+            7 => Self::Uint,
+            8 => Self::Uint8,
+            9 => Self::Uint16,
+            10 => Self::Uint32,
+            11 => Self::Uint64,
+            12 => Self::Uintptr,
+            13 => Self::Float32,
+            14 => Self::Float64,
+            15 => Self::Complex64,
+            16 => Self::Complex128,
+            17 => Self::Array,
+            18 => Self::Chan,
+            19 => Self::Func,
+            20 => Self::Interface,
+            21 => Self::Map,
+            22 => Self::Pointer,
+            23 => Self::Slice,
+            24 => Self::String,
+            25 => Self::Struct,
+            26 => Self::UnsafePointer,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+/// One field of a Go `StructType`.
+#[derive(Clone, Debug)]
+pub struct GoField {
+    pub name: String,
+    pub ty: String,
+    pub offset: u64,
+    pub size: u64,
+    pub kind: GoTypeKind,
+}
+
+/// A decoded Go `runtime._type` / `internal/abi.Type`.
+#[derive(Clone, Debug)]
+pub struct GoType {
+    pub addr: u64,
+    pub name: String,
+    pub size: u64,
+    pub kind: GoTypeKind,
+    pub fields: Vec<GoField>,
+    pub elem: Option<u64>,
+    /// Interface method names (in `itab.fun` order) when `kind == Interface`.
+    pub methods: Vec<String>,
+}
+
+/// A decoded Go `runtime.itab` (concrete type implementing an interface).
+#[derive(Clone, Debug)]
+pub struct GoItab {
+    pub addr: u64,
+    pub inter: String,
+    pub typ: String,
+    /// `(method_name, concrete_func_va)` in `itab.fun[i]` order.
+    pub methods: Vec<(String, u64)>,
+}
+
+/// Parsed Go runtime type table and `itab` table (available even in `-s -w`
+/// stripped binaries on ELF, PE, and Mach-O).
+#[derive(Clone, Debug, Default)]
+pub struct GoRuntimeTypes {
+    pub types_base: u64,
+    pub types_end: u64,
+    pub ptr_size: usize,
+    pub varint_names: bool,
+    pub types: HashMap<u64, GoType>,
+    pub itabs: HashMap<u64, GoItab>,
+}
+
+impl GoRuntimeTypes {
+    /// Return a decoded Go runtime type at `addr`, falling back to on-demand
+    /// decoding within `[types_base, types_end)` for unlinked types (such as
+    /// compiler-generated closure structs or unexported error types).
+    pub fn type_at(&self, obj: &Obj, addr: u64) -> Option<GoType> {
+        if let Some(t) = self.types.get(&addr) {
+            return Some(t.clone());
+        }
+        if self.ptr_size == 0 || addr < self.types_base || addr >= self.types_end {
+            return None;
+        }
+        decode_go_type(
+            obj,
+            self.types_base,
+            self.types_end,
+            self.ptr_size,
+            self.varint_names,
+            addr,
+            true,
+        )
+    }
+
+    pub fn type_name_at(&self, obj: &Obj, addr: u64) -> Option<String> {
+        if let Some(t) = self.types.get(&addr) {
+            return Some(t.name.clone());
+        }
+        self.type_at(obj, addr).map(|t| t.name)
+    }
+
+    pub fn itab_at(&self, addr: u64) -> Option<&GoItab> {
+        self.itabs.get(&addr)
+    }
+
+    /// Look up a decoded Go runtime type by its qualified name (e.g.
+    /// `"main.Person"`), preferring a struct definition when multiple entries
+    /// share the name.
+    pub fn type_by_name(&self, name: &str) -> Option<&GoType> {
+        let mut fallback = None;
+        for t in self.types.values() {
+            if t.name == name {
+                if t.kind == GoTypeKind::Struct {
+                    return Some(t);
+                }
+                fallback.get_or_insert(t);
+            }
+        }
+        fallback
+    }
+
+    /// Format a readable Go type/itab annotation for a data address, if it
+    /// points to a Go `abi.Type` or `runtime.itab`.
+    pub fn symbol_at(&self, obj: &Obj, addr: u64) -> Option<String> {
+        if let Some(it) = self.itabs.get(&addr) {
+            return Some(format!("itab({},{})", it.typ, it.inter));
+        }
+        self.type_name_at(obj, addr)
+            .map(|n| format!("type:{n}"))
+    }
+}
+
+fn read_u32_at(obj: &Obj, addr: u64) -> Option<u32> {
+    let b = bytes_at(obj, addr, 4)?;
+    Some(u32::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn read_i32_at(obj: &Obj, addr: u64) -> Option<i32> {
+    read_u32_at(obj, addr).map(|v| v as i32)
+}
+
+fn read_ptr_at(obj: &Obj, addr: u64, ptr: usize) -> Option<u64> {
+    if ptr == 8 {
+        let b = bytes_at(obj, addr, 8)?;
+        Some(u64::from_le_bytes(b.try_into().unwrap()))
+    } else {
+        read_u32_at(obj, addr).map(u64::from)
+    }
+}
+
+fn read_abi_name(obj: &Obj, addr: u64, varint: bool) -> Option<String> {
+    let b = bytes_at(obj, addr, 1)?;
+    let _flags = b[0];
+    let (len, hdr_len) = if varint {
+        let mut p = 1usize;
+        let mut val = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let byte = bytes_at(obj, addr + p as u64, 1)?[0];
+            p += 1;
+            val |= ((byte & 0x7f) as usize) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 21 {
+                return None;
+            }
+        }
+        (val, p)
+    } else {
+        let lb = bytes_at(obj, addr + 1, 2)?;
+        (u16::from_be_bytes([lb[0], lb[1]]) as usize, 3)
+    };
+    if len == 0 || len > 512 {
+        return None;
+    }
+    let raw = bytes_at(obj, addr + hdr_len as u64, len)?;
+    let s = std::str::from_utf8(raw).ok()?;
+    // Sanity check: Go type/field names are printable UTF-8 without control chars.
+    if s.bytes().any(|c| c < 0x20 && c != b'\t' && c != b'\n') {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn decode_go_type(
+    obj: &Obj,
+    types_base: u64,
+    types_end: u64,
+    ptr: usize,
+    varint: bool,
+    addr: u64,
+    with_details: bool,
+) -> Option<GoType> {
+    let hdr_sz = if ptr == 8 { 48u64 } else { 32u64 };
+    let hdr = bytes_at(obj, addr, hdr_sz as usize)?;
+    let (size, ptrbytes, tflag, align, kind_b, str_off) = if ptr == 8 {
+        let size = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let ptrbytes = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let tflag = hdr[20];
+        let align = hdr[21];
+        let kind_b = hdr[23];
+        let str_off = i32::from_le_bytes(hdr[40..44].try_into().unwrap());
+        (size, ptrbytes, tflag, align, kind_b, str_off)
+    } else {
+        let size = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as u64;
+        let ptrbytes = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as u64;
+        let tflag = hdr[12];
+        let align = hdr[13];
+        let kind_b = hdr[15];
+        let str_off = i32::from_le_bytes(hdr[24..28].try_into().unwrap());
+        (size, ptrbytes, tflag, align, kind_b, str_off)
+    };
+    let kind = GoTypeKind::from_byte(kind_b);
+    if kind == GoTypeKind::Invalid || ptrbytes > size || (align != 0 && !align.is_power_of_two()) {
+        return None;
+    }
+    if str_off <= 0 {
+        return None;
+    }
+    let name_addr = types_base.checked_add(str_off as u64)?;
+    if name_addr >= types_end {
+        return None;
+    }
+    let mut name = read_abi_name(obj, name_addr, varint)?;
+    // TFlagExtraStar (bit 1): strip leading `*`.
+    if (tflag & 2) != 0
+        && let Some(rest) = name.strip_prefix('*')
+    {
+        name = rest.to_string();
+    }
+    if name.is_empty() {
+        return None;
+    }
+
+    let mut fields = Vec::new();
+    let mut elem = None;
+    let mut methods = Vec::new();
+    if with_details {
+        match kind {
+            GoTypeKind::Pointer | GoTypeKind::Slice | GoTypeKind::Array | GoTypeKind::Chan => {
+                if let Some(ep) = read_ptr_at(obj, addr + hdr_sz, ptr)
+                    && ep >= types_base
+                    && ep < types_end
+                {
+                    elem = Some(ep);
+                }
+            }
+            GoTypeKind::Struct => {
+                // StructType: Type + PkgPath(ptr) + Fields slice(ptr, len, cap)
+                let f_ptr = read_ptr_at(obj, addr + hdr_sz + ptr as u64, ptr).unwrap_or(0);
+                let f_len = read_ptr_at(obj, addr + hdr_sz + 2 * ptr as u64, ptr).unwrap_or(0);
+                if f_ptr != 0 && f_len <= 512 {
+                    let stride = 3 * ptr as u64;
+                    for k in 0..f_len {
+                        let base = f_ptr + k * stride;
+                        let Some(fn_ptr) = read_ptr_at(obj, base, ptr) else {
+                            break;
+                        };
+                        let Some(ft_ptr) = read_ptr_at(obj, base + ptr as u64, ptr) else {
+                            break;
+                        };
+                        let Some(foff) = read_ptr_at(obj, base + 2 * ptr as u64, ptr) else {
+                            break;
+                        };
+                        let fname = read_abi_name(obj, fn_ptr, varint)
+                            .unwrap_or_else(|| format!("f_{foff:x}"));
+                        // Pre-1.19 encoded offset as `(off << 1) | embedded`; Go 1.19+ stores raw byte offset.
+                        let offset = if foff > size && (foff >> 1) <= size {
+                            foff >> 1
+                        } else {
+                            foff
+                        };
+                        let (fty, fsz, fkind) = decode_go_type(
+                            obj, types_base, types_end, ptr, varint, ft_ptr, false,
+                        )
+                        .map(|ft| (ft.name, ft.size, ft.kind))
+                        .unwrap_or_else(|| ("uintptr".into(), ptr as u64, GoTypeKind::Uintptr));
+                        fields.push(GoField {
+                            name: fname,
+                            ty: fty,
+                            offset,
+                            size: fsz,
+                            kind: fkind,
+                        });
+                    }
+                }
+            }
+            GoTypeKind::Interface => {
+                // InterfaceType: Type + PkgPath(ptr) + Methods slice(ptr, len, cap)
+                // Each Imethod is `(NameOff: i32, TypOff: i32)` = 8 bytes.
+                let m_ptr = read_ptr_at(obj, addr + hdr_sz + ptr as u64, ptr).unwrap_or(0);
+                let m_len = read_ptr_at(obj, addr + hdr_sz + 2 * ptr as u64, ptr).unwrap_or(0);
+                if m_ptr != 0 && m_len <= 256 {
+                    for k in 0..m_len {
+                        let Some(mno) = read_i32_at(obj, m_ptr + k * 8) else {
+                            break;
+                        };
+                        if mno > 0
+                            && let Some(mn) =
+                                read_abi_name(obj, types_base + mno as u64, varint)
+                        {
+                            methods.push(mn);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(GoType {
+        addr,
+        name,
+        size,
+        kind,
+        fields,
+        elem,
+        methods,
+    })
+}
+
+/// Locate `(types_base, types_end, typelinks_ptr, typelinks_len, itablinks_ptr, itablinks_len)`
+/// from ELF/Mach-O sections or from `runtime.firstmoduledata` (PE & fallback).
+fn locate_type_tables(
+    obj: &Obj,
+    pcln_at: u64,
+    pcln_data: &[u8],
+    ptr: usize,
+) -> Option<(u64, u64, u64, usize, u64, usize)> {
+    // 1. Direct ELF / Mach-O sections: `.rodata` + `.typelink` (+ optional `.itablink`).
+    let rodata = obj.sections.iter().find(|s| {
+        !s.data.is_empty()
+            && matches!(
+                s.name.as_str(),
+                ".rodata" | "__TEXT.__rodata" | "__DATA_CONST.__rodata"
+            )
+    });
+    let typelink = obj.sections.iter().find(|s| {
+        !s.data.is_empty()
+            && matches!(
+                s.name.as_str(),
+                ".typelink" | "__TEXT.__typelink" | "__DATA_CONST.__typelink"
+            )
+    });
+    if let (Some(ro), Some(tl)) = (rodata, typelink) {
+        let itab = obj.sections.iter().find(|s| {
+            !s.data.is_empty()
+                && matches!(
+                    s.name.as_str(),
+                    ".itablink" | "__TEXT.__itablink" | "__DATA_CONST.__itablink"
+                )
+        });
+        let (it_ptr, it_len) = itab
+            .map(|s| (s.vma, s.data.len() / ptr))
+            .unwrap_or((0, 0));
+        return Some((
+            ro.vma,
+            ro.vma + ro.data.len() as u64,
+            tl.vma,
+            tl.data.len() / 4,
+            it_ptr,
+            it_len,
+        ));
+    }
+
+    // 2. PE / merged-rodata fallback: locate `runtime.firstmoduledata` in writable data.
+    if pcln_data.len() < 8 + 4 * ptr {
+        return None;
+    }
+    let magic = u32::from_le_bytes(pcln_data[0..4].try_into().unwrap());
+    let funcnames_idx = match magic {
+        0xffff_fff0 | 0xffff_fff1 => 3,
+        0xffff_fffa => 2,
+        _ => return None,
+    };
+    let funcnames_off = if ptr == 8 {
+        u64::from_le_bytes(
+            pcln_data[8 + funcnames_idx * 8..8 + (funcnames_idx + 1) * 8]
+                .try_into()
+                .unwrap(),
+        )
+    } else {
+        u32::from_le_bytes(
+            pcln_data[8 + funcnames_idx * 4..8 + (funcnames_idx + 1) * 4]
+                .try_into()
+                .unwrap(),
+        ) as u64
+    };
+    let funcnametab_va = pcln_at.checked_add(funcnames_off)?;
+
+    let ro_contains = |a: u64| {
+        obj.sections
+            .iter()
+            .any(|s| s.alloc && s.contents && !s.code && a >= s.vma && a <= s.vma + s.data.len() as u64)
+    };
+
+    for sec in obj
+        .sections
+        .iter()
+        .filter(|s| s.alloc && s.contents && !s.code && s.data.len() >= 60 * ptr)
+    {
+        let mut off = 0usize;
+        while off + 55 * ptr <= sec.data.len() {
+            let w0 = if ptr == 8 {
+                u64::from_le_bytes(sec.data[off..off + 8].try_into().unwrap())
+            } else {
+                u32::from_le_bytes(sec.data[off..off + 4].try_into().unwrap()) as u64
+            };
+            if w0 == pcln_at {
+                let w1 = if ptr == 8 {
+                    u64::from_le_bytes(sec.data[off + 8..off + 16].try_into().unwrap())
+                } else {
+                    u32::from_le_bytes(sec.data[off + 4..off + 8].try_into().unwrap()) as u64
+                };
+                if w1 == funcnametab_va {
+                    // Found `firstmoduledata`! Scan words 24..48 for:
+                    //   `types, etypes, rodata (== types), gofunc, textsectmap(ptr,len,cap), typelinks(ptr,len,cap), itablinks(ptr,len,cap)`
+                    let word = |k: usize| -> u64 {
+                        let p = off + k * ptr;
+                        if ptr == 8 {
+                            u64::from_le_bytes(sec.data[p..p + 8].try_into().unwrap())
+                        } else {
+                            u32::from_le_bytes(sec.data[p..p + 4].try_into().unwrap()) as u64
+                        }
+                    };
+                    for i in 24..44 {
+                        let types = word(i);
+                        let etypes = word(i + 1);
+                        let ro = word(i + 2);
+                        let ts_len = word(i + 5);
+                        let ts_cap = word(i + 6);
+                        let tl_ptr = word(i + 7);
+                        let tl_len = word(i + 8);
+                        let tl_cap = word(i + 9);
+                        let it_ptr = word(i + 10);
+                        let it_len = word(i + 11);
+                        let it_cap = word(i + 12);
+                        if types != 0
+                            && types == ro
+                            && etypes > types
+                            && ro_contains(types)
+                            && ro_contains(etypes)
+                            && (1..=32).contains(&ts_len)
+                            && ts_len == ts_cap
+                            && ro_contains(tl_ptr)
+                            && tl_len > 0
+                            && tl_len < 2_000_000
+                            && tl_len == tl_cap
+                            && it_len == it_cap
+                            && it_len < 2_000_000
+                        {
+                            return Some((
+                                types,
+                                etypes,
+                                tl_ptr,
+                                tl_len as usize,
+                                it_ptr,
+                                it_len as usize,
+                            ));
+                        }
+                    }
+                }
+            }
+            off += ptr;
+        }
+    }
+    None
+}
+
+/// Parse Go runtime reflection types (`typelinks`) and interface tables
+/// (`itablinks`) from a Go binary.
+pub fn runtime_types(obj: &Obj) -> Option<GoRuntimeTypes> {
+    let (pcln_data, pcln_at) = find_pclntab(obj)?;
+    if pcln_data.len() < 16 {
+        return None;
+    }
+    let ptr = pcln_data[7] as usize;
+    if ptr != 4 && ptr != 8 {
+        return None;
+    }
+    let varint = register_abi(obj)
+        || matches!(
+            u32::from_le_bytes(pcln_data[0..4].try_into().unwrap()),
+            0xffff_fff0 | 0xffff_fff1
+        );
+    let (types_base, types_end, tl_ptr, tl_len, it_ptr, it_len) =
+        locate_type_tables(obj, pcln_at, pcln_data, ptr)?;
+
+    let mut out = GoRuntimeTypes {
+        types_base,
+        types_end,
+        ptr_size: ptr,
+        varint_names: varint,
+        types: HashMap::default(),
+        itabs: HashMap::default(),
+    };
+
+    // 1. Decode `typelinks` (packed `i32` offsets from `types_base`) and
+    //    follow `elem` links (e.g. `*main.Person` -> `main.Person`,
+    //    `[]main.Item` -> `main.Item`) so `type_by_name` finds struct
+    //    definitions that are only referenced through pointer/slice types.
+    let mut work: Vec<u64> = Vec::with_capacity(tl_len.min(200_000));
+    for k in 0..tl_len.min(200_000) {
+        let Some(off) = read_i32_at(obj, tl_ptr + (k * 4) as u64) else {
+            break;
+        };
+        if off < 0 {
+            continue;
+        }
+        work.push(types_base + off as u64);
+    }
+
+    // 2. Decode `itablinks` (`[]*runtime.itab`).
+    //    `itab`: `inter *InterfaceType`, `_type *Type`, `hash uint32`, `_ [4]byte`, `fun [N]uintptr`.
+    let fun_off = (2 * ptr + 8) as u64;
+    for k in 0..it_len.min(100_000) {
+        let Some(itab_va) = read_ptr_at(obj, it_ptr + (k * ptr) as u64, ptr) else {
+            break;
+        };
+        if itab_va == 0 {
+            continue;
+        }
+        let Some(inter_va) = read_ptr_at(obj, itab_va, ptr) else {
+            continue;
+        };
+        let Some(typ_va) = read_ptr_at(obj, itab_va + ptr as u64, ptr) else {
+            continue;
+        };
+        work.push(inter_va);
+        work.push(typ_va);
+        let Some(inter) = out.type_at(obj, inter_va) else {
+            continue;
+        };
+        let Some(typ) = out.type_at(obj, typ_va) else {
+            continue;
+        };
+        let mut methods = Vec::with_capacity(inter.methods.len());
+        for (mi, mname) in inter.methods.iter().enumerate() {
+            let fva = read_ptr_at(obj, itab_va + fun_off + (mi * ptr) as u64, ptr).unwrap_or(0);
+            methods.push((mname.clone(), fva));
+        }
+        out.itabs.insert(
+            itab_va,
+            GoItab {
+                addr: itab_va,
+                inter: inter.name,
+                typ: typ.name,
+                methods,
+            },
+        );
+    }
+
+    let mut processed = 0usize;
+    while let Some(addr) = work.pop() {
+        if out.types.contains_key(&addr) || processed >= 300_000 {
+            continue;
+        }
+        processed += 1;
+        if let Some(gt) = decode_go_type(obj, types_base, types_end, ptr, varint, addr, true) {
+            if let Some(elem) = gt.elem
+                && elem >= types_base
+                && elem < types_end
+                && !out.types.contains_key(&elem)
+            {
+                work.push(elem);
+            }
+            out.types.insert(addr, gt);
+        }
+    }
+
+    Some(out)
 }

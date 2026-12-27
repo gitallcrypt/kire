@@ -110,6 +110,7 @@ pub enum UnOp {
 pub enum InterpPart {
     Literal(String),
     Expr(Expr),
+    Formatted(Expr, String),
 }
 
 /// A C# expression node.
@@ -405,10 +406,18 @@ fn decompile_method_inner(
     );
     super::deobf::deobfuscate_stmts(obj, asm, &mut stmts);
     simplify_stmts(&mut stmts);
+    coerce_bool_assigns(asm, method, &body, &mut stmts);
+    inline_single_use_bool_temps(&mut stmts, &local_types);
+    polish_ifs(&mut stmts);
+    simplify_stmts(&mut stmts);
     prune_unused_labels(&mut stmts);
     if !qualify_name {
         let cur_owner = sig::strip_generic_arity(&asm.short_type_name(method.owner_type)).to_string();
-        strip_same_owner_prefix(&mut stmts, &cur_owner);
+        let mut shadowed: HashSet<String> = local_names.iter().cloned().collect();
+        for pname in asm.method_param_names(method).values() {
+            shadowed.insert(pname.clone());
+        }
+        strip_same_owner_prefix(&mut stmts, &cur_owner, &shadowed);
     }
 
     render_method(
@@ -539,8 +548,12 @@ pub fn decompile_type(obj: &Obj, asm: &Assembly, td: &TypeDef) -> String {
     } else {
         format!(" : {}", bases.join(", "))
     };
+    let where_clause = asm.format_generic_constraints(td.token, &type_gen, &[]);
 
-    let _ = writeln!(out, "{indent}{vis}{kind_kw} {base_name}{gen_str}{base_clause}");
+    let _ = writeln!(
+        out,
+        "{indent}{vis}{kind_kw} {base_name}{gen_str}{base_clause}{where_clause}"
+    );
     let _ = writeln!(out, "{indent}{{");
 
     let fs = td.field_start.saturating_sub(1) as usize;
@@ -607,8 +620,9 @@ pub fn decompile_type(obj: &Obj, asm: &Assembly, td: &TypeDef) -> String {
             let stat_kw = if has_this { "" } else { "static " };
             let getter_m = p.getter.and_then(|t| asm.method_by_tok(t));
             let setter_m = p.setter.and_then(|t| asm.method_by_tok(t));
-            let is_auto = getter_m.is_some_and(|m| is_trivial_backing_accessor(obj, asm, m))
-                && setter_m.is_some_and(|m| is_trivial_backing_accessor(obj, asm, m));
+            let getter_auto = getter_m.is_some_and(|m| is_trivial_backing_accessor(obj, asm, m));
+            let setter_auto = setter_m.is_some_and(|m| is_trivial_backing_accessor(obj, asm, m));
+            let is_auto = getter_auto && (setter_m.is_none() || setter_auto);
             let is_override = getter_m
                 .or(setter_m)
                 .is_some_and(|m| (m.flags & MD_VIRTUAL) != 0 && (m.flags & 0x0100) == 0);
@@ -618,9 +632,19 @@ pub fn decompile_type(obj: &Obj, asm: &Assembly, td: &TypeDef) -> String {
                 .map(|m| method_visibility(m.flags))
                 .unwrap_or("public ");
             if is_auto {
+                let accessors = if let Some(sm) = setter_m {
+                    let svis = method_visibility(sm.flags);
+                    if svis != pvis {
+                        format!("get; {svis}set;")
+                    } else {
+                        "get; set;".into()
+                    }
+                } else {
+                    "get;".into()
+                };
                 let _ = writeln!(
                     out,
-                    "{indent}    {pvis}{stat_kw}{virt_kw}{pty} {} {{ get; set; }}",
+                    "{indent}    {pvis}{stat_kw}{virt_kw}{pty} {} {{ {accessors} }}",
                     p.name
                 );
             } else {
@@ -731,6 +755,7 @@ fn printable_attr_name(attr: &str) -> Option<String> {
             | "EmbeddedAttribute"
             | "DebuggerBrowsableAttribute"
             | "DebuggerDisplayAttribute"
+            | "ExtensionAttribute"
     ) {
         return None;
     }
@@ -791,6 +816,16 @@ pub(crate) fn format_method_signature(
         mods.push_str("async ");
     }
 
+    let is_extension = (method.flags & MD_STATIC) != 0
+        && asm.custom_attrs.iter().any(|ca| {
+            ca.parent == method.token
+                && asm
+                    .resolve_method_token(ca.ctor)
+                    .0
+                    .rsplit('.')
+                    .next()
+                    == Some("ExtensionAttribute")
+        });
     let param_names = asm.method_param_names(method);
     let param_flags = asm.method_param_flags(method);
     let params: Vec<String> = method
@@ -817,7 +852,8 @@ pub(crate) fn format_method_signature(
             } else {
                 p.format_cs(asm, owner_gen, method_gen)
             };
-            format!("{ty_str} {pname}")
+            let ext_kw = if is_extension && i == 0 { "this " } else { "" };
+            format!("{ext_kw}{ty_str} {pname}")
         })
         .collect();
 
@@ -848,7 +884,18 @@ pub(crate) fn format_method_signature(
         } else {
             format!("{owner}.{}", method.name)
         };
-        format!("{vis}{mods}{ret} {qual}{gen_str}({})", params.join(", "))
+        let is_override = !owner_is_iface
+            && (method.flags & MD_VIRTUAL) != 0
+            && (method.flags & 0x0100) == 0;
+        let where_clause = if is_override {
+            String::new()
+        } else {
+            asm.format_generic_constraints(method.token, owner_gen, method_gen)
+        };
+        format!(
+            "{vis}{mods}{ret} {qual}{gen_str}({}){where_clause}",
+            params.join(", ")
+        )
     }
 }
 
@@ -972,12 +1019,28 @@ pub(crate) fn lift_and_structure(
         .map(|t| t.format_cs(asm, owner_gen, method_gen))
         .collect();
     let pdb_locals = asm.local_names.get(&method.token.row());
+    let mut used_names: HashSet<String> = HashSet::new();
+    for pname in asm.method_param_names(method).values() {
+        used_names.insert(pname.clone());
+    }
     let local_names: Vec<String> = (0..body.locals.len())
         .map(|i| {
-            pdb_locals
+            let base = pdb_locals
                 .and_then(|m| m.get(&(i as u16)))
                 .cloned()
-                .unwrap_or_else(|| format!("v{i}"))
+                .unwrap_or_else(|| format!("v{i}"));
+            if used_names.insert(base.clone()) {
+                base
+            } else {
+                let mut suffix = 2u32;
+                loop {
+                    let cand = format!("{base}{suffix}");
+                    if used_names.insert(cand.clone()) {
+                        break cand;
+                    }
+                    suffix += 1;
+                }
+            }
         })
         .collect();
 
@@ -1480,7 +1543,33 @@ pub(crate) fn lift_and_structure(
                     }
                 }
                 0x8C => {
-                    // box — transparent in C#
+                    // box — preserve runtime type for boxed primitive/enum literals
+                    // (e.g. `ldc.i4.1; box System.Boolean` -> `true`, not `1`).
+                    if let Operand::Token(tok) = ins.operand
+                        && let Some(top) = stack.last_mut()
+                        && let Expr::Int(v) = *top
+                    {
+                        let ty = asm.short_type_name_with_gen(tok, owner_gen, method_gen);
+                        match ty.as_str() {
+                            "bool" | "Boolean" => *top = Expr::Bool(v != 0),
+                            "char" | "Char" if (0..=0xFFFF).contains(&v) => {
+                                if let Some(ch) = char::from_u32(v as u32) {
+                                    *top = Expr::Char(ch);
+                                }
+                            }
+                            "uint" | "UInt32" => *top = Expr::Raw(format!("{}u", v as u32)),
+                            "ulong" | "UInt64" => *top = Expr::Raw(format!("{}ul", v as u64)),
+                            "byte" | "Byte" | "sbyte" | "SByte" | "short" | "Int16" | "ushort"
+                            | "UInt16" => {
+                                *top = Expr::Cast(ty, Box::new(Expr::Int(v)));
+                            }
+                            _ => {
+                                if let Some(ev) = asm.format_enum_value(tok, v) {
+                                    *top = Expr::Raw(ev);
+                                }
+                            }
+                        }
+                    }
                 }
                 // throw / rethrow
                 0x7A => {
@@ -1631,9 +1720,21 @@ pub(crate) fn lift_and_structure(
                     term = Term::EndFilter(fexpr);
                 }
                 // comparisons
-                0xFE01 => binop(&mut stack, BinOp::Eq),
-                0xFE02 | 0xFE03 => binop(&mut stack, BinOp::Gt),
-                0xFE04 | 0xFE05 => binop(&mut stack, BinOp::Lt),
+                0xFE01 => binop_eq_typed(&mut stack, asm, method, body),
+                0xFE02 => binop_typed(&mut stack, BinOp::Gt, asm, method, body),
+                0xFE03 => {
+                    // `cgt.un` against `null` is Roslyn's idiom for `x != null`.
+                    let b = pop(&mut stack);
+                    let a = pop(&mut stack);
+                    if matches!(b, Expr::Null) {
+                        stack.push(Expr::Binary(BinOp::Ne, Box::new(a), Box::new(b)));
+                    } else {
+                        stack.push(a);
+                        stack.push(b);
+                        binop_typed(&mut stack, BinOp::Gt, asm, method, body);
+                    }
+                }
+                0xFE04 | 0xFE05 => binop_typed(&mut stack, BinOp::Lt, asm, method, body),
                 // ldftn / ldvirtftn
                 0xFE06 => {
                     if let Operand::Token(tok) = ins.operand {
@@ -1758,10 +1859,28 @@ pub(crate) fn lift_and_structure(
         emitted: HashSet::new(),
     };
     let mut stmts = structurer.structure_range(block_starts[0], body.code_size, None, None, None);
+    let top_guard = if method.signature.ret.is_void() {
+        Some(Stmt::Return {
+            val: None,
+            offset: body.code_size,
+        })
+    } else {
+        None
+    };
+    structurer.drain_unemitted_gotos(
+        &mut stmts,
+        0,
+        body.code_size,
+        None,
+        None,
+        None,
+        top_guard,
+    );
     prune_unused_labels(&mut stmts);
 
     // 4. Clean up single-use stack temporaries (`if (c) s = a; else s = b;` -> `a ? b : c`, `&&`, `||`).
     simplify_stmts(&mut stmts);
+    coerce_bool_assigns(asm, method, body, &mut stmts);
     prune_unused_labels(&mut stmts);
 
     (stmts, local_names, local_types)
@@ -1799,6 +1918,38 @@ fn binop(stack: &mut Vec<Expr>, op: BinOp) {
     stack.push(Expr::Binary(op, Box::new(a), Box::new(b)));
 }
 
+fn binop_eq_typed(
+    stack: &mut Vec<Expr>,
+    asm: &Assembly,
+    method: &MethodDef,
+    body: &MethodBody,
+) {
+    let b = pop(stack);
+    let a = pop(stack);
+    // Roslyn Debug builds emit `ceq` against 0 for logical negation of comparisons and bools:
+    // `(x < 10) == 0` -> `x >= 10`, `flag == 0` -> `!flag`, `flag == 1` -> `flag`.
+    if matches!(b, Expr::Int(0) | Expr::Bool(false)) {
+        if let Expr::Binary(inner_op, lhs, rhs) = &a
+            && let Some(flipped) = inner_op.negate()
+        {
+            stack.push(Expr::Binary(flipped, lhs.clone(), rhs.clone()));
+            return;
+        }
+        if expr_is_bool(asm, &a, method, body) {
+            stack.push(Expr::Unary(UnOp::LogNot, Box::new(a)));
+            return;
+        }
+    } else if matches!(b, Expr::Int(1) | Expr::Bool(true))
+        && expr_is_bool(asm, &a, method, body)
+    {
+        stack.push(a);
+        return;
+    }
+    stack.push(a);
+    stack.push(b);
+    binop_typed(stack, BinOp::Eq, asm, method, body);
+}
+
 fn binop_typed(
     stack: &mut Vec<Expr>,
     op: BinOp,
@@ -1808,11 +1959,11 @@ fn binop_typed(
 ) {
     let mut b = pop(stack);
     let mut a = pop(stack);
-    if matches!(b, Expr::Int(_))
+    if matches!(b, Expr::Int(_) | Expr::Cast(_, _))
         && let Some(ty) = expr_type_sig(&a, method, body)
     {
         b = coerce_literal_if_needed(asm, b, Some(ty));
-    } else if matches!(a, Expr::Int(_))
+    } else if matches!(a, Expr::Int(_) | Expr::Cast(_, _))
         && let Some(ty) = expr_type_sig(&b, method, body)
     {
         a = coerce_literal_if_needed(asm, a, Some(ty));
@@ -1931,6 +2082,24 @@ fn coerce_literal_if_needed(asm: &Assembly, e: Expr, ty: Option<&TypeSig>) -> Ex
     let Some(ty) = ty else {
         return e;
     };
+    if let Expr::Ternary(cond, t_br, f_br) = e {
+        let t2 = coerce_literal_if_needed(asm, *t_br, Some(ty));
+        let f2 = coerce_literal_if_needed(asm, *f_br, Some(ty));
+        if matches!(ty, TypeSig::Boolean) {
+            return match (t2, f2) {
+                (Expr::Bool(true), b) => Expr::Binary(BinOp::LogOr, cond, Box::new(b)),
+                (a, Expr::Bool(true)) => {
+                    Expr::Binary(BinOp::LogOr, Box::new(cond.negate()), Box::new(a))
+                }
+                (Expr::Bool(false), b) => {
+                    Expr::Binary(BinOp::LogAnd, Box::new(cond.negate()), Box::new(b))
+                }
+                (a, Expr::Bool(false)) => Expr::Binary(BinOp::LogAnd, cond, Box::new(a)),
+                (a, b) => Expr::Ternary(cond, Box::new(a), Box::new(b)),
+            };
+        }
+        return Expr::Ternary(cond, Box::new(t2), Box::new(f2));
+    }
     match (ty, &e) {
         (TypeSig::Boolean, Expr::Int(0)) => Expr::Bool(false),
         (TypeSig::Boolean, Expr::Int(1)) => Expr::Bool(true),
@@ -1939,6 +2108,20 @@ fn coerce_literal_if_needed(asm: &Assembly, e: Expr, ty: Option<&TypeSig>) -> Ex
         }
         (TypeSig::U4, Expr::Int(v)) if *v < 0 => Expr::Raw(format!("{}u", *v as u32)),
         (TypeSig::U8, Expr::Int(v)) if *v < 0 => Expr::Raw(format!("{}ul", *v as u64)),
+        (TypeSig::U8, Expr::Cast(cty, inner)) if cty == "long" => {
+            if let Expr::Int(v) = inner.as_ref() {
+                Expr::Raw(format!("{}ul", *v as u64))
+            } else {
+                Expr::Cast("ulong".into(), inner.clone())
+            }
+        }
+        (TypeSig::U4, Expr::Cast(cty, inner)) if cty == "int" => {
+            if let Expr::Int(v) = inner.as_ref() {
+                Expr::Raw(format!("{}u", *v as u32))
+            } else {
+                Expr::Cast("uint".into(), inner.clone())
+            }
+        }
         (TypeSig::ValueType(tok) | TypeSig::Class(tok), Expr::Int(v)) => {
             if let Some(ev) = asm.format_enum_value(*tok, *v) {
                 Expr::Raw(ev)
@@ -1949,6 +2132,17 @@ fn coerce_literal_if_needed(asm: &Assembly, e: Expr, ty: Option<&TypeSig>) -> Ex
                     2 => Expr::Raw("StringSplitOptions.TrimEntries".into()),
                     other => Expr::Raw(format!("(StringSplitOptions){other}")),
                 }
+            } else if matches!(ty, TypeSig::ValueType(_)) {
+                let tn = asm.short_type_name(*tok);
+                if !tn.is_empty() && tn != "object" {
+                    if *v < 0 {
+                        Expr::Raw(format!("({tn})({v})"))
+                    } else {
+                        Expr::Raw(format!("({tn}){v}"))
+                    }
+                } else {
+                    e
+                }
             } else {
                 e
             }
@@ -1957,7 +2151,152 @@ fn coerce_literal_if_needed(asm: &Assembly, e: Expr, ty: Option<&TypeSig>) -> Ex
     }
 }
 
+/// True when `e` is known to evaluate to `System.Boolean` (locals, params,
+/// comparisons, bool-returning method calls, or bool properties/fields).
+fn expr_is_bool(asm: &Assembly, e: &Expr, method: &MethodDef, body: &MethodBody) -> bool {
+    if matches!(
+        e,
+        Expr::Bool(_)
+            | Expr::Unary(UnOp::LogNot, _)
+            | Expr::Is(_, _)
+            | Expr::IsPattern(_, _, _)
+            | Expr::Binary(
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::LogAnd
+                    | BinOp::LogOr,
+                _,
+                _
+            )
+    ) {
+        return true;
+    }
+    if matches!(expr_type_sig(e, method, body), Some(TypeSig::Boolean)) {
+        return true;
+    }
+    match e {
+        Expr::Call { name, .. } => {
+            let mut saw_bool = false;
+            let mut saw_non_bool = false;
+            for m in &asm.methods {
+                if m.name == *name {
+                    if matches!(m.signature.ret, TypeSig::Boolean) {
+                        saw_bool = true;
+                    } else {
+                        saw_non_bool = true;
+                    }
+                }
+            }
+            for mr in &asm.member_refs {
+                if mr.name == *name
+                    && let Some(ms) = sig::parse_method_sig(&mr.signature)
+                {
+                    if matches!(ms.ret, TypeSig::Boolean) {
+                        saw_bool = true;
+                    } else {
+                        saw_non_bool = true;
+                    }
+                }
+            }
+            saw_bool && !saw_non_bool
+        }
+        Expr::Field(_, fname) | Expr::StaticField(_, fname) => {
+            let getter = format!("get_{fname}");
+            let mut saw_bool = false;
+            let mut saw_non_bool = false;
+            for f in &asm.fields {
+                if f.name == *fname
+                    && let Some(ref ts) = f.field_type
+                {
+                    if matches!(ts, TypeSig::Boolean) {
+                        saw_bool = true;
+                    } else {
+                        saw_non_bool = true;
+                    }
+                }
+            }
+            for mr in &asm.member_refs {
+                if mr.name == getter
+                    && let Some(ms) = sig::parse_method_sig(&mr.signature)
+                {
+                    if matches!(ms.ret, TypeSig::Boolean) {
+                        saw_bool = true;
+                    } else {
+                        saw_non_bool = true;
+                    }
+                }
+            }
+            for m in &asm.methods {
+                if m.name == getter {
+                    if matches!(m.signature.ret, TypeSig::Boolean) {
+                        saw_bool = true;
+                    } else {
+                        saw_non_bool = true;
+                    }
+                }
+            }
+            saw_bool && !saw_non_bool
+        }
+        _ => false,
+    }
+}
+
+/// Coerce integer literals inside ternaries/assignments targeting `bool` locals or params
+/// (e.g. `bool v = !a ? 1 : b;` -> `bool v = !a || b;`).
+fn coerce_bool_assigns(asm: &Assembly, method: &MethodDef, body: &MethodBody, stmts: &mut [Stmt]) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::Assign { lhs, rhs, .. } => {
+                if matches!(expr_type_sig(lhs, method, body), Some(TypeSig::Boolean)) {
+                    let old = std::mem::replace(rhs, Expr::Bool(false));
+                    *rhs = coerce_literal_if_needed(asm, old, Some(&TypeSig::Boolean));
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                coerce_bool_assigns(asm, method, body, then_body);
+                coerce_bool_assigns(asm, method, body, else_body);
+            }
+            Stmt::While { body: b, .. }
+            | Stmt::DoWhile { body: b, .. }
+            | Stmt::For { body: b, .. }
+            | Stmt::ForEach { body: b, .. }
+            | Stmt::Using { body: b, .. }
+            | Stmt::Lock { body: b, .. } => coerce_bool_assigns(asm, method, body, b),
+            Stmt::Switch { cases, default, .. } => {
+                for (_, b) in cases {
+                    coerce_bool_assigns(asm, method, body, b);
+                }
+                coerce_bool_assigns(asm, method, body, default);
+            }
+            Stmt::Try {
+                body: b,
+                catches,
+                finally_body,
+                fault_body,
+                ..
+            } => {
+                coerce_bool_assigns(asm, method, body, b);
+                for (_, _, _, cb) in catches {
+                    coerce_bool_assigns(asm, method, body, cb);
+                }
+                coerce_bool_assigns(asm, method, body, finally_body);
+                coerce_bool_assigns(asm, method, body, fault_body);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn expr_type_sig<'a>(e: &Expr, method: &'a MethodDef, body: &'a MethodBody) -> Option<&'a TypeSig> {
+    static CHAR_SIG: TypeSig = TypeSig::Char;
     match e {
         Expr::Local(idx, _) => body.locals.get(*idx as usize),
         Expr::Arg(idx, _) => {
@@ -1968,6 +2307,26 @@ fn expr_type_sig<'a>(e: &Expr, method: &'a MethodDef, body: &'a MethodBody) -> O
             };
             method.signature.params.get(p_idx)
         }
+        Expr::Index(arr, _) => match expr_type_sig(arr, method, body) {
+            Some(TypeSig::String) => Some(&CHAR_SIG),
+            Some(TypeSig::SzArray(elem) | TypeSig::Array(elem, _)) => Some(elem.as_ref()),
+            _ => None,
+        },
+        Expr::Binary(
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr,
+            a,
+            b,
+        ) => expr_type_sig(a, method, body).or_else(|| expr_type_sig(b, method, body)),
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => expr_type_sig(inner, method, body),
         _ => None,
     }
 }
@@ -2446,12 +2805,24 @@ impl<'a> Structurer<'a> {
                     let inner_try_cont = Some(next_after);
 
                     out.push(Stmt::Label(cur));
-                    let try_body = self.structure_range(
+                    let mut try_body = self.structure_range(
                         cur,
                         try_end,
                         loop_break,
                         loop_continue,
                         inner_try_cont,
+                    );
+                    self.drain_unemitted_gotos(
+                        &mut try_body,
+                        cur,
+                        try_end,
+                        loop_break,
+                        loop_continue,
+                        inner_try_cont,
+                        Some(Stmt::Goto {
+                            target: next_after,
+                            offset: try_end,
+                        }),
                     );
                     let mut catches = Vec::new();
                     let mut finally_body = Vec::new();
@@ -2459,12 +2830,28 @@ impl<'a> Structurer<'a> {
                     for eh in &group {
                         let h_start = eh.handler_offset;
                         let h_end = eh.handler_offset + eh.handler_length;
-                        let h_stmts = self.structure_range(
+                        let mut h_stmts = self.structure_range(
                             h_start,
                             h_end,
                             loop_break,
                             loop_continue,
                             inner_try_cont,
+                        );
+                        self.drain_unemitted_gotos(
+                            &mut h_stmts,
+                            h_start,
+                            h_end,
+                            loop_break,
+                            loop_continue,
+                            inner_try_cont,
+                            if matches!(eh.kind, EhKind::Catch | EhKind::Filter) {
+                                Some(Stmt::Goto {
+                                    target: next_after,
+                                    offset: h_end,
+                                })
+                            } else {
+                                None
+                            },
                         );
                         match eh.kind {
                             EhKind::Catch => {
@@ -2546,19 +2933,31 @@ impl<'a> Structurer<'a> {
                     Some(cond_off),
                     try_cont,
                 );
-                // If `cond_bb` had setup statements before the branch, append them to body or inline.
+                // `cond_bb.stmts` execute BEFORE every condition test (including the very first
+                // entry). If the last statement computes the condition local (`v = expr; if (v)`),
+                // inline `expr` into `loop_cond`; if any setup statements remain, emit them before
+                // the `while` AND at the end of `body_stmts` so the first test sees them too.
                 let mut loop_cond = cond.clone();
-                if cond_bb.stmts.len() == 1
-                    && let Stmt::Assign {
-                        lhs: Expr::Local(lidx, _),
-                        rhs,
-                        ..
-                    } = &cond_bb.stmts[0]
-                    && matches!(&loop_cond, Expr::Local(cidx, _) if cidx == lidx)
+                let mut setup_stmts = cond_bb.stmts.clone();
+                if let Some(Stmt::Assign {
+                    lhs: Expr::Local(lidx, _),
+                    rhs,
+                    ..
+                }) = setup_stmts.last()
                 {
-                    loop_cond = rhs.clone();
-                } else if !cond_bb.stmts.is_empty() {
-                    body_stmts.extend(cond_bb.stmts.clone());
+                    if matches!(&loop_cond, Expr::Local(cidx, _) if cidx == lidx) {
+                        loop_cond = rhs.clone();
+                        setup_stmts.pop();
+                    } else if let Expr::Unary(UnOp::LogNot, inner) = &loop_cond
+                        && matches!(inner.as_ref(), Expr::Local(cidx, _) if cidx == lidx)
+                    {
+                        loop_cond = rhs.clone().negate();
+                        setup_stmts.pop();
+                    }
+                }
+                if !setup_stmts.is_empty() {
+                    out.extend(setup_stmts.clone());
+                    body_stmts.extend(setup_stmts);
                 }
                 out.push(Stmt::While {
                     cond: loop_cond,
@@ -2569,6 +2968,50 @@ impl<'a> Structurer<'a> {
                 continue;
             }
 
+            // Detect Roslyn jump-threaded bottom-tested `while` loop whose body sits
+            // BEFORE `cur` (e.g. `IL_0013: i++; IL_0017: if (a[i] < pivot) goto IL_0013;`):
+            // `cur` is the condition block, `true_target < cur` (or `false_target < cur`)
+            // is un-emitted and flows directly back to `cur`, and the other arm exits forward.
+            if let Term::Branch {
+                ref cond,
+                true_target,
+                false_target,
+                offset: b_off,
+            } = bb.term
+                && bb.stmts.is_empty()
+            {
+                let backward_while = if true_target < cur
+                    && false_target >= bb.end
+                    && false_target <= stop
+                    && self.blocks.range(true_target..cur).all(|(o, _)| !self.emitted.contains(o))
+                    && self.has_back_edge_to(cur, true_target, cur)
+                {
+                    Some((cond.clone(), true_target, false_target))
+                } else if false_target < cur
+                    && true_target >= bb.end
+                    && true_target <= stop
+                    && self.blocks.range(false_target..cur).all(|(o, _)| !self.emitted.contains(o))
+                    && self.has_back_edge_to(cur, false_target, cur)
+                {
+                    Some((cond.clone().negate(), false_target, true_target))
+                } else {
+                    None
+                };
+                if let Some((loop_cond, body_start, exit)) = backward_while {
+                    out.push(Stmt::Label(cur));
+                    out.extend(bb.stmts.clone());
+                    let body_stmts =
+                        self.structure_range(body_start, cur, Some(exit), Some(cur), try_cont);
+                    out.push(Stmt::While {
+                        cond: loop_cond,
+                        body: body_stmts,
+                        offset: b_off,
+                    });
+                    cur = exit;
+                    continue;
+                }
+            }
+
             // Detect top-tested `while` loop: a later block in `[bb.end, stop)` jumps back to `cur`.
             if let Term::Branch {
                 ref cond,
@@ -2577,13 +3020,13 @@ impl<'a> Structurer<'a> {
                 offset: b_off,
             } = bb.term
                 && self.has_back_edge_to(cur, bb.end, stop)
+                && ((true_target == bb.end && false_target > cur)
+                    || (false_target == bb.end && true_target > cur))
             {
-                let (loop_cond, body_start, exit) = if true_target == bb.end && false_target > cur {
+                let (loop_cond, body_start, exit) = if true_target == bb.end {
                     (cond.clone(), true_target, false_target.min(stop))
-                } else if false_target == bb.end && true_target > cur {
-                    (cond.clone().negate(), false_target, true_target.min(stop))
                 } else {
-                    (cond.clone(), bb.end, stop)
+                    (cond.clone().negate(), false_target, true_target.min(stop))
                 };
                 out.push(Stmt::Label(cur));
                 out.extend(bb.stmts.clone());
@@ -3213,6 +3656,97 @@ impl<'a> Structurer<'a> {
         }
         seen
     }
+
+    /// Emit any basic blocks within `[range_start, range_stop)` that are targeted by a
+    /// `Stmt::Goto` inside `stmts` but were never emitted during normal structuring
+    /// (for example, when an `if` branch jumped past an early-returning merge block).
+    #[allow(clippy::too_many_arguments)]
+    fn drain_unemitted_gotos(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        range_start: u32,
+        range_stop: u32,
+        loop_break: Option<u32>,
+        loop_continue: Option<u32>,
+        try_cont: Option<u32>,
+        fallthrough_guard: Option<Stmt>,
+    ) {
+        fn collect(stmts: &[Stmt], out: &mut BTreeSet<u32>) {
+            for s in stmts {
+                match s {
+                    Stmt::Goto { target, .. } => {
+                        out.insert(*target);
+                    }
+                    Stmt::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        collect(then_body, out);
+                        collect(else_body, out);
+                    }
+                    Stmt::While { body, .. }
+                    | Stmt::DoWhile { body, .. }
+                    | Stmt::For { body, .. }
+                    | Stmt::ForEach { body, .. }
+                    | Stmt::Using { body, .. }
+                    | Stmt::Lock { body, .. } => collect(body, out),
+                    Stmt::Switch { cases, default, .. } => {
+                        for (_, b) in cases {
+                            collect(b, out);
+                        }
+                        collect(default, out);
+                    }
+                    Stmt::Try {
+                        body,
+                        catches,
+                        finally_body,
+                        fault_body,
+                        ..
+                    } => {
+                        collect(body, out);
+                        for (_, _, _, b) in catches {
+                            collect(b, out);
+                        }
+                        collect(finally_body, out);
+                        collect(fault_body, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut guard = 0usize;
+        while guard < 256 {
+            guard += 1;
+            let mut targets = BTreeSet::new();
+            collect(stmts, &mut targets);
+            let Some(next) = targets
+                .into_iter()
+                .find(|&t| {
+                    t >= range_start
+                        && t < range_stop
+                        && self.blocks.contains_key(&t)
+                        && !self.emitted.contains(&t)
+                })
+            else {
+                break;
+            };
+            if !always_terminates(stmts)
+                && let Some(ref fg) = fallthrough_guard
+            {
+                stmts.push(fg.clone());
+            }
+            let more = self.structure_range(
+                next,
+                range_stop,
+                loop_break,
+                loop_continue,
+                try_cont,
+            );
+            stmts.extend(more);
+        }
+    }
 }
 
 /// Remove every `Stmt::Label` that is not targeted by any `Stmt::Goto` in `stmts`.
@@ -3310,12 +3844,12 @@ fn prune_unused_labels(stmts: &mut Vec<Stmt>) {
     strip(stmts, &used);
 }
 
-/// Remove redundant `CurrentClass.` prefix on static calls inside `CurrentClass`.
-fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
+/// Remove redundant `CurrentClass.` prefix on static calls and static fields inside `CurrentClass`.
+fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str, shadowed: &HashSet<String>) {
     if owner.is_empty() {
         return;
     }
-    fn walk_expr(e: &mut Expr, cur_owner: &str) {
+    fn walk_expr(e: &mut Expr, cur_owner: &str, shadowed: &HashSet<String>) {
         match e {
             Expr::Call {
                 target,
@@ -3328,10 +3862,15 @@ fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
                     owner.clear();
                 }
                 if let Some(t) = target {
-                    walk_expr(t, cur_owner);
+                    walk_expr(t, cur_owner, shadowed);
                 }
                 for a in args {
-                    walk_expr(a, cur_owner);
+                    walk_expr(a, cur_owner, shadowed);
+                }
+            }
+            Expr::StaticField(owner, fname) => {
+                if owner == cur_owner && !shadowed.contains(fname.as_str()) {
+                    owner.clear();
                 }
             }
             Expr::Ref(x)
@@ -3345,48 +3884,48 @@ fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
             | Expr::Is(x, _)
             | Expr::NewArr { len: x, .. }
             | Expr::Await(x)
-            | Expr::IsPattern(x, _, _) => walk_expr(x, cur_owner),
+            | Expr::IsPattern(x, _, _) => walk_expr(x, cur_owner, shadowed),
             Expr::Index(a, b) | Expr::Binary(_, a, b) => {
-                walk_expr(a, cur_owner);
-                walk_expr(b, cur_owner);
+                walk_expr(a, cur_owner, shadowed);
+                walk_expr(b, cur_owner, shadowed);
             }
             Expr::Ternary(c, a, b) => {
-                walk_expr(c, cur_owner);
-                walk_expr(a, cur_owner);
-                walk_expr(b, cur_owner);
+                walk_expr(c, cur_owner, shadowed);
+                walk_expr(a, cur_owner, shadowed);
+                walk_expr(b, cur_owner, shadowed);
             }
             Expr::NullCondCall { target, args, .. } => {
-                walk_expr(target, cur_owner);
+                walk_expr(target, cur_owner, shadowed);
                 for a in args {
-                    walk_expr(a, cur_owner);
+                    walk_expr(a, cur_owner, shadowed);
                 }
             }
             Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
                 for a in args {
-                    walk_expr(a, cur_owner);
+                    walk_expr(a, cur_owner, shadowed);
                 }
             }
             Expr::ObjInit { args, inits, .. } => {
                 for a in args {
-                    walk_expr(a, cur_owner);
+                    walk_expr(a, cur_owner, shadowed);
                 }
                 for (_, v) in inits {
-                    walk_expr(v, cur_owner);
+                    walk_expr(v, cur_owner, shadowed);
                 }
             }
             Expr::CollInit { args, elems, .. } => {
                 for a in args {
-                    walk_expr(a, cur_owner);
+                    walk_expr(a, cur_owner, shadowed);
                 }
                 for el in elems {
-                    walk_expr(el, cur_owner);
+                    walk_expr(el, cur_owner, shadowed);
                 }
             }
             Expr::Lambda { expr, body, .. } => {
                 if let Some(ex) = expr {
-                    walk_expr(ex, cur_owner);
+                    walk_expr(ex, cur_owner, shadowed);
                 }
-                strip_same_owner_prefix(body, cur_owner);
+                strip_same_owner_prefix(body, cur_owner, shadowed);
             }
             _ => {}
         }
@@ -3394,14 +3933,14 @@ fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
     for s in stmts {
         match s {
             Stmt::Assign { lhs, rhs, .. } => {
-                walk_expr(lhs, owner);
-                walk_expr(rhs, owner);
+                walk_expr(lhs, owner, shadowed);
+                walk_expr(rhs, owner, shadowed);
             }
             Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
-                walk_expr(expr, owner);
+                walk_expr(expr, owner, shadowed);
             }
             Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
-                walk_expr(e, owner);
+                walk_expr(e, owner, shadowed);
             }
             Stmt::If {
                 cond,
@@ -3409,13 +3948,13 @@ fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
                 else_body,
                 ..
             } => {
-                walk_expr(cond, owner);
-                strip_same_owner_prefix(then_body, owner);
-                strip_same_owner_prefix(else_body, owner);
+                walk_expr(cond, owner, shadowed);
+                strip_same_owner_prefix(then_body, owner, shadowed);
+                strip_same_owner_prefix(else_body, owner, shadowed);
             }
             Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
-                walk_expr(cond, owner);
-                strip_same_owner_prefix(body, owner);
+                walk_expr(cond, owner, shadowed);
+                strip_same_owner_prefix(body, owner, shadowed);
             }
             Stmt::For {
                 init,
@@ -3425,25 +3964,25 @@ fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
                 ..
             } => {
                 if let Some(i) = init {
-                    strip_same_owner_prefix(std::slice::from_mut(i.as_mut()), owner);
+                    strip_same_owner_prefix(std::slice::from_mut(i.as_mut()), owner, shadowed);
                 }
-                walk_expr(cond, owner);
+                walk_expr(cond, owner, shadowed);
                 if let Some(st) = step {
-                    strip_same_owner_prefix(std::slice::from_mut(st.as_mut()), owner);
+                    strip_same_owner_prefix(std::slice::from_mut(st.as_mut()), owner, shadowed);
                 }
-                strip_same_owner_prefix(body, owner);
+                strip_same_owner_prefix(body, owner, shadowed);
             }
             Stmt::ForEach { iterable, body, .. } => {
-                walk_expr(iterable, owner);
-                strip_same_owner_prefix(body, owner);
+                walk_expr(iterable, owner, shadowed);
+                strip_same_owner_prefix(body, owner, shadowed);
             }
             Stmt::Using { resource, body, .. } => {
-                walk_expr(resource, owner);
-                strip_same_owner_prefix(body, owner);
+                walk_expr(resource, owner, shadowed);
+                strip_same_owner_prefix(body, owner, shadowed);
             }
             Stmt::Lock { obj, body, .. } => {
-                walk_expr(obj, owner);
-                strip_same_owner_prefix(body, owner);
+                walk_expr(obj, owner, shadowed);
+                strip_same_owner_prefix(body, owner, shadowed);
             }
             Stmt::Switch {
                 expr,
@@ -3451,11 +3990,11 @@ fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
                 default,
                 ..
             } => {
-                walk_expr(expr, owner);
+                walk_expr(expr, owner, shadowed);
                 for (_, b) in cases {
-                    strip_same_owner_prefix(b, owner);
+                    strip_same_owner_prefix(b, owner, shadowed);
                 }
-                strip_same_owner_prefix(default, owner);
+                strip_same_owner_prefix(default, owner, shadowed);
             }
             Stmt::Try {
                 body,
@@ -3464,16 +4003,284 @@ fn strip_same_owner_prefix(stmts: &mut [Stmt], owner: &str) {
                 fault_body,
                 ..
             } => {
-                strip_same_owner_prefix(body, owner);
+                strip_same_owner_prefix(body, owner, shadowed);
                 for (_, _, _, cb) in catches {
-                    strip_same_owner_prefix(cb, owner);
+                    strip_same_owner_prefix(cb, owner, shadowed);
                 }
-                strip_same_owner_prefix(finally_body, owner);
-                strip_same_owner_prefix(fault_body, owner);
+                strip_same_owner_prefix(finally_body, owner, shadowed);
+                strip_same_owner_prefix(fault_body, owner, shadowed);
             }
             _ => {}
         }
     }
+}
+
+/// Inline Roslyn Debug's single-use unnamed `bool` locals (`bool v4 = expr; if (!v4)` -> `if (!expr)`).
+fn inline_single_use_bool_temps(stmts: &mut Vec<Stmt>, local_types: &[String]) {
+    fn is_unnamed_v(name: &str) -> bool {
+        name.strip_prefix('v')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    }
+    fn count_expr(e: &Expr, reads: &mut HashMap<u16, usize>, addr_taken: &mut HashSet<u16>) {
+        match e {
+            Expr::Local(idx, _) => *reads.entry(*idx).or_default() += 1,
+            Expr::Ref(inner) | Expr::Out(inner) => {
+                if let Expr::Local(idx, _) = inner.as_ref() {
+                    addr_taken.insert(*idx);
+                }
+                count_expr(inner, reads, addr_taken);
+            }
+            Expr::Deref(x)
+            | Expr::Field(x, _)
+            | Expr::ArrayLen(x)
+            | Expr::Unary(_, x)
+            | Expr::Cast(_, x)
+            | Expr::As(x, _)
+            | Expr::Is(x, _)
+            | Expr::NewArr { len: x, .. }
+            | Expr::Await(x)
+            | Expr::IsPattern(x, _, _) => count_expr(x, reads, addr_taken),
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                count_expr(a, reads, addr_taken);
+                count_expr(b, reads, addr_taken);
+            }
+            Expr::Ternary(c, a, b) => {
+                count_expr(c, reads, addr_taken);
+                count_expr(a, reads, addr_taken);
+                count_expr(b, reads, addr_taken);
+            }
+            Expr::Call { target, args, .. } => {
+                if let Some(t) = target {
+                    count_expr(t, reads, addr_taken);
+                }
+                for a in args {
+                    count_expr(a, reads, addr_taken);
+                }
+            }
+            Expr::NullCondCall { target, args, .. } => {
+                count_expr(target, reads, addr_taken);
+                for a in args {
+                    count_expr(a, reads, addr_taken);
+                }
+            }
+            Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+                for a in args {
+                    count_expr(a, reads, addr_taken);
+                }
+            }
+            Expr::ObjInit { args, inits, .. } => {
+                for a in args {
+                    count_expr(a, reads, addr_taken);
+                }
+                for (_, v) in inits {
+                    count_expr(v, reads, addr_taken);
+                }
+            }
+            Expr::CollInit { args, elems, .. } => {
+                for a in args {
+                    count_expr(a, reads, addr_taken);
+                }
+                for el in elems {
+                    count_expr(el, reads, addr_taken);
+                }
+            }
+            Expr::Lambda { expr, body, .. } => {
+                if let Some(ex) = expr {
+                    count_expr(ex, reads, addr_taken);
+                }
+                let mut dummy_w = HashMap::new();
+                count_stmts(body, &mut dummy_w, reads, addr_taken);
+            }
+            _ => {}
+        }
+    }
+    fn count_stmts(
+        stmts: &[Stmt],
+        writes: &mut HashMap<u16, usize>,
+        reads: &mut HashMap<u16, usize>,
+        addr_taken: &mut HashSet<u16>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { lhs, rhs, .. } => {
+                    if let Expr::Local(idx, _) = lhs {
+                        *writes.entry(*idx).or_default() += 1;
+                    } else {
+                        count_expr(lhs, reads, addr_taken);
+                    }
+                    count_expr(rhs, reads, addr_taken);
+                }
+                Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+                    count_expr(expr, reads, addr_taken);
+                }
+                Stmt::Return { val: Some(e), .. } | Stmt::Throw { val: Some(e), .. } => {
+                    count_expr(e, reads, addr_taken);
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    count_expr(cond, reads, addr_taken);
+                    count_stmts(then_body, writes, reads, addr_taken);
+                    count_stmts(else_body, writes, reads, addr_taken);
+                }
+                Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+                    count_expr(cond, reads, addr_taken);
+                    count_stmts(body, writes, reads, addr_taken);
+                }
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    ..
+                } => {
+                    if let Some(i) = init {
+                        count_stmts(std::slice::from_ref(i.as_ref()), writes, reads, addr_taken);
+                    }
+                    count_expr(cond, reads, addr_taken);
+                    if let Some(st) = step {
+                        count_stmts(std::slice::from_ref(st.as_ref()), writes, reads, addr_taken);
+                    }
+                    count_stmts(body, writes, reads, addr_taken);
+                }
+                Stmt::ForEach { iterable, body, .. } => {
+                    count_expr(iterable, reads, addr_taken);
+                    count_stmts(body, writes, reads, addr_taken);
+                }
+                Stmt::Using { resource, body, .. } => {
+                    count_expr(resource, reads, addr_taken);
+                    count_stmts(body, writes, reads, addr_taken);
+                }
+                Stmt::Lock { obj, body, .. } => {
+                    count_expr(obj, reads, addr_taken);
+                    count_stmts(body, writes, reads, addr_taken);
+                }
+                Stmt::Switch {
+                    expr,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    count_expr(expr, reads, addr_taken);
+                    for (_, b) in cases {
+                        count_stmts(b, writes, reads, addr_taken);
+                    }
+                    count_stmts(default, writes, reads, addr_taken);
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    ..
+                } => {
+                    count_stmts(body, writes, reads, addr_taken);
+                    for (_, _, _, cb) in catches {
+                        count_stmts(cb, writes, reads, addr_taken);
+                    }
+                    count_stmts(finally_body, writes, reads, addr_taken);
+                    count_stmts(fault_body, writes, reads, addr_taken);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn rewrite_list(
+        stmts: &mut Vec<Stmt>,
+        local_types: &[String],
+        writes: &HashMap<u16, usize>,
+        reads: &HashMap<u16, usize>,
+        addr_taken: &HashSet<u16>,
+    ) {
+        for s in stmts.iter_mut() {
+            match s {
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    rewrite_list(then_body, local_types, writes, reads, addr_taken);
+                    rewrite_list(else_body, local_types, writes, reads, addr_taken);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::ForEach { body, .. }
+                | Stmt::Using { body, .. }
+                | Stmt::Lock { body, .. } => {
+                    rewrite_list(body, local_types, writes, reads, addr_taken);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for (_, b) in cases {
+                        rewrite_list(b, local_types, writes, reads, addr_taken);
+                    }
+                    rewrite_list(default, local_types, writes, reads, addr_taken);
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    ..
+                } => {
+                    rewrite_list(body, local_types, writes, reads, addr_taken);
+                    for (_, _, _, cb) in catches {
+                        rewrite_list(cb, local_types, writes, reads, addr_taken);
+                    }
+                    rewrite_list(finally_body, local_types, writes, reads, addr_taken);
+                    rewrite_list(fault_body, local_types, writes, reads, addr_taken);
+                }
+                _ => {}
+            }
+        }
+        let mut i = 0;
+        while i + 1 < stmts.len() {
+            let inline_neg = if let (
+                Stmt::Assign {
+                    lhs: Expr::Local(idx, name),
+                    ..
+                },
+                Stmt::If { cond, .. },
+            ) = (&stmts[i], &stmts[i + 1])
+                && is_unnamed_v(name)
+                && local_types.get(*idx as usize).map(String::as_str) == Some("bool")
+                && writes.get(idx).copied() == Some(1)
+                && reads.get(idx).copied() == Some(1)
+                && !addr_taken.contains(idx)
+            {
+                if matches!(cond, Expr::Local(cidx, _) if cidx == idx) {
+                    Some(false)
+                } else if let Expr::Unary(UnOp::LogNot, inner) = cond
+                    && matches!(inner.as_ref(), Expr::Local(cidx, _) if cidx == idx)
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(neg) = inline_neg {
+                let Stmt::Assign { rhs, .. } = stmts.remove(i) else {
+                    unreachable!()
+                };
+                if let Stmt::If { cond, .. } = &mut stmts[i] {
+                    *cond = if neg { rhs.negate() } else { rhs };
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    let mut writes = HashMap::new();
+    let mut reads = HashMap::new();
+    let mut addr_taken = HashSet::new();
+    count_stmts(stmts, &mut writes, &mut reads, &mut addr_taken);
+    rewrite_list(stmts, local_types, &writes, &reads, &addr_taken);
 }
 
 // ---------------------------------------------------------------------------
@@ -3886,6 +4693,132 @@ fn simplify_stmts(stmts: &mut Vec<Stmt>) {
     }
 }
 
+/// Flatten inverted `if`/`else` pyramids and early-return `else` blocks after
+/// compiler lowering recovery (so state-machine dispatch patterns stay intact).
+fn polish_ifs(stmts: &mut Vec<Stmt>) {
+    fn stmt_weight(stmts: &[Stmt]) -> usize {
+        let mut total = 0usize;
+        for s in stmts {
+            total += 1;
+            match s {
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => total += stmt_weight(then_body) + stmt_weight(else_body),
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::ForEach { body, .. }
+                | Stmt::Using { body, .. }
+                | Stmt::Lock { body, .. } => total += stmt_weight(body),
+                Stmt::Switch { cases, default, .. } => {
+                    for (_, b) in cases {
+                        total += stmt_weight(b);
+                    }
+                    total += stmt_weight(default);
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    ..
+                } => {
+                    total += stmt_weight(body) + stmt_weight(finally_body) + stmt_weight(fault_body);
+                    for (_, _, _, b) in catches {
+                        total += stmt_weight(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                polish_ifs(then_body);
+                polish_ifs(else_body);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForEach { body, .. }
+            | Stmt::Using { body, .. }
+            | Stmt::Lock { body, .. } => polish_ifs(body),
+            Stmt::Switch { cases, default, .. } => {
+                for (_, b) in cases {
+                    polish_ifs(b);
+                }
+                polish_ifs(default);
+            }
+            Stmt::Try {
+                body,
+                catches,
+                finally_body,
+                fault_body,
+                ..
+            } => {
+                polish_ifs(body);
+                for (_, _, _, b) in catches {
+                    polish_ifs(b);
+                }
+                polish_ifs(finally_body);
+                polish_ifs(fault_body);
+            }
+            _ => {}
+        }
+    }
+
+    let mut fi = 0;
+    while fi < stmts.len() {
+        let mut unnested: Option<Vec<Stmt>> = None;
+        if let Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } = &mut stmts[fi]
+            && !else_body.is_empty()
+        {
+            let then_is_single_if =
+                then_body.len() == 1 && matches!(then_body[0], Stmt::If { .. });
+            let else_is_single_if =
+                else_body.len() == 1 && matches!(else_body[0], Stmt::If { .. });
+            let then_term = always_terminates(then_body);
+            let else_term = always_terminates(else_body);
+
+            let should_flip = (then_is_single_if && !else_is_single_if)
+                || (else_term && !then_term)
+                || (else_term
+                    && then_term
+                    && !else_is_single_if
+                    && stmt_weight(then_body) > stmt_weight(else_body));
+            if should_flip {
+                let c = std::mem::replace(cond, Expr::Bool(true));
+                *cond = c.negate();
+                std::mem::swap(then_body, else_body);
+            }
+
+            let now_else_is_single_if =
+                else_body.len() == 1 && matches!(else_body[0], Stmt::If { .. });
+            if always_terminates(then_body) && !else_body.is_empty() && !now_else_is_single_if {
+                unnested = Some(std::mem::take(else_body));
+            }
+        }
+        if let Some(tail) = unnested {
+            stmts.splice((fi + 1)..(fi + 1), tail);
+        }
+        fi += 1;
+    }
+}
+
 fn count_temp_uses_expr(e: &Expr, name: &str) -> usize {
     match e {
         Expr::Temp(n) if n == name => 1,
@@ -4091,42 +5024,290 @@ pub(crate) fn render_method(
 }
 
 fn find_hoisted_locals(stmts: &[Stmt]) -> Vec<String> {
+    fn has_goto_or_label(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::Goto { .. } | Stmt::Label(_) => return true,
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if has_goto_or_label(then_body) || has_goto_or_label(else_body) {
+                        return true;
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::ForEach { body, .. }
+                | Stmt::Using { body, .. }
+                | Stmt::Lock { body, .. } => {
+                    if has_goto_or_label(body) {
+                        return true;
+                    }
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    if cases.iter().any(|(_, b)| has_goto_or_label(b))
+                        || has_goto_or_label(default)
+                    {
+                        return true;
+                    }
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    ..
+                } if has_goto_or_label(body)
+                    || catches.iter().any(|(_, _, _, b)| has_goto_or_label(b))
+                    || has_goto_or_label(finally_body)
+                    || has_goto_or_label(fault_body) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn collect_all_mentions_stmt(s: &Stmt, out: &mut HashSet<String>) {
+        let mut w_vec = Vec::new();
+        let mut w_set = HashSet::new();
+        collect_local_writes_stmt(s, &mut w_vec, &mut w_set);
+        out.extend(w_set);
+        collect_local_reads_stmt(s, out);
+    }
+
+    fn collect_all_mentions_slice(stmts: &[Stmt], out: &mut HashSet<String>) {
+        for s in stmts {
+            collect_all_mentions_stmt(s, out);
+        }
+    }
+
+    fn record_hoist(
+        name: &str,
+        top_assigned: &HashSet<String>,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
+        if !top_assigned.contains(name) && seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+
+    fn scan_block(
+        block: &[Stmt],
+        top_assigned: &HashSet<String>,
+        has_gotos: bool,
+        out: &mut Vec<String>,
+        seen: &mut HashSet<String>,
+    ) {
+        let mut local_top = top_assigned.clone();
+        // Precompute all mentions per statement in `block`.
+        let stmt_mentions: Vec<HashSet<String>> = block
+            .iter()
+            .map(|s| {
+                let mut m = HashSet::new();
+                collect_all_mentions_stmt(s, &mut m);
+                m
+            })
+            .collect();
+
+        for (idx, s) in block.iter().enumerate() {
+            // 1. Check locals written inside nested sub-blocks of `s` that are ALSO mentioned
+            //    in another statement `j != idx` of `block` (or if unstructured gotos exist).
+            let mut nested_writes = Vec::new();
+            let mut nested_wset = HashSet::new();
+            match s {
+                Stmt::Assign {
+                    lhs: Expr::Local(_, name),
+                    ..
+                } => {
+                    local_top.insert(name.clone());
+                }
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    for x in then_body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    for x in else_body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    scan_block(then_body, &local_top, has_gotos, out, seen);
+                    scan_block(else_body, &local_top, has_gotos, out, seen);
+                }
+                Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+                    for x in body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    let mut cond_r = HashSet::new();
+                    collect_local_reads_expr(cond, &mut cond_r);
+                    for n in &nested_writes {
+                        if cond_r.contains(n) {
+                            record_hoist(n, &local_top, out, seen);
+                        }
+                    }
+                    scan_block(body, &local_top, has_gotos, out, seen);
+                }
+                Stmt::For {
+                    init,
+                    step,
+                    body,
+                    ..
+                } => {
+                    let mut for_local_top = local_top.clone();
+                    if let Some(i) = init {
+                        collect_local_writes_stmt(i, &mut nested_writes, &mut nested_wset);
+                        if let Stmt::Assign {
+                            lhs: Expr::Local(_, n),
+                            ..
+                        } = i.as_ref()
+                        {
+                            for_local_top.insert(n.clone());
+                        }
+                    }
+                    if let Some(st) = step {
+                        collect_local_writes_stmt(st, &mut nested_writes, &mut nested_wset);
+                    }
+                    for x in body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    scan_block(body, &for_local_top, has_gotos, out, seen);
+                }
+                Stmt::ForEach { var_name, body, .. } => {
+                    let mut fe_top = local_top.clone();
+                    fe_top.insert(var_name.clone());
+                    for x in body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    scan_block(body, &fe_top, has_gotos, out, seen);
+                }
+                Stmt::Using { var_decl, body, .. } => {
+                    let mut u_top = local_top.clone();
+                    if let Some((_, vn)) = var_decl {
+                        u_top.insert(vn.clone());
+                    }
+                    for x in body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    scan_block(body, &u_top, has_gotos, out, seen);
+                }
+                Stmt::Lock { body, .. } => {
+                    for x in body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    scan_block(body, &local_top, has_gotos, out, seen);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    let mut branch_mentions: Vec<HashSet<String>> = Vec::new();
+                    for (_, b) in cases {
+                        for x in b {
+                            collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                        }
+                        let mut m = HashSet::new();
+                        collect_all_mentions_slice(b, &mut m);
+                        branch_mentions.push(m);
+                        scan_block(b, &local_top, has_gotos, out, seen);
+                    }
+                    for x in default {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    let mut dm = HashSet::new();
+                    collect_all_mentions_slice(default, &mut dm);
+                    branch_mentions.push(dm);
+                    scan_block(default, &local_top, has_gotos, out, seen);
+                    for n in &nested_writes {
+                        let branches_with_n =
+                            branch_mentions.iter().filter(|m| m.contains(n)).count();
+                        if branches_with_n >= 2 {
+                            record_hoist(n, &local_top, out, seen);
+                        }
+                    }
+                }
+                Stmt::Try {
+                    body,
+                    catches,
+                    finally_body,
+                    fault_body,
+                    ..
+                } => {
+                    let mut part_mentions: Vec<HashSet<String>> = Vec::new();
+                    for x in body {
+                        collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                    }
+                    let mut bm = HashSet::new();
+                    collect_all_mentions_slice(body, &mut bm);
+                    part_mentions.push(bm);
+                    scan_block(body, &local_top, has_gotos, out, seen);
+                    for (_, _, _, cb) in catches {
+                        for x in cb {
+                            collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                        }
+                        let mut cm = HashSet::new();
+                        collect_all_mentions_slice(cb, &mut cm);
+                        part_mentions.push(cm);
+                        scan_block(cb, &local_top, has_gotos, out, seen);
+                    }
+                    for extra in [finally_body, fault_body] {
+                        for x in extra {
+                            collect_local_writes_stmt(x, &mut nested_writes, &mut nested_wset);
+                        }
+                        let mut em = HashSet::new();
+                        collect_all_mentions_slice(extra, &mut em);
+                        part_mentions.push(em);
+                        scan_block(extra, &local_top, has_gotos, out, seen);
+                    }
+                    for n in &nested_writes {
+                        let parts_with_n = part_mentions.iter().filter(|m| m.contains(n)).count();
+                        if parts_with_n >= 2 {
+                            record_hoist(n, &local_top, out, seen);
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if !nested_writes.is_empty() {
+                let is_for = matches!(s, Stmt::For { .. });
+                for n in &nested_writes {
+                    let mentioned_elsewhere = stmt_mentions
+                        .iter()
+                        .enumerate()
+                        .any(|(j, m)| j != idx && m.contains(n));
+                    if mentioned_elsewhere || (has_gotos && !is_for) {
+                        record_hoist(n, &local_top, out, seen);
+                    }
+                }
+            }
+        }
+    }
+
     let mut top_assigned = HashSet::new();
-    let mut nested_assigned = Vec::new();
-    let mut nested_set = HashSet::new();
-    let mut read_after = HashSet::new();
     let mut ref_locals = Vec::new();
     let mut ref_set = HashSet::new();
     for s in stmts {
         collect_ref_locals_stmt(s, &top_assigned, &mut ref_locals, &mut ref_set);
-        match s {
-            Stmt::Assign {
-                lhs: Expr::Local(_, name),
-                rhs,
-                ..
-            } => {
-                collect_local_reads_expr(rhs, &mut read_after);
-                top_assigned.insert(name.clone());
-            }
-            Stmt::Try { .. }
-            | Stmt::Using { .. }
-            | Stmt::If { .. }
-            | Stmt::Lock { .. }
-            | Stmt::Switch { .. } => {
-                collect_local_writes_stmt(s, &mut nested_assigned, &mut nested_set);
-                collect_local_reads_stmt(s, &mut read_after);
-            }
-            _ => {
-                collect_local_reads_stmt(s, &mut read_after);
-            }
+        if let Stmt::Assign {
+            lhs: Expr::Local(_, name),
+            ..
+        } = s
+        {
+            top_assigned.insert(name.clone());
         }
     }
-    let mut result: Vec<String> = nested_assigned
-        .into_iter()
-        .filter(|n| !top_assigned.contains(n) && read_after.contains(n))
-        .collect();
+
+    let has_gotos = has_goto_or_label(stmts);
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    scan_block(stmts, &HashSet::new(), has_gotos, &mut result, &mut seen);
     for n in ref_locals {
-        if !result.contains(&n) {
+        if seen.insert(n.clone()) {
             result.push(n);
         }
     }
@@ -4558,7 +5739,7 @@ impl Printer {
     fn print_stmts(&mut self, stmts: &[Stmt], depth: usize) {
         let saved_declared = self.declared_locals.clone();
         let ind = Self::indent(depth);
-        for s in stmts {
+        for (s_idx, s) in stmts.iter().enumerate() {
             match s {
                 Stmt::Assign { lhs, rhs, offset } => {
                     let text = self.format_assign(lhs, rhs);
@@ -4739,9 +5920,22 @@ impl Printer {
                     self.print_stmts(body, depth + 1);
                     self.writeln(&format!("{ind}}}"), None);
                     for (ty, var, filter, cbody) in catches {
-                        let base = match var {
-                            Some(v) => format!("catch ({ty} {v})"),
-                            None => format!("catch ({ty})"),
+                        let base = if ty == "object" || ty == "System.Object" {
+                            let used_var = var
+                                .as_deref()
+                                .is_some_and(|v| stmts_mention_temp_or_var(cbody, v));
+                            if filter.is_none() && !used_var {
+                                "catch".to_string()
+                            } else if let Some(v) = var {
+                                format!("catch (Exception {v})")
+                            } else {
+                                "catch (Exception)".to_string()
+                            }
+                        } else {
+                            match var {
+                                Some(v) => format!("catch ({ty} {v})"),
+                                None => format!("catch ({ty})"),
+                            }
                         };
                         let head = match filter {
                             Some(cond) => format!("{base} when ({})", format_expr(cond, 0)),
@@ -4781,7 +5975,16 @@ impl Printer {
                     self.writeln(&format!("{ind}continue;"), Some(*offset));
                 }
                 Stmt::Label(off) => {
-                    self.writeln(&format!("IL_{off:04x}:"), Some(*off));
+                    // C# requires a statement after a label; emit an empty `;` if the label
+                    // is the final item before a closing `}` (or followed only by comments).
+                    let trailing = stmts[s_idx + 1..]
+                        .iter()
+                        .all(|next| matches!(next, Stmt::Comment(_) | Stmt::Label(_)));
+                    if trailing {
+                        self.writeln(&format!("IL_{off:04x}: ;"), Some(*off));
+                    } else {
+                        self.writeln(&format!("IL_{off:04x}:"), Some(*off));
+                    }
                 }
                 Stmt::Goto { target, offset } => {
                     self.writeln(&format!("{ind}goto IL_{target:04x};"), Some(*offset));
@@ -4874,13 +6077,205 @@ fn ends_with_terminator(stmts: &[Stmt]) -> bool {
     )
 }
 
+fn always_terminates(stmts: &[Stmt]) -> bool {
+    match stmts.last() {
+        Some(
+            Stmt::Return { .. }
+            | Stmt::Throw { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Goto { .. }
+            | Stmt::YieldBreak { .. },
+        ) => true,
+        Some(Stmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => !else_body.is_empty() && always_terminates(then_body) && always_terminates(else_body),
+        _ => false,
+    }
+}
+
+fn stmts_mention_temp_or_var(stmts: &[Stmt], name: &str) -> bool {
+    let target_temp = Expr::Temp(name.to_string());
+    fn expr_has_name(e: &Expr, target_temp: &Expr, name: &str) -> bool {
+        if e == target_temp {
+            return true;
+        }
+        match e {
+            Expr::Local(_, n) | Expr::Arg(_, n) | Expr::Raw(n) => n == name,
+            Expr::Ref(x)
+            | Expr::Out(x)
+            | Expr::Deref(x)
+            | Expr::Field(x, _)
+            | Expr::ArrayLen(x)
+            | Expr::Unary(_, x)
+            | Expr::Cast(_, x)
+            | Expr::As(x, _)
+            | Expr::Is(x, _)
+            | Expr::Await(x)
+            | Expr::IsPattern(x, _, _)
+            | Expr::NewArr { len: x, .. } => expr_has_name(x, target_temp, name),
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                expr_has_name(a, target_temp, name) || expr_has_name(b, target_temp, name)
+            }
+            Expr::Ternary(c, a, b) => {
+                expr_has_name(c, target_temp, name)
+                    || expr_has_name(a, target_temp, name)
+                    || expr_has_name(b, target_temp, name)
+            }
+            Expr::Call { target: t, args, .. } => {
+                t.as_deref().is_some_and(|x| expr_has_name(x, target_temp, name))
+                    || args.iter().any(|a| expr_has_name(a, target_temp, name))
+            }
+            Expr::NewObj { args, .. } | Expr::ArrayInit { elems: args, .. } => {
+                args.iter().any(|a| expr_has_name(a, target_temp, name))
+            }
+            _ => false,
+        }
+    }
+    for s in stmts {
+        let hit = match s {
+            Stmt::Assign { lhs, rhs, .. } => {
+                expr_has_name(lhs, &target_temp, name) || expr_has_name(rhs, &target_temp, name)
+            }
+            Stmt::Expr { expr, .. } | Stmt::YieldReturn { val: expr, .. } => {
+                expr_has_name(expr, &target_temp, name)
+            }
+            Stmt::Return { val, .. } | Stmt::Throw { val, .. } => val
+                .as_ref()
+                .is_some_and(|e| expr_has_name(e, &target_temp, name)),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                expr_has_name(cond, &target_temp, name)
+                    || stmts_mention_temp_or_var(then_body, name)
+                    || stmts_mention_temp_or_var(else_body, name)
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+                expr_has_name(cond, &target_temp, name) || stmts_mention_temp_or_var(body, name)
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                init.as_deref()
+                    .is_some_and(|st| stmts_mention_temp_or_var(std::slice::from_ref(st), name))
+                    || expr_has_name(cond, &target_temp, name)
+                    || step
+                        .as_deref()
+                        .is_some_and(|st| stmts_mention_temp_or_var(std::slice::from_ref(st), name))
+                    || stmts_mention_temp_or_var(body, name)
+            }
+            Stmt::ForEach { iterable, body, .. } => {
+                expr_has_name(iterable, &target_temp, name) || stmts_mention_temp_or_var(body, name)
+            }
+            Stmt::Using { resource, body, .. } => {
+                expr_has_name(resource, &target_temp, name) || stmts_mention_temp_or_var(body, name)
+            }
+            Stmt::Lock { obj, body, .. } => {
+                expr_has_name(obj, &target_temp, name) || stmts_mention_temp_or_var(body, name)
+            }
+            Stmt::Switch {
+                expr,
+                cases,
+                default,
+                ..
+            } => {
+                expr_has_name(expr, &target_temp, name)
+                    || cases.iter().any(|(_, b)| stmts_mention_temp_or_var(b, name))
+                    || stmts_mention_temp_or_var(default, name)
+            }
+            Stmt::Try {
+                body,
+                catches,
+                finally_body,
+                fault_body,
+                ..
+            } => {
+                stmts_mention_temp_or_var(body, name)
+                    || catches
+                        .iter()
+                        .any(|(_, _, _, b)| stmts_mention_temp_or_var(b, name))
+                    || stmts_mention_temp_or_var(finally_body, name)
+                    || stmts_mention_temp_or_var(fault_body, name)
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_cs_char(c: char) -> String {
+    match c {
+        '\\' => "'\\\\'".into(),
+        '\'' => "'\\''".into(),
+        '\0' => "'\\0'".into(),
+        '\x07' => "'\\a'".into(),
+        '\x08' => "'\\b'".into(),
+        '\x0c' => "'\\f'".into(),
+        '\n' => "'\\n'".into(),
+        '\r' => "'\\r'".into(),
+        '\t' => "'\\t'".into(),
+        '\x0b' => "'\\v'".into(),
+        ch if ch.is_control() => format!("'\\u{:04X}'", ch as u32),
+        ch => format!("'{ch}'"),
+    }
+}
+
+fn format_cs_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' => out.push_str("\\0"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0b' => out.push_str("\\v"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Convert open-generic CLR metadata names like ``List`1`` / ``Dictionary`2`` into
+/// valid C# `typeof(List<>)` / `typeof(Dictionary<,>)` syntax.
+fn format_typeof_name(ty: &str) -> String {
+    if let Some((base, arity_s)) = ty.rsplit_once('`')
+        && let Ok(arity) = arity_s.parse::<usize>()
+        && arity >= 1
+    {
+        return format!("{base}<{}>", ",".repeat(arity - 1));
+    }
+    ty.to_string()
+}
+
 pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
     match e {
         Expr::Int(v) => format!("{v}"),
         Expr::Float(v) => format!("{v}"),
         Expr::Bool(b) => if *b { "true" } else { "false" }.into(),
-        Expr::Char(c) => format!("'{}'", c.escape_default()),
-        Expr::Str(s) => format!("{s:?}"),
+        Expr::Char(c) => format_cs_char(*c),
+        Expr::Str(s) => format_cs_string(s),
         Expr::Null => "null".into(),
         Expr::This => "this".into(),
         Expr::Arg(_, n) | Expr::Local(_, n) | Expr::Temp(n) => n.clone(),
@@ -4894,7 +6289,13 @@ pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
                 format!("{}.{f}", format_expr(obj, 15))
             }
         }
-        Expr::StaticField(owner, f) => format!("{owner}.{f}"),
+        Expr::StaticField(owner, f) => {
+            if owner.is_empty() {
+                f.clone()
+            } else {
+                format!("{owner}.{f}")
+            }
+        }
         Expr::Index(arr, idx) => format!("{}[{}]", format_expr(arr, 15), format_expr(idx, 0)),
         Expr::ArrayLen(arr) => format!("{}.Length", format_expr(arr, 15)),
         Expr::Binary(op, a, b) => {
@@ -4971,6 +6372,9 @@ pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
                     || owner.starts_with("Comparison")
                     || owner.starts_with("Converter"))
             {
+                if matches!(t.as_ref(), Expr::Lambda { .. }) {
+                    return format!("(({owner})({}))({})", format_expr(t, 0), arg_str.join(", "));
+                }
                 return format!("{}({})", format_expr(t, 15), arg_str.join(", "));
             }
             if *is_static
@@ -5094,13 +6498,16 @@ pub(crate) fn format_expr(e: &Expr, parent_prec: u8) -> String {
                     InterpPart::Expr(ex) => {
                         let _ = write!(s, "{{{}}}", format_expr(ex, 0));
                     }
+                    InterpPart::Formatted(ex, fmt) => {
+                        let _ = write!(s, "{{{}:{fmt}}}", format_expr(ex, 0));
+                    }
                 }
             }
             s.push('"');
             s
         }
         Expr::FieldToken(tok) => format!("fieldof(0x{:08x})", tok.0),
-        Expr::TypeOf(ty) => format!("typeof({ty})"),
+        Expr::TypeOf(ty) => format!("typeof({})", format_typeof_name(ty)),
         Expr::SizeOf(ty) => format!("sizeof({ty})"),
         Expr::Default(ty) => format!("default({ty})"),
         Expr::Ternary(c, a, b) => {

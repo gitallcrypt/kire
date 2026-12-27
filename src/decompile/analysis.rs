@@ -856,9 +856,12 @@ fn finish(
             ir::Loc::Reg(r) => Some(r),
             _ => None,
         };
-        if let Some((a, b)) = super::passes::pair_locs(p, int, fret) {
+        let arm32 = matches!(obj.arch, Arch::Arm);
+        if let Some((a, b)) = super::passes::pair_locs(p, int, fret, arm32) {
             s.ret = Some(a);
             s.ret2 = Some(b);
+        } else if let [l] = super::passes::part_regs(&p.ret_parts, int, fret, arm32)[..] {
+            s.ret = Some(l);
         }
     } else if voided && s.ret.is_some() {
         s.ret = None;
@@ -876,7 +879,7 @@ fn finish(
             {
                 let c = if wide { "wchar_t" } else { "char" };
                 *ty = Some(super::proto::pointer_to(
-                    super::proto::base_type(&format!("const {c}"), ptr),
+                    super::proto::base_type(&format!("const {c}"), ptr).with_wide_chars(ctx.abi.wchar),
                     ptr,
                 ));
             }
@@ -1505,7 +1508,10 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
             // the decompiler takes for read, not the code's result.)
             let readers = cur.values().filter(|(_, f)| f.needs.contains(t)).count();
             let callers = caller_count.get(t).copied().unwrap_or(0).max(readers);
-            if readers < 2 || readers * 3 < callers * 2 {
+            // (A constructor MSVC compiled returns the object: one caller
+            // that uses it is enough.)
+            let constructor = ctx.protos.borrow().get(t).is_some_and(|p| p.ret.is_void() && p.ret.pointee.is_some());
+            if !constructor && (readers < 2 || readers * 3 < callers * 2) {
                 continue;
             }
             let void = ctx
@@ -1682,7 +1688,7 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
                 {
                     let c = if wide { "wchar_t" } else { "char" };
                     *ty = Some(super::proto::pointer_to(
-                        super::proto::base_type(&format!("const {c}"), ptr),
+                        super::proto::base_type(&format!("const {c}"), ptr).with_wide_chars(ctx.abi.wchar),
                         ptr,
                     ));
                 }

@@ -80,14 +80,41 @@ pub fn decompile_class_with_pool(
         let _ = write!(body_out, "{prefix}record {simple}({})", comps.join(", "));
     } else {
         let mods = format_class_modifiers(cf.access_flags);
-        let _ = write!(body_out, "{mods} {simple}");
+        let class_tparams = cf
+            .signature
+            .as_deref()
+            .and_then(parse_type_params)
+            .map(|(tp, _)| tp)
+            .unwrap_or_default();
+        let _ = write!(body_out, "{mods} {simple}{class_tparams}");
     }
+    let (gen_super, gen_ifaces): (Option<String>, Vec<String>) = cf
+        .signature
+        .as_deref()
+        .and_then(|sig| {
+            let mut s = if sig.starts_with('<') {
+                parse_type_params(sig)?.1
+            } else {
+                sig
+            };
+            let (sup_ty, rest) = parse_generic_type(s)?;
+            s = rest;
+            let mut ifaces = Vec::new();
+            while !s.is_empty() {
+                let (ity, r) = parse_generic_type(s)?;
+                ifaces.push(ity);
+                s = r;
+            }
+            Some((Some(sup_ty), ifaces))
+        })
+        .unwrap_or((None, Vec::new()));
     if let Some(sup) = &cf.super_class
         && sup != "java/lang/Object"
         && sup != "java/lang/Enum"
         && sup != "java/lang/Record"
     {
-        let _ = write!(body_out, " extends {}", short_class_name(sup));
+        let sup_str = gen_super.unwrap_or_else(|| short_class_name(sup));
+        let _ = write!(body_out, " extends {sup_str}");
     }
     if !cf.interfaces.is_empty() {
         let kw = if cf.access_flags & super::ACC_INTERFACE != 0 {
@@ -95,17 +122,49 @@ pub fn decompile_class_with_pool(
         } else {
             "implements"
         };
-        let ifs: Vec<String> = cf.interfaces.iter().map(|i| short_class_name(i)).collect();
+        let ifs: Vec<String> = if gen_ifaces.len() == cf.interfaces.len() {
+            gen_ifaces
+        } else {
+            cf.interfaces.iter().map(|i| short_class_name(i)).collect()
+        };
         let _ = write!(body_out, " {kw} {}", ifs.join(", "));
     }
     body_out.push_str(" {\n");
 
-    // Enum constants header (`RED, GREEN, BLUE;`)
-    let mut enum_consts: Vec<&str> = Vec::new();
+    // Enum constants header (`RED(1, "r"), GREEN(2, "g"), BLUE(4, "b");`)
+    let mut enum_consts: Vec<String> = Vec::new();
     if is_enum {
+        let mut enum_init_args: HashMap<String, String> = HashMap::new();
+        if let Some(clinit) = cf.methods.iter().find(|m| m.name == "<clinit>")
+            && let Some(code) = &clinit.code
+        {
+            let mut s_names = HashMap::new();
+            let mut s_types = HashMap::new();
+            let insns = decode(&code.code);
+            let clines = decompile_body(cf, clinit, &insns, &mut s_names, &mut s_types, &[], pool);
+            for ln in &clines {
+                let t = ln.trim();
+                if let Some((lhs, rhs)) = t.strip_suffix(';').and_then(|s| s.split_once(" = "))
+                    && let Some(lp) = rhs.find('(')
+                    && let Some(rp) = rhs.rfind(')')
+                    && rhs.starts_with("new ")
+                {
+                    let inner = &rhs[lp + 1..rp];
+                    // Strip the first 2 synthetic enum args (`"NAME", ordinal`)
+                    let parts = split_java_args(inner);
+                    if parts.len() > 2 {
+                        enum_init_args.insert(lhs.to_string(), parts[2..].join(", "));
+                    }
+                }
+            }
+        }
         for f in &cf.fields {
             if (f.access_flags & super::ACC_ENUM) != 0 {
-                enum_consts.push(&f.name);
+                if let Some(args) = enum_init_args.get(&f.name) {
+                    enum_consts.push(format!("{}({args})", f.name));
+                } else {
+                    enum_consts.push(f.name.clone());
+                }
             }
         }
         if !enum_consts.is_empty() {
@@ -192,11 +251,15 @@ pub fn decompile_class_with_pool(
         emitted_fields = true;
     }
 
-    // Methods (skipping compiler-generated record/enum boilerplate, empty default ctor, folded `<clinit>`, and inlined `lambda$` helpers)
-    let ctor_count = cf.methods.iter().filter(|m| m.name == "<init>").count();
+    // Methods (skipping compiler-generated synthetic/bridge methods, record/enum boilerplate, empty default ctor, and folded `<clinit>`)
+    let ctor_count = cf
+        .methods
+        .iter()
+        .filter(|m| m.name == "<init>" && (m.access_flags & super::ACC_SYNTHETIC) == 0)
+        .count();
     let mut visible_methods: Vec<&MethodInfo> = Vec::new();
     for m in &cf.methods {
-        if (m.access_flags & super::ACC_SYNTHETIC) != 0 && m.name.starts_with("lambda$") {
+        if (m.access_flags & (super::ACC_SYNTHETIC | super::ACC_BRIDGE)) != 0 {
             continue;
         }
         if folded_clinit && m.name == "<clinit>" {
@@ -231,6 +294,7 @@ pub fn decompile_class_with_pool(
     }
 
     // Nest direct named member inner classes from the JAR/project class pool.
+    let mut nested_imports: BTreeSet<String> = BTreeSet::new();
     if let Some(p) = pool {
         let mut nested_seen: HashSet<&str> = HashSet::new();
         for ic in &cf.inner_classes {
@@ -242,31 +306,53 @@ pub fn decompile_class_with_pool(
                 && !is_synthetic_switchmap_class(inner_cf)
             {
                 body_out.push('\n');
-                let inner_src = decompile_class_with_pool(inner_cf, None);
+                let inner_src = decompile_class_with_pool(inner_cf, pool);
                 // Strip the `// Decompiled...`, `package ...;`, and `import ...;` header from the nested class
-                // and replace its full `Outer$Inner` name with `iname`, indented by 4 spaces.
+                // (preserving its imports on the enclosing outer class), apply `static` from `InnerClasses`,
+                // and replace `Outer$Inner` in both the class header and constructor signatures with `iname`.
                 let full_simple = inner_cf.package_and_simple_name().1;
+                let inner_is_static = (ic.access_flags & ACC_STATIC) != 0
+                    && (inner_cf.access_flags & (super::ACC_INTERFACE | super::ACC_ENUM)) == 0
+                    && inner_cf.record_components.is_empty();
+                let ctor_pat = format!("{full_simple}(");
+                let ctor_rep = format!("{iname}(");
                 let mut started = false;
                 for ln in inner_src.lines() {
                     if !started {
+                        if let Some(imp) = ln.strip_prefix("import ").and_then(|s| s.strip_suffix(';')) {
+                            nested_imports.insert(imp.to_string());
+                            continue;
+                        }
                         if ln.starts_with("// Decompiled")
                             || ln.starts_with("package ")
-                            || ln.starts_with("import ")
                             || ln.trim().is_empty()
                         {
                             continue;
                         }
                         started = true;
-                        let fixed = if ln.contains(&full_simple) {
+                        let mut fixed = if ln.contains(&full_simple) {
                             ln.replacen(&full_simple, iname, 1)
                         } else {
                             ln.to_string()
                         };
+                        if inner_is_static && !fixed.split_whitespace().any(|w| w == "static") {
+                            for kw in ["abstract class ", "final class ", "class "] {
+                                if let Some(pos) = fixed.find(kw) {
+                                    fixed.insert_str(pos, "static ");
+                                    break;
+                                }
+                            }
+                        }
                         let _ = writeln!(body_out, "    {fixed}");
                     } else if ln.trim().is_empty() {
                         body_out.push('\n');
                     } else {
-                        let _ = writeln!(body_out, "    {ln}");
+                        let fixed = if ln.contains(&ctor_pat) {
+                            ln.replace(&ctor_pat, &ctor_rep)
+                        } else {
+                            ln.to_string()
+                        };
+                        let _ = writeln!(body_out, "    {fixed}");
                     }
                 }
             }
@@ -275,7 +361,13 @@ pub fn decompile_class_with_pool(
 
     body_out.push_str("}\n");
 
-    let (imports, shortened_body) = lift_java_imports(pkg.as_deref(), &simple, &body_out);
+    let (mut imports, shortened_body) = lift_java_imports(pkg.as_deref(), &simple, &body_out);
+    for imp in nested_imports {
+        if !imports.contains(&imp) {
+            imports.push(imp);
+        }
+    }
+    imports.sort();
     if !imports.is_empty() {
         for imp in &imports {
             let _ = writeln!(out, "import {imp};");
@@ -356,27 +448,43 @@ fn decompile_method_indented(
     let is_static = (m.access_flags & ACC_STATIC) != 0;
     let is_ctor = m.name == "<init>";
     let is_clinit = m.name == "<clinit>";
-    let (param_types, ret_type) = m
+    let is_enum_ctor = is_ctor && (cf.access_flags & super::ACC_ENUM) != 0;
+    let (method_tparams, param_types, ret_type) = m
         .signature
         .as_deref()
         .and_then(parse_generic_method_signature)
-        .unwrap_or_else(|| parse_method_descriptor(&m.descriptor));
+        .unwrap_or_else(|| {
+            let (ps, r) = parse_method_descriptor(&m.descriptor);
+            (None, ps, r)
+        });
+    // For enum constructors, `javac` prepends synthetic `(String $enum$name, int $enum$ordinal)`
+    // in the JVM descriptor even when `m.signature` omits them!
+    let desc_param_types = parse_method_descriptor(&m.descriptor).0;
+    let raw_param_types = if is_enum_ctor && param_types.len() + 2 == desc_param_types.len() {
+        let mut full = desc_param_types[..2].to_vec();
+        full.extend(param_types);
+        full
+    } else {
+        param_types
+    };
 
-    // Map local slots -> names (ignoring poisoned/illegal LVT entries)
+    // Map local slots -> names (only for parameters / slot 0; body locals use PC-scoped LVT)
     let mut slot_names: HashMap<u16, String> = HashMap::new();
     let mut slot_types: HashMap<u16, String> = HashMap::new();
     let code_len = m.code.as_ref().map(|c| c.code.len() as u32).unwrap_or(0);
     if let Some(code) = &m.code {
         for lv in &code.local_vars {
-            if (lv.start_pc as u32) <= code_len && is_valid_java_ident(&lv.name) {
+            if lv.start_pc == 0 && (lv.start_pc as u32) <= code_len && is_valid_java_ident(&lv.name) {
                 slot_names.entry(lv.index).or_insert_with(|| lv.name.clone());
+                let (ty, _) = parse_field_type(&lv.descriptor);
+                slot_types.entry(lv.index).or_insert(ty);
             }
-            let (ty, _) = parse_field_type(&lv.descriptor);
-            slot_types.entry(lv.index).or_insert(ty);
         }
         // Prefer generic types from `LocalVariableTypeTable` (e.g. `List<Integer>` over raw `List`).
         for lvt in &code.local_var_types {
-            if let Some((gty, _)) = parse_generic_type(&lvt.descriptor) {
+            if lvt.start_pc == 0
+                && let Some((gty, _)) = parse_generic_type(&lvt.descriptor)
+            {
                 slot_types.insert(lvt.index, gty);
             }
         }
@@ -392,7 +500,7 @@ fn decompile_method_indented(
         slot = 1;
     }
     let mut param_decls = Vec::new();
-    for pty in &param_types {
+    for (pidx, pty) in raw_param_types.iter().enumerate() {
         let pname = slot_names
             .entry(slot)
             .or_insert_with(|| {
@@ -403,7 +511,9 @@ fn decompile_method_indented(
             .clone();
         slot_types.entry(slot).or_insert_with(|| pty.clone());
         param_slots.push(slot);
-        param_decls.push(format!("{pty} {pname}"));
+        if !(is_enum_ctor && pidx < 2) {
+            param_decls.push(format!("{pty} {pname}"));
+        }
         slot += java_type_slots(pty);
     }
 
@@ -421,6 +531,9 @@ fn decompile_method_indented(
         let mods = format_member_modifiers(m.access_flags, true);
         if !mods.is_empty() {
             let _ = write!(out, "{mods} ");
+        }
+        if let Some(ref tp) = method_tparams {
+            let _ = write!(out, "{tp} ");
         }
         if is_ctor {
             let (cname, _) = sanitize_java_ident(&simple, "Cls");
@@ -481,7 +594,7 @@ struct BasicBlock {
     start: u32,
     stmts: Vec<Stmt>,
     fallthrough: Option<u32>,
-    out_stack: Vec<String>,
+    out_stack: Vec<(String, Option<String>)>,
 }
 
 fn decompile_body(
@@ -502,6 +615,7 @@ fn decompile_body(
     leaders.insert(insns[0].pc);
     let code_ex = m.code.as_ref().map(|c| c.exception_table.as_slice()).unwrap_or(&[]);
     let lvt = m.code.as_ref().map(|c| c.local_vars.as_slice()).unwrap_or(&[]);
+    let lvtt = m.code.as_ref().map(|c| c.local_var_types.as_slice()).unwrap_or(&[]);
     for ex in code_ex {
         leaders.insert(ex.start_pc as u32);
         leaders.insert(ex.end_pc as u32);
@@ -549,13 +663,58 @@ fn decompile_body(
 
     // 2. Partition instructions into basic blocks and symbolically evaluate each block.
     let handler_pcs: HashSet<u32> = code_ex.iter().map(|e| e.handler_pc as u32).collect();
-    let mut declared_locals: HashSet<u16> = param_slots.iter().copied().collect();
-    if (m.access_flags & ACC_STATIC) == 0 {
-        declared_locals.insert(0);
+    let mut active_names: HashMap<u16, String> = slot_names.clone();
+    let mut active_types: HashMap<u16, String> = slot_types.clone();
+    let mut all_var_types: HashMap<String, String> = HashMap::new();
+    let mut null_object_vars: HashSet<String> = HashSet::new();
+    let mut inferred_null_types: HashMap<String, String> = HashMap::new();
+    let mut declared_names: HashSet<String> = HashSet::new();
+    for &ps in param_slots {
+        if let Some(n) = slot_names.get(&ps) {
+            declared_names.insert(n.clone());
+            if let Some(t) = slot_types.get(&ps) {
+                all_var_types.insert(n.clone(), t.clone());
+            }
+        }
     }
-
+    let param_names: HashSet<String> = declared_names.clone();
+    if (m.access_flags & ACC_STATIC) == 0 {
+        declared_names.insert("this".into());
+    }
+    let mut used_names: HashSet<String> = declared_names.clone();
+    for e in lvt {
+        if is_valid_java_ident(&e.name) {
+            used_names.insert(e.name.clone());
+        }
+    }
+    let lvt_at = |slot: u16, pc: u32| -> Option<&LocalVarEntry> {
+        lvt.iter()
+            .filter(|e| {
+                e.index == slot
+                    && pc >= e.start_pc as u32
+                    && pc < (e.start_pc as u32) + (e.length as u32)
+                    && is_valid_java_ident(&e.name)
+            })
+            .max_by_key(|e| e.start_pc)
+    };
+    let lvt_type_at = |slot: u16, pc: u32| -> Option<String> {
+        if let Some(gt) = lvtt
+            .iter()
+            .filter(|e| {
+                e.index == slot
+                    && pc >= e.start_pc as u32
+                    && pc < (e.start_pc as u32) + (e.length as u32)
+            })
+            .max_by_key(|e| e.start_pc)
+            .and_then(|e| parse_generic_type(&e.descriptor))
+            .map(|(t, _)| t)
+        {
+            return Some(gt);
+        }
+        lvt_at(slot, pc).map(|e| parse_field_type(&e.descriptor).0)
+    };
     let mut blocks: Vec<BasicBlock> = Vec::new();
-    let mut in_stacks: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut in_stacks: HashMap<u32, Vec<(String, Option<String>)>> = HashMap::new();
     let mut i = 0;
     while i < insns.len() {
         let start = insns[i].pc;
@@ -566,8 +725,14 @@ fn decompile_body(
         let slice = &insns[i..end];
         let next_block_pc = insns.get(end).map(|n| n.pc);
 
-        let mut stack: Vec<String> = if handler_pcs.contains(&start) {
-            vec!["ex".to_string()]
+        let mut stack: Vec<(String, Option<String>)> = if handler_pcs.contains(&start) {
+            let ex_ty = code_ex
+                .iter()
+                .find(|e| e.handler_pc as u32 == start)
+                .and_then(|e| e.catch_type.as_deref())
+                .map(short_class_name)
+                .unwrap_or_else(|| "Throwable".into());
+            vec![("ex".to_string(), Some(ex_ty))]
         } else {
             // Check if the previous 3 blocks form a ternary diamond `A (if -> C), B (push v1; goto start), C (push v2 -> start)`:
             // if so, fold them into `(cond ? v1 : v2)` on top of A's preserved outer stack!
@@ -608,14 +773,54 @@ fn decompile_body(
                     if kotlin_ok {
                         st.pop(); // the extra dup'd value consumed by both branches
                     }
-                    let then_v = strip_outer_parens(&b_blk.out_stack.pop().unwrap_or_default());
-                    let else_v = strip_outer_parens(&c_blk.out_stack.pop().unwrap_or_default());
+                    let (then_raw, then_ty) = b_blk.out_stack.pop().unwrap_or_default();
+                    let (else_raw, else_ty) = c_blk.out_stack.pop().unwrap_or_default();
+                    let then_v = strip_outer_parens(&then_raw);
+                    let else_v = strip_outer_parens(&else_raw);
                     let mut expr_cond = simplify_bool_cond(&negate_cond(&cond));
                     // Absorb preceding short-circuit `if (p_cond) goto b_start|c_start` blocks
-                    // into the same boolean condition (`A || B || C`, `A && B`, etc.).
+                    // (and 2-block `&&` clauses `if (!c1) goto cur; if (c2) goto b_start`)
+                    // into the same boolean condition (`A || B || C`, `(A && B) || (C && D)`, etc.).
                     if !kotlin_ok {
                         while blocks.len() >= 2 && blocks.last().unwrap().stmts.is_empty() {
+                            let cur_start = blocks.last().unwrap().start;
                             let prev_idx = blocks.len() - 2;
+                            // Case 1: 2-block `&&` clause `(c1 && c2) || expr_cond` where
+                            // `blocks[prev_idx - 1]` jumps to `cur_start` and `blocks[prev_idx]`
+                            // jumps to `b_start` (or `c_start`).
+                            if blocks.len() >= 3
+                                && blocks[prev_idx].stmts.len() == 1
+                                && let Some(Stmt::IfBranch {
+                                    cond: c2,
+                                    target: t2,
+                                }) = blocks[prev_idx].stmts.first()
+                                && (*t2 == b_start || *t2 == c_start)
+                                && blocks[prev_idx].out_stack.len() == a_depth
+                                && let Some(Stmt::IfBranch {
+                                    cond: c1,
+                                    target: t1,
+                                }) = blocks[prev_idx - 1].stmts.last()
+                                && *t1 == cur_start
+                                && blocks[prev_idx - 1].out_stack.len() == a_depth
+                            {
+                                let to_then = *t2 == b_start;
+                                let c1_s = simplify_bool_cond(&negate_cond(c1));
+                                let c2_s = simplify_bool_cond(c2);
+                                blocks.pop(); // drop empty intermediate block
+                                blocks.pop(); // drop `c2` block
+                                blocks.last_mut().unwrap().stmts.pop(); // remove `c1` IfBranch
+                                let rhs = if expr_cond.contains(" || ") || expr_cond.contains(" && ") {
+                                    format!("({expr_cond})")
+                                } else {
+                                    expr_cond
+                                };
+                                expr_cond = if to_then {
+                                    format!("({c1_s} && {c2_s}) || {rhs}")
+                                } else {
+                                    format!("(!({c1_s} && {c2_s})) && {rhs}")
+                                };
+                                continue;
+                            }
                             let prev_match = match blocks[prev_idx].stmts.last() {
                                 Some(Stmt::IfBranch { cond: p_cond, target })
                                     if (*target == b_start || *target == c_start)
@@ -644,7 +849,8 @@ fn decompile_body(
                         }
                     }
                     let a_blk = blocks.last_mut().unwrap();
-                    st.push(format!("({expr_cond} ? {then_v} : {else_v})"));
+                    let res_ty = then_ty.or(else_ty);
+                    st.push((format!("({expr_cond} ? {then_v} : {else_v})"), res_ty));
                     a_blk.fallthrough = Some(start);
                     Some(st)
                 } else {
@@ -662,7 +868,6 @@ fn decompile_body(
         };
         let mut stmts = Vec::new();
         let mut ends_uncond = false;
-        let mut last_call_ret_ty: Option<String> = None;
 
         let mut j = 0;
         while j < slice.len() {
@@ -670,49 +875,84 @@ fn decompile_body(
             // Pattern: `new Foo; dup; [args...]; invokespecial Foo.<init>` -> handled via pending `new` marker!
             match insn.opcode {
                 0x00 => {} // nop
-                0x01 => stack.push("null".into()),
-                0x02 => stack.push("-1".into()),
-                0x03 => stack.push("0".into()),
-                0x04 => stack.push("1".into()),
-                0x05 => stack.push("2".into()),
-                0x06 => stack.push("3".into()),
-                0x07 => stack.push("4".into()),
-                0x08 => stack.push("5".into()),
-                0x09 => stack.push("0L".into()),
-                0x0a => stack.push("1L".into()),
-                0x0b => stack.push("0.0f".into()),
-                0x0c => stack.push("1.0f".into()),
-                0x0d => stack.push("2.0f".into()),
-                0x0e => stack.push("0.0".into()),
-                0x0f => stack.push("1.0".into()),
+                0x01 => stack.push(("null".into(), None)),
+                0x02 => stack.push(("-1".into(), Some("int".into()))),
+                0x03 => stack.push(("0".into(), Some("int".into()))),
+                0x04 => stack.push(("1".into(), Some("int".into()))),
+                0x05 => stack.push(("2".into(), Some("int".into()))),
+                0x06 => stack.push(("3".into(), Some("int".into()))),
+                0x07 => stack.push(("4".into(), Some("int".into()))),
+                0x08 => stack.push(("5".into(), Some("int".into()))),
+                0x09 => stack.push(("0L".into(), Some("long".into()))),
+                0x0a => stack.push(("1L".into(), Some("long".into()))),
+                0x0b => stack.push(("0.0f".into(), Some("float".into()))),
+                0x0c => stack.push(("1.0f".into(), Some("float".into()))),
+                0x0d => stack.push(("2.0f".into(), Some("float".into()))),
+                0x0e => stack.push(("0.0".into(), Some("double".into()))),
+                0x0f => stack.push(("1.0".into(), Some("double".into()))),
                 0x10 | 0x11 => {
                     if let Operand::Int(v) = insn.operand {
-                        stack.push(v.to_string());
+                        stack.push((v.to_string(), Some("int".into())));
                     }
                 }
                 0x12..=0x14 => {
                     if let Operand::Cp(idx) = insn.operand {
-                        stack.push(cf.format_cp_literal(idx));
+                        let cty = match cf.constant_pool.get(idx as usize) {
+                            Some(CpEntry::Integer(_)) => Some("int".into()),
+                            Some(CpEntry::Float(_)) => Some("float".into()),
+                            Some(CpEntry::Long(_)) => Some("long".into()),
+                            Some(CpEntry::Double(_)) => Some("double".into()),
+                            Some(CpEntry::String(_)) => Some("String".into()),
+                            Some(CpEntry::Class(_)) => Some("Class<?>".into()),
+                            _ => None,
+                        };
+                        stack.push((cf.format_cp_literal(idx), cty));
                     }
                 }
-                0x15..=0x19 => {
-                    if let Operand::Local(slot) = insn.operand {
-                        stack.push(local_name_at(slot, insn.pc, lvt, slot_names));
-                    }
-                }
-                0x1a..=0x2d => {
-                    let slot = ((insn.opcode - 0x1a) % 4) as u16;
-                    stack.push(local_name_at(slot, insn.pc, lvt, slot_names));
+                0x15..=0x2d => {
+                    let slot = if insn.opcode <= 0x19 {
+                        match insn.operand {
+                            Operand::Local(s) => s,
+                            _ => 0,
+                        }
+                    } else {
+                        ((insn.opcode - 0x1a) % 4) as u16
+                    };
+                    let (lname, lty) = if let Some(e) = lvt_at(slot, insn.pc) {
+                        (e.name.clone(), lvt_type_at(slot, insn.pc))
+                    } else if let Some(an) = active_names.get(&slot) {
+                        (an.clone(), active_types.get(&slot).cloned())
+                    } else {
+                        (
+                            local_name_at(slot, insn.pc, lvt, slot_names),
+                            slot_types.get(&slot).cloned(),
+                        )
+                    };
+                    stack.push((lname, lty));
                 }
                 0x2e..=0x35 => {
-                    let idx_e = pop(&mut stack);
-                    let arr_e = pop(&mut stack);
-                    if let Some(ct) = last_call_ret_ty.take()
-                        && let Some(elem_ty) = ct.strip_suffix("[]")
-                    {
-                        last_call_ret_ty = Some(elem_ty.to_string());
-                    }
-                    stack.push(format!("{arr_e}[{idx_e}]"));
+                    let idx_e = pop_e(&mut stack);
+                    let (arr_e, arr_ty) = pop_s(&mut stack);
+                    let elem_ty = match insn.opcode {
+                        0x2e => Some("int".into()),
+                        0x2f => Some("long".into()),
+                        0x30 => Some("float".into()),
+                        0x31 => Some("double".into()),
+                        0x32 => arr_ty
+                            .as_deref()
+                            .and_then(|t| t.strip_suffix("[]"))
+                            .map(str::to_string),
+                        0x33 => {
+                            if arr_ty.as_deref() == Some("boolean[]") {
+                                Some("boolean".into())
+                            } else {
+                                Some("byte".into())
+                            }
+                        }
+                        0x34 => Some("char".into()),
+                        _ => Some("short".into()),
+                    };
+                    stack.push((format!("{arr_e}[{idx_e}]"), elem_ty));
                 }
                 0x36..=0x4e => {
                     let (slot, inferred_ty) = if insn.opcode <= 0x3a {
@@ -740,34 +980,63 @@ fn decompile_body(
                         };
                         (s, ty)
                     };
-                    let val = strip_outer_parens(&pop(&mut stack));
-                    let call_ty = last_call_ret_ty.take();
-                    let inferred_final = if inferred_ty == "Object"
-                        && let Some(ct) = call_ty.as_deref()
-                        && ct != "void"
-                    {
-                        ct
+                    let (val_raw, val_ty) = pop_s(&mut stack);
+                    let val = strip_outer_parens(&val_raw);
+                    let store_end_pc = slice
+                        .get(j + 1)
+                        .map(|n| n.pc)
+                        .or(next_block_pc)
+                        .unwrap_or(insn.pc + 2);
+                    let (name, ty_owned) = if let Some(e) = lvt_at(slot, store_end_pc) {
+                        let ty = lvt_type_at(slot, store_end_pc)
+                            .unwrap_or_else(|| inferred_ty.to_string());
+                        (e.name.clone(), ty)
                     } else {
-                        inferred_ty
+                        let inferred_final = if inferred_ty == "Object" {
+                            val_ty
+                                .as_deref()
+                                .filter(|t| *t != "void" && *t != "null")
+                                .unwrap_or("Object")
+                                .to_string()
+                        } else if inferred_ty == "int"
+                            && let Some(vt) = val_ty.as_deref()
+                            && matches!(vt, "boolean" | "byte" | "char" | "short")
+                        {
+                            vt.to_string()
+                        } else {
+                            inferred_ty.to_string()
+                        };
+                        // Reuse the slot's active synthetic variable only when its type matches
+                        // (so loop accumulators like `n2 = n2 + n3` stay one variable while a
+                        // reused slot holding a different type gets its own clean declaration).
+                        let reuse_existing = active_names.get(&slot).and_then(|an| {
+                            let same_ty = active_types
+                                .get(&slot)
+                                .is_some_and(|at| at == &inferred_final);
+                            if same_ty && !lvt.iter().any(|e| e.name == *an) {
+                                Some(an.clone())
+                            } else {
+                                None
+                            }
+                        });
+                        let nm = if let Some(existing) = reuse_existing {
+                            existing
+                        } else {
+                            let tname = type_based_var_name(&inferred_final, &used_names);
+                            used_names.insert(tname.clone());
+                            tname
+                        };
+                        (nm, inferred_final)
                     };
-                    let ty_for_slot = slot_types
-                        .get(&slot)
-                        .map(String::as_str)
-                        .unwrap_or(inferred_final);
-                    // When LVT is stripped, assign a descriptive type-based name on first store.
-                    if !slot_names.contains_key(&slot) && !has_valid_lvt_at(slot, insn.pc, lvt) {
-                        let used: HashSet<String> = slot_names.values().cloned().collect();
-                        let tname = type_based_var_name(ty_for_slot, &used);
-                        slot_names.insert(slot, tname);
-                    }
-                    let name = local_name_at(slot, insn.pc, lvt, slot_names);
-                    let val = coerce_java_arg(&val, ty_for_slot);
-                    if declared_locals.insert(slot) {
-                        let ty = slot_types
-                            .get(&slot)
-                            .cloned()
-                            .unwrap_or_else(|| inferred_final.to_string());
-                        stmts.push(Stmt::Line(format!("{ty} {name} = {val};")));
+                    active_names.insert(slot, name.clone());
+                    active_types.insert(slot, ty_owned.clone());
+                    all_var_types.entry(name.clone()).or_insert_with(|| ty_owned.clone());
+                    let val = coerce_java_arg(&val, &ty_owned);
+                    if declared_names.insert(name.clone()) {
+                        if ty_owned == "Object" && val == "null" {
+                            null_object_vars.insert(name.clone());
+                        }
+                        stmts.push(Stmt::Line(format!("{ty_owned} {name} = {val};")));
                     } else if let Some(rhs) = val.strip_prefix(&format!("{name} + ")) {
                         stmts.push(Stmt::Line(format!("{name} += {rhs};")));
                     } else if let Some(rhs) = val.strip_prefix(&format!("{name} - ")) {
@@ -777,17 +1046,19 @@ fn decompile_body(
                     }
                 }
                 0x4f..=0x56 => {
-                    let val = strip_outer_parens(&pop(&mut stack));
-                    let idx_e = pop(&mut stack);
-                    let arr_e = pop(&mut stack);
+                    let val = strip_outer_parens(&pop_e(&mut stack));
+                    let idx_e = pop_e(&mut stack);
+                    let arr_e = pop_e(&mut stack);
                     // Fold inline array initializer: `new T[N]; dup; iconst_0; v0; *astore; dup; iconst_1; v1; *astore ...`
                     if arr_e.starts_with("new ")
                         && (arr_e.ends_with(']') || arr_e.ends_with('}'))
-                        && stack.last().is_some_and(|s| s == &arr_e)
+                        && stack.last().is_some_and(|(s, _)| s == &arr_e)
                         && idx_e.parse::<usize>().is_ok()
                     {
                         let elem = if insn.opcode == 0x55 {
                             coerce_java_arg(&val, "char")
+                        } else if insn.opcode == 0x54 && arr_e.starts_with("new boolean[") {
+                            coerce_java_arg(&val, "boolean")
                         } else {
                             val
                         };
@@ -798,7 +1069,7 @@ fn decompile_body(
                         } else {
                             format!("{}, {elem}}}", &arr_e[..arr_e.len() - 1])
                         };
-                        if let Some(top) = stack.last_mut() {
+                        if let Some((top, _)) = stack.last_mut() {
                             *top = updated;
                         }
                     } else {
@@ -821,13 +1092,13 @@ fn decompile_body(
                 }
                 0x57 => {
                     // pop: if it looks like a call with side effects, keep it as a statement
-                    let v = pop(&mut stack);
+                    let v = pop_e(&mut stack);
                     if v.contains('(') {
                         stmts.push(Stmt::Line(format!("{v};")));
                     }
                 }
                 0x58 => {
-                    let v = pop(&mut stack);
+                    let v = pop_e(&mut stack);
                     if v.contains('(') {
                         stmts.push(Stmt::Line(format!("{v};")));
                     }
@@ -859,9 +1130,12 @@ fn decompile_body(
                 }
                 0x5c => {
                     // dup2: duplicate top 2 category-1 items (e.g. `arr[i]++`), or top 1 if long/double
-                    let is_cat2 = stack
-                        .last()
-                        .is_some_and(|s| s.ends_with('L') || s.starts_with("(long)") || s.starts_with("(double)"));
+                    let is_cat2 = stack.last().is_some_and(|(s, ty)| {
+                        matches!(ty.as_deref(), Some("long" | "double"))
+                            || s.ends_with('L')
+                            || s.starts_with("(long)")
+                            || s.starts_with("(double)")
+                    });
                     if !is_cat2 && stack.len() >= 2 {
                         let a = stack[stack.len() - 2].clone();
                         let b = stack[stack.len() - 1].clone();
@@ -896,8 +1170,8 @@ fn decompile_body(
                 }
                 // Binary arithmetic & bitwise (with constant folding for obfuscated integer expressions)
                 0x60..=0x73 | 0x78..=0x83 => {
-                    let b = pop(&mut stack);
-                    let a = pop(&mut stack);
+                    let b = pop_e(&mut stack);
+                    let a = pop_e(&mut stack);
                     let op = match insn.opcode {
                         0x60..=0x63 => "+",
                         0x64..=0x67 => "-",
@@ -915,41 +1189,64 @@ fn decompile_body(
                         insn.opcode,
                         0x61 | 0x65 | 0x69 | 0x6d | 0x71 | 0x79 | 0x7b | 0x7d | 0x7f | 0x81 | 0x83
                     );
-                    if let Some(folded) = fold_const_binop(&a, op, &b, is_long) {
-                        stack.push(folded);
+                    let res_ty = if is_long {
+                        "long"
+                    } else if matches!(insn.opcode, 0x62 | 0x66 | 0x6a | 0x6e | 0x72) {
+                        "float"
+                    } else if matches!(insn.opcode, 0x63 | 0x67 | 0x6b | 0x6f | 0x73) {
+                        "double"
                     } else {
-                        stack.push(format!("({a} {op} {b})"));
+                        "int"
+                    };
+                    if let Some(folded) = fold_const_binop(&a, op, &b, is_long) {
+                        stack.push((folded, Some(res_ty.into())));
+                    } else {
+                        stack.push((format!("({a} {op} {b})"), Some(res_ty.into())));
                     }
                 }
                 0x74..=0x77 => {
-                    let a = pop(&mut stack);
+                    let (a, a_ty) = pop_s(&mut stack);
                     if insn.opcode == 0x74
                         && let Ok(n) = strip_outer_parens(&a).parse::<i32>()
                     {
-                        stack.push(n.wrapping_neg().to_string());
+                        stack.push((n.wrapping_neg().to_string(), Some("int".into())));
                     } else if insn.opcode == 0x75
                         && let Some(s) = strip_outer_parens(&a).strip_suffix('L')
                         && let Ok(n) = s.parse::<i64>()
                     {
-                        stack.push(format!("{}L", n.wrapping_neg()));
+                        stack.push((format!("{}L", n.wrapping_neg()), Some("long".into())));
                     } else {
-                        stack.push(format!("-{a}"));
+                        stack.push((format!("-{a}"), a_ty));
                     }
                 }
                 0x84 => {
                     if let Operand::Iinc(slot, delta) = insn.operand {
-                        let name = local_name_at(slot, insn.pc, lvt, slot_names);
-                        let line = match delta {
-                            1 => format!("{name}++;"),
-                            -1 => format!("{name}--;"),
-                            d if d > 0 => format!("{name} += {d};"),
-                            d => format!("{name} -= {};", -d),
-                        };
-                        stmts.push(Stmt::Line(line));
+                        let name = lvt_at(slot, insn.pc)
+                            .map(|e| e.name.clone())
+                            .or_else(|| active_names.get(&slot).cloned())
+                            .unwrap_or_else(|| local_name_at(slot, insn.pc, lvt, slot_names));
+                        if (delta == 1 || delta == -1)
+                            && let Some((top, _)) = stack.last_mut()
+                            && strip_outer_parens(top) == name
+                        {
+                            *top = if delta == 1 {
+                                format!("{name}++")
+                            } else {
+                                format!("{name}--")
+                            };
+                        } else {
+                            let line = match delta {
+                                1 => format!("{name}++;"),
+                                -1 => format!("{name}--;"),
+                                d if d > 0 => format!("{name} += {d};"),
+                                d => format!("{name} -= {};", -d),
+                            };
+                            stmts.push(Stmt::Line(line));
+                        }
                     }
                 }
                 0x85..=0x93 => {
-                    let a = pop(&mut stack);
+                    let a = pop_e(&mut stack);
                     let ty = match insn.opcode {
                         0x85 | 0x8c | 0x8f => "long",
                         0x86 | 0x89 | 0x90 => "float",
@@ -959,12 +1256,12 @@ fn decompile_body(
                         0x92 => "char",
                         _ => "short",
                     };
-                    stack.push(format!("({ty}) {a}"));
+                    stack.push((format!("({ty}) {a}"), Some(ty.into())));
                 }
                 // lcmp / fcmpl / fcmpg / dcmpl / dcmpg fused with following ifXX
                 0x94..=0x98 => {
-                    let b = pop(&mut stack);
-                    let a = pop(&mut stack);
+                    let b = pop_e(&mut stack);
+                    let a = pop_e(&mut stack);
                     if let Some(next) = slice.get(j + 1)
                         && (0x99..=0x9e).contains(&next.opcode)
                         && let Operand::Branch(target) = next.operand
@@ -984,11 +1281,11 @@ fn decompile_body(
                         j += 2;
                         continue;
                     }
-                    stack.push(format!("Long.compare({a}, {b})"));
+                    stack.push((format!("Long.compare({a}, {b})"), Some("int".into())));
                 }
                 // Single-operand branches against 0
                 0x99..=0x9e => {
-                    let a = pop(&mut stack);
+                    let (a, a_ty) = pop_s(&mut stack);
                     let cmp = match insn.opcode {
                         0x99 => "==",
                         0x9a => "!=",
@@ -998,16 +1295,20 @@ fn decompile_body(
                         _ => "<=",
                     };
                     if let Operand::Branch(target) = insn.operand {
-                        stmts.push(Stmt::IfBranch {
-                            cond: format!("{a} {cmp} 0"),
-                            target,
-                        });
+                        let cond = if a_ty.as_deref() == Some("boolean") && insn.opcode == 0x99 {
+                            negate_cond(&strip_outer_parens(&a))
+                        } else if a_ty.as_deref() == Some("boolean") && insn.opcode == 0x9a {
+                            strip_outer_parens(&a)
+                        } else {
+                            format!("{a} {cmp} 0")
+                        };
+                        stmts.push(Stmt::IfBranch { cond, target });
                     }
                 }
                 // Two-operand branches
                 0x9f..=0xa6 => {
-                    let b = pop(&mut stack);
-                    let a = pop(&mut stack);
+                    let b = pop_e(&mut stack);
+                    let a = pop_e(&mut stack);
                     let cmp = match insn.opcode {
                         0x9f | 0xa5 => "==",
                         0xa0 | 0xa6 => "!=",
@@ -1030,7 +1331,7 @@ fn decompile_body(
                     }
                 }
                 0xaa => {
-                    let expr = pop(&mut stack);
+                    let expr = pop_e(&mut stack);
                     if let Operand::TableSwitch {
                         default_pc,
                         low,
@@ -1052,7 +1353,7 @@ fn decompile_body(
                     }
                 }
                 0xab => {
-                    let expr = pop(&mut stack);
+                    let expr = pop_e(&mut stack);
                     if let Operand::LookupSwitch { default_pc, pairs } = &insn.operand {
                         stmts.push(Stmt::Switch {
                             expr,
@@ -1063,7 +1364,7 @@ fn decompile_body(
                     }
                 }
                 0xac..=0xb0 => {
-                    let v = strip_outer_parens(&pop(&mut stack));
+                    let v = strip_outer_parens(&pop_e(&mut stack));
                     let v = if insn.opcode == 0xac {
                         let rty = parse_method_descriptor(&m.descriptor).1;
                         coerce_java_arg(&v, &rty)
@@ -1080,47 +1381,87 @@ fn decompile_body(
                 0xb2 => {
                     // getstatic
                     if let Operand::Cp(idx) = insn.operand
-                        && let Some((owner, name, _)) = cp_member_ref(&cf.constant_pool, idx)
+                        && let Some((owner, name, desc)) = cp_member_ref(&cf.constant_pool, idx)
                     {
+                        let fty = Some(parse_field_type(&desc).0);
                         if owner == cf.this_class {
-                            stack.push(name);
+                            stack.push((name, fty));
                         } else {
-                            stack.push(format!("{}.{name}", short_class_name(&owner)));
+                            stack.push((format!("{}.{name}", short_class_name(&owner)), fty));
                         }
                     }
                 }
                 0xb3 => {
                     // putstatic
-                    let val = strip_outer_parens(&pop(&mut stack));
+                    let val = strip_outer_parens(&pop_e(&mut stack));
                     if let Operand::Cp(idx) = insn.operand
-                        && let Some((owner, name, _)) = cp_member_ref(&cf.constant_pool, idx)
+                        && let Some((owner, name, desc)) = cp_member_ref(&cf.constant_pool, idx)
                     {
+                        let fty = parse_field_type(&desc).0;
+                        let val = coerce_java_arg(&val, &fty);
                         let lhs = if owner == cf.this_class {
                             name
                         } else {
                             format!("{}.{name}", short_class_name(&owner))
                         };
-                        stmts.push(Stmt::Line(format_assign(&lhs, &val)));
+                        if !fold_stack_inc_dec(&mut stack, &lhs, &val) {
+                            stmts.push(Stmt::Line(format_assign(&lhs, &val)));
+                        }
                     }
                 }
                 0xb4 => {
                     // getfield
-                    let obj = wrap_receiver(&pop(&mut stack));
+                    let raw_obj = pop_e(&mut stack);
+                    let obj = wrap_receiver(&raw_obj);
                     if let Operand::Cp(idx) = insn.operand
-                        && let Some((_, name, _)) = cp_member_ref(&cf.constant_pool, idx)
+                        && let Some((owner, name, desc)) = cp_member_ref(&cf.constant_pool, idx)
                     {
-                        stack.push(format!("{obj}.{name}"));
+                        if owner != "java/lang/Object" && null_object_vars.contains(&raw_obj) {
+                            inferred_null_types
+                                .entry(raw_obj)
+                                .or_insert_with(|| short_class_name(&owner));
+                        }
+                        let fty = Some(parse_field_type(&desc).0);
+                        stack.push((format!("{obj}.{name}"), fty));
                     }
                 }
                 0xb5 => {
                     // putfield
-                    let val = strip_outer_parens(&pop(&mut stack));
-                    let obj = wrap_receiver(&pop(&mut stack));
+                    let (val_raw, val_ty) = pop_s(&mut stack);
+                    let val = strip_outer_parens(&val_raw);
+                    let raw_obj = pop_e(&mut stack);
+                    let obj = wrap_receiver(&raw_obj);
                     if let Operand::Cp(idx) = insn.operand
-                        && let Some((_, name, _)) = cp_member_ref(&cf.constant_pool, idx)
+                        && let Some((owner, name, desc)) = cp_member_ref(&cf.constant_pool, idx)
                     {
+                        if owner != "java/lang/Object" && null_object_vars.contains(&raw_obj) {
+                            inferred_null_types
+                                .entry(raw_obj)
+                                .or_insert_with(|| short_class_name(&owner));
+                        }
+                        let fty = parse_field_type(&desc).0;
+                        let mut val = coerce_java_arg(&val, &fty);
+                        // Restore erased unchecked generic casts (e.g. `JsonHandler<?, ?>` -> `JsonHandler<Object, Object>`)
+                        if owner == cf.this_class
+                            && let Some(vt) = val_ty.as_deref()
+                            && vt.contains('<')
+                            && let Some(fgty) = cf
+                                .fields
+                                .iter()
+                                .find(|f| f.name == name)
+                                .and_then(|f| f.signature.as_deref())
+                                .and_then(parse_generic_type)
+                                .map(|(t, _)| t)
+                            && fgty.contains('<')
+                            && fgty != vt
+                            && fgty.split('<').next() == vt.split('<').next()
+                        {
+                            val = format!("({fgty}) {val}");
+                        }
                         let lhs = format!("{obj}.{name}");
-                        stmts.push(Stmt::Line(format_assign(&lhs, &val)));
+                        if !fold_stack_inc_dec(&mut stack, &lhs, &val) {
+                            stmts.push(Stmt::Line(format_assign(&lhs, &val)));
+                        }
                     }
                 }
                 0xb6..=0xb9 => {
@@ -1131,16 +1472,81 @@ fn decompile_body(
                         _ => 0,
                     };
                     if let Some((owner, name, desc)) = cp_member_ref(&cf.constant_pool, cp_idx) {
-                        let (ptys, rty) = parse_method_descriptor(&desc);
-                        let mut args: Vec<String> = (0..ptys.len())
-                            .map(|_| strip_outer_parens(&pop(&mut stack)))
+                        let (ptys, mut rty) = parse_method_descriptor(&desc);
+                        let mut arg_pairs: Vec<(String, Option<String>)> = (0..ptys.len())
+                            .map(|_| {
+                                let (e, t) = pop_s(&mut stack);
+                                (strip_outer_parens(&e), t)
+                            })
                             .collect();
-                        args.reverse();
-                        for (arg, pty) in args.iter_mut().zip(ptys.iter()) {
-                            *arg = coerce_java_arg(arg, pty);
+                        arg_pairs.reverse();
+                        let args: Vec<String> = arg_pairs
+                            .iter()
+                            .zip(ptys.iter())
+                            .map(|((a, _), pty)| coerce_java_arg(a, pty))
+                            .collect();
+                        // Preserve generic element type for `Arrays.asList(new T[]{...})` in stripped chunks.
+                        if insn.opcode == 0xb8
+                            && owner == "java/util/Arrays"
+                            && name == "asList"
+                            && let Some((_, Some(arg0_ty))) = arg_pairs.first()
+                            && let Some(elem_ty) = arg0_ty.strip_suffix("[]")
+                        {
+                            rty = format!("List<{elem_ty}>");
                         }
 
                         if insn.opcode == 0xb8 {
+                            // Inline Java 8 synthetic `access$NNN` field-accessor bridge methods
+                            // (e.g. `Member.access$000(member)` -> `member.name`).
+                            if name.starts_with("access$")
+                                && let Some(tcf) = if owner == cf.this_class {
+                                    Some(cf)
+                                } else {
+                                    pool.and_then(|p| p.get(owner.as_str()).copied())
+                                }
+                                && let Some(am) = tcf
+                                    .methods
+                                    .iter()
+                                    .find(|am| am.name == name && am.descriptor == desc)
+                                && let Some(acode) = &am.code
+                            {
+                                let ainsns = decode(&acode.code);
+                                // Instance field getter: `aload_0; getfield F; *return`
+                                if args.len() == 1
+                                    && ainsns.len() == 3
+                                    && ainsns[0].opcode == 0x2a
+                                    && ainsns[1].opcode == 0xb4
+                                    && matches!(ainsns[2].opcode, 0xac..=0xb0)
+                                    && let Operand::Cp(fidx) = ainsns[1].operand
+                                    && let Some((_, fname, _)) =
+                                        cp_member_ref(&tcf.constant_pool, fidx)
+                                {
+                                    stack.push((
+                                        format!("{}.{fname}", wrap_receiver(&args[0])),
+                                        Some(rty),
+                                    ));
+                                    j += 1;
+                                    continue;
+                                }
+                                // Static field getter: `getstatic F; *return`
+                                if args.is_empty()
+                                    && ainsns.len() == 2
+                                    && ainsns[0].opcode == 0xb2
+                                    && matches!(ainsns[1].opcode, 0xac..=0xb0)
+                                    && let Operand::Cp(fidx) = ainsns[0].operand
+                                    && let Some((fowner, fname, _)) =
+                                        cp_member_ref(&tcf.constant_pool, fidx)
+                                {
+                                    let expr = if fowner == cf.this_class {
+                                        fname
+                                    } else {
+                                        format!("{}.{fname}", short_class_name(&fowner))
+                                    };
+                                    stack.push((expr, Some(rty)));
+                                    j += 1;
+                                    continue;
+                                }
+                            }
                             // invokestatic — check if this is an obfuscated string decoder
                             // (either in the same class or a sibling class in the same JAR/project)
                             let target_cf = if owner == cf.this_class && name != m.name {
@@ -1161,8 +1567,7 @@ fn decompile_body(
                                     &m.name,
                                 )
                             {
-                                last_call_ret_ty = Some("String".into());
-                                stack.push(decrypted);
+                                stack.push((decrypted, Some("String".into())));
                                 j += 1;
                                 continue;
                             }
@@ -1174,16 +1579,15 @@ fn decompile_body(
                             if rty == "void" {
                                 stmts.push(Stmt::Line(format!("{call};")));
                             } else {
-                                last_call_ret_ty = Some(rty.clone());
-                                stack.push(call);
+                                stack.push((call, Some(rty)));
                             }
                         } else {
-                            let recv = pop(&mut stack);
+                            let recv = pop_e(&mut stack);
                             if insn.opcode == 0xb7 && name == "<init>" {
                                 // Collapse `new Foo` + `dup` + `<init>` -> `new Foo(args)`
                                 if let Some(new_cls) = recv.strip_prefix("/*new*/") {
                                     // Pop the duplicated `/*new*/Cls` if present on top of stack
-                                    if stack.last().is_some_and(|s| s == &recv) {
+                                    if stack.last().is_some_and(|(s, _)| s == &recv) {
                                         stack.pop();
                                         let short_cls = short_class_name(new_cls);
                                         if let Some(anon_cf) =
@@ -1192,20 +1596,39 @@ fn decompile_body(
                                             && let Some(inlined) =
                                                 format_anonymous_class(anon_cf, &args, pool)
                                         {
-                                            last_call_ret_ty = Some(
-                                                anon_cf
-                                                    .interfaces
-                                                    .first()
-                                                    .or(anon_cf.super_class.as_ref())
-                                                    .map(|s| short_class_name(s))
-                                                    .unwrap_or(short_cls),
-                                            );
-                                            stack.push(inlined);
+                                            let anon_ty = anon_cf
+                                                .interfaces
+                                                .first()
+                                                .or(anon_cf.super_class.as_ref())
+                                                .map(|s| short_class_name(s))
+                                                .unwrap_or(short_cls);
+                                            stack.push((inlined, Some(anon_ty)));
                                         } else {
-                                            last_call_ret_ty = Some(short_cls.clone());
-                                            stack.push(format!(
-                                                "new {short_cls}({})",
-                                                args.join(", ")
+                                            // Strip trailing synthetic `null` marker arg added by javac for private nested-class bridge ctors.
+                                            let ctor_args: Vec<&str> = if args.last().map(String::as_str) == Some("null")
+                                                && ptys.last().is_some_and(|t| {
+                                                    t.rsplit_once('.').is_some_and(|(_, s)| {
+                                                        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+                                                    })
+                                                })
+                                            {
+                                                args[..args.len() - 1].iter().map(String::as_str).collect()
+                                            } else {
+                                                args.iter().map(String::as_str).collect()
+                                            };
+                                            let is_generic_cls = (new_cls == cf.this_class
+                                                && cf.signature.as_deref().is_some_and(|s| s.starts_with('<')))
+                                                || pool
+                                                    .and_then(|p| p.get(new_cls).copied())
+                                                    .is_some_and(|ncf| {
+                                                        ncf.signature
+                                                            .as_deref()
+                                                            .is_some_and(|s| s.starts_with('<'))
+                                                    });
+                                            let diamond = if is_generic_cls { "<>" } else { "" };
+                                            stack.push((
+                                                format!("new {short_cls}{diamond}({})", ctor_args.join(", ")),
+                                                Some(short_cls),
                                             ));
                                         }
                                     } else {
@@ -1221,8 +1644,8 @@ fn decompile_body(
                                             "this({});",
                                             args.join(", ")
                                         )));
-                                    } else if !args.is_empty()
-                                        || owner != "java/lang/Object"
+                                    } else if owner != "java/lang/Enum"
+                                        && (!args.is_empty() || owner != "java/lang/Object")
                                     {
                                         stmts.push(Stmt::Line(format!(
                                             "super({});",
@@ -1244,15 +1667,21 @@ fn decompile_body(
                                     && is_unbox_call(&owner, &name)
                                     && is_plain_ident(&recv)
                                 {
-                                    last_call_ret_ty = Some(rty.clone());
-                                    stack.push(recv);
+                                    stack.push((recv, Some(rty)));
                                 } else if owner == "java/lang/StringBuilder"
                                     && name == "toString"
                                     && args.is_empty()
                                     && let Some(concat) = collapse_string_builder(&recv)
                                 {
-                                    stack.push(concat);
+                                    stack.push((concat, Some("String".into())));
                                 } else {
+                                    if owner != "java/lang/Object"
+                                        && null_object_vars.contains(&recv)
+                                    {
+                                        inferred_null_types
+                                            .entry(recv.clone())
+                                            .or_insert_with(|| short_class_name(&owner));
+                                    }
                                     let recv_w = wrap_receiver(&recv);
                                     let call = if insn.opcode == 0xb7
                                         && recv == "this"
@@ -1265,8 +1694,7 @@ fn decompile_body(
                                     if rty == "void" {
                                         stmts.push(Stmt::Line(format!("{call};")));
                                     } else {
-                                        last_call_ret_ty = Some(rty.clone());
-                                        stack.push(call);
+                                        stack.push((call, Some(rty)));
                                     }
                                 }
                             }
@@ -1282,14 +1710,14 @@ fn decompile_body(
                     {
                         let (ptys, rty) = parse_method_descriptor(desc);
                         let mut args: Vec<String> = (0..ptys.len())
-                            .map(|_| strip_outer_parens(&pop(&mut stack)))
+                            .map(|_| strip_outer_parens(&pop_e(&mut stack)))
                             .collect();
                         args.reverse();
-                        let expr = format_invokedynamic(cf, *bsm_idx, name, &args);
+                        let expr = format_invokedynamic(cf, *bsm_idx, name, &args, &ptys);
                         if rty == "void" {
                             stmts.push(Stmt::Line(format!("{expr};")));
                         } else {
-                            stack.push(expr);
+                            stack.push((expr, Some(rty)));
                         }
                     }
                 }
@@ -1297,67 +1725,74 @@ fn decompile_body(
                     // new
                     if let Operand::Cp(idx) = insn.operand {
                         let cls = cp_class(&cf.constant_pool, idx).unwrap_or_else(|| "Object".into());
-                        stack.push(format!("/*new*/{cls}"));
+                        stack.push((format!("/*new*/{cls}"), Some(short_class_name(&cls))));
                     }
                 }
                 0xbc => {
-                    let count = strip_outer_parens(&pop(&mut stack));
+                    let count = strip_outer_parens(&pop_e(&mut stack));
                     if let Operand::NewArray(atype) = insn.operand {
-                        stack.push(format!("new {}[{count}]", newarray_type_name(atype)));
+                        let ty = newarray_type_name(atype);
+                        stack.push((format!("new {ty}[{count}]"), Some(format!("{ty}[]"))));
                     }
                 }
                 0xbd => {
-                    let count = strip_outer_parens(&pop(&mut stack));
+                    let count = strip_outer_parens(&pop_e(&mut stack));
                     if let Operand::Cp(idx) = insn.operand {
                         let cls = cp_class(&cf.constant_pool, idx).unwrap_or_else(|| "Object".into());
-                        stack.push(format!("new {}[{count}]", short_class_name(&cls)));
+                        let short = short_class_name(&cls);
+                        stack.push((format!("new {short}[{count}]"), Some(format!("{short}[]"))));
                     }
                 }
                 0xbe => {
-                    let arr = wrap_receiver(&pop(&mut stack));
-                    stack.push(format!("{arr}.length"));
+                    let arr = wrap_receiver(&pop_e(&mut stack));
+                    stack.push((format!("{arr}.length"), Some("int".into())));
                 }
                 0xbf => {
-                    let ex = strip_outer_parens(&pop(&mut stack));
+                    let ex = strip_outer_parens(&pop_e(&mut stack));
                     stmts.push(Stmt::Throw(ex));
                     ends_uncond = true;
                 }
                 0xc0 => {
-                    let val = pop(&mut stack);
+                    let val = pop_e(&mut stack);
                     if let Operand::Cp(idx) = insn.operand {
                         let cls = cp_class(&cf.constant_pool, idx).unwrap_or_else(|| "Object".into());
-                        stack.push(format!("({}) {val}", short_class_name(&cls)));
+                        let short = short_class_name(&cls);
+                        stack.push((format!("({short}) {val}"), Some(short)));
                     }
                 }
                 0xc1 => {
-                    let val = pop(&mut stack);
+                    let val = pop_e(&mut stack);
                     if let Operand::Cp(idx) = insn.operand {
                         let cls = cp_class(&cf.constant_pool, idx).unwrap_or_else(|| "Object".into());
-                        stack.push(format!("({val} instanceof {})", short_class_name(&cls)));
+                        stack.push((
+                            format!("({val} instanceof {})", short_class_name(&cls)),
+                            Some("boolean".into()),
+                        ));
                     }
                 }
                 0xc2 => {
-                    let obj = pop(&mut stack);
+                    let obj = pop_e(&mut stack);
                     stmts.push(Stmt::Line(format!("/* monitorenter({obj}) */")));
                 }
                 0xc3 => {
-                    let obj = pop(&mut stack);
+                    let obj = pop_e(&mut stack);
                     stmts.push(Stmt::Line(format!("/* monitorexit({obj}) */")));
                 }
                 0xc5 => {
                     if let Operand::MultiANewArray(idx, dims) = insn.operand {
                         let mut ds: Vec<String> = (0..dims)
-                            .map(|_| strip_outer_parens(&pop(&mut stack)))
+                            .map(|_| strip_outer_parens(&pop_e(&mut stack)))
                             .collect();
                         ds.reverse();
                         let cls = cp_class(&cf.constant_pool, idx).unwrap_or_else(|| "Object".into());
-                        let base = short_class_name(&cls).trim_end_matches("[]").to_string();
+                        let full = short_class_name(&cls);
+                        let base = full.trim_end_matches("[]").to_string();
                         let brackets: String = ds.iter().map(|d| format!("[{d}]")).collect();
-                        stack.push(format!("new {base}{brackets}"));
+                        stack.push((format!("new {base}{brackets}"), Some(full)));
                     }
                 }
                 0xc6 => {
-                    let a = pop(&mut stack);
+                    let a = pop_e(&mut stack);
                     if let Operand::Branch(target) = insn.operand {
                         stmts.push(Stmt::IfBranch {
                             cond: format!("{a} == null"),
@@ -1366,7 +1801,7 @@ fn decompile_body(
                     }
                 }
                 0xc7 => {
-                    let a = pop(&mut stack);
+                    let a = pop_e(&mut stack);
                     if let Operand::Branch(target) = insn.operand {
                         stmts.push(Stmt::IfBranch {
                             cond: format!("{a} != null"),
@@ -1421,8 +1856,25 @@ fn decompile_body(
         i = end;
     }
 
+    // Backpatch `Object x = null;` declarations whose static type was revealed by a member access.
+    if !inferred_null_types.is_empty() {
+        for b in &mut blocks {
+            for st in &mut b.stmts {
+                if let Stmt::Line(line) = st
+                    && let Some(rest) = line.strip_prefix("Object ")
+                    && let Some(vname_s) = rest.strip_suffix(" = null;")
+                    && let Some(ty) = inferred_null_types.get(vname_s)
+                {
+                    let vname = vname_s.to_string();
+                    *line = format!("{ty} {vname} = null;");
+                    all_var_types.insert(vname, ty.clone());
+                }
+            }
+        }
+    }
+
     // 3. Structure basic blocks into readable Java statements (if/else, while, switch, try/catch).
-    let lines = structure_blocks(&blocks, code_ex);
+    let lines = structure_blocks(&blocks, code_ex, &param_names, &all_var_types);
     if let Some(p) = pool {
         fold_enum_switch_maps(lines, p)
     } else {
@@ -1430,7 +1882,13 @@ fn decompile_body(
     }
 }
 
-fn format_invokedynamic(cf: &ClassFile, bsm_idx: u16, name: &str, args: &[String]) -> String {
+fn format_invokedynamic(
+    cf: &ClassFile,
+    bsm_idx: u16,
+    name: &str,
+    args: &[String],
+    ptys: &[String],
+) -> String {
     if let Some(bsm) = cf.bootstrap_methods.get(bsm_idx as usize)
         && let Some(CpEntry::MethodHandle(_, mref)) = cf.constant_pool.get(bsm.method_ref as usize)
         && let Some((owner, bname, _)) = cp_member_ref(&cf.constant_pool, *mref)
@@ -1452,7 +1910,9 @@ fn format_invokedynamic(cf: &ClassFile, bsm_idx: u16, name: &str, args: &[String
                         lit.clear();
                     }
                     if let Some(a) = args.get(arg_i) {
-                        parts.push(a.clone());
+                        let pty = ptys.get(arg_i).map(String::as_str).unwrap_or("Object");
+                        let coerced = coerce_java_arg(a, pty);
+                        parts.push(coerced);
                         arg_i += 1;
                     }
                 } else {
@@ -1462,8 +1922,33 @@ fn format_invokedynamic(cf: &ClassFile, bsm_idx: u16, name: &str, args: &[String
             if !lit.is_empty() {
                 parts.push(quote_java_string(&lit));
             }
+            if parts.len() == 1 {
+                let is_str = parts[0].starts_with('"')
+                    || ptys.first().map(String::as_str) == Some("String");
+                return if is_str {
+                    parts[0].clone()
+                } else {
+                    format!("String.valueOf({})", parts[0])
+                };
+            }
             if !parts.is_empty() {
-                return parts.join(" + ");
+                let wrapped: Vec<String> = parts
+                    .into_iter()
+                    .map(|p| {
+                        if !p.starts_with('"')
+                            && (p.contains(" ? ")
+                                || p.contains(" == ")
+                                || p.contains(" != ")
+                                || p.contains(" && ")
+                                || p.contains(" || "))
+                        {
+                            format!("({p})")
+                        } else {
+                            p
+                        }
+                    })
+                    .collect();
+                return wrapped.join(" + ");
             }
         }
         // Java 8+ LambdaMetafactory
@@ -1538,7 +2023,12 @@ fn format_invokedynamic(cf: &ClassFile, bsm_idx: u16, name: &str, args: &[String
     format!("/* invokedynamic */ {name}({})", args.join(", "))
 }
 
-fn structure_blocks(blocks: &[BasicBlock], ex_table: &[super::ExceptionEntry]) -> Vec<String> {
+fn structure_blocks(
+    blocks: &[BasicBlock],
+    ex_table: &[super::ExceptionEntry],
+    param_names: &HashSet<String>,
+    var_types: &HashMap<String, String>,
+) -> Vec<String> {
     let pc_to_idx: BTreeMap<u32, usize> = blocks
         .iter()
         .enumerate()
@@ -1546,7 +2036,7 @@ fn structure_blocks(blocks: &[BasicBlock], ex_table: &[super::ExceptionEntry]) -
         .collect();
 
     // Determine which block starts are jumped to as labels if not structured away.
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut emitted = vec![false; blocks.len()];
 
     // Emit try/catch header comments for exception table entries if present.
@@ -1565,6 +2055,14 @@ fn structure_blocks(blocks: &[BasicBlock], ex_table: &[super::ExceptionEntry]) -
         if emitted[idx] {
             idx += 1;
             continue;
+        }
+        // Stop if the method already ended with a top-level unconditional `return`/`throw`
+        // (remaining unemitted blocks were already inlined into earlier conditional returns).
+        if out
+            .last()
+            .is_some_and(|l| l.starts_with("return ") || l == "return;" || l.starts_with("throw "))
+        {
+            break;
         }
         emit_region(
             blocks,
@@ -1587,9 +2085,85 @@ fn structure_blocks(blocks: &[BasicBlock], ex_table: &[super::ExceptionEntry]) -
     if out.last().map(String::as_str) == Some("return;") {
         out.pop();
     }
+    let scoped = fix_java_local_scopes(out, param_names, var_types);
     // Two passes so `while -> for` runs first and array `for`-each / nested loops fold cleanly on pass 2.
-    let pass1 = lower_java_lines(out);
-    lower_java_lines(pass1)
+    let pass1 = lower_java_lines(scoped);
+    let pass2 = lower_java_lines(pass1);
+    fix_java_local_scopes(pass2, param_names, var_types)
+}
+
+/// Repair brace-scoped local variable declarations: when linear block emission declared
+/// a local inside an earlier `{ ... }` block (e.g. a loop body) and a later block outside
+/// that scope reuses the variable with `name = expr;`, restore its type declaration.
+fn fix_java_local_scopes(
+    lines: Vec<String>,
+    param_names: &HashSet<String>,
+    var_types: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut scopes: Vec<HashSet<String>> = vec![param_names.clone()];
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let t = line.trim();
+        let indent = &line[..line.len() - t.len()];
+        if t.starts_with('}') && scopes.len() > 1 {
+            scopes.pop();
+        }
+        let in_scope = |name: &str, sc: &[HashSet<String>]| sc.iter().any(|s| s.contains(name));
+        let mut emitted = line.clone();
+        if !t.ends_with('{')
+            && let Some(no_semi) = t.strip_suffix(';')
+            && let Some((lhs, rhs)) = no_semi.split_once(" = ")
+        {
+            let lhs_t = lhs.trim();
+            if is_plain_ident(lhs_t) {
+                if !in_scope(lhs_t, &scopes)
+                    && let Some(ty) = var_types.get(lhs_t)
+                {
+                    emitted = format!("{indent}{ty} {lhs_t} = {rhs};");
+                    if let Some(cur) = scopes.last_mut() {
+                        cur.insert(lhs_t.to_string());
+                    }
+                }
+            } else if let Some(vname) = lhs_t.split_whitespace().last()
+                && is_plain_ident(vname)
+                && !lhs_t.contains('.')
+                && !lhs_t.contains('[')
+                && let Some(cur) = scopes.last_mut()
+            {
+                cur.insert(vname.to_string());
+            }
+        }
+        out.push(emitted);
+        if t.ends_with('{') {
+            let mut inner = HashSet::new();
+            // Register variables declared in `for (T v = ...)` / `for (T v : ...)` / `catch (T e)`
+            if let Some(rest) = t.strip_prefix("for (") {
+                let head = rest.split([';', ':']).next().unwrap_or("");
+                if let Some((lhs, _)) = head.split_once(" = ") {
+                    if let Some(v) = lhs.split_whitespace().last()
+                        && is_plain_ident(v)
+                    {
+                        inner.insert(v.to_string());
+                    }
+                } else if let Some(v) = head.split_whitespace().last()
+                    && is_plain_ident(v)
+                {
+                    inner.insert(v.to_string());
+                }
+            } else if let Some(pos) = t.find("catch (")
+                && let Some(end) = t[pos + 7..].find(')')
+            {
+                let decl = &t[pos + 7..pos + 7 + end];
+                if let Some(v) = decl.split_whitespace().last()
+                    && is_plain_ident(v)
+                {
+                    inner.insert(v.to_string());
+                }
+            }
+            scopes.push(inner);
+        }
+    }
+    out
 }
 
 /// Post-pass lowerings on structured Java lines:
@@ -1926,12 +2500,38 @@ fn lower_java_lines(lines: Vec<String>) -> Vec<String> {
                                 || step.starts_with(&format!("{var} += "))
                                 || step.starts_with(&format!("{var} -= ")))
                         {
-                            out.push(format!("{indent}for ({init}; {cond}; {step}) {{"));
-                            let inner = lower_java_lines(lines[i + 2..close_idx - 1].to_vec());
-                            out.extend(inner);
-                            out.push(close_line);
-                            i = close_idx + 1;
-                            continue;
+                            let used_after = lines[close_idx + 1..]
+                                .iter()
+                                .any(|l| contains_ident(l, var));
+                            let body_has_continue = {
+                                let mut nested = 0usize;
+                                let mut found = false;
+                                for bl in &lines[i + 2..close_idx - 1] {
+                                    let bt = bl.trim();
+                                    if bt.starts_with("for (")
+                                        || bt.starts_with("while (")
+                                        || bt == "do {"
+                                    {
+                                        nested += 1;
+                                    } else if bt == "}" || bt.starts_with("} while (") {
+                                        nested = nested.saturating_sub(1);
+                                    } else if nested == 0
+                                        && (bt == "continue;" || bt.ends_with(" continue;"))
+                                    {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                found
+                            };
+                            if !used_after && !body_has_continue {
+                                out.push(format!("{indent}for ({init}; {cond}; {step}) {{"));
+                                let inner = lower_java_lines(lines[i + 2..close_idx - 1].to_vec());
+                                out.extend(inner);
+                                out.push(close_line);
+                                i = close_idx + 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2077,20 +2677,19 @@ fn emit_region(
             && handler_idx < end_idx
             && !emitted[handler_idx]
         {
-            // Collect distinct handler start indices in ascending order.
-            let mut h_entries: Vec<(usize, &super::ExceptionEntry)> = Vec::new();
-            let mut seen_h = std::collections::HashSet::new();
+            // Collect distinct handler start indices in ascending order, grouping
+            // multi-catch entries that share the same handler PC.
+            let mut h_grouped: BTreeMap<usize, Vec<&super::ExceptionEntry>> = BTreeMap::new();
             for h in tries {
                 if let Some(&h_idx) = pc_to_idx.get(&(h.handler_pc as u32))
                     && h_idx >= handler_idx
                     && h_idx < end_idx
                     && !emitted[h_idx]
-                    && seen_h.insert(h_idx)
                 {
-                    h_entries.push((h_idx, h));
+                    h_grouped.entry(h_idx).or_default().push(h);
                 }
             }
-            h_entries.sort_by_key(|(idx, _)| *idx);
+            let h_entries: Vec<(usize, Vec<&super::ExceptionEntry>)> = h_grouped.into_iter().collect();
             let max_h_idx = h_entries.last().map(|(idx, _)| *idx).unwrap_or(handler_idx);
             // Determine the real PC after the try/catch/finally chain: javac emits
             // `goto after_try` at the end of the try body (block `handler_idx - 1`).
@@ -2122,7 +2721,8 @@ fn emit_region(
                 out,
             );
             let mut branch_ranges: Vec<(usize, usize)> = vec![(try_body_start, out.len())];
-            for (pos, &(h_idx, h)) in h_entries.iter().enumerate() {
+            for (pos, (h_idx, hs)) in h_entries.iter().enumerate() {
+                let h_idx = *h_idx;
                 if emitted[h_idx] {
                     continue;
                 }
@@ -2142,9 +2742,19 @@ fn emit_region(
                     ex_name = vname.to_string();
                     skip_first = true;
                 }
-                let is_finally = h.catch_type.is_none();
-                if let Some(ct) = h.catch_type.as_deref() {
-                    out.push(format!("{indent}}} catch ({} {ex_name}) {{", short_class_name(ct)));
+                let catch_types: Vec<String> = hs
+                    .iter()
+                    .filter_map(|h| h.catch_type.as_deref().map(short_class_name))
+                    .collect();
+                let is_finally = catch_types.is_empty();
+                if !is_finally {
+                    let mut deduped = Vec::new();
+                    for ct in catch_types {
+                        if !deduped.contains(&ct) {
+                            deduped.push(ct);
+                        }
+                    }
+                    out.push(format!("{indent}}} catch ({} {ex_name}) {{", deduped.join(" | ")));
                 } else {
                     out.push(format!("{indent}}} finally {{"));
                 }
@@ -2265,7 +2875,7 @@ fn emit_region(
                     !emitted[k]
                         && match blocks[k].stmts.last() {
                             Some(Stmt::Goto(t)) => *t == b.start,
-                            Some(Stmt::IfBranch { target, .. }) => *target == b.start && k > i,
+                            Some(Stmt::IfBranch { target, .. }) => *target == b.start && k >= i,
                             _ => false,
                         }
                 });
@@ -2413,7 +3023,7 @@ fn emit_region(
                         t_idx,
                         skip_idx,
                         &format!("{indent}    "),
-                        skip_goto,
+                        if skip_idx < end_idx { None } else { skip_goto },
                         None,
                         loop_ctx,
                         try_starts,
@@ -2429,7 +3039,8 @@ fn emit_region(
                     && t_idx > i
                     && t_idx <= end_idx
                 {
-                    // Short-circuit `&&`: consecutive single-IfBranch blocks targeting the same `target`.
+                    // Short-circuit `&&`: consecutive single-IfBranch blocks targeting the same `target`
+                    // (never absorbing a block that is itself a loop header jumped back to inside `body_start..t_idx`).
                     let mut cond_parts = vec![simplify_bool_cond(&negate_cond(cond))];
                     let mut body_start = i + 1;
                     while body_start < t_idx
@@ -2441,6 +3052,16 @@ fn emit_region(
                         }) = blocks[body_start].stmts.first()
                         && *t2 == *target
                     {
+                        let hdr_pc = blocks[body_start].start;
+                        let is_inner_loop_hdr = (body_start + 1..t_idx).any(|k| {
+                            matches!(
+                                blocks[k].stmts.last(),
+                                Some(Stmt::Goto(g) | Stmt::IfBranch { target: g, .. }) if *g == hdr_pc
+                            )
+                        });
+                        if is_inner_loop_hdr {
+                            break;
+                        }
                         emitted[body_start] = true;
                         cond_parts.push(simplify_bool_cond(&negate_cond(c2)));
                         body_start += 1;
@@ -2532,7 +3153,7 @@ fn emit_region(
                         body_start,
                         t_idx,
                         &format!("{indent}    "),
-                        skip_goto,
+                        if t_idx < end_idx { None } else { skip_goto },
                         None,
                         loop_ctx,
                         try_starts,
@@ -2601,7 +3222,7 @@ fn emit_region(
                         i += 1;
                         continue;
                     }
-                    if *target == hdr_pc && i + 1 < end_idx {
+                    if *target == hdr_pc && (i + 1 < end_idx || skip_goto != Some(hdr_pc)) {
                         out.push(format!("{indent}continue;"));
                         i += 1;
                         continue;
@@ -2628,12 +3249,15 @@ fn emit_region(
             }
             Some(Stmt::Return(Some(v))) => {
                 out.push(format!("{indent}return {v};"));
+                break;
             }
             Some(Stmt::Return(None)) => {
                 out.push(format!("{indent}return;"));
+                break;
             }
             Some(Stmt::Throw(ex)) => {
                 out.push(format!("{indent}throw {ex};"));
+                break;
             }
             Some(Stmt::Switch {
                 expr,
@@ -3083,6 +3707,12 @@ fn coerce_java_arg(val: &str, ty: &str) -> String {
         if let Some(cond) = v.strip_suffix(" ? 0 : 1") {
             return negate_cond(&strip_outer_parens(cond));
         }
+        if let Some(lhs) = v.strip_suffix(" == 0") {
+            return negate_cond(&strip_outer_parens(lhs));
+        }
+        if let Some(lhs) = v.strip_suffix(" != 0") {
+            return strip_outer_parens(lhs);
+        }
     } else if ty == "char"
         && let Ok(code) = v.parse::<u16>()
     {
@@ -3117,6 +3747,36 @@ fn coerce_java_arg(val: &str, ty: &str) -> String {
         }
     }
     v
+}
+
+/// Fold JVM `dup_x1` pre/post-increment field writes (`this.index++`, `++this.nestingLevel`)
+/// directly into the saved expression on top of the stack so the mutation happens in exact
+/// evaluation order instead of as a separate preceding statement.
+fn fold_stack_inc_dec(stack: &mut [(String, Option<String>)], lhs: &str, val: &str) -> bool {
+    let Some((top, _)) = stack.last_mut() else {
+        return false;
+    };
+    let top_s = strip_outer_parens(top);
+    if val == format!("{lhs} + 1") {
+        if top_s == lhs {
+            *top = format!("{lhs}++");
+            return true;
+        }
+        if top_s == val {
+            *top = format!("++{lhs}");
+            return true;
+        }
+    } else if val == format!("{lhs} - 1") {
+        if top_s == lhs {
+            *top = format!("{lhs}--");
+            return true;
+        }
+        if top_s == val {
+            *top = format!("--{lhs}");
+            return true;
+        }
+    }
+    false
 }
 
 fn format_assign(lhs: &str, val: &str) -> String {
@@ -3204,14 +3864,27 @@ fn is_anonymous_class(cf: &ClassFile) -> bool {
     }
 }
 
+/// True for empty compiler-synthesized access-bridge marker classes (e.g. `Outer$1`
+/// with no fields and no methods, generated by Java 8 for private nested-class constructors).
+fn is_empty_synthetic_marker_class(cf: &ClassFile) -> bool {
+    is_anonymous_class(cf) && cf.fields.is_empty() && cf.methods.is_empty()
+}
+
 /// True if `cf` should be omitted as a standalone top-level file during JAR/project export
-/// because it is either a synthetic `$SwitchMap$` helper or a named member inner class whose
-/// enclosing outer class is present in `pool`.
+/// because it is either a synthetic `$SwitchMap$` / marker helper, an inlined anonymous class,
+/// or a named member inner class whose enclosing outer class is present in `pool`.
 pub fn is_nested_or_synthetic_inner(
     cf: &ClassFile,
     pool: &HashMap<String, &ClassFile>,
 ) -> bool {
-    if is_synthetic_switchmap_class(cf) {
+    if is_synthetic_switchmap_class(cf) || is_empty_synthetic_marker_class(cf) {
+        return true;
+    }
+    if is_anonymous_class(cf)
+        && let Some((outer, _)) = cf.this_class.rsplit_once('$')
+        && pool.contains_key(outer)
+        && format_anonymous_class(cf, &[], Some(pool)).is_some()
+    {
         return true;
     }
     cf.inner_classes.iter().any(|ic| {
@@ -3236,29 +3909,87 @@ fn format_anonymous_class(
         .filter(|m| {
             m.name != "<init>"
                 && m.name != "<clinit>"
-                && (m.access_flags & super::ACC_SYNTHETIC) == 0
+                && (m.access_flags & (super::ACC_SYNTHETIC | super::ACC_BRIDGE)) == 0
         })
         .collect();
-    if visible.is_empty() || visible.len() > 2 {
+    if visible.is_empty() || visible.len() > 6 {
         return None;
     }
-    let super_ty = anon_cf
-        .interfaces
-        .first()
-        .or(anon_cf.super_class.as_ref())
-        .map(|s| short_class_name(s))?;
-    // Drop synthetic enclosing `this` argument if the first ctor arg is `this`.
+    // Prefer generic supertype/interface from class Signature (e.g. `Iterator<JsonValue>`).
+    let generic_super = anon_cf.signature.as_deref().and_then(|sig| {
+        let mut s = if sig.starts_with('<') {
+            parse_type_params(sig)?.1
+        } else {
+            sig
+        };
+        let mut types = Vec::new();
+        while !s.is_empty() {
+            let (ty, rest) = parse_generic_type(s)?;
+            types.push(ty);
+            s = rest;
+        }
+        types.get(1).or_else(|| types.first()).cloned()
+    });
+    let super_ty = generic_super.or_else(|| {
+        anon_cf
+            .interfaces
+            .first()
+            .or(anon_cf.super_class.as_ref())
+            .map(|s| short_class_name(s))
+    })?;
+    // Map synthetic captured fields (`this$0`, `val$foo`) from `<init>` constructor params to caller `args`.
+    let mut field_subst: Vec<(String, String)> = Vec::new();
+    let mut captured_arg_idxs: HashSet<usize> = HashSet::new();
+    if let Some(ctor) = anon_cf.methods.iter().find(|m| m.name == "<init>")
+        && let Some(code) = &ctor.code
+    {
+        let (ptys, _) = parse_method_descriptor(&ctor.descriptor);
+        let mut slot_to_arg_idx: HashMap<u16, usize> = HashMap::new();
+        let mut sl = 1u16;
+        for (idx, pty) in ptys.iter().enumerate() {
+            slot_to_arg_idx.insert(sl, idx);
+            sl += java_type_slots(pty);
+        }
+        let cinsns = decode(&code.code);
+        for w in cinsns.windows(3) {
+            if w[0].opcode == 0x2a && w[2].opcode == 0xb5 {
+                let loaded_slot = match w[1].opcode {
+                    0x15..=0x19 => match w[1].operand {
+                        Operand::Local(l) => Some(l),
+                        _ => None,
+                    },
+                    0x1a..=0x2d => Some(((w[1].opcode - 0x1a) % 4) as u16),
+                    _ => None,
+                };
+                if let Some(ls) = loaded_slot
+                    && let Some(&aidx) = slot_to_arg_idx.get(&ls)
+                    && let Operand::Cp(cp_idx) = w[2].operand
+                    && let Some((_, fname, _)) = cp_member_ref(&anon_cf.constant_pool, cp_idx)
+                    && (fname.starts_with("this$") || fname.starts_with("val$"))
+                {
+                    captured_arg_idxs.insert(aidx);
+                    if let Some(arg_expr) = args.get(aidx) {
+                        field_subst.push((format!("this.{fname}"), arg_expr.clone()));
+                        field_subst.push((fname, arg_expr.clone()));
+                    }
+                }
+            }
+        }
+    }
     let clean_args: Vec<&str> = args
         .iter()
         .enumerate()
-        .filter(|&(idx, a)| !(idx == 0 && a == "this"))
+        .filter(|&(idx, a)| !captured_arg_idxs.contains(&idx) && !(idx == 0 && a == "this"))
         .map(|(_, a)| a.as_str())
         .collect();
     let mut parts = Vec::new();
     for m in visible {
-        let rendered = decompile_method_indented(anon_cf, m, "", pool);
+        let mut rendered = decompile_method_indented(anon_cf, m, "", pool);
+        for (pat, rep) in &field_subst {
+            rendered = rendered.replace(pat, rep);
+        }
         let one_line: Vec<&str> = rendered.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        if one_line.len() > 6 {
+        if one_line.len() > 15 {
             return None;
         }
         parts.push(one_line.join(" "));
@@ -3394,14 +4125,16 @@ fn lift_java_imports(
     let mut replace_map: HashMap<String, String> = HashMap::new();
     let mut imports: BTreeSet<String> = BTreeSet::new();
     for (simp, fqns) in &simple_to_fqns {
-        if fqns.len() != 1
-            || simp == this_simple
-            || JAVA_LANG_RESERVED.contains(&simp.as_str())
-        {
+        if fqns.len() != 1 {
             continue;
         }
         let fqn = fqns.iter().next().unwrap();
         let pkg = fqn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        if (simp == this_simple && this_pkg != Some(pkg))
+            || (JAVA_LANG_RESERVED.contains(&simp.as_str()) && pkg != "java.lang")
+        {
+            continue;
+        }
         replace_map.insert(fqn.clone(), simp.clone());
         if pkg != "java.lang" && this_pkg != Some(pkg) {
             imports.insert(fqn.clone());
@@ -3557,10 +4290,114 @@ fn is_synthetic_enum_method(m: &MethodInfo) -> bool {
 }
 
 /// Parse a JVM generic method `Signature` attribute (e.g. `(Ljava/util/List<Ljava/lang/Integer;>;)I`)
-/// into `(param_types, return_type)`. Returns `None` for type-parameter headers or unsupported forms
-/// so callers cleanly fall back to `parse_method_descriptor`.
-fn parse_generic_method_signature(sig: &str) -> Option<(Vec<String>, String)> {
-    let mut s = sig.strip_prefix('(')?;
+/// Parse JVMS formal type parameters `<T:Ljava/lang/Object;U:Ljava/lang/Comparable<TU;>;>`
+/// into `("<T, U extends Comparable<U>>", rest)`.
+fn parse_type_params(sig: &str) -> Option<(String, &str)> {
+    let mut s = sig.strip_prefix('<')?;
+    let mut params = Vec::new();
+    while !s.starts_with('>') {
+        let colon = s.find(':')?;
+        let name = &s[..colon];
+        s = &s[colon + 1..];
+        let mut bounds = Vec::new();
+        // Class bound (may be empty if immediately followed by `:`)
+        if !s.starts_with(':') {
+            let (bt, rest) = parse_generic_type(s)?;
+            if bt != "Object" {
+                bounds.push(bt);
+            }
+            s = rest;
+        }
+        // Interface bounds (each preceded by `:`)
+        while let Some(r) = s.strip_prefix(':') {
+            let (bt, rest) = parse_generic_type(r)?;
+            if bt != "Object" {
+                bounds.push(bt);
+            }
+            s = rest;
+        }
+        if bounds.is_empty() {
+            params.push(name.to_string());
+        } else {
+            params.push(format!("{name} extends {}", bounds.join(" & ")));
+        }
+    }
+    let rest = s.strip_prefix('>')?;
+    Some((format!("<{}>", params.join(", ")), rest))
+}
+
+/// Split a comma-separated Java argument list respecting nested `(...)`, `...`, and string/char literals.
+fn split_java_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut in_chr = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        if (in_str || in_chr) && ch == '\\' {
+            cur.push(ch);
+            esc = true;
+            continue;
+        }
+        if in_str {
+            cur.push(ch);
+            if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if in_chr {
+            cur.push(ch);
+            if ch == '\'' {
+                in_chr = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                cur.push(ch);
+            }
+            '\'' => {
+                in_chr = true;
+                cur.push(ch);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Parse a JVMS generic method signature into `(optional_type_params, param_types, return_type)`.
+fn parse_generic_method_signature(sig: &str) -> Option<(Option<String>, Vec<String>, String)> {
+    let (tparams, after_tp) = if sig.starts_with('<') {
+        let (tp, rest) = parse_type_params(sig)?;
+        (Some(tp), rest)
+    } else {
+        (None, sig)
+    };
+    let mut s = after_tp.strip_prefix('(')?;
     let mut params = Vec::new();
     while !s.starts_with(')') {
         let (ty, rest) = parse_generic_type(s)?;
@@ -3573,7 +4410,7 @@ fn parse_generic_method_signature(sig: &str) -> Option<(Vec<String>, String)> {
     } else {
         parse_generic_type(rest)?
     };
-    Some((params, ret))
+    Some((tparams, params, ret))
 }
 
 fn parse_generic_type(s: &str) -> Option<(String, &str)> {
@@ -3590,6 +4427,10 @@ fn parse_generic_type(s: &str) -> Option<(String, &str)> {
         b'J' => Some(("long".into(), &s[1..])),
         b'S' => Some(("short".into(), &s[1..])),
         b'Z' => Some(("boolean".into(), &s[1..])),
+        b'T' => {
+            let semi = s.find(';')?;
+            Some((s[1..semi].to_string(), &s[semi + 1..]))
+        }
         b'[' => {
             let (inner, rest) = parse_generic_type(&s[1..])?;
             Some((format!("{inner}[]"), rest))
@@ -3637,8 +4478,12 @@ fn parse_generic_type(s: &str) -> Option<(String, &str)> {
     }
 }
 
-fn pop(stack: &mut Vec<String>) -> String {
-    stack.pop().unwrap_or_else(|| "/*stack*/".into())
+fn pop_s(stack: &mut Vec<(String, Option<String>)>) -> (String, Option<String>) {
+    stack.pop().unwrap_or_else(|| ("/*stack*/".into(), None))
+}
+
+fn pop_e(stack: &mut Vec<(String, Option<String>)>) -> String {
+    pop_s(stack).0
 }
 
 fn strip_outer_parens(s: &str) -> String {
@@ -3744,23 +4589,58 @@ fn collapse_string_builder(expr: &str) -> Option<String> {
     }
     if parts.is_empty() {
         None
+    } else if parts.len() == 1 && !parts[0].starts_with('"') {
+        Some(format!("String.valueOf({})", parts[0]))
     } else {
-        Some(parts.join(" + "))
+        let wrapped: Vec<String> = parts
+            .into_iter()
+            .map(|p| {
+                if !p.starts_with('"')
+                    && (p.contains(" ? ")
+                        || p.contains(" == ")
+                        || p.contains(" != ")
+                        || p.contains(" < ")
+                        || p.contains(" > ")
+                        || p.contains(" <= ")
+                        || p.contains(" >= ")
+                        || p.contains(" && ")
+                        || p.contains(" || ")
+                        || p.contains(" & ")
+                        || p.contains(" | ")
+                        || p.contains(" ^ "))
+                {
+                    format!("({p})")
+                } else {
+                    p
+                }
+            })
+            .collect();
+        Some(wrapped.join(" + "))
     }
 }
 
 fn negate_cond(cond: &str) -> String {
-    for (op, inv) in [
-        (" == ", " != "),
-        (" != ", " == "),
-        (" <= ", " > "),
-        (" >= ", " < "),
-        (" < ", " >= "),
-        (" > ", " <= "),
-    ] {
-        if let Some((l, r)) = cond.split_once(op) {
-            return format!("{l}{inv}{r}");
+    let c = strip_outer_parens(cond);
+    if let Some(inner) = c.strip_prefix('!') {
+        return strip_outer_parens(inner);
+    }
+    if !c.contains(" && ") && !c.contains(" || ") {
+        for (op, inv) in [
+            (" == ", " != "),
+            (" != ", " == "),
+            (" <= ", " > "),
+            (" >= ", " < "),
+            (" < ", " >= "),
+            (" > ", " <= "),
+        ] {
+            if let Some((l, r)) = c.split_once(op) {
+                return format!("{l}{inv}{r}");
+            }
         }
     }
-    format!("!({cond})")
+    if is_plain_ident(&c) || (!c.contains(' ') && c.contains('(')) {
+        format!("!{c}")
+    } else {
+        format!("!({c})")
+    }
 }

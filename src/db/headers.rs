@@ -223,7 +223,7 @@ pub fn function_decl(conn: &Connection, name: &str) -> Option<(String, String, S
     .ok()
 }
 
-type Cache = Mutex<HashMap<(String, u32, u32, u32), Arc<TypeEnv>>>;
+type Cache = Mutex<HashMap<(String, u32, u32, u32, u32), Arc<TypeEnv>>>;
 
 /// The types and prototypes of the project's headers, laid out for a data
 /// model (none: an empty one). Kept for the next request.
@@ -240,7 +240,7 @@ pub fn env(conn: &Connection, abi: Abi) -> Result<Arc<TypeEnv>, String> {
         return Ok(Arc::new(TypeEnv::default()));
     }
     let cache = CACHE.get_or_init(Default::default);
-    let k = (key, abi.ptr, abi.long, abi.max_align);
+    let k = (key, abi.ptr, abi.long, abi.max_align, abi.wchar);
     if let Some(env) = cache.lock().ok().and_then(|c| c.get(&k).cloned()) {
         return Ok(env);
     }

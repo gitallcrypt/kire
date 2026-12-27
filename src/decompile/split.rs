@@ -188,8 +188,51 @@ pub fn variables(f: &mut Func) {
     }
     // The slots' webs, and which hold floating point values now (each web
     // by its own values).
+    // (After those `slot_values_apart` found in the slot, and of one of
+    // those: numbered on, `var_58_3`.)
+    let mut last: BTreeMap<i64, u16> = BTreeMap::new();
+    for &(slot, k) in f.slot_webs.values() {
+        let m = last.entry(slot).or_default();
+        *m = (*m).max(k);
+    }
+    // (And the slot itself read after all, by a call whose prototype has
+    // arguments there the compiler left out: its own name is its own.
+    // Clang's FreeBSD SQLite's `updateVirtualTable`.)
+    let firsts: Vec<i64> = f.slot_webs.iter().filter(|(_, w)| w.1 == 0).map(|(&n, _)| n).collect();
+    if !firsts.is_empty() {
+        let mut plain: BTreeSet<i64> = BTreeSet::new();
+        for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+            plain.extend(s.defs().into_iter().chain(s.uses()).filter_map(|l| match l {
+                Loc::Stack(o, _) => Some(o),
+                _ => None,
+            }));
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::StackAddr(o) = x {
+                        plain.insert(*o);
+                    }
+                });
+            }
+        }
+        for n in firsts {
+            let slot = f.slot_webs[&n].0;
+            if plain.contains(&slot) {
+                let m = last.entry(slot).or_default();
+                *m += 1;
+                f.slot_webs.insert(n, (slot, *m));
+            }
+        }
+    }
     for (n, o, k) in made {
-        f.slot_webs.insert(n, (o, k));
+        let slot = f.slot_webs.get(&o).map_or(o, |w| w.0);
+        let k = match last.get_mut(&slot) {
+            Some(m) => {
+                *m += 1;
+                *m
+            }
+            None => k,
+        };
+        f.slot_webs.insert(n, (slot, k));
     }
     let webbed: BTreeSet<i64> = f
         .slot_webs
@@ -683,6 +726,19 @@ fn self_update(s: &Stmt, l: Loc) -> bool {
         {
             false
         }
+        // (Anything read through the old value, `r3 = r3->pLeft`: another
+        // value, often of another type, `r3_2`, unless a loop goes round
+        // with it, which joins the two (`p = p->next`). Change 990,
+        // `KIRE_LOAD_THROUGH_SAME`.)
+        StmtKind::Assign(x, e)
+            if *x == l
+                && matches!(l, Loc::Reg(_))
+                && !matches!(e, Expr::Load(_, _, true))
+                && only_in_addresses(e, l)
+                && !crate::switches::on("KIRE_LOAD_THROUGH_SAME") =>
+        {
+            false
+        }
         // (A stack slot converted in place between integer and floating
         // point, x87's `fild [slot]; fstp [slot]`: a new value of another
         // type, not an update; `window_3 = (float)window_2`, the int and
@@ -846,9 +902,15 @@ fn split_loc_with(
         use_def.push(ud);
         ends.push(cur);
     }
+    // (Not from code nothing runs into code that runs, as in `ssa`'s graph:
+    // after AArch64 Lua's `luaL_typeerror` in `luaB_coresume`, `x19` is
+    // the coroutine, and joined with the count returned made that count a
+    // `lua_State*`.)
+    let runs = super::ssa::ways_in(f);
     for (bi, b) in f.blocks.iter().enumerate() {
         for &t in &b.succs {
-            if t < nb && live[t] {
+            let dead = runs.as_ref().is_some_and(|r| !r[bi] && t < nb && r[t]);
+            if t < nb && live[t] && !dead {
                 union(&mut parent, ends[bi], in_of(t));
             }
         }
@@ -1134,6 +1196,384 @@ fn split_slot_widths(
                 d += 1;
             }
         }
+    }
+}
+
+/// The slots a register's worth is kept in at one width here and another
+/// there (`var_70 = rdx` for a pointer, `*(int32_t*)&var_70 = r8d` for a
+/// number later on): each of their values, from its writes to its last
+/// reads, in a place of its own from the start, so nothing after this
+/// takes the bytes of one for the other's. A value written at 8 bytes and
+/// read only at 4 is a 4-byte one. Left alone: a slot anything else
+/// overlaps or whose address (or one the bytes may be reached from) is
+/// taken, floats, a variable debug information describes, a value some
+/// write gives only a part of, and what nothing here reads (an argument
+/// for a call). Change 1000, `KIRE_SLOT_VALUES_TOGETHER`.
+pub(super) fn slot_values_apart(f: &mut Func) {
+    if f.frame_shared || f.big_endian || crate::switches::on("KIRE_SLOT_VALUES_TOGETHER") {
+        return;
+    }
+    // What is read and written, and how.
+    let mut access: BTreeMap<i64, BTreeSet<u8>> = BTreeMap::new();
+    let mut escaped: BTreeSet<i64> = BTreeSet::new();
+    let mut floats: BTreeSet<i64> = BTreeSet::new();
+    let mut others: BTreeSet<i64> = BTreeSet::new();
+    let mut low = 0;
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        if let StmtKind::Store(Expr::StackAddr(o), v, w) = &s.kind {
+            access.entry(*o).or_default().insert(*w);
+            if v.is_float() {
+                floats.insert(*o);
+            } else if !matches!(v, Expr::Const(..)) {
+                others.insert(*o);
+            }
+            super::passes::scan(v, &mut access, &mut low, &mut escaped);
+        } else {
+            for e in s.exprs() {
+                super::passes::scan(e, &mut access, &mut low, &mut escaped);
+            }
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                if let Expr::Load(a, _, true) = x
+                    && let Expr::StackAddr(o) = **a
+                {
+                    floats.insert(o);
+                }
+            });
+        }
+        // (A slot already a variable, a call's result: with these.)
+        for l in s.defs().into_iter().chain(s.uses()) {
+            if let Loc::Stack(o, w) = l {
+                escaped.insert(o);
+                access.entry(o).or_default().insert(w);
+            }
+        }
+    }
+    // The variables debug information gives; the bytes an address taken may
+    // be used for: those of the variable it is in, else all above it.
+    let locals = f.proto.as_ref().map(|p| &p.locals[..]).unwrap_or_default();
+    let spans: Vec<(i64, i64)> = locals
+        .iter()
+        .filter_map(|l| {
+            let o = super::local_place(f, l)?;
+            Some((o, o + i64::from(l.ty.size.max(1))))
+        })
+        .collect();
+    if let Some(&low) = escaped.first()
+        && access.first_key_value().is_none_or(|(&o, _)| o >= low)
+        && !crate::switches::on("KIRE_FRAME_BOTTOM_TAKEN")
+        && bottom_only_a_base(f, low, !spans.is_empty() && !spans.iter().any(|&(a, b)| a <= low && low < b))
+    {
+        escaped.remove(&low);
+    }
+    let mut reach: Vec<(i64, i64)> = Vec::new();
+    for &e in &escaped {
+        let own: Vec<(i64, i64)> = spans.iter().copied().filter(|&(a, b)| a <= e && e < b).collect();
+        if own.is_empty() {
+            reach.push((e, i64::MAX));
+        }
+        reach.extend(own);
+    }
+    let meets = |a: i64, b: i64, v: &[(i64, i64)]| v.iter().any(|&(c, d)| c < b && a < d);
+    let mut at = f.slot_webs.keys().next().copied().unwrap_or(SLOT_WEBS);
+    for (&o, ws) in &access {
+        let top = i64::from(ws.iter().copied().max().unwrap_or(0));
+        // (One width, but floats and other numbers in turn. Change 1008.)
+        let both = floats.contains(&o) && others.contains(&o) && !crate::switches::on("KIRE_FRAME_BOTTOM_TAKEN");
+        if ws.len() < 2 && !both
+            || o >= 0
+            || o <= SHARED_OBJECTS
+            || !ws.iter().all(|w| matches!(w, 1 | 2 | 4 | 8))
+            // (Floats with x87, whose spills are all `double`s, are one
+            // variable still. Since change 1003 elsewhere a `long` and
+            // then a `float` are two, `KIRE_FLOAT_VALUES_TOGETHER`.)
+            || (floats.contains(&o)
+                && (matches!(f.conv, super::Conv::Cdecl32 | super::Conv::Aapcs32 | super::Conv::O32)
+                    || crate::switches::on("KIRE_FLOAT_VALUES_TOGETHER")))
+            || access.range(o - 64..o + top).any(|(&o2, ws2)| o2 != o && ws2.iter().any(|&w2| o2 + i64::from(w2) > o))
+            || meets(o, o + top, &reach)
+            || meets(o, o + top, &spans)
+        {
+            continue;
+        }
+        let Some(v) = values_of_slot(f, o) else { continue };
+        let mut moved: BTreeMap<u32, (i64, u8)> = BTreeMap::new();
+        for (k, (&root, &w)) in v.width.iter().enumerate() {
+            at -= 0x100;
+            moved.insert(root, (at, w));
+            // (The first by the slot's own name, when all of them move.)
+            f.slot_webs.insert(at, (o, k as u16 + u16::from(v.others)));
+        }
+        for (bi, b) in f.blocks.iter_mut().enumerate() {
+            for (si, s) in b.stmts.iter_mut().enumerate() {
+                if let Some(&(to, w)) = v.read[bi][si].and_then(|r| moved.get(&r)) {
+                    s.map_exprs(&mut |e| {
+                        e.map(&mut |x| match x {
+                            Expr::Load(a, r, fl) if matches!(*a, Expr::StackAddr(o2) if o2 == o) => {
+                                let whole = |fl| Expr::Load(Box::new(Expr::StackAddr(to)), w, fl);
+                                if r == w {
+                                    whole(fl)
+                                } else if fl {
+                                    Expr::Bits(Box::new(whole(false)), r, true)
+                                } else {
+                                    Expr::Trunc(Box::new(whole(false)), r)
+                                }
+                            }
+                            x => x,
+                        })
+                    });
+                }
+                if let Some(&(to, w)) = v.written[bi][si].and_then(|r| moved.get(&r))
+                    && let StmtKind::Store(a, x, sw) = &mut s.kind
+                {
+                    *a = Expr::StackAddr(to);
+                    if *sw != w {
+                        let old = std::mem::replace(x, Expr::Const(0, w));
+                        *x = match old {
+                            Expr::Const(k, _) => Expr::Const(super::ir::mask(k, w), w),
+                            // (Two floats, only the first read.)
+                            old if old.is_float() => Expr::Bits(Box::new(old), w, true),
+                            old => Expr::Trunc(Box::new(old), w),
+                        };
+                        *sw = w;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the frame's lowest address is only one part of others and none
+/// of a variable: what an `alloca` counts down from (`sub rcx, rax` with
+/// `rcx` the stack pointer: below the frame), and, `indexed` (debug
+/// information says no variable is there), a base an index is added to, the
+/// array's own place added by a later instruction (`lea rcx, [rsp+rax*8]`,
+/// then `[rcx+0xb8]`; clang's Opus' `silk_burg_modified_FLP`). Change 1008,
+/// `KIRE_FRAME_BOTTOM_TAKEN`.
+fn bottom_only_a_base(f: &Func, low: i64, indexed: bool) -> bool {
+    let is_low = |e: &Expr| matches!(e, Expr::StackAddr(o) if *o == low);
+    let index = |e: &Expr| {
+        let mut any = false;
+        e.walk(&mut |x| any |= matches!(x, Expr::Loc(_) | Expr::Load(..)));
+        any
+    };
+    fn count(e: &Expr, p: &dyn Fn(&Expr) -> bool) -> usize {
+        let mut n = 0;
+        e.walk(&mut |x| n += usize::from(p(x)));
+        n
+    }
+    f.blocks.iter().all(|b| {
+        b.stmts.iter().enumerate().all(|(si, s)| {
+            if let StmtKind::Assign(l @ (Loc::Reg(_) | Loc::Web(..)), v) = &s.kind
+                && is_low(v)
+            {
+                // (Up to the register's next value, in this block.)
+                for t in &b.stmts[si + 1..] {
+                    let reads: usize = t.exprs().iter().map(|e| count(e, &|x| matches!(x, Expr::Loc(m) if m == l))).sum();
+                    let down: usize = t
+                        .exprs()
+                        .iter()
+                        .map(|e| {
+                            count(e, &|x| matches!(x, Expr::Bin(BinOp::Sub, a, y, _) if **a == Expr::Loc(*l) && index(y)))
+                        })
+                        .sum();
+                    if reads != down && !matches!(t.kind, StmtKind::Assign(Loc::Flags, _)) {
+                        return false;
+                    }
+                    if t.defs().contains(l) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let all: usize = s.exprs().iter().map(|e| count(e, &is_low)).sum();
+            let known: usize = s
+                .exprs()
+                .iter()
+                .map(|e| {
+                    count(e, &|x| match x {
+                        Expr::Load(a, ..) => is_low(a),
+                        Expr::Bin(BinOp::Sub, a, y, _) => is_low(a) && index(y),
+                        Expr::Bin(BinOp::Add, a, y, _) => {
+                            indexed && (is_low(a) && index(y) || is_low(y) && index(a))
+                        }
+                        Expr::Flags(_, a, y, _) => is_low(a) && index(y) || is_low(y) && index(a),
+                        _ => false,
+                    })
+                })
+                .sum();
+            let target = usize::from(matches!(&s.kind, StmtKind::Store(a, ..) if is_low(a)));
+            all == known + target
+        })
+    })
+}
+
+/// A slot's values (`slot_values_apart`): which each statement reads and
+/// writes, and the width of each that can have a place of its own.
+struct ValuesOfSlot {
+    read: Vec<Vec<Option<u32>>>,
+    written: Vec<Vec<Option<u32>>>,
+    width: BTreeMap<u32, u8>,
+    /// Something of it stays: a value written in parts, or never read.
+    others: bool,
+}
+
+fn values_of_slot(f: &Func, o: i64) -> Option<ValuesOfSlot> {
+    // Per statement: the widest read, and the write.
+    let nb = f.blocks.len();
+    let mut at: Vec<Vec<(u8, u8)>> = Vec::with_capacity(nb);
+    let mut writes = 0u32;
+    for b in &f.blocks {
+        let mut row = Vec::with_capacity(b.stmts.len());
+        for s in &b.stmts {
+            let mut r = 0u8;
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::Load(a, w, _) = x
+                        && matches!(**a, Expr::StackAddr(o2) if o2 == o)
+                    {
+                        r = r.max(*w);
+                    }
+                });
+            }
+            let w = match &s.kind {
+                StmtKind::Store(Expr::StackAddr(o2), _, w) if *o2 == o => *w,
+                _ => 0,
+            };
+            writes += u32::from(w > 0);
+            row.push((r, w));
+        }
+        at.push(row);
+    }
+    // (Code nothing reaches, dropped later on: an `alloca`'s last probe of
+    // the stack, `orq $0, -8(%rsp,%rdx)`. Its jump back isn't a way what is
+    // in the slot on entry gets anywhere. Not with landing pads. Change
+    // 1008.)
+    let mut gone = vec![false; nb];
+    if f.try_regions.is_empty() && f.entry_seeds.is_empty() && !crate::switches::on("KIRE_FRAME_BOTTOM_TAKEN") {
+        gone = vec![true; nb];
+        let mut todo = vec![0usize];
+        while let Some(b) = todo.pop() {
+            if b < nb && gone[b] {
+                gone[b] = false;
+                todo.extend(&f.blocks[b].succs);
+            }
+        }
+        if at.iter().zip(&gone).any(|(row, &g)| g && row.iter().any(|&(r, w)| r > 0 || w > 0)) {
+            return None;
+        }
+    }
+    // 0: what is there on entry; then the writes; then each block's start.
+    let n = 1 + writes as usize;
+    let mut part = vec![false; n];
+    loop {
+        // (A write of a part keeps the rest: it doesn't end the value.)
+        let mut live = vec![false; nb];
+        let mut ends = vec![false; nb];
+        let mut d = 1usize;
+        for (bi, row) in at.iter().enumerate() {
+            let mut open = true;
+            for &(r, w) in row {
+                live[bi] |= open && r > 0;
+                if w > 0 {
+                    if part[d] {
+                        live[bi] |= open;
+                    } else {
+                        open = false;
+                    }
+                    d += 1;
+                }
+            }
+            ends[bi] = !open;
+            live[bi] &= !gone[bi];
+        }
+        loop {
+            let mut changed = false;
+            for bi in (0..nb).rev() {
+                if !live[bi] && !ends[bi] && !gone[bi] && f.blocks[bi].succs.iter().any(|&t| t < nb && live[t]) {
+                    live[bi] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut parent: Vec<u32> = (0..(n + nb) as u32).collect();
+        let mut read: Vec<Vec<Option<u32>>> = Vec::with_capacity(nb);
+        let mut written: Vec<Vec<Option<u32>>> = Vec::with_capacity(nb);
+        let mut last: Vec<u32> = Vec::with_capacity(nb);
+        let mut width = vec![0u8];
+        for (bi, row) in at.iter().enumerate() {
+            let mut cur = (n + bi) as u32;
+            if live[bi] && (bi == 0 || f.blocks[bi].preds.is_empty()) {
+                union(&mut parent, cur, 0);
+            }
+            let (mut rs, mut ws) = (Vec::with_capacity(row.len()), Vec::with_capacity(row.len()));
+            for &(r, w) in row {
+                rs.push((r > 0).then_some(cur));
+                ws.push((w > 0).then(|| {
+                    let d = width.len() as u32;
+                    width.push(w);
+                    // (Written from itself, `n = n + 1`: one value.)
+                    if r > 0 || part[d as usize] {
+                        union(&mut parent, d, cur);
+                    }
+                    cur = d;
+                    d
+                }));
+            }
+            read.push(rs);
+            written.push(ws);
+            last.push(cur);
+        }
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for &t in &b.succs {
+                if t < nb && live[t] && !gone[bi] {
+                    union(&mut parent, last[bi], (n + t) as u32);
+                }
+            }
+        }
+        // The widest read of each value, and the values left where they are.
+        let mut widest: BTreeMap<u32, u8> = BTreeMap::new();
+        for (row, rs) in at.iter().zip(&mut read) {
+            for (&(r, _), x) in row.iter().zip(rs) {
+                if let Some(v) = x {
+                    *v = find(&mut parent, *v);
+                    let m = widest.entry(*v).or_default();
+                    *m = (*m).max(r);
+                }
+            }
+        }
+        for w in written.iter_mut().flatten().flatten() {
+            *w = find(&mut parent, *w);
+        }
+        let mut again = false;
+        let mut stay: BTreeSet<u32> = BTreeSet::from([find(&mut parent, 0)]);
+        for d in 1..n {
+            let root = find(&mut parent, d as u32);
+            if part[d] {
+                stay.insert(root);
+            } else if widest.get(&root).is_some_and(|&r| r > width[d]) {
+                part[d] = true;
+                again = true;
+            }
+        }
+        if again {
+            continue;
+        }
+        // (What is there on entry read, or in a landing pad no edge leads
+        // to: written some way this doesn't see.)
+        // (On entry only, by paths the function never takes: that value stays,
+        // the others move. Change 1008.)
+        let pad = (1..nb).any(|bi| live[bi] && f.blocks[bi].preds.is_empty());
+        if widest.contains_key(&find(&mut parent, 0)) && (pad || crate::switches::on("KIRE_FRAME_BOTTOM_TAKEN")) {
+            return None;
+        }
+        widest.retain(|v, _| !stay.contains(v));
+        let others = written.iter().flatten().flatten().any(|v| !widest.contains_key(v));
+        return (!widest.is_empty()).then_some(ValuesOfSlot { read, written, width: widest, others });
     }
 }
 
@@ -1972,14 +2412,13 @@ pub(crate) fn live_in(f: &Func, l: Loc) -> Vec<bool> {
 
 /// Is `l` read in `e` only inside the addresses of loads (`*(p + 8)`)?
 fn only_in_addresses(e: &Expr, l: Loc) -> bool {
-    let all = e.count_loc(l);
-    let mut inside = 0;
-    e.walk(&mut |x| {
-        if let Expr::Load(a, ..) = x {
-            inside += a.count_loc(l);
-        }
+    let rest = e.clone().map(&mut |x| match x {
+        // (Whatever is under it, a load inside another's address too.)
+        Expr::Load(_, w, false) => Expr::Const(0, w),
+        Expr::Load(..) => Expr::Const(0, 8),
+        x => x,
     });
-    all > 0 && inside == all
+    e.count_loc(l) > 0 && rest.count_loc(l) == 0
 }
 
 /// The readable view: a register given errno's address (`r15 =
@@ -2141,16 +2580,24 @@ pub fn tail_stack_args(f: &mut Func) {
 /// use in one block, neither `t` nor `x` given another value between.
 /// Change 549, `KIRE_FLOOR_IDIOM_OFF`. In C that compiles `__builtin_floor`
 /// and `__builtin_ceil`, which gcc writes out the same way again (change
-/// 970, `KIRE_FLOOR_COMPILABLE_OFF`).
+/// 970, `KIRE_FLOOR_COMPILABLE_OFF`). `floorf` and `ceilf` too, `trunc` and
+/// `truncf`, and without the test round it (change 1008,
+/// `KIRE_FLOORF_IDIOM_OFF`).
 pub fn floor_idioms(f: &mut Func, builtin: bool) {
     if crate::switches::on("KIRE_FLOOR_IDIOM_OFF") {
         return;
     }
     fn unbits(e: &Expr) -> &Expr {
         match e {
-            Expr::Bits(x, 8, _) => unbits(x),
+            Expr::Bits(x, 4 | 8, _) => unbits(x),
             x => x,
         }
+    }
+    // `(double)(int64_t)x`, `(float)(int32_t)x`: `x`, and its width.
+    fn truncated(e: &Expr) -> Option<(&Expr, u8)> {
+        let Expr::IntToFloat(i, iw, w) = unbits(e) else { return None };
+        let Expr::FloatToInt(x, fw, iw2) = &**i else { return None };
+        (iw == iw2 && w == fw && (*w == 8 && *iw == 8 || *w == 4 && *iw == 4)).then(|| (unbits(x), *w))
     }
     fn named<'e>(e: &'e Expr, n: &str) -> Option<&'e [Expr]> {
         match unbits(e) {
@@ -2182,28 +2629,58 @@ pub fn floor_idioms(f: &mut Func, builtin: bool) {
             _ => None,
         }
     }
-    fn rewrite(e: &Expr, known: &HashMap<Loc, Expr>, builtin: bool) -> Option<Expr> {
-        let [p, q] = named(e, "_mm_or_pd")? else { return None };
+    // The name, of a `float`'s or a `double`'s.
+    let call_of = |what: &str, w: u8, x: &Expr| {
+        let name = format!("{}{what}{}", if builtin { "__builtin_" } else { "" }, if w == 4 { "f" } else { "" });
+        Expr::Call(Box::new(Callee::Named(name)), vec![Expr::Bits(Box::new(x.clone()), w, true)])
+    };
+    let floats_too = !crate::switches::on("KIRE_FLOORF_IDIOM_OFF");
+    let rewrite = |e: &Expr, known: &HashMap<Loc, (Expr, u8)>| -> Option<Expr> {
+        let (w, or, and, andnot, mask) = if named(e, "_mm_or_pd").is_some() {
+            (8, "_mm_or_pd", "_mm_and_pd", "_mm_andnot_pd", 0x7fff_ffff_ffff_ffff)
+        } else if floats_too {
+            (4, "_mm_or_ps", "_mm_and_ps", "_mm_andnot_ps", 0x7fff_ffff)
+        } else {
+            return None;
+        };
+        let [p, q] = named(e, or)? else { return None };
         // (Either way round.)
-        let (step, sign) = if named(q, "_mm_andnot_pd").is_some() { (p, q) } else { (q, p) };
-        let [m, x] = named(sign, "_mm_andnot_pd")? else { return None };
-        if !matches!(unbits(m), Expr::Const(0x7fff_ffff_ffff_ffff, _)) {
+        let (step, sign) = if named(q, andnot).is_some() { (p, q) } else { (q, p) };
+        let [m, x] = named(sign, andnot)? else { return None };
+        if !matches!(unbits(m), Expr::Const(k, _) if *k == mask) {
             return None;
         }
         let x = unbits(x);
+        let call = |what: &str| {
+            // (The number the call gives, seen as the bits it is when the
+            // expression was.)
+            let call = call_of(what, w, x);
+            match e {
+                Expr::Bits(_, bw, b) if *bw == w => Expr::Bits(Box::new(call), w, *b),
+                _ => call,
+            }
+        };
+        // (`trunc`: the truncation as it is.)
+        let whole = match unbits(step) {
+            Expr::Loc(t) => known.get(t).is_some_and(|(k, kw)| *kw == w && unbits(k) == x),
+            t => truncated(t).is_some_and(|(k, kw)| kw == w && k == x),
+        };
+        if whole && floats_too {
+            return Some(call("trunc"));
+        }
         let (op, t, one) = match unbits(step) {
             // (`one + t` too.)
-            Expr::Bin(BinOp::FAdd, one, t, _) if named(one, "_mm_and_pd").is_some() => {
+            Expr::Bin(BinOp::FAdd, one, t, _) if named(one, and).is_some() => {
                 (BinOp::FAdd, unbits(t), &**one)
             }
             Expr::Bin(op @ (BinOp::FSub | BinOp::FAdd), t, one, _) => (*op, unbits(t), &**one),
             _ => return None,
         };
         let Expr::Loc(tl) = t else { return None };
-        if known.get(tl).map(unbits) != Some(x) {
+        if !known.get(tl).is_some_and(|(k, kw)| *kw == w && unbits(k) == x) {
             return None;
         }
-        let [sel, k] = named(one, "_mm_and_pd")? else { return None };
+        let [sel, k] = named(one, and)? else { return None };
         if !matches!(unbits(k), Expr::FConst(v, _) if *v == 1.0) {
             return None;
         }
@@ -2211,27 +2688,20 @@ pub fn floor_idioms(f: &mut Func, builtin: bool) {
         if !matches!(**yes, Expr::Const(..)) || !matches!(**no, Expr::Const(0, _)) {
             return None;
         }
-        let name = match (op, order(c, t, x)?) {
-            (BinOp::FSub, true) => ["floor", "__builtin_floor"][usize::from(builtin)],
-            (BinOp::FAdd, false) => ["ceil", "__builtin_ceil"][usize::from(builtin)],
+        Some(call(match (op, order(c, t, x)?) {
+            (BinOp::FSub, true) => "floor",
+            (BinOp::FAdd, false) => "ceil",
             _ => return None,
-        };
-        // (The double the call gives, seen as the bits it is when the
-        // expression was.)
-        let call = Expr::Call(Box::new(Callee::Named(name.into())), vec![Expr::Bits(Box::new(x.clone()), 8, true)]);
-        Some(match e {
-            Expr::Bits(_, 8, b) => Expr::Bits(Box::new(call), 8, *b),
-            _ => call,
-        })
-    }
+        }))
+    };
     let mut dead: Vec<(usize, usize, Loc)> = Vec::new();
     for (bi, b) in f.blocks.iter_mut().enumerate() {
         // `t` -> `x`, with where `t` was given it.
-        let mut known: HashMap<Loc, Expr> = HashMap::default();
+        let mut known: HashMap<Loc, (Expr, u8)> = HashMap::default();
         let mut at: HashMap<Loc, usize> = HashMap::default();
         for si in 0..b.stmts.len() {
             let mut hit = false;
-            b.stmts[si].map_exprs(&mut |e| match rewrite(&e, &known, builtin) {
+            b.stmts[si].map_exprs(&mut |e| match rewrite(&e, &known) {
                 Some(n) => {
                     hit = true;
                     n
@@ -2244,14 +2714,13 @@ pub fn floor_idioms(f: &mut Func, builtin: bool) {
                 }
             }
             let defs = b.stmts[si].defs();
-            known.retain(|t, x| !defs.contains(t) && !defs.iter().any(|d| x.count_loc(*d) > 0));
+            known.retain(|t, (x, _)| !defs.contains(t) && !defs.iter().any(|d| x.count_loc(*d) > 0));
             at.retain(|t, _| known.contains_key(t));
             if let StmtKind::Assign(t @ (Loc::Reg(_) | Loc::Web(..)), e) = &b.stmts[si].kind
-                && let Expr::IntToFloat(i, 8, 8) = unbits(e)
-                && let Expr::FloatToInt(x, 8, 8) = &**i
+                && let Some((x, w)) = truncated(e)
                 && x.count_loc(*t) == 0
             {
-                known.insert(*t, unbits(x).clone());
+                known.insert(*t, (x.clone(), w));
                 at.insert(*t, si);
             }
         }
@@ -2260,6 +2729,77 @@ pub fn floor_idioms(f: &mut Func, builtin: bool) {
     for (bi, si, t) in dead {
         if !live_after(f, t, bi, si) && matches!(&f.blocks[bi].stmts[si].kind, StmtKind::Assign(l, _) if *l == t) {
             f.blocks[bi].stmts[si].kind = StmtKind::Nop;
+        }
+    }
+    if floats_too {
+        floor_guards(f);
+    }
+}
+
+/// `if (fabsf(x) < 8388608.0f) y = floorf(x);` with `y` holding `x` before:
+/// the test gcc writes round the idiom above, as a larger number has no
+/// fraction. The call alone. Change 1008, `KIRE_FLOORF_IDIOM_OFF`.
+fn floor_guards(f: &mut Func) {
+    fn bare(e: &Expr) -> &Expr {
+        match e {
+            Expr::Bits(x, 4 | 8, _) => bare(x),
+            x => x,
+        }
+    }
+    for b in 0..f.blocks.len() {
+        // The block: the call, and nothing else.
+        let [a] = f.blocks[b].preds[..] else { continue };
+        let [next] = f.blocks[b].succs[..] else { continue };
+        let mut own = f.blocks[b].stmts.iter().filter(|s| !matches!(s.kind, StmtKind::Nop | StmtKind::Jump(_)));
+        let (Some(only), None) = (own.next(), own.next()) else { continue };
+        let StmtKind::Assign(y, v) = &only.kind else { continue };
+        let Expr::Call(c, args) = bare(v) else { continue };
+        let (Callee::Named(n), [x]) = (&**c, &args[..]) else { continue };
+        let limit = match n.trim_start_matches("__builtin_") {
+            "floor" | "ceil" | "trunc" => 4503599627370496.0,
+            "floorf" | "ceilf" | "truncf" => 8388608.0,
+            _ => continue,
+        };
+        let (y, x) = (*y, bare(x).clone());
+        if a == b || f.blocks[a].succs.len() != 2 || !f.blocks[a].succs.contains(&next) || next == b {
+            continue;
+        }
+        let Some(end) = f.blocks[a].stmts.iter().rposition(|s| matches!(s.kind, StmtKind::Branch(..))) else { continue };
+        let StmtKind::Branch(cond, ..) = &f.blocks[a].stmts[end].kind else { continue };
+        // The test is of `x`'s size (or of `y`, a copy of it).
+        let test = match cond {
+            Expr::LNot(c) => &**c,
+            c => c,
+        };
+        let Expr::Cmp(CmpOp::FGt | CmpOp::FLt | CmpOp::FGe | CmpOp::FLe, p, q, _) = test else { continue };
+        let size = match (bare(p), bare(q)) {
+            (Expr::FConst(k, _), e) | (e, Expr::FConst(k, _)) if *k == limit => e,
+            _ => continue,
+        };
+        let Expr::Call(_, of) = size else { continue };
+        if !of.iter().any(|e| *bare(e) == x || *bare(e) == Expr::Loc(y)) || of.iter().any(|e| bare(e).has_call()) {
+            continue;
+        }
+        // `y` is `x` already, or was given it in the block before.
+        let mut copy = None;
+        if x != Expr::Loc(y) {
+            let last = f.blocks[a].stmts[..end].iter().rposition(|s| s.defs().contains(&y));
+            let Some(at) = last else { continue };
+            let StmtKind::Assign(_, v) = &f.blocks[a].stmts[at].kind else { continue };
+            let kept = f.blocks[a].stmts[at..end].iter().all(|s| s.defs().iter().all(|d| x.count_loc(*d) == 0));
+            if *bare(v) != x || !kept {
+                continue;
+            }
+            if f.blocks[a].stmts[at + 1..=end].iter().all(|s| !s.uses().contains(&y)) {
+                copy = Some(at);
+            }
+        }
+        let to = f.blocks[b].start;
+        f.blocks[a].stmts[end].kind = StmtKind::Jump(to);
+        f.blocks[a].succs = vec![b];
+        f.blocks[next].preds.retain(|&p| p != a);
+        if let Some(at) = copy {
+            f.blocks[a].stmts[at].kind = StmtKind::Nop;
         }
     }
 }

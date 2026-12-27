@@ -8221,6 +8221,23 @@ impl<'a> Machine<'a> {
             }
             _ => {}
         }
+        // (`float`s to `double`s and back, `_high`: of or into the upper
+        // half. Change 1009.)
+        if let (Some(to), 'f') = (head.strip_prefix("cvt_"), cls)
+            && matches!(to, "f64" | "high_f64" | "f32" | "high_f32")
+        {
+            let (x, high) = (val(0), to.starts_with("high"));
+            let single = |i: u32| f32::from_bits((x >> (32 * i)) as u32) as f64;
+            let double = |x: u128, i: u32| (f64::from_bits((x >> (64 * i)) as u64) as f32).to_bits() as u128;
+            return Some(Ok(match to {
+                "f64" | "high_f64" => {
+                    let at = if high { 2 } else { 0 };
+                    V::X(single(at).to_bits() as u128 | (single(at + 1).to_bits() as u128) << 64)
+                }
+                "f32" => V::I((double(x, 0) | double(x, 1) << 32) as u64),
+                _ => V::X((x & u64::MAX as u128) | double(val(1), 0) << 64 | double(val(1), 1) << 96),
+            }));
+        }
         // (`vcvtq_f32_s32`: to the type in the name's middle.)
         if let Some(to) = head.strip_prefix("cvtq_").or_else(|| head.strip_prefix("cvt_")) {
             let q = head.starts_with("cvtq");
@@ -8575,6 +8592,117 @@ impl<'a> Machine<'a> {
                     }
                 })
             }
+            // (Change 1009's: AArch64's on `float`s and its shifts by a
+            // register, halving sums, differences and pairs.)
+            ("fms", false) if cls == 'f' => {
+                pack(&(0..n).map(|i| unfl((-fl(lane(b, i))).mul_add(fl(lane(c, i)), fl(lane(a, i))))).collect::<Vec<_>>())
+            }
+            ("sqrt", false) if cls == 'f' => map1(&|x| unfl(fl(x).sqrt())),
+            ("rndm", false) => map1(&|x| unfl(fl(x).floor())),
+            ("rndp", false) => map1(&|x| unfl(fl(x).ceil())),
+            ("rnd", false) => map1(&|x| unfl(fl(x).trunc())),
+            ("rndn", false) | ("rndx", false) | ("rndi", false) => map1(&|x| unfl(fl(x).round_ties_even())),
+            ("maxnm", false) => map2(&|x, y| unfl(fl(x).max(fl(y)))),
+            ("minnm", false) => map2(&|x, y| unfl(fl(x).min(fl(y)))),
+            ("cagt", false) => map2(&|x, y| ones(fl(x).abs() > fl(y).abs())),
+            ("cage", false) => map2(&|x, y| ones(fl(x).abs() >= fl(y).abs())),
+            ("abd", false) if cls == 'f' => map2(&|x, y| unfl((fl(x) - fl(y)).abs())),
+            ("abd", false) => map2(&|x, y| if cls == 's' { sx(x).abs_diff(sx(y)) } else { x.abs_diff(y) }),
+            ("aba", false) => pack(
+                &(0..n)
+                    .map(|i| {
+                        let (x, y) = (lane(b, i), lane(c, i));
+                        lane(a, i).wrapping_add(if cls == 's' { sx(x).abs_diff(sx(y)) } else { x.abs_diff(y) })
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            ("abdl", false) | ("abdl_high", false) | ("abal", false) | ("abal_high", false) => {
+                let half = |v: u128| if base.ends_with("_high") { v >> 64 } else { v };
+                let (old, x, y) = if base.starts_with("abal") { (a, half(b), half(c)) } else { (0, half(a), half(b)) };
+                let wide = 2 * bits;
+                let wm: u128 = if wide == 64 { u64::MAX as u128 } else { (1u128 << wide) - 1 };
+                let mut r = 0u128;
+                for i in 0..(64 / bits) as usize {
+                    let (x, y) = (lane(x, i), lane(y, i));
+                    let d = if cls == 's' { sx(x).abs_diff(sx(y)) } else { x.abs_diff(y) };
+                    r |= ((((old >> (i as u32 * wide)) & wm) + d as u128) & wm) << (i as u32 * wide);
+                }
+                V::X(r)
+            }
+            ("paddl", false) | ("padal", false) => {
+                let (old, x) = if base == "padal" { (a, b) } else { (0, a) };
+                let wide = 2 * bits;
+                let wm: u128 = if wide == 64 { u64::MAX as u128 } else { (1u128 << wide) - 1 };
+                let ext = |v: u64| -> u128 { if cls == 's' { sx(v) as i128 as u128 } else { v as u128 } };
+                let mut r = 0u128;
+                for i in 0..n / 2 {
+                    let t = ext(lane(x, 2 * i)).wrapping_add(ext(lane(x, 2 * i + 1)));
+                    r |= (((old >> (i as u32 * wide)) & wm).wrapping_add(t) & wm) << (i as u32 * wide);
+                }
+                if q { V::X(r) } else { V::I(r as u64) }
+            }
+            ("pmax", false) | ("pmin", false) | ("pmaxnm", false) | ("pminnm", false) => {
+                let both: Vec<u64> = (0..n).map(|i| lane(a, i)).chain((0..n).map(|i| lane(b, i))).collect();
+                let max = base.starts_with("pmax");
+                pack(&both
+                    .chunks(2)
+                    .map(|p| match (cls, max) {
+                        ('f', true) => unfl(fl(p[0]).max(fl(p[1]))),
+                        ('f', false) => unfl(fl(p[0]).min(fl(p[1]))),
+                        ('s', _) => if (sx(p[0]) > sx(p[1])) == max { p[0] } else { p[1] },
+                        _ => if (p[0] > p[1]) == max { p[0] } else { p[1] },
+                    })
+                    .collect::<Vec<_>>())
+            }
+            ("clz", false) => map1(&|x| (x.leading_zeros() - (64 - bits)) as u64),
+            ("addhn", false) | ("subhn", false) | ("raddhn", false) | ("rsubhn", false) | ("addhn_high", false)
+            | ("subhn_high", false) | ("raddhn_high", false) | ("rsubhn_high", false) => {
+                let high = base.ends_with("_high");
+                let (x, y) = if high { (b, c) } else { (a, b) };
+                let half = bits / 2;
+                let up = if base.starts_with('r') { 1u64 << (half - 1) } else { 0 };
+                let mut r = 0u64;
+                for i in 0..(128 / bits) as usize {
+                    let (x, y) = (lane(x, i), lane(y, i));
+                    let t = if base.contains("add") { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                    r |= ((t.wrapping_add(up) >> half) & ((1u64 << half) - 1)) << (i as u32 * half);
+                }
+                if high {
+                    V::X((a & u64::MAX as u128) | ((r as u128) << 64))
+                } else {
+                    V::I(r)
+                }
+            }
+            ("rshr", true) | ("rsra", true) => {
+                let sra = base == "rsra";
+                let k = if sra { vals.get(2).map(|v| as_u(*v, 8)).unwrap_or(1) } else { imm }.clamp(1, 64);
+                let src = if sra { b } else { a };
+                pack(&(0..n)
+                    .map(|i| {
+                        let x = lane(src, i);
+                        let v = if cls == 's' { sx(x) as i128 } else { x as i128 };
+                        let v = ((v + (1i128 << (k - 1))) >> k) as u64;
+                        if sra { lane(a, i).wrapping_add(v) } else { v }
+                    })
+                    .collect::<Vec<_>>())
+            }
+            ("hadd", false) | ("rhadd", false) | ("hsub", false) => map2(&|x, y| {
+                let ext = |v: u64| -> i128 { if cls == 's' { sx(v) as i128 } else { v as i128 } };
+                let t = if base == "hsub" { ext(x) - ext(y) } else { ext(x) + ext(y) + (base == "rhadd") as i128 };
+                (t >> 1) as u64
+            }),
+            ("shl", false) | ("rshl", false) => map2(&|x, y| {
+                let k = sext(y & 0xff, 1);
+                let v = if cls == 's' { sx(x) as i128 } else { x as i128 };
+                if k >= bits as i64 {
+                    0
+                } else if k >= 0 {
+                    x << k
+                } else {
+                    let s = (-k).min(100) as u32;
+                    ((v + if base == "rshl" { 1i128 << (s - 1) } else { 0 }) >> s) as u64
+                }
+            }),
             ("add", false) => arith('+'),
             ("sub", false) => arith('-'),
             ("mul", false) => arith('*'),
@@ -8649,9 +8777,13 @@ impl<'a> Machine<'a> {
             ("ext", false) => {
                 // (vext(a, b, k): bytes from a's k-th on, then b's.)
                 let k = vals.get(2).map(|v| as_u(*v, 8)).unwrap_or(0) as u32 * bits / 8;
-                let bytes = total / 8;
-                let both = (a & if q { u128::MAX } else { u64::MAX as u128 }) | (b << total);
-                let r = (both >> (k * 8)) & if bytes == 16 { u128::MAX } else { u64::MAX as u128 };
+                // (Two registers of 128 bits don't fit one number: each
+                // shifted on its own. Before change 1009 the second lay
+                // over the first.)
+                let own = if q { u128::MAX } else { u64::MAX as u128 };
+                let sh = (k * 8).min(total);
+                let low = (a & own).checked_shr(sh).unwrap_or(0);
+                let r = (low | (b & own).checked_shl(total - sh).unwrap_or(0)) & own;
                 if q { V::X(r) } else { V::I(r as u64) }
             }
             ("rev16", false) | ("rev32", false) | ("rev64", false) => {
@@ -10970,6 +11102,12 @@ impl<'a> Machine<'a> {
                         };
                         V::F(if single { r as f32 as f64 } else { r })
                     }
+                    // (AArch64's `fmaxnm`, `fminnm`: a number before a NaN.)
+                    "__builtin_fmax" | "__builtin_fmaxf" | "__builtin_fmin" | "__builtin_fminf" if vals.len() == 2 => {
+                        let of = |v: V| if name.ends_with('f') { as_f(v, 4) as f32 as f64 } else { as_f(v, 8) };
+                        let (x, y) = (of(vals[0]), of(vals[1]));
+                        V::F(if name.starts_with("__builtin_fmax") { x.max(y) } else { x.min(y) })
+                    }
                     // (The preamble's fused multiply-add, change 490.)
                     "__fused_madd" if vals.len() == 3 => V::F(f(0).mul_add(f(1), f(2))),
                     "__fused_maddf" if vals.len() == 3 => V::F(
@@ -10977,11 +11115,12 @@ impl<'a> Machine<'a> {
                     ),
                     "__isunordered" | "__builtin_isunordered" => V::I((f(0).is_nan() || f(1).is_nan()) as u64),
                     // (SSE4.2's `crc32`, the preamble's, change 494.)
-                    "__crc32c" if vals.len() == 3 => {
+                    "__crc32c" | "__crc32" if vals.len() == 3 => {
+                        let poly = if name == "__crc32" { 0xedb8_8320u32 } else { 0x82f6_3b78 };
                         let (mut r, v, n) = (as_u(vals[0], 4) as u32, as_u(vals[1], 8), as_u(vals[2], 4).min(8));
                         for i in 0..8 * n {
                             r ^= (v >> i & 1) as u32;
-                            r = (r >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(r & 1));
+                            r = (r >> 1) ^ (poly & 0u32.wrapping_sub(r & 1));
                         }
                         V::I(r as u64)
                     }

@@ -1570,10 +1570,11 @@ fn diff_api() {
     assert_eq!(status, 200, "{body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     // (The PLT's header, `.plt`, left out: code the linker made.)
-    assert_eq!(v["matched"], 15, "{body}");
-    assert_eq!(v["identical"], 15, "{body}");
-    assert_eq!(v["sure"], 15, "{body}");
-    assert_eq!(v["only_b"].as_array().map(|a| a.len()), Some(0), "{body}");
+    assert_eq!(v["matched"], 16, "{body}");
+    assert_eq!(v["identical"], 16, "{body}");
+    assert_eq!(v["sure"], 16, "{body}");
+    // (`_fini`, four instructions, is too short to be told by its code.)
+    assert_eq!(v["only_b"].as_array().map(|a| a.len()), Some(1), "{body}");
     let (status, body) = json_req(&srv, "POST", "/api/diff/1/2/carry", "{}");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"names\":3"), "{body}");

@@ -156,6 +156,30 @@ impl Printer<'_> {
                 return self.call_text(c, &v);
             }
         }
+        // The other way: a whole number moved through a float register on
+        // its way (32-bit ARM's `vldr d7, [sp, #24]; vstr d7, [sp]` for a
+        // `sqlite3_uint64`): the number, not a double, which C converts.
+        // SQLite's `sqlite3_bind_blob64`. Change 976,
+        // `KIRE_NUMBER_AS_FLOAT_ARG`.
+        if args.iter().any(|a| matches!(a, Expr::Bits(_, 4 | 8, true)))
+            && !crate::switches::on("KIRE_NUMBER_AS_FLOAT_ARG")
+            && let Some(p) = self.ctx.callee_proto(c)
+        {
+            use crate::decompile::proto::TKind;
+            let number = |k: usize, a: &Expr| -> Option<Expr> {
+                let Expr::Bits(x, w, true) = a else { return None };
+                let t = &p.params.get(k)?.ty;
+                let whole = |t: &crate::decompile::proto::CType| {
+                    matches!(t.kind, TKind::Int | TKind::Uint | TKind::Pointer) && t.size == u32::from(*w)
+                };
+                (whole(t) && !x.is_float() && self.c_type(x).is_some_and(|t| whole(&t))).then(|| (**x).clone())
+            };
+            let v: Vec<Option<Expr>> = args.iter().enumerate().map(|(k, a)| number(k, a)).collect();
+            if v.iter().any(Option::is_some) {
+                let v: Vec<Expr> = args.iter().zip(v).map(|(a, x)| x.unwrap_or_else(|| a.clone())).collect();
+                return self.call_text(c, &v);
+            }
+        }
         // (32-bit ARM's EABI float conversions take the double's bits in
         // r0:r1 (`long long __fixdfdi(long long bits)`): a float variable
         // passed is its bits, not converted to an integer, Lua's
@@ -241,8 +265,7 @@ impl Printer<'_> {
             let number = |a: &Expr| match *a {
                 Expr::Const(v, _) if !crate::switches::on("KIRE_HELPER_CONST_BITS") => {
                     let f = if w == 4 { f32::from_bits(v as u32) as f64 } else { f64::from_bits(v) };
-                    let t = float_text(f);
-                    Some(if w == 4 && f.is_finite() { format!("{t}f") } else { t })
+                    Some(if w == 4 { single_text(f) } else { float_text(f) })
                 }
                 _ => None,
             };
@@ -273,6 +296,10 @@ impl Printer<'_> {
                 let t = &p.params.get(i)?.ty;
                 if t.kind != crate::decompile::proto::TKind::Float || !matches!(t.size, 4 | 8) {
                     return None;
+                }
+                if self.vector_slot(a) {
+                    let f = if t.size == 8 { "__lo_f64" } else { "__lo_f32" };
+                    return Some(format!("{f}({})", self.expr(a, 0)));
                 }
                 let Expr::Loc(l @ Loc::Stack(_, 16)) = a else { return None };
                 self.c_type(&Expr::Loc(*l))
@@ -415,6 +442,43 @@ impl Printer<'_> {
                 return format!("{name}({})", text.join(", "));
             }
         }
+        // Pseudo-Rust: map 1-arg C bit-manipulation builtins to Rust methods.
+        if self.rust_mode()
+            && let Callee::Named(n) = c
+            && args.len() == 1
+            && let Some(method) = match n.as_str() {
+                "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" => {
+                    Some("swap_bytes")
+                }
+                "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" => Some("leading_zeros"),
+                "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" => Some("trailing_zeros"),
+                "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" => {
+                    Some("count_ones")
+                }
+                "__builtin_bitreverse8"
+                | "__builtin_bitreverse16"
+                | "__builtin_bitreverse32"
+                | "__builtin_bitreverse64" => Some("reverse_bits"),
+                _ => None,
+            }
+        {
+            let x = self.expr(&args[0], 16);
+            let x = if x.contains(" as ") && !(x.starts_with('(') && x.ends_with(')')) {
+                format!("({x})")
+            } else {
+                x
+            };
+            return format!("{x}.{method}()");
+        }
+        // Pseudo-Go: resolve interface `itab` method calls and rewrite Go
+        // runtime builtins (`newobject`, `makeslice`, `makemap`, `makechan`,
+        // `chansend1`, `chanrecv1`, `closechan`, `newproc`, `gopanic`,
+        // `mapassign*`, `mapaccess1*`, `mapdelete*`, `concatstring*`, etc.).
+        if self.go_mode()
+            && let Some(s) = self.go_call_text(c, args)
+        {
+            return s;
+        }
         // An atomic update (`lock xadd`): its address as wide as the value,
         // the member there when its type is that wide, else a cast (a
         // reference count where struct recovery joined a wider member).
@@ -498,6 +562,46 @@ impl Printer<'_> {
             _ => args,
         };
         let mut text = self.go_strings(args);
+        // Rust panic/unwrap/expect/bounds-check calls carry a `core::panic::Location`
+        // pointer (`{ file: &str, line: u32, col: u32 }`) in `.rdata`/`.rodata`:
+        // decode it as `Location("file.rs:line:col")` in readability mode.
+        if self.ctx.rust && !self.ctx.compilable.get() {
+            let proto = self.ctx.callee_proto(c);
+            let is_panic = match c {
+                Callee::Named(n) => is_rust_panic_name(n),
+                Callee::Addr(t) => (self.ctx.name_at)(*t).is_some_and(|n| is_rust_panic_name(&n)),
+                Callee::Ptr(_) => false,
+            };
+            let mut saw_fmt_template = false;
+            for (i, a) in args.iter().enumerate() {
+                let pname = proto
+                    .as_ref()
+                    .and_then(|p| p.params.get(i))
+                    .and_then(|q| q.name.as_deref());
+                if pname == Some("fmt_template")
+                    && let Some(addr) = self.const_u64(a, 0, true)
+                    && let Some(fmt) = self.rust_fmt_template_at(addr)
+                {
+                    text[i] = fmt;
+                    saw_fmt_template = true;
+                    continue;
+                }
+                if saw_fmt_template
+                    && pname == Some("args")
+                    && let Some(unpacked) = self.rust_fmt_args_list(&text[i])
+                {
+                    text[i] = unpacked;
+                    continue;
+                }
+                let is_loc_param = pname == Some("loc");
+                if (is_loc_param || is_panic)
+                    && let Some(addr) = self.const_u64(a, 0, true)
+                    && let Some(loc) = self.rust_panic_location_at(addr)
+                {
+                    text[i] = loc;
+                }
+            }
+        }
         // A constant where the callee takes a `double` or a `float`: the
         // number its bits are (`lua_pushnumber(L, 3.141592653589793)`, not
         // `0x400921fb54442d18`, which C would convert as an integer).
@@ -596,6 +700,8 @@ impl Printer<'_> {
             for (i, a) in args.iter().enumerate() {
                 let Some(q) = p.params.get(i) else { break };
                 if q.ty.text.contains("va_list")
+                    // (Not one put together as the struct already, 1004's.)
+                    && !matches!(a, Expr::Call(k, _) if matches!(&**k, Callee::Named(n) if n.starts_with(crate::decompile::passes::STRUCT_ARG)))
                     && !self.c_type(a).is_some_and(|t| t.text.contains("va_list"))
                     && i < text.len()
                 {
@@ -823,7 +929,11 @@ impl Printer<'_> {
                             _ => continue,
                         };
                         !self.vector(r)
-                            && !self.param_regs.contains_key(&r)
+                            // (The parameter itself; not a later value in its
+                            // register, `edi_2`, which C widened with its
+                            // sign. Change 1000, `KIRE_ZEXT_ARG_WEBS_OFF`.)
+                            && !(self.param_regs.contains_key(&r)
+                                && (n == 0 || crate::switches::on("KIRE_ZEXT_ARG_WEBS_OFF")))
                             && self.declared_width(r, n) == 4
                             && self
                                 .var_info(if n == 0 {
@@ -846,10 +956,53 @@ impl Printer<'_> {
                 }
             }
         }
+        // A byte or 16 bits kept in a variable of that width, the rest of the
+        // register zero (`movzx`), passed where more is taken: C widens an
+        // `int8_t` with its sign. Change 1000, `KIRE_NARROW_ARGS_SIGNED`.
+        if !crate::switches::on("KIRE_NARROW_ARGS_SIGNED") {
+            let proto = self.ctx.callee_proto(c);
+            for (i, a) in args.iter().enumerate() {
+                let (r, n) = match a {
+                    Expr::Loc(Loc::Web(r, n)) => (*r, *n),
+                    Expr::Loc(Loc::Reg(r)) => (*r, 0),
+                    _ => continue,
+                };
+                if self.vector(r) || (n == 0 && self.param_regs.contains_key(&r)) {
+                    continue;
+                }
+                let dw = self.declared_width(r, n);
+                let taken = proto.as_ref().and_then(|p| p.params.get(i));
+                if matches!(dw, 1 | 2)
+                    && taken.is_none_or(|q| q.ty.size > u32::from(dw) && q.ty.kind != crate::decompile::proto::TKind::Float)
+                    && self.sign_of(a, &text[i]) != Some(false)
+                    && text[i].chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    text[i] = self.cast_str(&int_type(dw, false), &text[i], 16).0;
+                }
+            }
+        }
         // A string's destination: the character array it is in.
         if let Callee::Named(n) = c
             && matches!(n.as_str(), "strcpy" | "wcscpy" | "memcpy" | "memset")
             && let Some(first) = args.first()
+            // (The struct it starts, where that many bytes are the struct's:
+            // `memset(&header, 0, 512)`, not its first member, `header.name`.)
+            && !args.get(2).is_some_and(|n| {
+                let n = match n {
+                    Expr::Const(n, _) => *n,
+                    Expr::Zext(x, ..) | Expr::Sext(x, ..) if let Expr::Const(n, _) = **x => n,
+                    _ => return false,
+                };
+                let p = match first {
+                    Expr::StackAddr(o) => crate::decompile::typing::stack_addr(self, *o),
+                    a => crate::decompile::typing::addr_of(self, a),
+                };
+                p.is_some_and(|p| {
+                    p.ty.kind == crate::decompile::proto::TKind::Aggregate
+                        && p.ty.pointee.is_none()
+                        && u64::from(p.ty.size) == n
+                })
+            })
             && let Some(d) = self.char_array_at(first)
         {
             text[0] = d;
@@ -877,7 +1030,283 @@ impl Printer<'_> {
                 }
             }
         }
+        if self.go_mode() {
+            text = self.collapse_go_call_args(args, text);
+        }
         format!("{name}({})", text.join(", "))
+    }
+
+    /// Format a Go `(ptr, len)` string argument pair as a string literal,
+    /// collapsed field (`p.Name`), or `string(ptr, len)`.
+    fn go_str_pair(&self, ptr_e: &Expr, len_e: &Expr) -> String {
+        if let Some(a) = match ptr_e {
+            Expr::Global(a) => Some(*a),
+            Expr::Const(a, 8) => Some(*a),
+            _ => self.const_u64(ptr_e, 0, true),
+        } && let Some(n) = self.const_u64(len_e, 0, true)
+            && let Some(t) = self.slice_str_at(a, n)
+        {
+            return format!("\"{}\"", escape(&t));
+        }
+        let p = self.arg(ptr_e);
+        let l = self.arg(len_e);
+        if let Some(stem) = p.strip_suffix(".ptr")
+            && l == format!("{stem}.len")
+        {
+            return stem.to_string();
+        }
+        format!("string({p}, {l})")
+    }
+
+    /// Collapse redundant Go ABI argument tuples in readability mode:
+    /// - `("literal", const_len)` -> `"literal"`
+    /// - `(x.Field.ptr, x.Field.len, x.Field.cap)` -> `x.Field`
+    /// - `(x.Field.ptr, x.Field.len)` -> `x.Field`
+    fn collapse_go_call_args(&self, args: &[Expr], text: Vec<String>) -> Vec<String> {
+        let mut out = Vec::with_capacity(text.len());
+        let mut i = 0usize;
+        while i < text.len() {
+            if i + 2 < text.len()
+                && let Some(stem) = text[i].strip_suffix(".ptr")
+                && text[i + 1] == format!("{stem}.len")
+                && text[i + 2] == format!("{stem}.cap")
+            {
+                out.push(stem.to_string());
+                i += 3;
+                continue;
+            }
+            if i + 1 < text.len() {
+                if let Some(stem) = text[i].strip_suffix(".ptr")
+                    && text[i + 1] == format!("{stem}.len")
+                {
+                    out.push(stem.to_string());
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < args.len()
+                    && text[i].starts_with('"')
+                    && text[i].ends_with('"')
+                    && self.const_u64(&args[i + 1], 0, true).is_some()
+                {
+                    out.push(text[i].clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push(text[i].clone());
+            i += 1;
+        }
+        out
+    }
+
+    /// Pseudo-Go readability rewrites for interface `itab` method dispatch and
+    /// Go runtime allocation/map/channel/goroutine/string calls.
+    fn go_call_text(&self, c: &Callee, args: &[Expr]) -> Option<String> {
+        // 1. Interface method dispatch through `itab.fun[slot]` (`+0x18 + 8*slot`).
+        if let Callee::Ptr(e) = c
+            && let Expr::Load(addr, w, false) = e
+            && *w == self.f.full
+        {
+            let (base, off) = match &**addr {
+                Expr::Bin(BinOp::Add, b, k, _) if let Expr::Const(v, kw) = **k => {
+                    let off = crate::decompile::ir::sign_extend(v, kw);
+                    (&**b, off)
+                }
+                x => (x, 0),
+            };
+            let ptr = i64::from(self.f.full);
+            let fun_off = 2 * ptr + 8;
+            if off >= fun_off
+                && (off - fun_off) % ptr == 0
+                && let Some(it) = self.go_itab_of_expr(base)
+                && let Some((mname, fva)) = it.methods.get(((off - fun_off) / ptr) as usize)
+                && !args.is_empty()
+            {
+                let mut n_args = self
+                    .ctx
+                    .known_ref()
+                    .get(fva)
+                    .map(|s| s.args)
+                    .filter(|&n| n >= 1 && n <= args.len())
+                    .unwrap_or(args.len());
+                let recv = self.arg(&args[0]);
+                if n_args == 2
+                    && self.arg(&args[1]) == recv
+                    && self
+                        .ctx
+                        .go_args
+                        .get(fva)
+                        .is_some_and(|&b| b <= u32::from(self.f.full))
+                {
+                    n_args = 1;
+                }
+                let rest = &args[1..n_args];
+                let rest_text = self.collapse_go_call_args(rest, self.go_strings(rest));
+                return Some(format!("{recv}.{mname}({})", rest_text.join(", ")));
+            }
+            return None;
+        }
+
+        // 2. Named Go runtime builtins. Match the callee name and arity BEFORE
+        // formatting arguments so non-matching calls never evaluate `args`
+        // twice (which would blow up exponentially on nested call chains like
+        // Go's `runtime.callbackasm`).
+        let owned_name;
+        let name: &str = match c {
+            Callee::Named(n) => n.as_str(),
+            Callee::Addr(a) => {
+                owned_name = (self.ctx.name_at)(*a)?;
+                owned_name.as_str()
+            }
+            Callee::Ptr(_) => return None,
+        };
+        let is_go_builtin = matches!(
+            name,
+            "runtime.newobject"
+                | "runtime.makeslice"
+                | "runtime.makeslice64"
+                | "runtime.makemap"
+                | "runtime.makemap64"
+                | "runtime.makemap_small"
+                | "runtime.makechan"
+                | "runtime.makechan64"
+                | "runtime.chansend1"
+                | "runtime.chanrecv1"
+                | "runtime.closechan"
+                | "runtime.newproc"
+                | "runtime.gopanic"
+                | "runtime.mapassign"
+                | "runtime.mapassign_fast32"
+                | "runtime.mapassign_fast64"
+                | "runtime.mapassign_faststr"
+                | "runtime.mapaccess1"
+                | "runtime.mapaccess1_fast32"
+                | "runtime.mapaccess1_fast64"
+                | "runtime.mapaccess1_faststr"
+                | "runtime.mapdelete"
+                | "runtime.mapdelete_fast32"
+                | "runtime.mapdelete_fast64"
+                | "runtime.mapdelete_faststr"
+                | "runtime.concatstring2"
+                | "runtime.concatstring3"
+                | "runtime.slicebytetostring"
+                | "runtime.stringtoslicebyte"
+                | "runtime.intstring"
+        );
+        if !is_go_builtin {
+            return None;
+        }
+        fn strip_type(s: &str) -> Option<&str> {
+            s.strip_prefix("&type:").map(str::trim)
+        }
+        let raw = self.go_strings(args);
+        let sargs = self.collapse_go_call_args(args, raw);
+        match name {
+            "runtime.newobject" if sargs.len() == 1 => {
+                let t = strip_type(&sargs[0])?;
+                Some(format!("new({t})"))
+            }
+            "runtime.makeslice" | "runtime.makeslice64" if sargs.len() >= 3 => {
+                let t = strip_type(&sargs[0])?;
+                if sargs[1] == sargs[2] {
+                    Some(format!("make([]{t}, {})", sargs[1]))
+                } else {
+                    Some(format!("make([]{t}, {}, {})", sargs[1], sargs[2]))
+                }
+            }
+            "runtime.makemap" | "runtime.makemap64" if sargs.len() >= 2 => {
+                let t = strip_type(&sargs[0])?;
+                if sargs[1] == "0" {
+                    Some(format!("make({t})"))
+                } else {
+                    Some(format!("make({t}, {})", sargs[1]))
+                }
+            }
+            "runtime.makemap_small" => Some("make(map)".into()),
+            "runtime.makechan" | "runtime.makechan64" if sargs.len() >= 2 => {
+                let t = strip_type(&sargs[0])?;
+                if sargs[1] == "0" {
+                    Some(format!("make({t})"))
+                } else {
+                    Some(format!("make({t}, {})", sargs[1]))
+                }
+            }
+            "runtime.chansend1" if sargs.len() >= 2 => {
+                let v = sargs[1]
+                    .strip_prefix('&')
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("*{}", sargs[1]));
+                Some(format!("{} <- {v}", sargs[0]))
+            }
+            "runtime.chanrecv1" if sargs.len() >= 2 => {
+                let dst = sargs[1]
+                    .strip_prefix('&')
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("*{}", sargs[1]));
+                Some(format!("{dst} = <-{}", sargs[0]))
+            }
+            "runtime.closechan" if !sargs.is_empty() => Some(format!("close({})", sargs[0])),
+            "runtime.newproc" if !sargs.is_empty() => Some(format!("go {}()", sargs[0])),
+            "runtime.gopanic" if sargs.len() >= 2 => Some(format!("panic({})", sargs[1])),
+            "runtime.mapassign_faststr" | "runtime.mapaccess1_faststr" if args.len() >= 4 => {
+                let key = self.go_str_pair(&args[2], &args[3]);
+                Some(format!("&{}[{key}]", self.arg(&args[1])))
+            }
+            "runtime.mapassign"
+            | "runtime.mapassign_fast32"
+            | "runtime.mapassign_fast64"
+            | "runtime.mapaccess1"
+            | "runtime.mapaccess1_fast32"
+            | "runtime.mapaccess1_fast64"
+                if sargs.len() >= 3 =>
+            {
+                let key = sargs[2].strip_prefix('&').unwrap_or(&sargs[2]);
+                Some(format!("&{}[{key}]", sargs[1]))
+            }
+            "runtime.mapdelete_faststr" if args.len() >= 4 => {
+                let key = self.go_str_pair(&args[2], &args[3]);
+                Some(format!("delete({}, {key})", self.arg(&args[1])))
+            }
+            "runtime.mapdelete"
+            | "runtime.mapdelete_fast32"
+            | "runtime.mapdelete_fast64"
+                if sargs.len() >= 3 =>
+            {
+                let key = sargs[2].strip_prefix('&').unwrap_or(&sargs[2]);
+                Some(format!("delete({}, {key})", sargs[1]))
+            }
+            "runtime.concatstring2" if args.len() == 5 => Some(format!(
+                "{} + {}",
+                self.go_str_pair(&args[1], &args[2]),
+                self.go_str_pair(&args[3], &args[4]),
+            )),
+            "runtime.concatstring3" if args.len() == 7 => Some(format!(
+                "{} + {} + {}",
+                self.go_str_pair(&args[1], &args[2]),
+                self.go_str_pair(&args[3], &args[4]),
+                self.go_str_pair(&args[5], &args[6]),
+            )),
+            "runtime.slicebytetostring" if args.len() >= 3 => {
+                let inner = self.go_str_pair(&args[1], &args[2]);
+                if inner.starts_with("string(") {
+                    Some(inner)
+                } else {
+                    Some(format!("string({inner})"))
+                }
+            }
+            "runtime.stringtoslicebyte" if args.len() >= 3 => {
+                let inner = self.go_str_pair(&args[1], &args[2]);
+                let inner = inner
+                    .strip_prefix("string(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(&inner);
+                Some(format!("[]byte({inner})"))
+            }
+            "runtime.intstring" if args.len() >= 2 => {
+                Some(format!("string(rune({}))", self.arg(&args[1])))
+            }
+            _ => None,
+        }
     }
 
     /// The arguments; in Go and Rust, an address in the binary followed by
@@ -907,36 +1336,208 @@ impl Printer<'_> {
         None
     }
 
+    /// Look backwards through the most recently emitted lines in the current
+    /// block for `<var_name> = <const>;` (handles reused stack/register arg
+    /// slots like `var_328 = 0x14003c0a8;` or `var_328 = 13;` right before a call).
+    pub(super) fn prev_assign_u64(&self, var_name: &str) -> Option<u64> {
+        let prefix = format!("{var_name} = ");
+        for line in self.lines.iter().rev().take(12) {
+            let s = line.trim();
+            if s.ends_with('{') || s == "}" {
+                break;
+            }
+            if let Some(rest) = s.strip_prefix(&prefix) {
+                let rhs = rest.split("//").next().unwrap_or(rest).trim().strip_suffix(';')?;
+                if let Some(hex) = rhs.strip_prefix("0x") {
+                    return u64::from_str_radix(hex, 16).ok();
+                }
+                if let Ok(n) = rhs.parse::<u64>() {
+                    return Some(n);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Extract a constant integer/address from `e`, optionally following
+    /// single-definition locals or an immediately preceding assignment in the
+    /// same block (for Rust `(ptr, len)` slice pairs and `Location` stack args).
+    pub(super) fn const_u64(&self, e: &Expr, depth: u8, follow_loc: bool) -> Option<u64> {
+        match e {
+            Expr::Global(a) => Some(*a),
+            Expr::Const(n, _) => Some(*n),
+            Expr::Zext(c, _, _) | Expr::Sext(c, _, _) | Expr::Trunc(c, _) if depth < 3 => {
+                self.const_u64(c, depth + 1, follow_loc)
+            }
+            Expr::Loc(l) if follow_loc && depth < 2 => {
+                if let Some(def) = self.single_defs().get(l)
+                    && let Some(v) = self.const_u64(def, depth + 1, follow_loc)
+                {
+                    return Some(v);
+                }
+                self.prev_assign_u64(&self.lvalue(l).0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Decode a non-NUL-terminated Rust/Go UTF-8 string slice `(addr, len)`
+    /// from read-only data.
+    pub(super) fn slice_str_at(&self, a: u64, n: u64) -> Option<String> {
+        if n == 0 || n > 4096 || (self.ctx.is_code)(a) {
+            return None;
+        }
+        let b = (self.ctx.read)(a, n as usize)?;
+        let t = std::str::from_utf8(&b).ok()?;
+        if t.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\r')) {
+            Some(t.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Decode a `core::panic::Location` struct (`{ file: &str, line: u32, col: u32 }`)
+    /// at `a` in read-only data into `Location("file.rs:line:col")`.
+    pub(super) fn rust_panic_location_at(&self, a: u64) -> Option<String> {
+        if (self.ctx.is_code)(a) {
+            return None;
+        }
+        let full = self.f.full as usize;
+        let be = self.ctx.is_big_endian();
+        let b = (self.ctx.read)(a, full * 2 + 8)?;
+        let file_ptr = super::super::read_ptr_endian(&b[..full], full as u64, be);
+        let file_len = super::super::read_ptr_endian(&b[full..full * 2], full as u64, be);
+        let u32_at = |off: usize| -> u32 {
+            let arr: [u8; 4] = b[off..off + 4].try_into().unwrap();
+            if be { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
+        };
+        let line = u32_at(full * 2);
+        let col = u32_at(full * 2 + 4);
+        if !(1..=512).contains(&file_len) || !(1..=1_000_000).contains(&line) || !(1..=10_000).contains(&col) {
+            return None;
+        }
+        let file = self.slice_str_at(file_ptr, file_len)?;
+        if !file.ends_with(".rs") && !file.contains(".rs") {
+            return None;
+        }
+        let base = file.rsplit(['/', '\\']).next().unwrap_or(&file);
+        Some(format!("Location(\"{}:{line}:{col}\")", escape(base)))
+    }
+
+    /// Decode a `rustc 1.89+` compact `core::fmt::Arguments` byte template at
+    /// `a` (`0x00` end, `0x01..=0x7f` literal len, `0x80` u16 literal len,
+    /// `0xc0` `{}` placeholder) into a quoted format string literal.
+    pub(super) fn rust_fmt_template_at(&self, a: u64) -> Option<String> {
+        if (self.ctx.is_code)(a) {
+            return None;
+        }
+        let mut out = String::new();
+        let mut off = 0u64;
+        let mut pieces = 0usize;
+        let mut placeholders = 0usize;
+        while off < 2048 {
+            let tag = (self.ctx.read)(a + off, 1)?[0];
+            off += 1;
+            match tag {
+                0x00 => break,
+                0x01..=0x7f => {
+                    let len = tag as u64;
+                    let s = self.slice_str_at(a + off, len)?;
+                    out.push_str(&s);
+                    off += len;
+                    pieces += 1;
+                }
+                0x80 => {
+                    let lb = (self.ctx.read)(a + off, 2)?;
+                    let len = u16::from_le_bytes([lb[0], lb[1]]) as u64;
+                    off += 2;
+                    if len == 0 || len > 1024 {
+                        return None;
+                    }
+                    let s = self.slice_str_at(a + off, len)?;
+                    out.push_str(&s);
+                    off += len;
+                    pieces += 1;
+                }
+                0xc0 => {
+                    out.push_str("{}");
+                    placeholders += 1;
+                }
+                _ => return None,
+            }
+        }
+        if (pieces == 0 && placeholders == 0) || out.is_empty() {
+            return None;
+        }
+        Some(format!("\"{}\"", escape(&out)))
+    }
+
+    /// Collect the value pointers stored into a `core::fmt::rt::Argument`
+    /// array (`args[0] = &v0; args[1] = fmt; args[2] = &v1; ...`) immediately
+    /// before a `_print`/`panic_fmt`/`format_inner` call.
+    fn rust_fmt_args_list(&self, arg_expr: &str) -> Option<String> {
+        let name = arg_expr.trim().trim_start_matches('&');
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        let mut slots: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+        let prefix_idx = format!("{name}[");
+        let full = self.f.full as usize;
+        for line in self.lines.iter().rev().take(24) {
+            let s = line.trim();
+            if let Some(rest) = s.strip_prefix(&prefix_idx)
+                && let Some((idx_s, rhs)) = rest.split_once("] = ")
+                && let Ok(idx) = idx_s.parse::<usize>()
+                && idx % 2 == 0
+                && let Some(val) = rhs.strip_suffix(';')
+            {
+                slots.entry(idx / 2).or_insert_with(|| val.to_string());
+            } else if let Some(after) = s.strip_prefix(&format!("*(int64_t*)&{name}["))
+                && let Some((off_s, rhs)) = after.split_once("] = ")
+                && let Ok(off) = off_s.parse::<usize>()
+                && off % (full * 2) == 0
+                && let Some(val) = rhs.strip_suffix(';')
+            {
+                slots.entry(off / (full * 2)).or_insert_with(|| val.to_string());
+            } else if s.ends_with('{') || s == "}" {
+                break;
+            }
+        }
+        if slots.is_empty() {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(slots.len());
+        for k in 0..slots.len() {
+            vals.push(slots.get(&k)?.clone());
+        }
+        Some(format!("[{}]", vals.join(", ")))
+    }
+
     pub(super) fn go_strings(&self, args: &[Expr]) -> Vec<String> {
         let mut out: Vec<String> = args.iter().map(|a| self.arg(a)).collect();
-        if self.f.conv != crate::decompile::Conv::GoAmd64 && !self.ctx.rust {
+        let is_go = matches!(
+            self.f.conv,
+            crate::decompile::Conv::GoAmd64 | crate::decompile::Conv::GoArm64
+        );
+        if !is_go && !self.ctx.rust {
             return out;
         }
+        let follow = (self.ctx.rust || is_go) && !self.ctx.compilable.get();
         for i in 0..args.len().saturating_sub(1) {
-            let a = match &args[i] {
-                Expr::Global(a) => *a,
-                Expr::Const(a, 8) => *a,
-                _ => continue,
-            };
-            let n = match &args[i + 1] {
-                Expr::Const(n, _) => *n,
-                Expr::Zext(c, _, _) => match **c {
-                    Expr::Const(n, _) => n,
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            if n == 0 || n > 4096 || (self.ctx.is_code)(a) {
-                continue;
-            }
-            let Some(b) = (self.ctx.read)(a, n as usize) else {
+            let Some(a) = (match &args[i] {
+                Expr::Global(a) => Some(*a),
+                Expr::Const(a, 8) => Some(*a),
+                Expr::Loc(_) if follow => self.const_u64(&args[i], 0, true),
+                _ => None,
+            }) else {
                 continue;
             };
-            let Ok(t) = std::str::from_utf8(&b) else {
+            let Some(n) = self.const_u64(&args[i + 1], 0, follow) else {
                 continue;
             };
-            if t.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
-                out[i] = format!("\"{}\"", escape(t));
+            if let Some(t) = self.slice_str_at(a, n) {
+                out[i] = format!("\"{}\"", escape(&t));
             }
         }
         out
@@ -1140,6 +1741,46 @@ impl Printer<'_> {
         // typing doesn't know, `&var_18`, `(char*)&__image + 0x10`, as a
         // pointer).
         let mut text = self.go_strings(args);
+        // Rust panic/unwrap/expect/bounds-check calls carry a `core::panic::Location`
+        // pointer (`{ file: &str, line: u32, col: u32 }`) in `.rdata`/`.rodata`:
+        // decode it as `Location("file.rs:line:col")` in readability mode.
+        if self.ctx.rust && !self.ctx.compilable.get() {
+            let proto = self.ctx.callee_proto(c);
+            let is_panic = match c {
+                Callee::Named(n) => is_rust_panic_name(n),
+                Callee::Addr(t) => (self.ctx.name_at)(*t).is_some_and(|n| is_rust_panic_name(&n)),
+                Callee::Ptr(_) => false,
+            };
+            let mut saw_fmt_template = false;
+            for (i, a) in args.iter().enumerate() {
+                let pname = proto
+                    .as_ref()
+                    .and_then(|p| p.params.get(i))
+                    .and_then(|q| q.name.as_deref());
+                if pname == Some("fmt_template")
+                    && let Some(addr) = self.const_u64(a, 0, true)
+                    && let Some(fmt) = self.rust_fmt_template_at(addr)
+                {
+                    text[i] = fmt;
+                    saw_fmt_template = true;
+                    continue;
+                }
+                if saw_fmt_template
+                    && pname == Some("args")
+                    && let Some(unpacked) = self.rust_fmt_args_list(&text[i])
+                {
+                    text[i] = unpacked;
+                    continue;
+                }
+                let is_loc_param = pname == Some("loc");
+                if (is_loc_param || is_panic)
+                    && let Some(addr) = self.const_u64(a, 0, true)
+                    && let Some(loc) = self.rust_panic_location_at(addr)
+                {
+                    text[i] = loc;
+                }
+            }
+        }
         let typed: Vec<(&str, u32)> = args
             .iter()
             .zip(&text)
@@ -1496,9 +2137,11 @@ impl Printer<'_> {
             }
             Expr::Call(c, _) => {
                 let n = match &**c {
-                    Callee::Named(n)
-                if self.ctx.rust
-                    && !self.ctx.compilable.get()
+                    Callee::Named(n) if self.rust_mode() && n == "__builtin_trap" => {
+                "unreachable!".into()
+            }
+            Callee::Named(n)
+                if self.rust_mode()
                     && (n.starts_with("_R") || n.starts_with("_ZN")) =>
             {
                 rust_call_name(n)
@@ -1557,9 +2200,11 @@ impl Printer<'_> {
                     ..
                 } if *r == l => {
                     let n = match callee {
-                        Callee::Named(n)
-                if self.ctx.rust
-                    && !self.ctx.compilable.get()
+                        Callee::Named(n) if self.rust_mode() && n == "__builtin_trap" => {
+                "unreachable!".into()
+            }
+            Callee::Named(n)
+                if self.rust_mode()
                     && (n.starts_with("_R") || n.starts_with("_ZN")) =>
             {
                 rust_call_name(n)
@@ -1591,9 +2236,11 @@ impl Printer<'_> {
             match e {
                 Expr::Call(c, _) => {
                     let n = match &**c {
-                        Callee::Named(n)
-                if self.ctx.rust
-                    && !self.ctx.compilable.get()
+                        Callee::Named(n) if self.rust_mode() && n == "__builtin_trap" => {
+                "unreachable!".into()
+            }
+            Callee::Named(n)
+                if self.rust_mode()
                     && (n.starts_with("_R") || n.starts_with("_ZN")) =>
             {
                 rust_call_name(n)
@@ -1737,9 +2384,11 @@ impl Printer<'_> {
             // (C that compiles: a function looked up by name kept in a
             // variable the debug information names, through it. Change 650.)
             Callee::Named(n) if let Some(v) = self.ctx.looked_up_rename(n) => format!("(*{v})"),
+            Callee::Named(n) if self.rust_mode() && n == "__builtin_trap" => {
+                "unreachable!".into()
+            }
             Callee::Named(n)
-                if self.ctx.rust
-                    && !self.ctx.compilable.get()
+                if self.rust_mode()
                     && (n.starts_with("_R") || n.starts_with("_ZN")) =>
             {
                 rust_call_name(n)
@@ -1772,7 +2421,18 @@ impl Printer<'_> {
                     .and_then(|p| scalar_c(&p.ret))
                     .filter(|_| !crate::switches::on("KIRE_READABLE_SLOT_RET_OFF"))
                     .unwrap_or(default_ret);
-                format!("(({ret} (*)()){})", self.ptr_operand(e))
+                if self.rust_mode() {
+                    let rt = super::rust_type(ret);
+                    if rt == "()" {
+                        format!("({} as fn())", self.ptr_operand(e))
+                    } else {
+                        format!("({} as fn() -> {rt})", self.ptr_operand(e))
+                    }
+                } else if self.go_mode() {
+                    format!("({})", self.ptr_operand(e))
+                } else {
+                    format!("(({ret} (*)()){})", self.ptr_operand(e))
+                }
             }
             // (Through a field declared `void (*)()`, a function stored
             // there, whose result is used here: as one that returns one.)
@@ -1784,8 +2444,13 @@ impl Printer<'_> {
                             && t.text.starts_with("void (*)(")
                     }) =>
             {
-                format!("((int64_t (*)()){})", self.ptr_operand(e))
+                if self.rust_mode() {
+                    format!("({} as fn() -> i64)", self.ptr_operand(e))
+                } else {
+                    format!("((int64_t (*)()){})", self.ptr_operand(e))
+                }
             }
+            Callee::Ptr(e) if self.rust_mode() => format!("({})", self.expr(e, 15)),
             Callee::Ptr(e) => format!("(*{})", self.expr(e, 15)),
         }
     }
@@ -1835,9 +2500,19 @@ impl crate::decompile::print::Printer<'_> {
     }
 }
 
+fn is_rust_panic_name(n: &str) -> bool {
+    let d = rust_call_name(n);
+    d.contains("::panicking::")
+        || d.contains("::expect_failed")
+        || d.contains("::unwrap_failed")
+        || d.contains("slice_end_index_len_fail")
+        || d.contains("slice_start_index_len_fail")
+        || d.contains("slice_index_order_fail")
+}
+
 /// Demangle a Rust v0 (`_R...`) or legacy (`_ZN...`) symbol name for
 /// readability mode, stripping any trailing `::h<16-hex>` disambiguator hash.
-fn rust_call_name(n: &str) -> String {
+pub(super) fn rust_call_name(n: &str) -> String {
     let d = crate::symbols::demangle(n);
     if d == n {
         return n.to_string();

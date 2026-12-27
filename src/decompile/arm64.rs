@@ -361,7 +361,24 @@ fn jump_table(
         // `exprImpliesNotNull` left its table unread. Item 7,
         // `KIRE_ARM64_TABLE_ADD_SP_OFF`.)
         let add_sp = !crate::switches::on("KIRE_ARM64_TABLE_ADD_SP_OFF");
+        // (Not what a way out laid out between restores, `ldp x19, x20,
+        // [sp, 16]; ldp x29, x30, [sp], 48; ret`: as on x86-64. Change
+        // 976, `KIRE_TABLE_BASE_POPPED`.)
+        let popped = crate::switches::on("KIRE_TABLE_BASE_POPPED");
+        let mut way_out = false;
         for (k, (pc, ins)) in before.iter().enumerate() {
+            match ins.opcode {
+                Opcode::RET | Opcode::B => way_out = true,
+                Opcode::LDP | Opcode::LDR
+                    if matches!(
+                        ins.operands.get(if ins.opcode == Opcode::LDP { 2 } else { 1 }),
+                        Some(Operand::RegPreIndex(31, ..) | Operand::RegPostIndex(31, ..))
+                    ) => {}
+                _ => way_out = false,
+            }
+            if way_out && !popped {
+                continue;
+            }
             let r = match ins.operands.first() {
                 Some(Operand::Register(_, r)) => r,
                 Some(Operand::RegisterOrSP(_, r)) if add_sp && *r != 31 => r,
@@ -853,7 +870,13 @@ impl<'a> Lifter<'a> {
             | O::ADDS
             | O::SUBS
             | O::ANDS
-            | O::BICS => {
+            | O::BICS
+                // (`add d1, d3, d4`, a D register's 64 bits as a number:
+                // `vadd_s64(v3, v4)`, not a sum of whole vectors.)
+                if !(matches!(ops[0], Operand::SIMDRegister(..))
+                    && matches!(ins.opcode, O::ADD | O::SUB)
+                    && !crate::switches::on("KIRE_ARM64_FLOAT_LANES_AS_ASM")) =>
+            {
                 let a = self.read(&ops[1], w0)?;
                 let mut b = self.read(&ops[2], w0)?;
                 if matches!(ins.opcode, O::ORN | O::BIC | O::EON | O::BICS) {
@@ -1010,6 +1033,28 @@ impl<'a> Lifter<'a> {
                     Loc::Flags,
                     Expr::Select(Box::new(cond), Box::new(cmp), Box::new(fixed)),
                 ));
+            }
+            // The checksum instructions, `crc32x w0, w0, x4` and `crc32cb`:
+            // bit by bit, as x86's `crc32` (change 1010,
+            // `KIRE_ARM64_CRC_AS_ASM`).
+            O::CRC32B | O::CRC32H | O::CRC32W | O::CRC32X | O::CRC32CB | O::CRC32CH | O::CRC32CW | O::CRC32CX
+                if !crate::switches::on("KIRE_ARM64_CRC_AS_ASM") =>
+            {
+                let n = match ins.opcode {
+                    O::CRC32B | O::CRC32CB => 1u8,
+                    O::CRC32H | O::CRC32CH => 2,
+                    O::CRC32W | O::CRC32CW => 4,
+                    _ => 8,
+                };
+                let f = if matches!(ins.opcode, O::CRC32CB | O::CRC32CH | O::CRC32CW | O::CRC32CX) { "__crc32c" } else { "__crc32" };
+                let c = self.read(&ops[1], 4)?;
+                let v = self.read(&ops[2], n.max(4))?;
+                let v = if n < 4 { Expr::trunc(v, n) } else { v };
+                let e = Expr::Call(
+                    Box::new(Callee::Named(f.into())),
+                    vec![Expr::zext(c, 4, 8), Expr::zext(v, n, 8), Expr::c(n as u64, 4)],
+                );
+                self.write(&ops[0], Expr::Trunc(Box::new(e), 4), &mut out)?;
             }
             O::CLZ | O::RBIT | O::REV | O::REV16 | O::REV32 => {
                 let a = self.read(&ops[1], w0)?;
@@ -1746,6 +1791,25 @@ impl<'a> Lifter<'a> {
                 let v = Expr::Select(Box::new(self.cond(c)), Box::new(n), Box::new(m));
                 self.write(&ops[0], v, &mut out)?;
             }
+            // (`-(a * b)`, `fabsf(a - b)`, `__builtin_fmaxf(a, b)`: change 1009.)
+            O::FNMUL | O::FABD | O::FMAXNM | O::FMINNM
+                if matches!(w0, 4 | 8)
+                    && matches!(ops[0], Operand::SIMDRegister(..))
+                    && !matches!(ops[2], Operand::SIMDRegisterElementsLane(..))
+                    && !crate::switches::on("KIRE_ARM64_FLOAT_LANES_AS_ASM") =>
+            {
+                let a = self.read(&ops[1], w0)?;
+                let b = self.read(&ops[2], w0)?;
+                let f = if w0 == 4 { "f" } else { "" };
+                let call = |n: &str, args: Vec<Expr>| Expr::Call(Box::new(Callee::Named(format!("{n}{f}"))), args);
+                let v = match ins.opcode {
+                    O::FNMUL => Expr::Neg(Box::new(Expr::bin(BinOp::FMul, a, b, w0)), w0),
+                    O::FABD => call("fabs", vec![Expr::bin(BinOp::FSub, a, b, w0)]),
+                    O::FMAXNM => call("__builtin_fmax", vec![a, b]),
+                    _ => call("__builtin_fmin", vec![a, b]),
+                };
+                self.write(&ops[0], v, &mut out)?;
+            }
             O::FADD | O::FSUB | O::FMUL | O::FDIV => {
                 let a = self.read(&ops[1], w0)?;
                 let b = self.read(&ops[2], w0)?;
@@ -1905,6 +1969,8 @@ impl<'a> Lifter<'a> {
         use Opcode as O;
         let ops = &ins.operands;
         let vreg = |r: u16| Expr::reg(V0 + r as u8);
+        // Change 1009.
+        let lanes_too = !crate::switches::on("KIRE_ARM64_FLOAT_LANES_AS_ASM");
         // The vector shape of an operand: (128 bits, element bits).
         let shape = |o: &Operand| -> Option<(bool, u32)> {
             match o {
@@ -1913,9 +1979,20 @@ impl<'a> Lifter<'a> {
                 | Operand::SIMDRegisterGroup(v, _, e, _) => {
                     Some((*v == SIMDSizeCode::Q, elem_bits(*e)))
                 }
+                // (`ld1 {v0.s}[1], [x1]`: a lane of 128 bits.)
+                Operand::SIMDRegisterGroupLane(_, e, 1, _) if lanes_too => Some((true, elem_bits(*e))),
                 _ => None,
             }
         };
+        // (A D register's 64 bits as a vector of one lane: `srshr d1, d1,
+        // #15` is `vrshr_n_s64(v1, 15)`.)
+        let scalar = lanes_too
+            && matches!(ops[0], Operand::SIMDRegister(SIMDSizeCode::D, _))
+            && matches!(
+                ins.opcode,
+                O::ADD | O::SUB | O::SHL | O::SSHR | O::USHR | O::SRSHR | O::URSHR | O::SSRA | O::USRA
+                    | O::SSHL | O::USHL | O::SRSHL | O::URSHL
+            );
         let name = |base: &str, q: bool, cls: char, bits: u32| -> String {
             format!("{base}{}_{cls}{bits}", if q { "q" } else { "" })
         };
@@ -1942,6 +2019,12 @@ impl<'a> Lifter<'a> {
                 Operand::Imm64(v) => Some(Expr::c(*v, 8)),
                 Operand::ImmShift(v, sh) => Some(Expr::c((*v as u64) << sh, 8)),
                 Operand::Register(sz, r) => Some(self.reg(*r, width(*sz), false)),
+                // (One lane against every one of the other's: `fmul v0.4s,
+                // v1.4s, v2.s[1]`.)
+                Operand::SIMDRegisterElementsLane(_, r, e, lane) if lanes_too => Some(call(
+                    format!("vdupq_laneq_u{}", elem_bits(*e)),
+                    vec![vreg(*r), Expr::c(*lane as u64, 4)],
+                )),
                 _ => None,
             }
         };
@@ -2062,6 +2145,58 @@ impl<'a> Lifter<'a> {
                 return Some(out);
             }
         }
+        if lanes_too {
+            // A number and one lane: `fmul s6, s0, v3.s[1]`, `fmla s19,
+            // s20, v7.s[2]` (s19 + s20 * lane).
+            if let (
+                O::FMUL | O::FMLA | O::FMLS,
+                Operand::SIMDRegister(sz @ (SIMDSizeCode::S | SIMDSizeCode::D), d),
+                Operand::SIMDRegister(_, n),
+                Operand::SIMDRegisterElementsLane(_, m, _, lane),
+            ) = (ins.opcode, &ops[0], &ops[1], &ops[2])
+            {
+                let w = if *sz == SIMDSizeCode::S { 4 } else { 8 };
+                let low = |r: u16| Expr::Bits(Box::new(vreg(r)), w, true);
+                let lane = call(format!("vgetq_lane_u{}", w as u32 * 8), vec![vreg(*m), Expr::c(*lane as u64, 4)]);
+                let product = Expr::bin(BinOp::FMul, low(*n), Expr::Bits(Box::new(lane), w, true), w);
+                let v = match ins.opcode {
+                    O::FMUL => product,
+                    O::FMLA => Expr::bin(BinOp::FAdd, low(*d), product, w),
+                    _ => Expr::bin(BinOp::FSub, low(*d), product, w),
+                };
+                self.write(&ops[0], v, &mut out)?;
+                return Some(out);
+            }
+            // `bic v0.4s, #3, lsl #16`: the register's own bits less those
+            // (it had been the constant's less the register's next operand).
+            if matches!(ins.opcode, O::BIC | O::ORR)
+                && let Operand::Immediate(_) | Operand::Imm16(_) | Operand::Imm64(_) | Operand::ImmShift(..) = ops[1]
+                && let Operand::SIMDRegisterElements(_, d, _) = ops[0]
+            {
+                let (q, bits) = shape(&ops[0])?;
+                let suffix = if q { "q" } else { "" };
+                let k = call(format!("vmov{suffix}_n_u{bits}"), vec![arg(&ops[1])?]);
+                let f = name(if ins.opcode == O::BIC { "vbic" } else { "vorr" }, q, 'u', bits);
+                assign(&ops[0], call(f, vec![vreg(d), k]), &mut out)?;
+                return Some(out);
+            }
+            // `float`s to `double`s and back.
+            let widths = match ins.opcode {
+                O::FCVTL => Some(("vcvt_f64_f32", 32, 1)),
+                O::FCVTL2 => Some(("vcvt_high_f64_f32", 32, 1)),
+                O::FCVTN => Some(("vcvt_f32_f64", 64, 1)),
+                O::FCVTN2 => Some(("vcvt_high_f32_f64", 64, 0)),
+                _ => None,
+            };
+            if let Some((f, from, first)) = widths {
+                if shape(&ops[1])?.1 != from {
+                    return None;
+                }
+                let args = ops[first..2].iter().map(&arg).collect::<Option<Vec<_>>>()?;
+                assign(&ops[0], call(f.into(), args), &mut out)?;
+                return Some(out);
+            }
+        }
         // Saturating shifts by an immediate are `_n` (`vqshlq_n_s16`), by
         // registers not (`vqshlq_s16`).
         let by_imm = ops[2..].iter().any(|o| matches!(o, Operand::Immediate(_) | Operand::Imm16(_)));
@@ -2084,10 +2219,10 @@ impl<'a> Lifter<'a> {
             O::UQRSHRN2 if sat => ("vqrshrn_high_n", 'u', Neon::AccBySource),
             O::SQSHRUN2 if sat => ("vqshrun_high_n", 's', Neon::AccBySource),
             O::SQRSHRUN2 if sat => ("vqrshrun_high_n", 's', Neon::AccBySource),
-            O::SQDMULH if sat && !matches!(ops[2], Operand::SIMDRegisterElementsLane(..)) => {
+            O::SQDMULH if sat && (lanes_too || !matches!(ops[2], Operand::SIMDRegisterElementsLane(..))) => {
                 ("vqdmulh", 's', Neon::Plain)
             }
-            O::SQRDMULH if sat && !matches!(ops[2], Operand::SIMDRegisterElementsLane(..)) => {
+            O::SQRDMULH if sat && (lanes_too || !matches!(ops[2], Operand::SIMDRegisterElementsLane(..))) => {
                 ("vqrdmulh", 's', Neon::Plain)
             }
             O::ADD => ("vadd", 's', Neon::Plain),
@@ -2162,6 +2297,73 @@ impl<'a> Lifter<'a> {
             O::FMAX => ("vmax", 'f', Neon::Plain),
             O::FMIN => ("vmin", 'f', Neon::Plain),
             O::FMLA => ("vfma", 'f', Neon::Acc),
+            O::FMLS if lanes_too => ("vfms", 'f', Neon::Acc),
+            O::FNEG if lanes_too => ("vneg", 'f', Neon::Plain),
+            O::FABS if lanes_too => ("vabs", 'f', Neon::Plain),
+            O::FSQRT if lanes_too => ("vsqrt", 'f', Neon::Plain),
+            O::FABD if lanes_too => ("vabd", 'f', Neon::Plain),
+            O::FMAXNM if lanes_too => ("vmaxnm", 'f', Neon::Plain),
+            O::FMINNM if lanes_too => ("vminnm", 'f', Neon::Plain),
+            O::FMAXNMP if lanes_too => ("vpmaxnm", 'f', Neon::Plain),
+            O::FMINNMP if lanes_too => ("vpminnm", 'f', Neon::Plain),
+            O::FADDP if lanes_too => ("vpadd", 'f', Neon::Plain),
+            O::FRINTM if lanes_too => ("vrndm", 'f', Neon::Plain),
+            O::FRINTP if lanes_too => ("vrndp", 'f', Neon::Plain),
+            O::FRINTZ if lanes_too => ("vrnd", 'f', Neon::Plain),
+            O::FRINTN if lanes_too => ("vrndn", 'f', Neon::Plain),
+            O::FRINTX if lanes_too => ("vrndx", 'f', Neon::Plain),
+            O::FRINTI if lanes_too => ("vrndi", 'f', Neon::Plain),
+            O::FCMEQ if lanes_too => ("vceq", 'f', Neon::Plain),
+            O::FCMGT if lanes_too => ("vcgt", 'f', Neon::Plain),
+            O::FCMGE if lanes_too => ("vcge", 'f', Neon::Plain),
+            O::FCMLT if lanes_too => ("vclt", 'f', Neon::Plain),
+            O::FCMLE if lanes_too => ("vcle", 'f', Neon::Plain),
+            O::FACGT if lanes_too => ("vcagt", 'f', Neon::Plain),
+            O::FACGE if lanes_too => ("vcage", 'f', Neon::Plain),
+            O::SABD if lanes_too => ("vabd", 's', Neon::Plain),
+            O::UABD if lanes_too => ("vabd", 'u', Neon::Plain),
+            O::SABA if lanes_too => ("vaba", 's', Neon::Acc),
+            O::UABA if lanes_too => ("vaba", 'u', Neon::Acc),
+            O::SABDL if lanes_too => ("vabdl", 's', Neon::BySource),
+            O::UABDL if lanes_too => ("vabdl", 'u', Neon::BySource),
+            O::SABDL2 if lanes_too => ("vabdl_high", 's', Neon::BySource),
+            O::UABDL2 if lanes_too => ("vabdl_high", 'u', Neon::BySource),
+            O::SABAL if lanes_too => ("vabal", 's', Neon::AccBySource),
+            O::UABAL if lanes_too => ("vabal", 'u', Neon::AccBySource),
+            O::SABAL2 if lanes_too => ("vabal_high", 's', Neon::AccBySource),
+            O::UABAL2 if lanes_too => ("vabal_high", 'u', Neon::AccBySource),
+            O::CLZ if lanes_too => ("vclz", 'u', Neon::Plain),
+            O::SHLL2 if lanes_too => ("vshll_high_n", 'u', Neon::BySource),
+            O::ADDHN if lanes_too => ("vaddhn", 'u', Neon::BySource),
+            O::SUBHN if lanes_too => ("vsubhn", 'u', Neon::BySource),
+            O::RADDHN if lanes_too => ("vraddhn", 'u', Neon::BySource),
+            O::RSUBHN if lanes_too => ("vrsubhn", 'u', Neon::BySource),
+            O::ADDHN2 if lanes_too => ("vaddhn_high", 'u', Neon::AccBySource),
+            O::SUBHN2 if lanes_too => ("vsubhn_high", 'u', Neon::AccBySource),
+            O::RADDHN2 if lanes_too => ("vraddhn_high", 'u', Neon::AccBySource),
+            O::RSUBHN2 if lanes_too => ("vrsubhn_high", 'u', Neon::AccBySource),
+            O::SRSHR if lanes_too => ("vrshr_n", 's', Neon::Plain),
+            O::URSHR if lanes_too => ("vrshr_n", 'u', Neon::Plain),
+            O::SRSRA if lanes_too => ("vrsra_n", 's', Neon::Acc),
+            O::URSRA if lanes_too => ("vrsra_n", 'u', Neon::Acc),
+            O::SHADD if lanes_too => ("vhadd", 's', Neon::Plain),
+            O::UHADD if lanes_too => ("vhadd", 'u', Neon::Plain),
+            O::SRHADD if lanes_too => ("vrhadd", 's', Neon::Plain),
+            O::URHADD if lanes_too => ("vrhadd", 'u', Neon::Plain),
+            O::SHSUB if lanes_too => ("vhsub", 's', Neon::Plain),
+            O::UHSUB if lanes_too => ("vhsub", 'u', Neon::Plain),
+            O::SSHL if lanes_too => ("vshl", 's', Neon::Plain),
+            O::USHL if lanes_too => ("vshl", 'u', Neon::Plain),
+            O::SRSHL if lanes_too => ("vrshl", 's', Neon::Plain),
+            O::URSHL if lanes_too => ("vrshl", 'u', Neon::Plain),
+            O::SMAXP if lanes_too => ("vpmax", 's', Neon::Plain),
+            O::UMAXP if lanes_too => ("vpmax", 'u', Neon::Plain),
+            O::SMINP if lanes_too => ("vpmin", 's', Neon::Plain),
+            O::UMINP if lanes_too => ("vpmin", 'u', Neon::Plain),
+            O::SADDLP if lanes_too => ("vpaddl", 's', Neon::BySource),
+            O::UADDLP if lanes_too => ("vpaddl", 'u', Neon::BySource),
+            O::SADALP if lanes_too => ("vpadal", 's', Neon::AccBySource),
+            O::UADALP if lanes_too => ("vpadal", 'u', Neon::AccBySource),
             O::TRN1 => ("vtrn1", 'u', Neon::Plain),
             O::TRN2 => ("vtrn2", 'u', Neon::Plain),
             O::ZIP1 => ("vzip1", 'u', Neon::Plain),
@@ -2408,14 +2610,14 @@ impl<'a> Lifter<'a> {
                         let f = f.replacen("vld1_dupq", "vld1q_dup", 1);
                         assign(&ops[0], call(f, vec![a]), &mut out)?;
                     }
-                    (O::LD1, Operand::SIMDRegisterElementsLane(_, r, _, lane)) => {
+                    (O::LD1, Operand::SIMDRegisterElementsLane(_, r, _, lane) | Operand::SIMDRegisterGroupLane(r, _, _, lane)) => {
                         let f = format!("vld1{}_lane_u{bits}", if q { "q" } else { "" });
                         out.push(StmtKind::Assign(
                             Loc::Reg(V0 + *r as u8),
                             call(f, vec![a, vreg(*r), Expr::c(*lane as u64, 4)]),
                         ));
                     }
-                    (O::ST1, Operand::SIMDRegisterElementsLane(_, r, _, lane)) => {
+                    (O::ST1, Operand::SIMDRegisterElementsLane(_, r, _, lane) | Operand::SIMDRegisterGroupLane(r, _, _, lane)) => {
                         out.push(StmtKind::Call {
                             ret: None,
                             ret2: None,
@@ -2449,12 +2651,14 @@ impl<'a> Lifter<'a> {
             }
             _ => return None,
         };
-        let (q, bits) = shape(&ops[0])?;
+        let (q, bits) = if scalar { (false, 64) } else { shape(&ops[0])? };
         let by_source = matches!(form, Neon::BySource | Neon::AccBySource);
         // Widening and narrowing: the narrow side is 64 bits (the `2`
         // forms, on the high half, are other instructions).
         let (q, bits) = if by_source {
-            (false, shape(&ops[1])?.1)
+            // (Pairs widened keep the register's size: `vpaddlq_s16`.)
+            let pairs = base.starts_with("vpa");
+            (pairs && shape(&ops[1])?.0, shape(&ops[1])?.1)
         } else {
             (q, bits)
         };
@@ -2466,8 +2670,14 @@ impl<'a> Lifter<'a> {
         // Compares with zero: vceqzq_s32.
         let zero = ops[2..]
             .iter()
-            .any(|o| matches!(o, Operand::Immediate(0) | Operand::ImmShift(0, _)))
-            && matches!(ins.opcode, O::CMEQ | O::CMGT | O::CMGE | O::CMLT | O::CMLE);
+            .any(|o| {
+                matches!(o, Operand::Immediate(0) | Operand::ImmShift(0, _))
+                    || matches!(o, Operand::ImmediateDouble(z) if *z == 0.0)
+            })
+            && matches!(
+                ins.opcode,
+                O::CMEQ | O::CMGT | O::CMGE | O::CMLT | O::CMLE | O::FCMEQ | O::FCMGT | O::FCMGE | O::FCMLT | O::FCMLE
+            );
         let mut args: Vec<Expr> = Vec::new();
         if matches!(form, Neon::Acc | Neon::AccBySource) {
             args.push(arg(&ops[0])?);
@@ -2476,7 +2686,7 @@ impl<'a> Lifter<'a> {
             if matches!(o, Operand::Nothing) {
                 break;
             }
-            if zero && matches!(o, Operand::Immediate(_) | Operand::ImmShift(..)) {
+            if zero && matches!(o, Operand::Immediate(_) | Operand::ImmShift(..) | Operand::ImmediateDouble(_)) {
                 continue;
             }
             args.push(arg(o)?);

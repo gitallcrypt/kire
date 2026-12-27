@@ -1714,7 +1714,8 @@ fn expr_mentions_var(e: &Expr, name: &str) -> bool {
                 || elems.iter().any(|el| expr_mentions_var(el, name))
         }
         Expr::Interpolated(parts) => parts.iter().any(|p| match p {
-            super::decompile::InterpPart::Expr(ex) => expr_mentions_var(ex, name),
+            super::decompile::InterpPart::Expr(ex)
+            | super::decompile::InterpPart::Formatted(ex, _) => expr_mentions_var(ex, name),
             super::decompile::InterpPart::Literal(_) => false,
         }),
         _ => false,

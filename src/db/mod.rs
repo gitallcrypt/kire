@@ -3008,6 +3008,34 @@ fn store_types(
             "INSERT INTO vtable_slots(vtable_id, slot, address, function_id) VALUES (?1,?2,?3,?4)",
         )
         .map_err(e)?;
+    let mut st_u = tx
+        .prepare_cached("INSERT INTO type_units(type_id, unit) VALUES (?1,?2)")
+        .map_err(e)?;
+    // Names with two definitions, and the types that name one: two of a
+    // kind, or two kinds of no common file (ash's `union node`, awk's
+    // `typedef struct node_s node`; not `typedef struct a {..} a`).
+    let several: std::collections::HashSet<&str> = {
+        let sort = |t: &crate::types::TypeDef| {
+            use crate::types::Kind::{Class, Struct};
+            if matches!(t.kind, Class | Struct) { "struct" } else { t.kind.name() }
+        };
+        let mut by_name: std::collections::HashMap<&str, Vec<&crate::types::TypeDef>> = Default::default();
+        for t in types.list.iter().filter(|t| !t.units.is_empty()) {
+            by_name.entry(t.name.as_str()).or_default().push(t);
+        }
+        by_name.retain(|_, v| {
+            v.iter().enumerate().any(|(i, a)| {
+                v[..i]
+                    .iter()
+                    .any(|b| sort(a) == sort(b) || !a.units.iter().any(|u| b.units.contains(u)))
+            })
+        });
+        by_name.into_keys().collect()
+    };
+    let names = |text: &str| {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .any(|w| several.contains(w))
+    };
     for t in &types.list {
         st_t.execute(params![
             id,
@@ -3025,6 +3053,18 @@ fn store_types(
         ])
         .map_err(e)?;
         let tid = tx.last_insert_rowid();
+        if !several.is_empty()
+            && (several.contains(t.name.as_str())
+                || t.underlying.as_deref().is_some_and(names)
+                || t.members.iter().any(|m| m.kind == crate::types::MemberKind::Field && names(&m.type_name)))
+        {
+            let mut units: Vec<&str> = t.units.iter().map(|u| &**u).collect();
+            units.sort_unstable();
+            units.dedup();
+            for u in units {
+                st_u.execute(params![tid, u]).map_err(e)?;
+            }
+        }
         for (i, m) in t.members.iter().enumerate() {
             st_m.execute(params![
                 tid,

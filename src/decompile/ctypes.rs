@@ -4,7 +4,7 @@
 //! architecture. The decompiler uses them to show `p->next->value` instead
 //! of `*(int32_t*)(*(int64_t*)(a1 + 8) + 4)`.
 
-use crate::hmap::HashMap;
+use crate::hmap::{HashMap, HashSet};
 
 use super::proto::{CType, Proto, ProtoParam, TKind, base_type, pointer_to};
 
@@ -18,6 +18,9 @@ pub struct Abi {
     /// Largest alignment of a scalar in a struct (4 for i386 System V,
     /// where `double` and `long long` members are 4-aligned).
     pub max_align: u32,
+    /// `wchar_t`: 2 bytes on Windows, 4 elsewhere (change 1010; taken for
+    /// 2 before, `KIRE_WCHAR_OF_WINDOWS`).
+    pub wchar: u32,
 }
 
 impl Abi {
@@ -26,6 +29,7 @@ impl Abi {
             ptr,
             long: if windows || ptr == 4 { 4 } else { 8 },
             max_align: if ptr == 4 && !windows { 4 } else { 16 },
+            wchar: if windows || crate::switches::on("KIRE_WCHAR_OF_WINDOWS") { 2 } else { 4 },
         }
     }
 }
@@ -115,6 +119,12 @@ pub struct TypeEnv {
     /// function of that file takes its file's (`unit_overlay`). Change
     /// 744, `KIRE_UNIT_TYPES_OFF`.
     pub unit_defs: std::sync::Arc<HashMap<String, Vec<DebugType>>>,
+    /// The structs and unions among those: one a function's file doesn't
+    /// define is only declared for it. Change 978.
+    pub several: std::sync::Arc<HashSet<String>>,
+    /// Of `several`, those a struct defined once holds by value, as that
+    /// one's file has them (`held_defs`): for a file that has neither.
+    pub held: std::sync::Arc<Vec<DebugType>>,
 }
 
 /// A problem in a declaration: the line (1-based) and what is wrong.
@@ -275,28 +285,110 @@ impl TypeEnv {
         self.globals.extend(other.globals.clone());
         if !other.unit_defs.is_empty() {
             self.unit_defs = other.unit_defs.clone();
+            self.several = other.several.clone();
+            self.held = other.held.clone();
         }
+    }
+
+    /// Functions (address, source file) and the file whose types each sees
+    /// (`unit_defs`' name for it; "": one that defines none).
+    pub fn files_of(&self, funcs: impl Iterator<Item = (u64, String)>) -> HashMap<u64, String> {
+        // (The same file however each names it: GCC's types under the
+        // path it was given, `shell/ash.c`, its functions' under the whole
+        // one, `/root/bb/src/shell/ash.c`.)
+        let mut known: HashMap<String, Option<String>> = HashMap::default();
+        let mut out = HashMap::default();
+        for (a, f) in funcs {
+            let k = known
+                .entry(f)
+                .or_insert_with_key(|f| {
+                    if self.unit_defs.contains_key(f) {
+                        return Some(f.clone());
+                    }
+                    self.unit_defs.keys().filter(|k| same_file(k, f)).max().cloned()
+                })
+                .clone();
+            match k {
+                Some(k) => {
+                    out.insert(a, k);
+                }
+                // (A file that defines none of them: it sees none.)
+                None if !self.several.is_empty() => {
+                    out.insert(a, String::new());
+                }
+                None => {}
+            }
+        }
+        out
     }
 
     /// The types as a function of `file` sees them: where a name is
     /// defined differently in two files (`unit_defs`), that file's
     /// definition; the rest as they are. None: nothing differs for it.
     pub fn unit_overlay(&self, file: &str, abi: Abi) -> Option<TypeEnv> {
-        let defs = self.unit_defs.get(file)?;
+        let none = Vec::new();
+        let defs = match self.unit_defs.get(file) {
+            Some(d) => d,
+            None if self.several.is_empty() => return None,
+            None => &none,
+        };
         let mut env = self.clone();
+        // (Another file's struct of the name isn't this one's: BusyBox's
+        // `get_cred_or_die`, in `mailutils`, was given `hdparm`'s
+        // `globals`.)
+        for n in self.several.iter() {
+            if let Some(r) = env.records.get_mut(n) {
+                (r.size, r.incomplete) = (0, true);
+                r.fields.clear();
+            }
+        }
+        // (One another struct holds, `struct ring_buf rbuf;` in OpenSSL's
+        // `quic_sstream_st`: that one's.)
+        let mut all: Vec<DebugType> = self
+            .held
+            .iter()
+            .filter(|t| !defs.iter().any(|d| d.name == t.name))
+            .cloned()
+            .collect();
+        all.extend(defs.iter().cloned());
+        env.define(&all, abi);
+        // (The globals of such a type, as big as this file's: `[1].ns[4]`
+        // for a field past the other's end.)
+        let names: HashSet<&str> = self.several.iter().map(|n| n.as_str()).chain(defs.iter().map(|t| t.name.as_str())).collect();
+        let again: Vec<(u64, String)> = env
+            .globals
+            .iter()
+            .filter(|(_, (_, t))| {
+                t.text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| names.contains(w))
+            })
+            .map(|(a, (_, t))| (*a, t.text.clone()))
+            .collect();
+        for (a, text) in again {
+            if let Some(ty) = env.parse_type(&text, abi)
+                && let Some(g) = env.globals.get_mut(&a)
+                && (ty.size > 0 || ty.kind == TKind::Pointer)
+            {
+                g.1 = ty;
+            }
+        }
+        Some(env)
+    }
+
+    /// These definitions in place of what the types have of their names.
+    pub fn define(&mut self, defs: &[DebugType], abi: Abi) {
         for t in defs {
-            env.records.remove(&t.name);
-            env.typedefs.remove(&t.name);
-            env.enums.remove(&t.name);
-            env.enumerators.remove(&t.name);
+            self.records.remove(&t.name);
+            self.typedefs.remove(&t.name);
+            self.enums.remove(&t.name);
+            self.enumerators.remove(&t.name);
         }
         for t in defs {
             match t.kind.as_str() {
-                "class" | "struct" | "union" => env.declare_record(&t.name, t.size, t.kind == "union"),
+                "class" | "struct" | "union" => self.declare_record(&t.name, t.size, t.kind == "union"),
                 "enum" => {
-                    env.enums.insert(t.name.clone(), t.size.max(1));
+                    self.enums.insert(t.name.clone(), t.size.max(1));
                     if !t.enumerators.is_empty() {
-                        env.enumerators.insert(t.name.clone(), t.enumerators.clone());
+                        self.enumerators.insert(t.name.clone(), t.enumerators.clone());
                     }
                 }
                 _ => {}
@@ -305,21 +397,20 @@ impl TypeEnv {
         for _ in 0..2 {
             for t in defs.iter().filter(|t| t.kind == "typedef") {
                 if let Some(u) = &t.underlying
-                    && let Some(ty) = env.parse_type(u, abi)
+                    && let Some(ty) = self.parse_type(u, abi)
                     && (ty.size > 0 || matches!(ty.kind, TKind::Pointer | TKind::Void))
                 {
-                    env.typedefs.insert(t.name.clone(), ty);
+                    self.typedefs.insert(t.name.clone(), ty);
                 }
             }
         }
         for t in defs {
             if matches!(t.kind.as_str(), "class" | "struct" | "union") {
-                env.records.remove(&t.name);
-                env.declare_record(&t.name, t.size, t.kind == "union");
-                env.add_debug_record(&t.name, t.kind == "union", t.size, &t.members, abi);
+                self.records.remove(&t.name);
+                self.declare_record(&t.name, t.size, t.kind == "union");
+                self.add_debug_record(&t.name, t.kind == "union", t.size, &t.members, abi);
             }
         }
-        Some(env)
     }
 
     /// Debug information's global variables: (address, name, type as C++
@@ -512,6 +603,17 @@ impl TypeEnv {
                 _ => continue,
             };
             let mut t = t;
+            // (An enum's typedef of a struct's name, `h1_tunnel_state
+            // tunnel_state;` in curl's `struct h1_tunnel_state`: C Kire
+            // writes has the name for the struct, so a number as wide.
+            // Change 979.)
+            if t.kind == TKind::Aggregate
+                && self.enums.contains_key(ty.trim())
+                && let Some(s @ (1 | 2 | 4 | 8)) = msize
+                && *s != t.size
+            {
+                t = base_type(&format!("int{}_t", 8 * s), abi.ptr);
+            }
             if t.size == 0
                 && let Some(s) = msize
             {
@@ -712,6 +814,18 @@ fn vector_union(name: &str) -> bool {
     name == "__m128"
 }
 
+/// A class's name with its namespace, alone (no pointer, no function): what
+/// a typedef of a class only declared names.
+fn declared_only(u: &str) -> Option<&str> {
+    let n = strip_quals(u);
+    let n = ["struct ", "class ", "union "].iter().find_map(|k| n.strip_prefix(k)).unwrap_or(n);
+    let head = n.split('<').next().unwrap_or(n);
+    (head.contains("::")
+        && head.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b':')
+        && (n.len() == head.len() || n.ends_with('>')))
+    .then_some(n)
+}
+
 pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
     let mut env = TypeEnv::default();
     for t in types {
@@ -750,6 +864,10 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
     }
     // Typedefs (at least twice, and while there are more: one may name
     // another declared later).
+    // (Of a class only declared, `std::ostream`: a name for a struct nothing
+    // describes, else members and parameters say `std::ostream*`, which
+    // isn't C. Change 1012, `KIRE_TYPEDEF_OF_DECLARED_OFF`.)
+    let declared_off = crate::switches::on("KIRE_TYPEDEF_OF_DECLARED_OFF");
     for pass in 0..8 {
         let before = env.typedefs.len();
         for t in types.iter().filter(|t| t.kind == "typedef") {
@@ -758,6 +876,27 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
                 && (ty.size > 0 || matches!(ty.kind, TKind::Pointer | TKind::Void))
             {
                 env.typedefs.insert(t.name.clone(), ty);
+            } else if pass > 0
+                && let Some(u) = &t.underlying
+                && !declared_off
+                && !env.typedefs.contains_key(&t.name)
+                && let Some(u) = declared_only(u)
+                && env.records.get(u).is_none_or(|r| r.incomplete)
+            {
+                env.records.entry(u.to_string()).or_insert_with(||
+                    Record {
+                        name: u.to_string(),
+                        size: 0,
+                        align: 1,
+                        union: false,
+                        fields: Vec::new(),
+                        incomplete: true,
+                    },
+                );
+                env.typedefs.insert(
+                    t.name.clone(),
+                    CType { text: format!("struct {u}"), size: 0, kind: TKind::Aggregate, pointee: None },
+                );
             }
         }
         if pass >= 1 && env.typedefs.len() == before {
@@ -880,6 +1019,202 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
             rec.fields = fields;
         }
     }
+    env
+}
+
+/// Types of one name defined differently in two source files, by the file
+/// defining each (BusyBox, one program of many: ash's `struct var` and
+/// `union node`, awk's `typedef struct var_s var` and `node`): every
+/// definition of such a name, under its file, for a function of that file
+/// to take its own (`TypeEnv::unit_overlay`); one type table for the whole
+/// binary had given ash's functions awk's (`ash_ptr_to_globals_var->
+/// varinit[3].var_text` on a `var_s`: clang BusyBox's 45 first errors "no
+/// member named"). A name defined once, or the same in each file (a
+/// header's), isn't one. Change 744, `KIRE_UNIT_TYPES_OFF`.
+///
+/// By the units that define it (`units`), where the project has them: many
+/// are in headers. And the names of structs and unions so defined. Change
+/// 978.
+fn unit_defs(
+    types: &[DebugType],
+    files: &[Option<String>],
+    units: &HashMap<usize, Vec<String>>,
+) -> (HashMap<String, Vec<DebugType>>, HashSet<String>) {
+    let mut out: HashMap<String, Vec<DebugType>> = HashMap::default();
+    if crate::switches::on("KIRE_UNIT_TYPES_OFF") {
+        return (out, HashSet::default());
+    }
+    let places = |i: usize| -> Vec<&String> {
+        match units.get(&i) {
+            Some(u) => u.iter().collect(),
+            None => files.get(i).into_iter().flatten().collect(),
+        }
+    };
+    let mut several: HashSet<String> = HashSet::default();
+    // (What tells two definitions apart: kind, size, what a typedef names,
+    // the members' names and offsets. Declarations alone, size 0 and no
+    // members, aren't definitions.)
+    let shape = |t: &DebugType| -> String {
+        let m: Vec<String> = t.members.iter().map(|m| format!("{}@{:?}", m.1, m.3)).collect();
+        format!("{}|{}|{:?}|{}", t.kind, t.size, t.underlying, m.join(","))
+    };
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (i, t) in types.iter().enumerate() {
+        if t.kind != "typedef" && t.size == 0 && t.members.is_empty() {
+            continue;
+        }
+        by_name.entry(t.name.as_str()).or_default().push(i);
+    }
+    let mut names: HashSet<String> = HashSet::default();
+    let mut taken: HashSet<usize> = HashSet::default();
+    for (n, ix) in by_name {
+        let shapes: HashSet<String> = ix.iter().map(|&i| shape(&types[i])).collect();
+        if shapes.len() < 2 {
+            continue;
+        }
+        names.insert(n.to_string());
+        let records: Vec<usize> = ix
+            .iter()
+            .copied()
+            .filter(|&i| matches!(types[i].kind.as_str(), "class" | "struct" | "union"))
+            .collect();
+        if records.len() > 1 && records.iter().all(|i| units.contains_key(i)) {
+            several.insert(n.to_string());
+        }
+        for &i in &ix {
+            for f in places(i) {
+                out.entry(f.clone()).or_default().push(types[i].clone());
+                taken.insert(i);
+            }
+        }
+    }
+    // (And those of such a file that name one of them, laid out with its
+    // file's: ash's `struct globals_var` holding `struct var varinit[14]`,
+    // whose members are ash's `var`, not awk's.)
+    let word = |text: &str| -> bool {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| names.contains(w))
+    };
+    for (i, t) in types.iter().enumerate() {
+        if taken.contains(&i) {
+            continue;
+        }
+        let refers = t.underlying.as_deref().is_some_and(word) || t.members.iter().any(|m| word(&m.2));
+        if refers {
+            for f in places(i) {
+                if let Some(o) = out.get_mut(f) {
+                    o.push(t.clone());
+                }
+            }
+        }
+    }
+    // (A file under both of its names, `editors/ed.c` where its line
+    // numbers name it and the whole path as its unit: each has what the
+    // other does. Whichever came first had been taken alone: half of
+    // BusyBox's files knew no `struct globals`. Change 983.)
+    let mut keys: Vec<String> = out.keys().cloned().collect();
+    keys.sort();
+    let mut by_last: HashMap<&str, Vec<&String>> = HashMap::default();
+    for k in &keys {
+        by_last.entry(k.rsplit('/').next().unwrap_or(k)).or_default().push(k);
+    }
+    let mut more: Vec<(String, Vec<DebugType>)> = Vec::new();
+    for k in &keys {
+        for o in by_last.get(k.rsplit('/').next().unwrap_or(k)).into_iter().flatten() {
+            if *o != k && same_file(o, k) {
+                let has: HashSet<(&str, &str)> = out[k].iter().map(|t| (t.kind.as_str(), t.name.as_str())).collect();
+                let new = out[*o].iter().filter(|t| !has.contains(&(t.kind.as_str(), t.name.as_str()))).cloned().collect();
+                more.push((k.clone(), new));
+            }
+        }
+    }
+    for (k, new) in more {
+        out.entry(k).or_default().extend(new);
+    }
+    (out, several)
+}
+
+/// The definitions of `several`'s names that a struct with one definition
+/// holds by value, each from a file that defines the struct too: a file
+/// that knows neither may still use the struct, and C needs what it holds
+/// (600 of OpenSSL's functions: `field 'rbuf' has incomplete type`).
+/// Change 988.
+fn held_defs(types: &[DebugType], units: &HashMap<usize, Vec<String>>, several: &HashSet<String>) -> Vec<DebugType> {
+    let mut out: Vec<DebugType> = Vec::new();
+    if several.is_empty() {
+        return out;
+    }
+    let mut of: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (i, t) in types.iter().enumerate() {
+        if several.contains(&t.name) && matches!(t.kind.as_str(), "class" | "struct" | "union") {
+            of.entry(t.name.as_str()).or_default().push(i);
+        }
+    }
+    // (What a definition taken holds is held in turn.)
+    let mut work: Vec<usize> = (0..types.len()).filter(|&i| !several.contains(&types[i].name)).collect();
+    while let Some(i) = work.pop() {
+        for m in types[i].members.iter().filter(|m| !m.2.contains('*') && !m.2.contains('&')) {
+            for w in m.2.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                let Some(defs) = of.get(w) else { continue };
+                if out.iter().any(|t| t.name == w) {
+                    continue;
+                }
+                let mine = units.get(&i);
+                let shares = |k: usize| mine.zip(units.get(&k)).is_some_and(|(a, b)| a.iter().any(|u| b.contains(u)));
+                let Some(k) = defs.iter().copied().find(|&k| shares(k)).or(defs.first().copied()) else { continue };
+                out.push(types[k].clone());
+                work.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// One file by a path and by the end of it (`shell/ash.c`,
+/// `/root/bb/src/shell/ash.c`).
+pub fn same_file(a: &str, b: &str) -> bool {
+    // (`/x/build/../src/./lzma/a.c` as `/x/src/lzma/a.c`.)
+    fn plain(p: &str) -> std::borrow::Cow<'_, str> {
+        if !p.contains("/.") && !p.starts_with('.') {
+            return p.into();
+        }
+        let mut out: Vec<&str> = Vec::new();
+        for x in p.split('/') {
+            match x {
+                "." => {}
+                ".." if out.last().is_some_and(|l| !l.is_empty() && *l != "..") => {
+                    out.pop();
+                }
+                x => out.push(x),
+            }
+        }
+        out.join("/").into()
+    }
+    let (a, b) = (plain(a), plain(b));
+    let end = |long: &str, short: &str| long.strip_suffix(short).is_some_and(|r| r.is_empty() || r.ends_with('/'));
+    !a.is_empty() && !b.is_empty() && (end(&a, &b) || end(&b, &a))
+}
+
+/// `debug_env` of types some files define differently (`unit_defs`): of
+/// several definitions of a name the fullest, stored first, for functions
+/// of no known file.
+pub fn debug_env_by_file(
+    types: &[DebugType],
+    files: &[Option<String>],
+    units: &HashMap<usize, Vec<String>>,
+    abi: Abi,
+) -> TypeEnv {
+    let (defs, several) = unit_defs(types, files, units);
+    let mut seen: HashSet<(&str, &str)> = HashSet::default();
+    let first: Vec<DebugType> = types
+        .iter()
+        .filter(|t| seen.insert((if t.kind == "class" { "struct" } else { &t.kind }, &t.name)))
+        .cloned()
+        .collect();
+    let mut env = debug_env(&first, abi);
+    env.held = std::sync::Arc::new(held_defs(types, units, &several));
+    env.unit_defs = std::sync::Arc::new(defs);
+    env.several = std::sync::Arc::new(several);
     env
 }
 
@@ -1839,7 +2174,8 @@ impl<'b> Parser<'b> {
                             pointee: None,
                         });
                     } else {
-                        let b = base_type(w, self.abi.ptr);
+                        let mut b = base_type(w, self.abi.ptr);
+                        b.wide_chars(self.abi.wchar);
                         if b.kind == TKind::Aggregate && b.size == 0 {
                             // Unknown: if a declarator follows, it is a type
                             // nobody declared.
@@ -2706,9 +3042,12 @@ impl<'b> Parser<'b> {
                 regparm: false,
                 stdcall: false,
                 locals: Vec::new(),
+            regs: Vec::new(),
+            file: None,
                 ret_parts: Vec::new(),
                 param_parts: Vec::new(),
                 ret_struct: false,
+                ret_memory: false,
             },
         ))
     }
@@ -2837,6 +3176,36 @@ pub fn base_member_name(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_file_by_two_names_knows_its_types() {
+        // BusyBox's `editors/ed.c`: a type of its by the file its lines
+        // name, its `globals` by its unit's whole path (change 983).
+        let t = |kind: &str, name: &str, size: u32| super::DebugType {
+            kind: kind.into(),
+            name: name.into(),
+            size,
+            underlying: (kind == "typedef").then(|| if size == 4 { "int".into() } else { "char".into() }),
+            members: vec![("field".into(), format!("m{size}"), "int".into(), Some(0), Some(4), None, None)],
+            virtuals: Vec::new(),
+            vtables: Vec::new(),
+            enumerators: Vec::new(),
+        };
+        let types = [t("struct", "globals", 8), t("struct", "globals", 4), t("typedef", "len", 4), t("typedef", "len", 1)];
+        let files = [None, None, Some("editors/ed.c".to_string()), Some("editors/vi.c".to_string())];
+        let mut units: crate::hmap::HashMap<usize, Vec<String>> = Default::default();
+        units.insert(0, vec!["/src/editors/vi.c".into()]);
+        units.insert(1, vec!["/src/editors/ed.c".into()]);
+        let abi = super::Abi { ptr: 8, long: 8, max_align: 8, wchar: 4 };
+        let env = super::debug_env_by_file(&types, &files, &units, abi);
+        let of = env.files_of([(1, "/src/editors/ed.c".to_string()), (2, "/src/editors/none.c".to_string())].into_iter());
+        let mine = env.unit_overlay(&of[&1], abi).unwrap();
+        assert_eq!(mine.records["globals"].fields[0].name, "m4");
+        assert_eq!(mine.typedefs["len"].size, 4);
+        // (A file that defines none sees none.)
+        assert!(env.unit_overlay(&of[&2], abi).unwrap().records["globals"].fields.is_empty());
+        assert!(!super::same_file("shell/hash.c", "/src/shell/ash.c") && !super::same_file("sed.c", "ed.c"));
+    }
+
+    #[test]
     fn base_members_named_outside_template_arguments() {
         assert_eq!(
             super::base_member_name(
@@ -2923,6 +3292,7 @@ mod tests {
         ptr: 8,
         long: 8,
         max_align: 16,
+        wchar: 4,
     };
 
     #[test]

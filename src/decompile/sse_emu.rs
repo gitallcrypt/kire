@@ -206,6 +206,8 @@ pub fn eval(name: &str, v: &[u128], n: &[u64]) -> Option<Result<Out, String>> {
             }
             return x(r);
         }
+        "move_ss" => return x((a >> 32 << 32) | (b & u32::MAX as u128)),
+        "move_sd" => return x((a >> 64 << 64) | (b & u64::MAX as u128)),
         "movehl_ps" => return x((b >> 64) | (a >> 64 << 64)),
         "movelh_ps" => return x((a & u64::MAX as u128) | (b << 64)),
         "unpacklo_ps" => return x(unpack(a, b, 32, false)),

@@ -532,6 +532,21 @@ struct Graph {
     preds: Vec<Vec<usize>>,
 }
 
+/// The blocks that run, when no value comes into them from those that
+/// don't; none when that isn't known (a jump whose targets weren't found,
+/// assembly).
+pub(super) fn ways_in(f: &Func) -> Option<Vec<bool>> {
+    if crate::switches::on("KIRE_DEAD_WAYS_IN")
+        || f.blocks.iter().any(|b| {
+            matches!(b.stmts.last().map(|s| &s.kind), Some(StmtKind::IndirectJump(_, t)) if t.is_empty())
+                || b.stmts.iter().any(|s| matches!(s.kind, StmtKind::Asm { .. }))
+        })
+    {
+        return None;
+    }
+    Some(super::passes::executed(f).0)
+}
+
 fn graph(f: &Func) -> Graph {
     let n = f.blocks.len();
     let mut succs: Vec<Vec<usize>> = f
@@ -539,6 +554,19 @@ fn graph(f: &Func) -> Graph {
         .iter()
         .map(|b| b.succs.iter().copied().filter(|&s| s < n).collect())
         .collect();
+    // (Not the ways from code nothing runs into code that runs: `b L`
+    // after a call that never returns, which the compiler didn't know, as
+    // after Lua's `luaL_error`. The value of `x20` it would bring there is
+    // nobody's, and AArch64 Lua's `io_close` wrote `"signal" + 2056` for
+    // `"FILE*"`. Unless code runs that isn't known: a jump whose targets
+    // weren't found. Change 976, `KIRE_DEAD_WAYS_IN`.)
+    if let Some(live) = ways_in(f) {
+        for (b, ss) in succs.iter_mut().enumerate() {
+            if !live[b] {
+                ss.retain(|&s| !live[s]);
+            }
+        }
+    }
     succs.push(Vec::new());
     let mut seen = vec![false; n];
     let visit = |from: usize, seen: &mut Vec<bool>, succs: &Vec<Vec<usize>>| {
@@ -710,6 +738,124 @@ fn repeated(l: Loc, e: &Expr, s: &Stmt) -> bool {
         );
     });
     if path { size > 16 } else { size * (times - 1) > 8 }
+}
+
+/// An element's address worked out once from somewhere on the stack and
+/// used at distances from there (`add r3, sp, #112; add r3, r3, r6, lsl #2;
+/// str r7, [r3, #-44]; str r4, [r3, #-84]`, gcc's for 32-bit ARM): each use
+/// from its own array, `aAfter[i] = r7; aOfst[i] = r4;`, not both from
+/// whatever variable the first address is in, which C puts anywhere.
+/// SQLite's `pageFreeArray`. Change 976, `KIRE_STACK_ELEMENTS_OFF`.
+pub fn stack_elements(f: &mut Func) -> bool {
+    if crate::switches::on("KIRE_STACK_ELEMENTS_OFF") {
+        return false;
+    }
+    // `&stack + i * k`.
+    let element = |e: &Expr| -> Option<(i64, Expr)> {
+        let Expr::Bin(BinOp::Add, b, i, _) = e else { return None };
+        let Expr::StackAddr(o) = **b else { return None };
+        let scaled = matches!(&**i, Expr::Bin(BinOp::Shl | BinOp::Mul, x, k, _)
+            if matches!(**k, Expr::Const(..)) && matches!(**x, Expr::Loc(_) | Expr::Param(..)));
+        scaled.then(|| (o, (**i).clone()))
+    };
+    let has = f.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(&s.kind, StmtKind::Assign(_, e) if element(e).is_some()));
+    if !has {
+        return false;
+    }
+    let ssa = Ssa::build(f);
+    // Where each is used, and whether each time as an address and a
+    // distance from it, some not 0.
+    type Uses = (Vec<(usize, usize)>, bool, bool);
+    let mut uses: HashMap<(usize, usize), Uses> = HashMap::default();
+    for (bj, b) in f.blocks.iter().enumerate() {
+        for (sj, s) in b.stmts.iter().enumerate() {
+            let mut locs = s.uses();
+            locs.sort_unstable_by_key(|l| format!("{l:?}"));
+            locs.dedup();
+            for l in locs {
+                let defs = match ssa.var(l).and_then(|v| ssa.before(bj, sj, v)) {
+                    Some(Def::Stmt(bi, si)) => vec![(bi, si)],
+                    // (One of several that reach it: not every use.)
+                    Some(Def::Phi(_)) => {
+                        let Some(d) = ssa.var(l).and_then(|v| ssa.reaching(f, bj, sj, v, 256)) else { return false };
+                        d.into_iter()
+                            .filter_map(|d| match d {
+                                Def::Stmt(b, s) => Some((b, s)),
+                                _ => None,
+                            })
+                            .collect()
+                    }
+                    _ => continue,
+                };
+                for d in &defs {
+                    let u = uses.entry(*d).or_insert((Vec::new(), true, false));
+                    u.0.push((bj, sj));
+                    // (Or one of several.)
+                    u.1 &= matches!(ssa.var(l).and_then(|v| ssa.before(bj, sj, v)), Some(Def::Stmt(..)));
+                    let (mut all, mut addr) = (0, 0);
+                    all += super::passes::count_uses(s, l);
+                    let mut see = |a: &Expr| {
+                        if *a == Expr::Loc(l) {
+                            addr += 1;
+                        } else if let Expr::Bin(BinOp::Add, x, k, _) = a
+                            && **x == Expr::Loc(l)
+                            && matches!(**k, Expr::Const(..))
+                        {
+                            addr += 1;
+                            u.2 = true;
+                        }
+                    };
+                    if let StmtKind::Store(a, ..) = &s.kind {
+                        see(a);
+                    }
+                    for e in s.exprs() {
+                        e.walk(&mut |x| {
+                            if let Expr::Load(a, ..) = x {
+                                see(a);
+                            }
+                        });
+                    }
+                    u.1 &= all == addr;
+                }
+            }
+        }
+    }
+    let mut plan = Vec::new();
+    for ((bi, si), (at, whole, away)) in uses {
+        let StmtKind::Assign(l, e) = &f.blocks[bi].stmts[si].kind else { continue };
+        if !whole || !away || !super::passes::substitutable(*l) {
+            continue;
+        }
+        let Some((o, i)) = element(e) else { continue };
+        let mut reads = Vec::new();
+        i.reads(&mut reads);
+        let same = at.iter().all(|&(bj, sj)| {
+            !matches!(f.blocks[bj].stmts[sj].kind, StmtKind::Asm { .. })
+                && reads.iter().all(|r| {
+                    ssa.var(*r).is_some_and(|v| v != ssa.var(*l).unwrap_or(Var::Mem) && ssa.before(bj, sj, v) == ssa.before(bi, si, v))
+                })
+        });
+        if same {
+            plan.push((*l, o, i, at));
+        }
+    }
+    let changed = !plan.is_empty();
+    let full = f.full;
+    for (l, o, i, at) in plan {
+        let from = |k: i64| Expr::Bin(BinOp::Add, Box::new(Expr::StackAddr(o + k)), Box::new(i.clone()), full);
+        for (bj, sj) in at {
+            f.blocks[bj].stmts[sj].map_exprs(&mut |x| {
+                x.map(&mut |x| match &x {
+                    Expr::Bin(BinOp::Add, a, k, _) if **a == Expr::Loc(l) && let Expr::Const(k, w) = **k => {
+                        from(super::ir::sign_extend(k, w))
+                    }
+                    _ => x,
+                })
+                .subst(l, &from(0))
+            });
+        }
+    }
+    changed
 }
 
 /// Values moved to their uses in other blocks: an assignment whose value

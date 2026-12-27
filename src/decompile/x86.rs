@@ -1397,7 +1397,22 @@ fn jump_table(
             && let Some(first) = path.first()
         {
             let mut seen: HashSet<u8> = HashSet::default();
+            // (Not the registers a way out restores, `pop rbp; ret` laid
+            // out between: the table's address, kept in rbp across the
+            // loop, is still there. gcc BusyBox's `print_ascii` and
+            // `option_to_env` lost the whole `switch`. Change 976,
+            // `KIRE_TABLE_BASE_POPPED`.)
+            let popped = crate::switches::on("KIRE_TABLE_BASE_POPPED");
+            let mut way_out = false;
             for (_, i) in d.insns.range(..first.ip()).rev().take(400) {
+                match i.flow_control() {
+                    iced_x86::FlowControl::Return | iced_x86::FlowControl::UnconditionalBranch => way_out = true,
+                    _ if i.mnemonic() == Mnemonic::Pop => {}
+                    _ => way_out = false,
+                }
+                if way_out && !popped {
+                    continue;
+                }
                 if i.op_count() == 0 || i.op0_kind() != OpKind::Register {
                     continue;
                 }
@@ -1631,6 +1646,30 @@ fn jump_table(
     }
     let (table, esize, decode, bytes_table) = found?;
     let max = count.unwrap_or(1024).min(1024);
+    // (No range check found: the function's code read straight through, for
+    // where its instructions start, and for the next table it reads: this
+    // one ends there at the latest. Its entries, taken from this table's
+    // address, could look like jumps into the function. Change 976,
+    // `KIRE_TABLE_LONG_HOLES_OFF`.)
+    let (max, starts) = if bits == 64
+        && count.is_none()
+        && bytes_table.is_none()
+        && end > start
+        && !crate::switches::on("KIRE_TABLE_LONG_HOLES_OFF")
+        && let Some(code) = (ctx.read)(start, (end - start) as usize)
+    {
+        let mut starts: HashSet<u64> = HashSet::default();
+        let mut next = u64::MAX;
+        for i in &mut iced_x86::Decoder::with_ip(64, &code, start, iced_x86::DecoderOptions::NONE) {
+            starts.insert(i.ip());
+            if i.is_ip_rel_memory_operand() && i.ip_rel_memory_address() > table {
+                next = next.min(i.ip_rel_memory_address());
+            }
+        }
+        (max.min((next - table) / esize), starts)
+    } else {
+        (max, HashSet::default())
+    };
     let mut out = Vec::new();
     let mut widest = 0;
     for i in 0..max {
@@ -1662,7 +1701,7 @@ fn jump_table(
                 && t >= end
                 && t - end < 16
                 && !crate::switches::on("KIRE_TABLE_HOLES_OFF")
-                && (1..=2).any(|j| {
+                && ((1..=2).any(|j| {
                     let k2 = match bytes_table {
                         Some(t2) => read(t2 + i + j, 1),
                         None => Some(i + j),
@@ -1670,6 +1709,13 @@ fn jump_table(
                     k2.and_then(|k2| decode(table + k2 * esize))
                         .is_some_and(inside)
                 })
+                // (Or any number of them, all to the same address, and
+                // then a jump to an instruction of the function: Lua's
+                // `switch (o->tt)` by clang has 27 between `case 10` and
+                // `case 38`, and lost the C closures. Change 976.)
+                    || (i + 1..max.min(i + 256))
+                        .find_map(|j| decode(table + j * esize).filter(|&x| x != t))
+                        .is_some_and(|x| starts.contains(&x)))
             {
                 out.push(super::TABLE_HOLE);
                 continue;
@@ -1818,6 +1864,9 @@ pub struct Lifter<'a> {
     pub cw_nops: crate::hmap::HashSet<u64>,
     /// `movlpd` loads that keep the register's high half (`merging_low_loads`).
     pub low_merges: crate::hmap::HashSet<u64>,
+    /// `movss`/`movsd` between registers that keep the rest of the one
+    /// written, which is used (`merging_moves`).
+    pub low_moves: crate::hmap::HashSet<u64>,
     /// After `std` (until `cld`): string instructions go backwards, which
     /// the translations below don't, so they stay `__asm`.
     backwards: bool,
@@ -1850,6 +1899,7 @@ impl<'a> Lifter<'a> {
             sw: None,
             cw_nops: Default::default(),
             low_merges: Default::default(),
+            low_moves: Default::default(),
             backwards: false,
             exact_carry: false,
             last_cmp: None,
@@ -1886,7 +1936,10 @@ impl<'a> Lifter<'a> {
     /// `set` holds (bits: 1 less, 2 equal, 4 greater, 8 unordered), as C
     /// writes it.
     fn fcmp_cond(a: &Expr, b: &Expr, set: u8) -> Expr {
-        let c = |op: CmpOp, x: &Expr, y: &Expr| Expr::cmp(op, x.clone(), y.clone(), 8);
+        // (`cmpnless`: two floats, `__lo_f64(xmm1)` of one had been read.
+        // Change 1008.)
+        let w = if a.width() == 4 && b.width() == 4 { 4 } else { 8 };
+        let c = |op: CmpOp, x: &Expr, y: &Expr| Expr::cmp(op, x.clone(), y.clone(), w);
         let unord = || {
             Expr::Call(
                 Box::new(Callee::Named("__isunordered".into())),
@@ -4501,6 +4554,16 @@ impl<'a> Lifter<'a> {
                 );
                 self.write(ins, 0, v, &mut out).then_some(())?;
             }
+            // (The low part of a register put into another whose rest the
+            // code goes on to use: `merging_moves`.)
+            M::Movss | M::Movsd if self.low_moves.contains(&ins.ip()) => {
+                let f = if m == M::Movss { "_mm_move_ss" } else { "_mm_move_sd" };
+                let v = Expr::Call(
+                    Box::new(Callee::Named(f.into())),
+                    vec![self.read(ins, 0, 16), self.read(ins, 1, 16)],
+                );
+                self.write(ins, 0, v, &mut out).then_some(())?;
+            }
             M::Movss | M::Movsd | M::Movlpd | M::Movlps
                 if matches!(ins.op_kind(0), OpKind::Register | OpKind::Memory)
                     && matches!(ins.op_kind(1), OpKind::Register | OpKind::Memory) =>
@@ -5510,6 +5573,9 @@ impl<'a> Lifter<'a> {
                 // Vector operations as their intrinsics:
                 // `xmm0 = _mm_add_epi32(xmm0, xmm2)`.
                 let (name, form) = sse_intrinsic(m)?;
+                if SSE41_LATE.iter().any(|n| name[4..].starts_with(n)) && crate::switches::on("KIRE_SSE41_AS_ASM") {
+                    return None;
+                }
                 let w = self.op_width(ins, 0);
                 if !matches!(w, 16 | 32) || ins.op_kind(0) != OpKind::Register {
                     return None;
@@ -5546,8 +5612,23 @@ impl<'a> Lifter<'a> {
                 }
                 // (`sha256rnds2`'s round keys: xmm0, which the decoder
                 // doesn't count as an operand.)
-                if m == M::Sha256rnds2 && args.len() == 2 {
+                if matches!(m, M::Sha256rnds2 | M::Blendvps | M::Blendvpd | M::Pblendvb) && args.len() == 2 {
                     args.push(self.read_reg(Register::XMM0));
+                }
+                // (The fused ones read the destination: `vfmadd231pd d, a,
+                // b` is `a * b + d`, 213 `a * d + b`, 132 `d * b + a`. The
+                // intrinsic had two arguments. Change 1008.)
+                if name.contains("_fm") || name.contains("_fnm") {
+                    let d = operand(0);
+                    let [a, b] = &args[..] else { return None };
+                    let order = format!("{m:?}");
+                    args = if order.contains("231") {
+                        vec![a.clone(), b.clone(), d]
+                    } else if order.contains("213") {
+                        vec![a.clone(), d, b.clone()]
+                    } else {
+                        vec![d, b.clone(), a.clone()]
+                    };
                 }
                 let name = match form {
                     // A shift by a register count: _mm_sll_epi32.
@@ -5635,6 +5716,13 @@ enum VecForm {
     Shift,
 }
 
+/// Those the translation has had only since change 1008
+/// (`KIRE_SSE41_AS_ASM`).
+const SSE41_LATE: [&str; 18] = [
+    "blend_ps", "blend_pd", "blend_epi32", "blendv_", "insert_ps", "hadd_", "addsub_", "sign_epi", "mulhrs_", "maddubs_",
+    "rcp_ps", "rsqrt_ps", "cvtepi8_epi64", "cvtepi16_epi64", "cvtepu8_epi64", "cvtepu16_epi64", "fnmadd_", "fnmsub_",
+];
+
 /// The intrinsic for a vector instruction (SSE/AVX names; `_mm256_` for
 /// ymm registers).
 fn sse_intrinsic(m: Mnemonic) -> Option<(&'static str, VecForm)> {
@@ -5706,6 +5794,32 @@ fn sse_intrinsic(m: Mnemonic) -> Option<(&'static str, VecForm)> {
         M::Pshufb | M::Vpshufb => ("_mm_shuffle_epi8", Bin),
         M::Palignr | M::Vpalignr => ("_mm_alignr_epi8", Bin),
         M::Pblendw | M::Vpblendw => ("_mm_blend_epi16", Bin),
+        // Change 1008 (`KIRE_SSE41_AS_ASM`): these had been inline
+        // assembly, whose operands C doesn't see.
+        M::Blendps | M::Vblendps => ("_mm_blend_ps", Bin),
+        M::Blendpd | M::Vblendpd => ("_mm_blend_pd", Bin),
+        M::Vpblendd => ("_mm_blend_epi32", Bin),
+        M::Blendvps | M::Vblendvps => ("_mm_blendv_ps", Bin),
+        M::Blendvpd | M::Vblendvpd => ("_mm_blendv_pd", Bin),
+        M::Pblendvb | M::Vpblendvb => ("_mm_blendv_epi8", Bin),
+        M::Insertps | M::Vinsertps => ("_mm_insert_ps", Bin),
+        M::Haddps | M::Vhaddps => ("_mm_hadd_ps", Bin),
+        M::Haddpd | M::Vhaddpd => ("_mm_hadd_pd", Bin),
+        M::Phaddw | M::Vphaddw => ("_mm_hadd_epi16", Bin),
+        M::Phaddd | M::Vphaddd => ("_mm_hadd_epi32", Bin),
+        M::Addsubps | M::Vaddsubps => ("_mm_addsub_ps", Bin),
+        M::Addsubpd | M::Vaddsubpd => ("_mm_addsub_pd", Bin),
+        M::Psignb | M::Vpsignb => ("_mm_sign_epi8", Bin),
+        M::Psignw | M::Vpsignw => ("_mm_sign_epi16", Bin),
+        M::Psignd | M::Vpsignd => ("_mm_sign_epi32", Bin),
+        M::Pmulhrsw | M::Vpmulhrsw => ("_mm_mulhrs_epi16", Bin),
+        M::Pmaddubsw | M::Vpmaddubsw => ("_mm_maddubs_epi16", Bin),
+        M::Rcpps | M::Vrcpps => ("_mm_rcp_ps", Un),
+        M::Rsqrtps | M::Vrsqrtps => ("_mm_rsqrt_ps", Un),
+        M::Pmovsxbq | M::Vpmovsxbq => ("_mm_cvtepi8_epi64", Un),
+        M::Pmovsxwq | M::Vpmovsxwq => ("_mm_cvtepi16_epi64", Un),
+        M::Pmovzxbq | M::Vpmovzxbq => ("_mm_cvtepu8_epi64", Un),
+        M::Pmovzxwq | M::Vpmovzxwq => ("_mm_cvtepu16_epi64", Un),
         M::Pshufd | M::Vpshufd => ("_mm_shuffle_epi32", Un),
         M::Pshuflw | M::Vpshuflw => ("_mm_shufflelo_epi16", Un),
         M::Pshufhw | M::Vpshufhw => ("_mm_shufflehi_epi16", Un),
@@ -5793,6 +5907,10 @@ fn sse_intrinsic(m: Mnemonic) -> Option<(&'static str, VecForm)> {
         M::Vfmadd132pd | M::Vfmadd213pd | M::Vfmadd231pd => ("_mm_fmadd_pd", Bin),
         M::Vfmsub132ps | M::Vfmsub213ps | M::Vfmsub231ps => ("_mm_fmsub_ps", Bin),
         M::Vfmsub132pd | M::Vfmsub213pd | M::Vfmsub231pd => ("_mm_fmsub_pd", Bin),
+        M::Vfnmadd132ps | M::Vfnmadd213ps | M::Vfnmadd231ps => ("_mm_fnmadd_ps", Bin),
+        M::Vfnmadd132pd | M::Vfnmadd213pd | M::Vfnmadd231pd => ("_mm_fnmadd_pd", Bin),
+        M::Vfnmsub132ps | M::Vfnmsub213ps | M::Vfnmsub231ps => ("_mm_fnmsub_ps", Bin),
+        M::Vfnmsub132pd | M::Vfnmsub213pd | M::Vfnmsub231pd => ("_mm_fnmsub_pd", Bin),
         M::Aeskeygenassist | M::Vaeskeygenassist => ("_mm_aeskeygenassist_si128", Un),
         M::Pclmulqdq | M::Vpclmulqdq => ("_mm_clmulepi64_si128", Bin),
         // SHA (change 500; `sha256rnds2`'s xmm0 its third argument).
@@ -6898,6 +7016,79 @@ fn merging_low_loads(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
     out
 }
 
+/// `movss xmm0, xmm1` (or `movsd`) after which more than the part moved is
+/// read of xmm0, in the same straight run, xmm0 written whole before it
+/// there: the two halves of a pair each worked out apart. MinGW zlib's
+/// `flush_pending`, `avail_out -= len; total_out += len;` at once: `paddd
+/// xmm0, xmm6; psubd xmm1, xmm6; movss xmm0, xmm1; movq [rbx+0x18], xmm0`
+/// had taken `len` off both. Change 976, `KIRE_MERGING_MOVES_OFF`.
+fn merging_moves(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
+    use Mnemonic as M;
+    let mut out = crate::hmap::HashSet::default();
+    if crate::switches::on("KIRE_MERGING_MOVES_OFF") {
+        return out;
+    }
+    let targets: crate::hmap::HashSet<u64> =
+        d.insns.values().filter(|i| i.is_jcc_short_or_near() || is_near(i)).map(|i| i.near_branch_target()).collect();
+    let next = |j: usize| -> Option<&Instruction> {
+        let a = addrs.get(j + 1)?;
+        let p = &d.insns[&addrs[j]];
+        (p.next_ip() == *a && p.flow_control() == FlowControl::Next && !targets.contains(a)).then(|| &d.insns[a])
+    };
+    // An instruction on all of an xmm register, or on more than its lowest
+    // number: `paddd`, `movdqa`, `addps`.
+    let packed = |i: &Instruction| {
+        !matches!(i.mnemonic(), M::Pxor | M::Movd)
+            && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Register && i.op_register(k).is_xmm())
+            && {
+                let n = format!("{:?}", i.mnemonic());
+                n.starts_with('P')
+                    || n.ends_with("ps")
+                    || n.ends_with("pd")
+                    || matches!(i.mnemonic(), M::Movdqa | M::Movdqu)
+            }
+    };
+    let writes = |i: &Instruction, r: Register| {
+        i.op_count() >= 1 && i.op_kind(0) == OpKind::Register && i.op_register(0) == r
+    };
+    for k in 0..addrs.len() {
+        let ins = &d.insns[&addrs[k]];
+        if !matches!(ins.mnemonic(), M::Movss | M::Movsd)
+            || ins.op_count() != 2
+            || ins.op_kind(0) != OpKind::Register
+            || ins.op_kind(1) != OpKind::Register
+        {
+            continue;
+        }
+        let r = ins.op_register(0);
+        let mut before = false;
+        for j in (k.saturating_sub(12)..k).rev() {
+            if next(j).is_none() {
+                break;
+            }
+            let p = &d.insns[&addrs[j]];
+            if writes(p, r) {
+                before = packed(p);
+                break;
+            }
+        }
+        if !before {
+            continue;
+        }
+        for j in k..k + 12 {
+            let Some(p) = next(j) else { break };
+            let reads = (0..p.op_count()).any(|o| p.op_kind(o) == OpKind::Register && p.op_register(o) == r && (o > 0 || p.op_count() > 1));
+            if reads {
+                if packed(p) || p.mnemonic() == M::Movq && ins.mnemonic() == M::Movss {
+                    out.insert(addrs[k]);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn truncating_cw(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
     use Mnemonic as M;
     let mut out = crate::hmap::HashSet::default();
@@ -6960,6 +7151,68 @@ fn truncating_cw(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
     out
 }
 
+/// The x87 loop working out a remainder, `L: fprem; fnstsw ax; test ah, 4;
+/// jne L` (or `sahf; jp L`), which gcc writes for `fmod`: `fprem` takes at
+/// most 63 bits of the quotient off at a time, and says in the status word
+/// whether there is more. The loop's address for its `fprem`, whose
+/// statement is then the whole remainder; `None` for the rest of it, and
+/// for its branch the address after. It had been `__asm("fprem")`, the
+/// values it reads and writes lost (Lua's `luaV_modf`). Change 976,
+/// `KIRE_FPREM_AS_ASM`.
+fn remainder_loops(d: &Decoded, addrs: &[u64]) -> HashMap<u64, FpRem> {
+    use Mnemonic as M;
+    let mut out = HashMap::default();
+    if crate::switches::on("KIRE_FPREM_AS_ASM") {
+        return out;
+    }
+    for (k, &a) in addrs.iter().enumerate() {
+        if d.insns[&a].mnemonic() != M::Fprem {
+            continue;
+        }
+        // What follows it, up to the branch back.
+        let rest: Vec<&Instruction> = addrs[k + 1..]
+            .iter()
+            .take(5)
+            .map(|x| &d.insns[x])
+            .filter(|i| i.mnemonic() != M::Wait)
+            .collect();
+        let [sw, test, back, ..] = rest[..] else {
+            continue;
+        };
+        let to_ax = matches!(sw.mnemonic(), M::Fnstsw | M::Fstsw)
+            && sw.op0_kind() == OpKind::Register
+            && sw.op0_register() == Register::AX;
+        let bit = match test.mnemonic() {
+            M::Test => {
+                test.op0_kind() == OpKind::Register
+                    && test.op1_kind() == OpKind::Immediate8
+                    && test.op0_register() == Register::AH
+                    && test.immediate8() == 4
+                    && back.condition_code() == ConditionCode::ne
+            }
+            M::Sahf => back.condition_code() == ConditionCode::p,
+            _ => false,
+        };
+        if !to_ax || !bit || !is_near(back) || back.near_branch_target() != a {
+            continue;
+        }
+        out.insert(a, FpRem::Whole);
+        for x in addrs[k + 1..].iter().take_while(|&&x| x < back.ip()) {
+            out.insert(*x, FpRem::Rest);
+        }
+        out.insert(back.ip(), FpRem::Back(back.next_ip()));
+    }
+    out
+}
+
+/// A part of a remainder's loop (`remainder_loops`).
+#[derive(Clone, Copy)]
+enum FpRem {
+    Whole,
+    Rest,
+    Back(u64),
+}
+
 pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(u64, String)>) {
     let mut lifter = Lifter::new(bits, conv, ctx);
     // (A prototype saying the call returns a float; one saying it
@@ -6994,8 +7247,10 @@ pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(
     addrs.extend(d.insns.range(..d.start).map(|(a, _)| *a));
     let probes = stack_probes(d, &addrs);
     let (dyn_probes, dyn_heads) = dynamic_probes(d, &addrs);
+    let remainders = remainder_loops(d, &addrs);
     lifter.cw_nops = truncating_cw(d, &addrs);
     lifter.low_merges = merging_low_loads(d, &addrs);
+    lifter.low_moves = merging_moves(d, &addrs);
     // Bytes pushed since the last call (32-bit), for calls to functions
     // that pop their arguments.
     let mut pushed: u32 = 0;
@@ -7154,6 +7409,18 @@ pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(
             }
             Some(None) => stmts.clear(),
             None => {}
+        }
+        if let Some(part) = remainders.get(&a)
+            && let (Some(x), Some(y)) = (lifter.st(0), lifter.st(1))
+        {
+            stmts = match part {
+                FpRem::Whole => {
+                    let v = Expr::Call(Box::new(Callee::Named("fmod".into())), vec![Expr::Loc(x), Expr::Loc(y)]);
+                    vec![Stmt::new(StmtKind::Assign(x, v), a)]
+                }
+                FpRem::Rest => Vec::new(),
+                FpRem::Back(next) => vec![Stmt::new(StmtKind::Jump(*next), a)],
+            };
         }
         // Jump tables found while discovering.
         if let Some(targets) = d.tables.get(&a) {

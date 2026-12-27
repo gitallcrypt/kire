@@ -82,7 +82,240 @@ pub fn returns_scalar(name: &str) -> bool {
     })
 }
 
+/// Those the translation has had since change 1009
+/// (`KIRE_ARM64_FLOAT_LANES_AS_ASM`): on `float`s and `double`s (compares,
+/// absolute differences, roundings, conversions of width), shifts by a
+/// register, halving adds, pairs, and the `_high` narrowing ones.
+fn floats(name: &str) -> Option<String> {
+    let (head, t) = name.strip_prefix('v')?.rsplit_once('_')?;
+    let (ty, bits) = elem(t)?;
+    let float = t.starts_with('f');
+    let f = format!("__n_{name}");
+    // `ins`: each argument (a vector `X` read as lanes `x` of a type).
+    let make = |ins: &[(&str, &str)], k: bool, out: &str, n: u32, body: &str, bytes: u32| -> String {
+        let mut params: Vec<String> = ins.iter().map(|(v, _)| format!("__m128 {}", v.to_uppercase())).collect();
+        let mut names: Vec<String> = ins.iter().map(|(v, _)| v.to_string()).collect();
+        let mut args: Vec<String> = names.iter().map(|v| format!("__nv({v})")).collect();
+        if k {
+            params.push("int64_t k".into());
+            names.push("k".into());
+            args.push("k".into());
+        }
+        let mut c = format!("static __inline __m128 {f}({}) {{ ", params.join(", "));
+        for (v, ty) in ins {
+            c.push_str(&format!("{ty} {v}[16 / sizeof({ty})]; __vcp({v}, &{}, 16); ", v.to_uppercase()));
+        }
+        c.push_str(&format!(
+            "{out} r[16 / sizeof({out})] = {{0}}; for (int i = 0; i < {n}; i++) {{ {body} }} return __vmk(r, {bytes}); }}\n#define {name}({}) {f}({})",
+            names.join(", "),
+            args.join(", ")
+        ));
+        c
+    };
+    // The conversions of width (`fcvtl`, `fcvtn`).
+    let (fl, db) = ("float", "double");
+    match head {
+        "cvt_f64" if t == "f32" => return Some(make(&[("a", fl)], false, db, 2, "r[i] = a[i];", 16)),
+        "cvt_high_f64" if t == "f32" => return Some(make(&[("a", fl)], false, db, 2, "r[i] = a[i + 2];", 16)),
+        "cvt_f32" if t == "f64" => return Some(make(&[("a", db)], false, fl, 2, "r[i] = (float)a[i];", 8)),
+        "cvt_high_f32" if t == "f64" => {
+            return Some(make(&[("a", fl), ("b", db)], false, fl, 4, "r[i] = i < 2 ? a[i] : (float)b[i - 2];", 16));
+        }
+        _ => {}
+    }
+    // Narrowing into the high half, the low half kept (`shrn2`).
+    if let Some(op) = head.strip_suffix("_high_n").or_else(|| head.strip_suffix("_high"))
+        && matches!(op, "shrn" | "rshrn" | "movn" | "qmovn" | "qmovun")
+        && !float
+        && bits > 8
+    {
+        let narrow = if op == "qmovun" { format!("uint{}_t", bits / 2) } else { resized(t, bits / 2)?.0 };
+        let m = 128 / bits;
+        let v = match op {
+            "shrn" => format!("b[i - {m}] >> k"),
+            "rshrn" => format!("(b[i - {m}] + (({ty})1 << (k - 1))) >> k"),
+            "movn" => format!("b[i - {m}]"),
+            _ => {
+                let (lo, hi) = limits(&narrow);
+                format!("b[i - {m}] < {lo} ? {lo} : b[i - {m}] > {hi} ? {hi} : b[i - {m}]")
+            }
+        };
+        return Some(make(
+            &[("a", &narrow), ("b", &ty)],
+            op.ends_with("shrn"),
+            &narrow,
+            2 * m,
+            &format!("r[i] = i < {m} ? a[i] : ({narrow})({v});"),
+            16,
+        ));
+    }
+    // The high half of each sum or difference (`addhn v0.4h, v1.4s,
+    // v2.4s`), rounded with `r`; `_high`: after the low half kept.
+    if let Some((op, high)) = head.strip_suffix("_high").map_or(Some((head, false)), |h| Some((h, true)))
+        && matches!(op, "addhn" | "subhn" | "raddhn" | "rsubhn")
+        && !float
+        && bits > 8
+    {
+        let narrow = resized(t, bits / 2)?.0;
+        let m = 128 / bits;
+        let o = if op.contains("add") { "+" } else { "-" };
+        let up = if op.starts_with('r') { format!(" + (1ull << {})", bits / 2 - 1) } else { String::new() };
+        let v = |i: &str| format!("({narrow})(((uint64_t)a[{i}] {o} (uint64_t)b[{i}]{up}) >> {})", bits / 2);
+        return Some(if high {
+            make(&[("d", &narrow), ("a", &ty), ("b", &ty)], false, &narrow, 2 * m,
+                &format!("r[i] = i < {m} ? d[i] : {};", v(&format!("i - {m}"))), 16)
+        } else {
+            make(&[("a", &ty), ("b", &ty)], false, &narrow, m, &format!("r[i] = {};", v("i")), 8)
+        });
+    }
+    // (`vrshrq_n_s32`, `vrsraq_n_u64`: right by a constant, rounded: the
+    // last bit shifted out added.)
+    if let Some((op, q)) = head
+        .strip_suffix("_n")
+        .map(|h| h.strip_suffix('q').map_or((h, false), |h| (h, true)))
+        && matches!(op, "rshr" | "rsra")
+        && !float
+    {
+        let v = |x: &str| {
+            format!("({ty})((k >= {bits} ? ({x} < 0 ? -1 : 0) : {x} >> k) + ({x} >> (k - 1) & 1))")
+        };
+        let size = if q { 128 } else { 64 };
+        return Some(if op == "rshr" {
+            make(&[("a", &ty)], true, &ty, size / bits, &format!("r[i] = {};", v("a[i]")), size / 8)
+        } else {
+            make(&[("a", &ty), ("b", &ty)], true, &ty, size / bits, &format!("r[i] = a[i] + {};", v("b[i]")), size / 8)
+        });
+    }
+    // (`vceq_f32` is a 64-bit compare, `vceqq_f32` its 128-bit one.)
+    let (base, q) = match head.strip_suffix('q') {
+        Some(b) if b != "ce" => (b, true),
+        _ => (head, false),
+    };
+    let full = if q { 128 } else { 64 };
+    let n = full / bits;
+    let (ux, sx) = (format!("uint{bits}_t"), format!("int{bits}_t"));
+    let one = |body: &str| make(&[("a", &ty)], false, &ty, n, body, full / 8);
+    let two = |body: &str| make(&[("a", &ty), ("b", &ty)], false, &ty, n, body, full / 8);
+    // (The larger or smaller, a number before a NaN.)
+    let num = |o: &str, x: &str, y: &str| format!("{x} != {x} ? {y} : {y} != {y} ? {x} : {x} {o} {y} ? {x} : {y}");
+    let pairs = |o: &str| {
+        two(&format!(
+            "{ty} x = i < {h} ? a[2 * i] : b[2 * (i - {h})], y = i < {h} ? a[2 * i + 1] : b[2 * (i - {h}) + 1]; r[i] = {};",
+            if o.len() > 1 { num(&o[1..], "x", "y") } else { format!("x {o} y ? x : y") },
+            h = n / 2
+        ))
+    };
+    // A compare's mask; `float`s' magnitudes by their bits less the sign.
+    let masks = |o: &str| make(&[("a", &ty), ("b", &ty)], false, &ux, n, &format!("r[i] = a[i] {o} b[i] ? ({ux})-1 : 0;"), full / 8);
+    let zero = |o: &str| make(&[("a", &ty)], false, &ux, n, &format!("r[i] = a[i] {o} 0 ? ({ux})-1 : 0;"), full / 8);
+    let sizes = |o: &str| {
+        make(&[("a", &ty), ("b", &ty)], false, &ux, n,
+            &format!("r[i] = (a[i] < 0 ? -a[i] : a[i]) {o} (b[i] < 0 ? -b[i] : b[i]) ? ({ux})-1 : 0;"), full / 8)
+    };
+    let wide = || resized(t, bits * 2).map(|w| w.0);
+    // A sum halved without losing its carry.
+    let half = |o: &str, up: &str| {
+        let w = if t.starts_with('s') { "int64_t" } else { "uint64_t" };
+        two(&format!("r[i] = ({ty})((({w})a[i] {o} ({w})b[i]{up}) >> 1);"))
+    };
+    let k = bits / 8;
+    Some(match base {
+        "abs" if float => {
+            let top = if bits == 32 { "0x7fffffffu" } else { "0x7fffffffffffffffull" };
+            make(&[("a", &ux)], false, &ux, n, &format!("r[i] = a[i] & {top};"), full / 8)
+        }
+        "abd" if float => {
+            // (Not `0 - x` at 0: 0.0, not -0.0.)
+            two("r[i] = a[i] - b[i]; if (r[i] < 0) r[i] = -r[i];")
+        }
+        "abd" => two(&format!("r[i] = ({ty})(a[i] > b[i] ? ({ux})a[i] - ({ux})b[i] : ({ux})b[i] - ({ux})a[i]);")),
+        "aba" if !float => make(&[("a", &ty), ("b", &ty), ("c", &ty)], false, &ty, n,
+            &format!("r[i] = ({ty})(({ux})a[i] + (b[i] > c[i] ? ({ux})b[i] - ({ux})c[i] : ({ux})c[i] - ({ux})b[i]));"), full / 8),
+        "abdl" | "abdl_high" | "abal" | "abal_high" if !float && bits < 64 && !q => {
+            let (w, m) = (wide()?, 64 / bits);
+            let at = if base.ends_with("high") { format!("[i + {m}]") } else { "[i]".into() };
+            let d = format!("(b{at} > c{at} ? ({w})b{at} - c{at} : ({w})c{at} - b{at})");
+            if base.starts_with("abal") {
+                make(&[("a", &w), ("b", &ty), ("c", &ty)], false, &w, m, &format!("r[i] = a[i] + {d};"), 16)
+            } else {
+                make(&[("b", &ty), ("c", &ty)], false, &w, m, &format!("r[i] = {d};"), 16)
+            }
+        }
+        "paddl" if !float && bits < 64 => {
+            let w = wide()?;
+            make(&[("a", &ty)], false, &w, n / 2, &format!("r[i] = ({w})a[2 * i] + a[2 * i + 1];"), full / 8)
+        }
+        "padal" if !float && bits < 64 => {
+            let w = wide()?;
+            make(&[("a", &w), ("b", &ty)], false, &w, n / 2, &format!("r[i] = a[i] + ({w})b[2 * i] + b[2 * i + 1];"), full / 8)
+        }
+        "clz" if !float => one(&format!("int c = 0; while (c < {bits} && !(a[i] >> ({bits} - 1 - c) & 1)) c++; r[i] = c;")),
+        "mla" | "mls" if !float => {
+            let o = if base == "mla" { "+" } else { "-" };
+            make(&[("a", &ty), ("b", &ty), ("c", &ty)], false, &ty, n,
+                &format!("r[i] = ({ty})(a[i] {o} (uint64_t)b[i] * (uint64_t)c[i]);"), full / 8)
+        }
+        "fms" if float => make(&[("a", &ty), ("b", &ty), ("c", &ty)], false, &ty, n, "r[i] = a[i] - b[i] * c[i];", full / 8),
+        "maxnm" if float => two(&format!("r[i] = {};", num(">", "a[i]", "b[i]"))),
+        "minnm" if float => two(&format!("r[i] = {};", num("<", "a[i]", "b[i]"))),
+        "pmaxnm" if float => pairs("n>"),
+        "pminnm" if float => pairs("n<"),
+        "pmax" => pairs(">"),
+        "pmin" => pairs("<"),
+        "sqrt" if float => one(if bits == 32 { "r[i] = __builtin_sqrtf(a[i]);" } else { "r[i] = __builtin_sqrt(a[i]);" }),
+        "rndm" | "rndp" | "rnd" | "rndn" | "rndx" | "rndi" if float => {
+            let m = match base {
+                "rndm" => 1,
+                "rndp" => 2,
+                "rnd" => 3,
+                _ => 0,
+            };
+            one(&format!("r[i] = ({ty})__rnd_mode(a[i], {m});"))
+        }
+        "ceq" if float => masks("=="),
+        "cgt" if float => masks(">"),
+        "cge" if float => masks(">="),
+        "clt" if float => masks("<"),
+        "cle" if float => masks("<="),
+        "ceqz" if float => zero("=="),
+        "cgtz" if float => zero(">"),
+        "cgez" if float => zero(">="),
+        "cltz" if float => zero("<"),
+        "clez" if float => zero("<="),
+        "cagt" if float => sizes(">"),
+        "cage" if float => sizes(">="),
+        "hadd" if !float && k < 8 => half("+", ""),
+        "rhadd" if !float && k < 8 => half("+", " + 1"),
+        "hsub" if !float && k < 8 => half("-", ""),
+        // The same, what doesn't fit the limit.
+        "qshl" if !float => {
+            let (lo, hi) = if t.starts_with('s') {
+                (format!("INT{bits}_MIN"), format!("INT{bits}_MAX"))
+            } else {
+                ("0".into(), format!("UINT{bits}_MAX"))
+            };
+            let gone = if t.starts_with('s') { "a[i] < 0 ? -1 : 0" } else { "0" };
+            make(&[("a", &ty), ("b", &sx)], false, &ty, n,
+                &format!("int s = (int8_t)b[i]; r[i] = a[i] == 0 ? 0 : s < 0 ? (-s >= {bits} ? ({gone}) : a[i] >> -s) : s >= {bits} ? (a[i] > 0 ? {hi} : {lo}) : a[i] > ({hi} >> s) ? {hi} : a[i] < ({lo} >> s) ? {lo} : ({ty})(({ux})a[i] << s);"),
+                full / 8)
+        }
+        // Shifts by each lane's own signed number of bits (its low byte):
+        // left, or right when it is negative.
+        "shl" | "rshl" if !float => {
+            let up = if base == "rshl" { format!(" + (s <= {bits} && s > 0 ? ({ty})(a[i] >> (s - 1) & 1) : 0)") } else { String::new() };
+            let gone = if t.starts_with('s') { "a[i] < 0 ? -1 : 0" } else { "0" };
+            make(&[("a", &ty), ("b", &sx)], false, &ty, n,
+                &format!("int s = -(int)(int8_t)b[i]; r[i] = s <= 0 ? (-s >= {bits} ? 0 : ({ty})(({ux})a[i] << -s)) : ({ty})((s >= {bits} ? ({gone}) : a[i] >> s){up});"),
+                full / 8)
+        }
+        _ => return None,
+    })
+}
+
 pub fn helper(name: &str) -> Option<String> {
+    if let Some(c) = floats(name) {
+        return Some(c);
+    }
     if let Some(c) = crypto(name).or_else(|| saturating(name)).or_else(|| table(name)) {
         return Some(c);
     }
@@ -937,6 +1170,134 @@ pub fn sse(name: &str) -> Option<String> {
             "r[i] = (k >> i) & 1 ? y[i] : x[i];",
             "uint16_t",
         )),
+        // (The immediate's low four bits: the lanes made zero; from a number
+        // in memory, `k`'s top two are 0. Change 1008.)
+        "insert_ps" => Some(bytes(
+            "__m128 X, __m128 Y, int64_t k",
+            "a, b, k",
+            "r[i] = (k >> i) & 1 ? 0 : i == ((k >> 4) & 3) ? y[(k >> 6) & 3] : x[i];",
+            "uint32_t",
+        )),
+        "blend_ps" => Some(bytes(
+            "__m128 X, __m128 Y, int64_t k",
+            "a, b, k",
+            "r[i] = (k >> i) & 1 ? y[i] : x[i];",
+            "uint32_t",
+        )),
+        "blend_epi32" => Some(bytes(
+            "__m128 X, __m128 Y, int64_t k",
+            "a, b, k",
+            "r[i] = (k >> i) & 1 ? y[i] : x[i];",
+            "uint32_t",
+        )),
+        "blend_pd" => Some(bytes(
+            "__m128 X, __m128 Y, int64_t k",
+            "a, b, k",
+            "r[i] = (k >> i) & 1 ? y[i] : x[i];",
+            "uint64_t",
+        )),
+        "blendv_ps" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = z[i] < 0 ? y[i] : x[i];",
+            "int32_t",
+        )),
+        "blendv_pd" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = z[i] < 0 ? y[i] : x[i];",
+            "int64_t",
+        )),
+        "blendv_epi8" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = z[i] < 0 ? y[i] : x[i];",
+            "int8_t",
+        )),
+        "hadd_ps" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "int h = (int)(8 / sizeof(float)); r[i] = i < h ? x[2 * i] + x[2 * i + 1] : y[2 * (i - h)] + y[2 * (i - h) + 1];",
+            "float",
+        )),
+        "hadd_pd" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "int h = (int)(8 / sizeof(double)); r[i] = i < h ? x[2 * i] + x[2 * i + 1] : y[2 * (i - h)] + y[2 * (i - h) + 1];",
+            "double",
+        )),
+        "hadd_epi16" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "int h = (int)(8 / sizeof(int16_t)); r[i] = i < h ? x[2 * i] + x[2 * i + 1] : y[2 * (i - h)] + y[2 * (i - h) + 1];",
+            "int16_t",
+        )),
+        "hadd_epi32" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "int h = (int)(8 / sizeof(int32_t)); r[i] = (int32_t)(i < h ? (uint32_t)x[2 * i] + (uint32_t)x[2 * i + 1] : (uint32_t)y[2 * (i - h)] + (uint32_t)y[2 * (i - h) + 1]);",
+            "int32_t",
+        )),
+        "addsub_ps" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "r[i] = i % 2 ? x[i] + y[i] : x[i] - y[i];",
+            "float",
+        )),
+        "addsub_pd" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "r[i] = i % 2 ? x[i] + y[i] : x[i] - y[i];",
+            "double",
+        )),
+        "sign_epi8" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "r[i] = y[i] < 0 ? (int8_t)(0 - (uint8_t)x[i]) : y[i] == 0 ? 0 : x[i];",
+            "int8_t",
+        )),
+        "sign_epi16" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "r[i] = y[i] < 0 ? (int16_t)(0 - (uint16_t)x[i]) : y[i] == 0 ? 0 : x[i];",
+            "int16_t",
+        )),
+        "sign_epi32" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "r[i] = y[i] < 0 ? (int32_t)(0 - (uint32_t)x[i]) : y[i] == 0 ? 0 : x[i];",
+            "int32_t",
+        )),
+        "mulhrs_epi16" => Some(bytes(
+            "__m128 X, __m128 Y",
+            "a, b",
+            "r[i] = (int16_t)((((int32_t)x[i] * y[i] >> 14) + 1) >> 1);",
+            "int16_t",
+        )),
+        "fnmadd_ps" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = -(x[i] * y[i]) + z[i];",
+            "float",
+        )),
+        "fnmadd_pd" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = -(x[i] * y[i]) + z[i];",
+            "double",
+        )),
+        "fnmsub_ps" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = -(x[i] * y[i]) - z[i];",
+            "float",
+        )),
+        "fnmsub_pd" => Some(bytes(
+            "__m128 X, __m128 Y, __m128 Z",
+            "a, b, c",
+            "r[i] = -(x[i] * y[i]) - z[i];",
+            "double",
+        )),
         "shuffle_ps" => Some(bytes(
             "__m128 X, __m128 Y, int64_t k",
             "a, b, k",
@@ -949,6 +1310,8 @@ pub fn sse(name: &str) -> Option<String> {
             "r[i] = i < 1 ? x[k & 1] : y[(k >> 1) & 1];",
             "double",
         )),
+        "move_ss" => Some(bytes("__m128 X, __m128 Y", "a, b", "r[i] = i < 1 ? y[i] : x[i];", "float")),
+        "move_sd" => Some(bytes("__m128 X, __m128 Y", "a, b", "r[i] = i < 1 ? y[i] : x[i];", "double")),
         "movehl_ps" => Some(bytes(
             "__m128 X, __m128 Y",
             "a, b",
@@ -1060,10 +1423,18 @@ pub fn sse(name: &str) -> Option<String> {
     if let Some((ty, n, b, vt)) = match s {
         "sqrt_ps" => Some(("float", 4, "__builtin_ia32_sqrtps", "__sq4f")),
         "sqrt_pd" => Some(("double", 2, "__builtin_ia32_sqrtpd", "__sq2d")),
+        // (Approximate: only the instruction gives its own numbers.)
+        "rcp_ps" => Some(("float", 4, "__builtin_ia32_rcpps", "__rc4f")),
+        "rsqrt_ps" => Some(("float", 4, "__builtin_ia32_rsqrtps", "__rs4f")),
         _ => None,
     } {
+        let lane = match s {
+            "rcp_ps" => "1.0f / x[i]",
+            "rsqrt_ps" => "1.0f / __builtin_sqrtf(x[i])",
+            _ => "__builtin_sqrt(x[i])",
+        };
         return Some(format!(
-            "#if defined(__GNUC__) && defined(__SSE2__)\ntypedef {ty} {vt} __attribute__((vector_size(16)));\nstatic __inline __m128 {f}(__m128 X) {{ {vt} x; __vcp(&x, &X, 16); x = {b}(x); return __vmk(&x, 16); }}\n#else\nstatic __inline __m128 {f}(__m128 X) {{ {ty} x[{n}]; __vcp(x, &X, 16); for (int i = 0; i < {n}; i++) x[i] = ({ty})__builtin_sqrt(x[i]); return __vmk(x, 16); }}\n#endif\n#define {name}(a) {f}(__nv(a))"
+            "#if defined(__GNUC__) && defined(__SSE2__)\ntypedef {ty} {vt} __attribute__((vector_size(16)));\nstatic __inline __m128 {f}(__m128 X) {{ {vt} x; __vcp(&x, &X, 16); x = {b}(x); return __vmk(&x, 16); }}\n#else\nstatic __inline __m128 {f}(__m128 X) {{ {ty} x[{n}]; __vcp(x, &X, 16); for (int i = 0; i < {n}; i++) x[i] = ({ty})({lane}); return __vmk(x, 16); }}\n#endif\n#define {name}(a) {f}(__nv(a))"
         ));
     }
     // `ptest`'s two answers: `a & b` all zeros, `~a & b` all zeros.
@@ -1101,6 +1472,11 @@ pub fn sse(name: &str) -> Option<String> {
     if s == "madd_epi16" {
         return Some(format!(
             "static __inline __m128 {f}(__m128 X, __m128 Y) {{ int16_t x[8], y[8]; int32_t r[4]; __vcp(x, &X, 16); __vcp(y, &Y, 16); for (int i = 0; i < 4; i++) r[i] = (int32_t)x[2 * i] * y[2 * i] + (int32_t)x[2 * i + 1] * y[2 * i + 1]; return __vmk(r, 16); }}\n#define {name}(a, b) {f}(__nv(a), __nv(b))"
+        ));
+    }
+    if s == "maddubs_epi16" {
+        return Some(format!(
+            "static __inline __m128 {f}(__m128 X, __m128 Y) {{ uint8_t x[16]; int8_t y[16]; int16_t r[8]; __vcp(x, &X, 16); __vcp(y, &Y, 16); for (int i = 0; i < 8; i++) {{ int32_t v = (int32_t)x[2 * i] * y[2 * i] + (int32_t)x[2 * i + 1] * y[2 * i + 1]; r[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }} return __vmk(r, 16); }}\n#define {name}(a, b) {f}(__nv(a), __nv(b))"
         ));
     }
     if s == "sad_epu8" {
@@ -1540,6 +1916,42 @@ int main(void) {
 
     /// Every helper, as C: GCC takes it (when there is a GCC), with the
     /// vector type as MSVC's units declare it.
+    /// Every intrinsic the lifting of AArch64 names (its table's `("vmla",
+    /// 'u', Neon::Acc)`) has a definition here: one with none was declared
+    /// `int64_t vmlaq_u32()`, and the C didn't compile.
+    #[test]
+    fn all_lifted_are_defined() {
+        let src = include_str!("arm64.rs");
+        let (mut n, mut missing) = (0, Vec::new());
+        for l in src.lines().filter(|l| l.contains(", Neon::")) {
+            let Some(at) = l.find("(\"v") else { continue };
+            let p: Vec<&str> = l[at + 2..].splitn(4, ['"', '\'']).collect();
+            let (base, cls) = (p[0], p[2]);
+            // (The width each is made at; of a narrowing or widening one
+            // the source's, with no `q`.)
+            let by_source = l.contains("BySource");
+            let narrows = by_source && (base.contains("shr") || base.contains("mov") || base.contains("hn"));
+            let bits = match cls {
+                "f" => 32,
+                _ if base == "vcnt" || base.starts_with("vrev") => 8,
+                _ if narrows => 32,
+                _ => 16,
+            };
+            let mut names = vec![format!("{base}_{cls}{bits}")];
+            if !by_source {
+                names.push(format!("{base}q_{cls}{bits}"));
+            }
+            for name in names {
+                let name = name.replace("_nq_", "q_n_");
+                if helper(&name).is_none() {
+                    missing.push(name);
+                }
+                n += 1;
+            }
+        }
+        assert!(n > 100 && missing.is_empty(), "{n} {missing:?}");
+    }
+
     #[test]
     fn helpers_compile() {
         let mut c = String::from(
@@ -1582,9 +1994,35 @@ int main(void) {
             "_mm_shuffle_epi8",
             "_mm_alignr_epi8",
             "_mm_blend_epi16",
+            "_mm_blend_ps",
+            "_mm_blend_pd",
+            "_mm_blend_epi32",
+            "_mm_blendv_ps",
+            "_mm_blendv_pd",
+            "_mm_blendv_epi8",
+            "_mm_insert_ps",
+            "_mm_hadd_ps",
+            "_mm_hadd_pd",
+            "_mm_hadd_epi16",
+            "_mm_hadd_epi32",
+            "_mm_addsub_ps",
+            "_mm_addsub_pd",
+            "_mm_sign_epi8",
+            "_mm_sign_epi32",
+            "_mm_mulhrs_epi16",
+            "_mm_maddubs_epi16",
+            "_mm_rcp_ps",
+            "_mm_rsqrt_ps",
+            "_mm_cvtepi16_epi64",
+            "_mm_cvtepu8_epi64",
+            "_mm_fmadd_pd",
+            "_mm_fnmadd_ps",
+            "_mm_fnmsub_pd",
             "_mm_shuffle_ps",
             "_mm_shuffle_pd",
             "_mm_movehl_ps",
+            "_mm_move_ss",
+            "_mm_move_sd",
             "_mm_mullo_epi32",
             "_mm_mulhi_epu16",
             "_mm_avg_epu8",
@@ -1614,6 +2052,57 @@ int main(void) {
             n += 1;
         }
         for name in [
+            "vceqq_f32",
+            "vceq_f64",
+            "vqshlq_s32",
+            "vqshl_u8",
+            "vcgtq_f32",
+            "vcge_f32",
+            "vcltzq_f32",
+            "vcgtzq_f64",
+            "vcagtq_f32",
+            "vabsq_f32",
+            "vabs_f64",
+            "vabdq_f32",
+            "vabdq_s16",
+            "vabaq_s32",
+            "vabal_s16",
+            "vabal_high_u8",
+            "vabdl_u8",
+            "vpaddlq_s32",
+            "vpadalq_u8",
+            "vpaddl_u16",
+            "vfmsq_f32",
+            "vmaxnmq_f32",
+            "vminnm_f32",
+            "vpmaxnmq_f64",
+            "vpmaxq_s16",
+            "vsqrtq_f64",
+            "vrndmq_f32",
+            "vrnd_f32",
+            "vcvt_f64_f32",
+            "vcvt_high_f64_f32",
+            "vcvt_f32_f64",
+            "vcvt_high_f32_f64",
+            "vhaddq_s16",
+            "vrhaddq_u8",
+            "vhsub_s32",
+            "vshlq_u32",
+            "vclzq_u32",
+            "vaddhn_u32",
+            "vrsubhn_high_u16",
+            "vmlaq_u32",
+            "vmls_u16",
+            "vrshr_n_s64",
+            "vrsraq_n_u16",
+            "vshlq_s64",
+            "vrshlq_s32",
+            "vrshl_u16",
+            "vshrn_high_n_u32",
+            "vrshrn_high_n_u16",
+            "vmovn_high_u64",
+            "vqmovn_high_s32",
+            "vqmovun_high_s16",
             "vaddq_s64",
             "vsubq_u8",
             "vmulq_f32",

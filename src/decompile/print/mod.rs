@@ -50,6 +50,9 @@ pub struct Printer<'a> {
     /// Printing a load wider than the string at its address: the address
     /// not as that string (`load_p`, change 723).
     no_string: std::cell::Cell<bool>,
+    /// Addresses the code steps on from or takes away, which are places in
+    /// a table though a string starts there (`walked_strings`).
+    walked_strings: HashSet<u64>,
     f: &'a Func,
     ctx: &'a Ctx<'a>,
     reg_name: &'a dyn Fn(u8, u8) -> String,
@@ -118,6 +121,12 @@ pub struct Printer<'a> {
     /// Stack slots read or written as a variable (not only through an
     /// address): not a base below an array (`vars::biased_base`).
     direct_slots: HashSet<i64>,
+    /// Bases below an array indexed from far enough up to be in it
+    /// (`vars::far_below`).
+    far_below: HashMap<i64, (i64, i64)>,
+    /// Bases one element below an array, and its start
+    /// (`vars::one_below`).
+    one_below: HashMap<i64, i64>,
     /// `index` asked for an array below which its base is (`biased_index`).
     biasing: std::cell::Cell<bool>,
     /// Stack slots read whole somewhere (their offset and width).
@@ -133,6 +142,10 @@ pub struct Printer<'a> {
     /// Pointer types of registers and stack slots, from what they are
     /// given (every value put in them has that type).
     inferred: std::cell::RefCell<HashMap<super::typing::Var, super::proto::CType>>,
+    /// The type of what a value being written is given to or comes from.
+    hint: std::cell::RefCell<Option<super::proto::CType>>,
+    /// The unions' members the function uses.
+    unions: super::typing::Unions,
     /// The call being printed: its result is used.
     result_used: std::cell::Cell<bool>,
     /// The call being printed is a statement's (Some), whose callee takes
@@ -175,6 +188,15 @@ pub struct Printer<'a> {
     /// C that compiles: stack slots declared narrower than the 16 bytes
     /// the code also moves through them (`vector_companions`).
     vec_comp: std::cell::OnceCell<std::collections::BTreeSet<i64>>,
+    /// Go readability mode: struct types known for variables (from pointer
+    /// receivers, `runtime.newobject(&type:T)`, and `itab` type checks).
+    go_var_types: HashMap<GoVar, crate::langmeta::go::GoType>,
+    /// Go readability mode: concrete `runtime.itab` known for interface tab
+    /// variables (from `itab` comparisons/loads).
+    go_var_itabs: HashMap<GoVar, crate::langmeta::go::GoItab>,
+    /// Go readability mode: string literals stored into struct/stack `{ptr, len}`
+    /// fields within this function, keyed by `.rodata` pointer address.
+    go_str_consts: HashMap<u64, String>,
 }
 
 /// The width each register variable (`Loc::Reg`, `Loc::Web`) is declared
@@ -187,6 +209,15 @@ type VarKey = (u8, u16);
 /// A call, for naming: what it calls, its arguments, the variable its
 /// result goes to.
 type NameCall = (Callee, Vec<Expr>, Option<VarKey>);
+
+/// Variable key for Go readability type/itab tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GoVar {
+    Param(u32),
+    Reg(u8),
+    Web(u8, u16),
+    Stack(i64),
+}
 
 /// Register variables (register, web): the width each is declared with.
 type Widths = HashMap<(u8, u16), u8>;
@@ -354,23 +385,240 @@ fn declare(t: &super::proto::CType, name: &str) -> String {
     t.declare(name)
 }
 
+/// Convert a C or MSVC-PDB type string into idiomatic pseudo-Rust syntax
+/// (`int64_t` -> `i64`, `uint8_t*` -> `*mut u8`, `ref$<str$>` -> `&str`,
+/// `enum2$<core::result::Result<u64,enum2$<E> > >` -> `core::result::Result<u64, E>`).
+fn rust_type(ty: &str) -> String {
+    let s = format_rust_type(ty);
+    let s = s.trim();
+    if s.is_empty() {
+        return "()".into();
+    }
+    if s == "void" {
+        return "()".into();
+    }
+    if s.starts_with("union {") || s.starts_with("struct {") {
+        return s.to_string();
+    }
+    // Strip leading `struct ` / `enum ` / `union ` qualifier.
+    let s = s
+        .strip_prefix("struct ")
+        .or_else(|| s.strip_prefix("enum "))
+        .or_else(|| s.strip_prefix("union "))
+        .unwrap_or(s)
+        .trim();
+    // Pointer suffix: `const T*` -> `*const T`, `T*` -> `*mut T`.
+    if let Some(base) = s.strip_suffix('*') {
+        let base = base.trim();
+        let (ptr_kw, inner) = if let Some(b) = base.strip_prefix("const ") {
+            ("*const ", b.trim())
+        } else if let Some(b) = base.strip_suffix(" const") {
+            ("*const ", b.trim())
+        } else {
+            ("*mut ", base)
+        };
+        let inner_ty = if inner == "void" {
+            "u8".to_string()
+        } else {
+            rust_type(inner)
+        };
+        return format!("{ptr_kw}{inner_ty}");
+    }
+    // Fixed-size C array `T[N]` -> `[T; N]`.
+    if let Some(open) = s.rfind('[')
+        && s.ends_with(']')
+        && !s.starts_with('[')
+        && !s.starts_with('&')
+        && !s.starts_with('*')
+    {
+        let elem = rust_type(&s[..open]);
+        let count = s[open + 1..s.len() - 1].trim();
+        return format!("[{elem}; {count}]");
+    }
+    let mapped = match s {
+        "int8_t" | "signed char" | "char" => "i8",
+        "uint8_t" | "unsigned char" => "u8",
+        "int16_t" | "short" | "__int16" => "i16",
+        "uint16_t" | "unsigned short" | "unsigned __int16" => "u16",
+        "int32_t" | "int" | "__int32" => "i32",
+        "uint32_t" | "unsigned int" | "unsigned __int32" => "u32",
+        "int64_t" | "__int64" | "long long" | "long" => "i64",
+        "uint64_t" | "unsigned __int64" | "unsigned long long" | "unsigned long" => "u64",
+        "size_t" => "usize",
+        "ssize_t" | "intptr_t" => "isize",
+        "uintptr_t" => "usize",
+        "float" => "f32",
+        "double" => "f64",
+        "bool" | "_Bool" => "bool",
+        _ => {
+            // Add space after comma in generic arguments (`Result<u64,E>` -> `Result<u64, E>`).
+            let mut out = String::with_capacity(s.len() + 4);
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                out.push(c);
+                if c == ',' && chars.peek().is_some_and(|&n| n != ' ') {
+                    out.push(' ');
+                }
+            }
+            return out;
+        }
+    };
+    mapped.to_string()
+}
+
+/// Format a C/PDB type string as a Rust `let mut name: Type` declaration.
+fn rust_let_decl(ty: &str, name: &str) -> String {
+    format!("let mut {name}: {}", rust_type(ty))
+}
+
+/// Convert a C type string into idiomatic pseudo-Go syntax (`int64_t` -> `int64`,
+/// `uint8_t*` -> `*uint8`, `void*` -> `unsafe.Pointer`, `uint8_t[16]` -> `[16]uint8`).
+pub(super) fn go_type(ty: &str) -> String {
+    let s = ty.trim();
+    if s.is_empty() || s == "void" {
+        return String::new();
+    }
+    if s.starts_with("union {") || s.starts_with("struct {") {
+        return s.to_string();
+    }
+    let s = s
+        .strip_prefix("const ")
+        .unwrap_or(s)
+        .trim();
+    let s = s
+        .strip_prefix("struct ")
+        .or_else(|| s.strip_prefix("enum "))
+        .or_else(|| s.strip_prefix("union "))
+        .unwrap_or(s)
+        .trim();
+    if let Some(base) = s.strip_suffix('*') {
+        let base = base.trim();
+        let inner = base
+            .strip_prefix("const ")
+            .or_else(|| base.strip_suffix(" const"))
+            .unwrap_or(base)
+            .trim();
+        if inner == "void" || inner.is_empty() {
+            return "unsafe.Pointer".into();
+        }
+        return format!("*{}", go_type(inner));
+    }
+    if let Some(open) = s.rfind('[')
+        && s.ends_with(']')
+        && !s.starts_with('[')
+        && !s.starts_with('*')
+    {
+        let elem = go_type(&s[..open]);
+        let count = s[open + 1..s.len() - 1].trim();
+        return format!("[{count}]{elem}");
+    }
+    match s {
+        "int8_t" | "signed char" | "char" => "int8".into(),
+        "uint8_t" | "unsigned char" => "uint8".into(),
+        "int16_t" | "short" | "__int16" => "int16".into(),
+        "uint16_t" | "unsigned short" | "unsigned __int16" => "uint16".into(),
+        "int32_t" | "int" | "__int32" => "int32".into(),
+        "uint32_t" | "unsigned int" | "unsigned __int32" => "uint32".into(),
+        "int64_t" | "__int64" | "long long" | "long" => "int64".into(),
+        "uint64_t" | "unsigned __int64" | "unsigned long long" | "unsigned long" | "size_t" => {
+            "uint64".into()
+        }
+        "ssize_t" | "intptr_t" => "int64".into(),
+        "uintptr_t" => "uintptr".into(),
+        "float" => "float32".into(),
+        "double" => "float64".into(),
+        "bool" | "_Bool" => "bool".into(),
+        _ => s.to_string(),
+    }
+}
+
+/// Format a C type string as a Go `var name Type` declaration.
+fn go_var_decl(ty: &str, name: &str) -> String {
+    format!("var {name} {}", go_type(ty))
+}
+
 /// Format MSVC-PDB Rust type names (`ref$<slice2$<u64> >`, `ref$<str$>`,
-/// `ptr_const$<u8>`, `ref_mut$<T>`) in idiomatic Rust syntax for readability mode.
+/// `enum2$<core::result::Result<u64,enum2$<E> > >`, `ptr_const$<u8>`,
+/// `ref_mut$<T>`, `tuple$<...>`, `array$<T,N>`) in idiomatic Rust syntax for
+/// readability mode.
 fn format_rust_type(ty: &str) -> String {
     let mut s = ty.trim().to_string();
-    for _ in 0..6 {
+    for _ in 0..8 {
         let prev = s.clone();
+        s = rewrite_rust_wrapper(&s, "enum2$<", "");
         s = rewrite_rust_wrapper(&s, "ref$<", "&");
         s = rewrite_rust_wrapper(&s, "ref_mut$<", "&mut ");
         s = rewrite_rust_wrapper(&s, "ptr_const$<", "*const ");
         s = rewrite_rust_wrapper(&s, "ptr_mut$<", "*mut ");
         s = rewrite_rust_slice(&s);
+        s = rewrite_rust_tuple(&s);
+        s = rewrite_rust_array(&s);
         s = s.replace("str$", "str");
+        s = s.replace("> >", ">>");
         if s == prev {
             break;
         }
     }
     s
+}
+
+fn rewrite_rust_tuple(s: &str) -> String {
+    let prefix = "tuple$<";
+    let Some(start) = s.find(prefix) else {
+        return s.to_string();
+    };
+    let rest = &s[start + prefix.len()..];
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return s.to_string();
+    };
+    let inner = rest[..end].trim();
+    format!("{}({inner}){}", &s[..start], &rest[end + 1..])
+}
+
+fn rewrite_rust_array(s: &str) -> String {
+    let prefix = "array$<";
+    let Some(start) = s.find(prefix) else {
+        return s.to_string();
+    };
+    let rest = &s[start + prefix.len()..];
+    let mut depth = 1usize;
+    let mut end = None;
+    let mut comma = None;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            ',' if depth == 1 => comma = Some(i),
+            _ => {}
+        }
+    }
+    let (Some(end), Some(comma)) = (end, comma) else {
+        return s.to_string();
+    };
+    let elem = rest[..comma].trim();
+    let count = rest[comma + 1..end].trim();
+    format!("{}[{elem}; {count}]{}", &s[..start], &rest[end + 1..])
 }
 
 fn rewrite_rust_wrapper(s: &str, prefix: &str, repl: &str) -> String {
@@ -445,6 +693,26 @@ fn float_text(v: f64) -> String {
         format!("{v:e}")
     } else {
         format!("{v}")
+    }
+}
+
+/// A `float` constant, `0.43157974f`: the fewest digits that give it, not
+/// those of the double it is too (`0.43157973885536194f`, as before change
+/// 1008, `KIRE_FLOAT_LONG_DIGITS`).
+fn single_text(v: f64) -> String {
+    if !v.is_finite() {
+        return float_text(v);
+    }
+    let short = v as f32;
+    if f64::from(short) != v || crate::switches::on("KIRE_FLOAT_LONG_DIGITS") {
+        return format!("{}f", float_text(v));
+    }
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.1}f")
+    } else if v.abs() < 1e-5 || v.abs() >= 1e15 {
+        format!("{short:e}f")
+    } else {
+        format!("{short}f")
     }
 }
 
@@ -815,7 +1083,14 @@ impl<'a> Printer<'a> {
                             if *ret == Some(*l) || *ret2 == Some(*l) =>
                         {
                             first_update[bi].get_or_insert(si);
-                            if *w < f.full {
+                            // (Nor where debug information says it is
+                            // another there: Lua's `luaH_new`, its new
+                            // table `t` in `L`'s register, was `L->l_G`.
+                            // Change 979.)
+                            let other = f.debug_names.get(&(*r, 0)).is_some_and(|n| {
+                                f.proto.as_ref().and_then(|p| p.params.get(i)?.name.as_ref()).is_some_and(|m| m != n)
+                            });
+                            if *w < f.full || other {
                                 ok = false;
                             }
                         }
@@ -900,7 +1175,24 @@ impl<'a> Printer<'a> {
             .collect();
         let mut stack_vars = passed_structs(f, ctx, stack_vars, &param_slots);
         // Structs returned in registers: the function's and its calls'.
-        if let Some(p) = f.proto.as_ref().filter(|p| p.ret_struct) {
+        // (Not one put together where it is returned, `return (angle){x};`.)
+        let result_used = || {
+            let at = |l: &Loc| matches!(l, Loc::Stack(o, _) if (0..32).contains(&(o - super::passes::STRUCT_LOCALS)));
+            f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+                let mut used = s.defs().iter().any(at);
+                for e in s.exprs() {
+                    e.walk(&mut |x| {
+                        used |= match x {
+                            Expr::Loc(l) => at(l),
+                            Expr::StackAddr(o) => at(&Loc::Stack(*o, 8)),
+                            _ => false,
+                        }
+                    });
+                }
+                used
+            })
+        };
+        if let Some(p) = f.proto.as_ref().filter(|p| p.ret_struct && result_used()) {
             stack_vars.insert(super::passes::STRUCT_LOCALS, p.ret.clone());
         }
         for b in &f.blocks {
@@ -930,7 +1222,9 @@ impl<'a> Printer<'a> {
                     && let Some(p) = ctx.callee_proto(callee)
                     && p.ret.kind == super::proto::TKind::Aggregate
                 {
-                    stack_vars.insert(*o - 8, p.ret.clone());
+                    // (Where its slot starts.)
+                    let start = *o - (*o - super::passes::STRUCT_LOCALS) % 0x40;
+                    stack_vars.insert(start, p.ret.clone());
                 }
             }
         }
@@ -954,14 +1248,26 @@ impl<'a> Printer<'a> {
         if !crate::switches::on("KIRE_UNSIGNED_PARAM_REGS") {
             unsigned.retain(|(r, n)| *n != 0 || !param_regs.contains_key(r));
         }
+        let far_below = vars::far_below(f, &stack_vars);
+        for o in vars::only_indexed(f, &far_below) {
+            slot_widths.remove(&o);
+        }
+        let one_below = vars::one_below(f, &stack_vars, &far_below);
+        for o in one_below.keys() {
+            slot_widths.remove(o);
+        }
         let p = Printer {
+            one_below,
             widths,
             unsigned,
             array_ends: HashMap::default(),
             data_refs: Default::default(),
             start: Default::default(),
             no_string: Default::default(),
+            walked_strings: vars::walked_strings(f),
             inferred: Default::default(),
+            hint: Default::default(),
+            unions: Default::default(),
             result_used: Default::default(),
             call_pops: Default::default(),
             named: Default::default(),
@@ -971,6 +1277,9 @@ impl<'a> Printer<'a> {
             single_defs: Default::default(),
             written: Default::default(),
             vec_comp: Default::default(),
+            go_var_types: HashMap::default(),
+            go_var_itabs: HashMap::default(),
+            go_str_consts: HashMap::default(),
             env: ctx.types.borrow().clone(),
             overlaid: Vec::new(),
             env_base: None,
@@ -981,6 +1290,7 @@ impl<'a> Printer<'a> {
                 .map(|(o, t)| o + t.size as i64)
                 .collect(),
             biasing: Default::default(),
+            far_below,
             direct_slots: f
                 .blocks
                 .iter()
@@ -1072,6 +1382,7 @@ impl<'a> Printer<'a> {
         p.array_ends = p.find_array_ends();
         p.slot_renames = p.find_slot_renames();
         p.infer_var_types();
+        p.note_unions();
         if !crate::switches::on("KIRE_NO_USE_NAMES") {
             p.names_from_use();
         }
@@ -1106,6 +1417,9 @@ impl<'a> Printer<'a> {
             .iter()
             .flatten()
             .any(|(n, _)| n == "flags")
+            // (Or a local of the debug information's: `char flags[16]` in
+            // BusyBox's `bb_displayroutes`. Change 977.)
+            || self.f.vars.values().any(|i| i.name.as_deref() == Some("flags"))
         {
             "cc_flags"
         } else {
@@ -1225,6 +1539,8 @@ impl<'a> Printer<'a> {
             Expr::StackAddr(_) => true,
             Expr::Bin(BinOp::Add, x, y, _) => self.ptr_like(x) != self.ptr_like(y),
             Expr::Bin(BinOp::Sub, x, y, _) => self.ptr_like(x) && !self.ptr_like(y),
+            // (`p != 0 ? 1 : p` is one to C. Change 977.)
+            Expr::Select(_, x, y) => self.c_pointer(x) || self.c_pointer(y),
             e => self.c_pointer(e),
         }
     }
@@ -1256,7 +1572,14 @@ impl<'a> Printer<'a> {
     /// C that compiles: an operand C takes for a pointer, whose bits an
     /// `&`, `|` or `^` takes (change 962, `KIRE_PTR_BITS_ANY_OFF`).
     fn any_ptr_bits(&self, e: &Expr) -> bool {
-        self.ctx.compilable.get() && !crate::switches::on("KIRE_PTR_BITS_ANY_OFF") && self.c_pointer(e)
+        // (One arm of `?:` a pointer: all of it is one to C. Change 996.)
+        let arm = |x: &Expr| self.c_pointer(x) || matches!(x, Expr::Select(..)) && self.any_ptr_bits(x);
+        self.ctx.compilable.get()
+            && !crate::switches::on("KIRE_PTR_BITS_ANY_OFF")
+            && match e {
+                Expr::Select(_, x, y) => arm(x) || arm(y),
+                e => self.c_pointer(e),
+            }
     }
 
     /// A pointer to a struct only declared (not `void*`).
@@ -1277,7 +1600,66 @@ impl<'a> Printer<'a> {
             && self.env.record_of(p).is_none_or(|r| r.size == 0)
     }
 
+    /// What `e` points to, as C has it declared (a struct variable's
+    /// member too).
+    fn points_to(&self, e: &Expr) -> Option<super::proto::CType> {
+        self.typed_pointee(e).or_else(|| {
+            let t = match e {
+                Expr::Loc(Loc::Stack(o, _)) => {
+                    super::typing::stack_access(self, *o, self.f.full, false).map(|p| p.ty).or_else(|| self.c_type(e))
+                }
+                e => self.c_type(e),
+            }?;
+            (t.kind == super::proto::TKind::Pointer).then(|| t.pointee.as_deref().cloned()).flatten()
+        })
+    }
+
+    /// C that compiles: what comes out a pointer to C, a sum with one in it
+    /// too (`p + (q + n)`, two of them again). Not one of two: printed as a
+    /// number.
+    fn pointer_text(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Global(_) => true,
+            Expr::Bin(BinOp::Add, x, y, _) => self.pointer_text(x) != self.pointer_text(y),
+            Expr::Bin(BinOp::Sub, x, y, _) => self.pointer_text(x) && !self.pointer_text(y),
+            e => self.points_to(e).is_some() || self.ptr_like(e),
+        }
+    }
+
+    /// A sum whose pointer steps by bytes (`p + i * 4`, p a `char*`).
+    fn byte_pointer(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Bin(BinOp::Add, x, y, _) => self.byte_pointer(if self.pointer_text(x) { x } else { y }),
+            Expr::Bin(BinOp::Sub, x, ..) => self.byte_pointer(x),
+            Expr::Global(_) | Expr::StackAddr(_) => false,
+            e => self.points_to(e).is_some_and(|p| p.size == 1 || p.is_void()),
+        }
+    }
+
+    /// What an address printed from an array beside it (`ctx + 2`, the end
+    /// of `long ctx[2]`; `tab - 1`) points to in C: adding to it steps by
+    /// that, so `(char*)(ctx + 2) + n` where the code adds bytes. Change
+    /// 1001, `KIRE_ARRAY_EDGE_BYTES_OFF`.
+    fn array_edge(&self, e: &Expr) -> Option<super::proto::CType> {
+        let Expr::StackAddr(o) = e else { return None };
+        if super::typing::stack_addr(self, *o).is_some()
+            || super::typing::Types::stack_var(self, *o).is_some()
+            || crate::switches::on("KIRE_ARRAY_EDGE_BYTES_OFF")
+        {
+            return None;
+        }
+        let start = match self.one_past(*o) {
+            Some(_) => *self.stack_vars.range(..*o).next_back()?.0,
+            None => vars::below_array(self.f, *o)?.0,
+        };
+        let t = self.stack_vars.get(&start)?.pointee.as_deref()?.clone();
+        (t.size > 0).then_some(t)
+    }
+
     fn typed_pointee(&self, e: &Expr) -> Option<super::proto::CType> {
+        if let Some(t) = self.array_edge(e) {
+            return Some(t);
+        }
         let t = super::typing::expr_type(self, e)?;
         if t.kind != super::proto::TKind::Pointer {
             return None;
@@ -1478,7 +1860,13 @@ impl<'a> Printer<'a> {
             .filter(|(_, t)| t.kind == super::proto::TKind::Aggregate)?;
         // A struct the decompiler made a variable for (passed or returned
         // in registers): all of it is the variable.
-        if start == o && start >= super::passes::STRUCT_PARAMS && w as u32 >= t.size.min(16) {
+        // (Not one floating point member read: `p.x`. Change 1003.)
+        if start == o
+            && start >= super::passes::STRUCT_PARAMS
+            && w as u32 >= t.size.min(16)
+            && (w > 8 && (w as u32 >= t.size || crate::switches::on("KIRE_A64_STRUCT_PARTS_OFF"))
+                || crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF"))
+        {
             return Some(self.slot_name(o));
         }
         if let Some(p) = super::typing::stack_access(self, o, w, fl).filter(|p| !p.segs.is_empty())
@@ -1486,6 +1874,13 @@ impl<'a> Printer<'a> {
             return Some(self.path(&p));
         }
         if let Some(p) = super::typing::stack_addr(self, o) {
+            if self.rust_mode() {
+                return Some(format!(
+                    "*(&{} as *const {})",
+                    self.path(&p),
+                    rust_type(&type_of(w, fl))
+                ));
+            }
             return Some(format!("*({}*)&{}", type_of(w, fl), self.path(&p)));
         }
         // Bytes the variable's type doesn't describe (a virtual base laid
@@ -1518,9 +1913,51 @@ impl<'a> Printer<'a> {
             }
             _ => p,
         };
-        super::typing::render(
+        let out = super::typing::render(
             p,
             &|e, prec| {
+                if let (Expr::Zext(x, 4, 8), super::typing::WIDENED) = (e, prec) {
+                    let t = self.expr(x, 12);
+                    let sign = self.sign_of(x, &t).or_else(|| self.declared_signed(x));
+                    let mixed = self.mixed_unsigned(x) || self.unsigned_arith(x, 4);
+                    return if sign == Some(true) && !mixed {
+                        t
+                    } else {
+                        let t = self.expr(e, 12);
+                        if t.starts_with("(uint64_t)") { t } else { format!("(int64_t){}", self.expr(e, 15)) }
+                    };
+                }
+                // C that compiles: a pointer kept in a part of a slot written
+                // sixteen bytes at once (`value.f8`), declared a number:
+                // `((char*)value.f8)[n]` (OpenSSL's `do_body`). Change 998.
+                if prec == 16
+                    && self.ctx.compilable.get()
+                {
+                    let t = self.expr(e, 16);
+                    if let Some((_, f)) = t.rsplit_once(".f")
+                        && !f.is_empty()
+                        && f.bytes().all(|b| b.is_ascii_digit())
+                        && let Some(ty) = super::typing::expr_type(self, e).filter(|t| t.kind == super::proto::TKind::Pointer)
+                    {
+                        let text = if ty.pointee.as_ref().is_some_and(|p| p.size == 1) { "char*" } else { ty.text.as_str() };
+                        return format!("(({text}){t})");
+                    }
+                }
+                // Widened with it: as signed, unless it is. (A plain `char`
+                // is only on x86.) Change 998.
+                if let Expr::Sext(x, f @ (1 | 2), _) = e {
+                    let cast = if *f == 1 { "(int8_t)" } else { "(int16_t)" };
+                    let t = self.expr(x, prec.min(15));
+                    let plain = (self.ctx.arm32 || !self.ctx.x86)
+                        && super::typing::expr_type(self, x)
+                            .is_some_and(|t| t.text.trim_start_matches("const ").trim() == "char");
+                    let signed = self.sign_of(x, &t).or_else(|| self.declared_signed(x)) == Some(true);
+                    return if t.starts_with(cast) || signed && !plain && !matches!(**x, Expr::Bin(..)) {
+                        t
+                    } else {
+                        format!("{cast}{}", self.expr(x, 15))
+                    };
+                }
                 // A byte or 16 bits widened without its sign, as an index:
                 // as unsigned unless known to be (`a1[(uint8_t)r9d]` for
                 // `movzx edx, r9b`; `s[k[1]]` for a `const unsigned char*
@@ -1538,12 +1975,14 @@ impl<'a> Printer<'a> {
                         return t;
                     }
                     return match t.strip_prefix(s) {
-                        Some(rest) => format!("({u}){rest}"),
-                        None => format!("({u}){}", self.expr(x, 15)),
+                        Some(rest) => self.cast_str(u, rest, 15).0,
+                        None => self.cast_expr(u, x).0,
                     };
                 }
-                // C that compiles: an index that is a pointer, as a number.
-                if self.ctx.compilable.get() && matches!(prec, 0 | 6) && self.ptr_like(e) {
+                // C that compiles: an index that is a pointer, as a number
+                // (12: one with a constant added, `aiRowLogEst[a1 + 1]` in
+                // SQLite on 32-bit ARM; change 977).
+                if self.ctx.compilable.get() && matches!(prec, 0 | 6 | 12) && self.ptr_like(e) {
                     return format!("(intptr_t)({})", self.expr(e, 0));
                 }
                 self.expr(e, prec)
@@ -1567,7 +2006,12 @@ impl<'a> Printer<'a> {
                         .any(|(t, x)| *x == o && t.ends_with('&'))
                 })
             },
-        )
+        );
+        if self.rust_mode() || self.go_mode() {
+            out.replace("->", ".")
+        } else {
+            out
+        }
     }
 
     /// Does the parameter arrive in a floating point register?
@@ -1594,7 +2038,7 @@ impl<'a> Printer<'a> {
 
     fn param_name(&self, i: u32) -> String {
         match self.param_decl(i) {
-            Some((n, _)) if *n != format!("a{}", i + 1) => n.clone(),
+            Some((n, _)) if !n.is_empty() && *n != format!("a{}", i + 1) => n.clone(),
             _ => self
                 .param_named
                 .borrow()
@@ -1614,6 +2058,9 @@ impl<'a> Printer<'a> {
         nodes: &[Node],
     ) -> (String, LineMap, DataRefs) {
         self.start.set(start);
+        if self.go_mode() {
+            self.infer_go_metadata(name);
+        }
         let f = self.f;
         let mut notes = Vec::new();
         if !f.saved.is_empty() {
@@ -1645,9 +2092,14 @@ impl<'a> Printer<'a> {
                 }
             ));
         }
+        let display_name = if self.ctx.rust && !self.ctx.compilable.get() {
+            calls::rust_call_name(name)
+        } else {
+            name.to_string()
+        };
         self.line(
             format!(
-                "// {name} at {start:#x}{}",
+                "// {display_name} at {start:#x}{}",
                 if notes.is_empty() {
                     String::new()
                 } else {
@@ -1672,12 +2124,39 @@ impl<'a> Printer<'a> {
             (Some(p), _) => p.ret.text.clone(),
             // A 64-bit number in two registers (32-bit ARM, MIPS).
             (None, Some(_)) if crate::decompile::passes::returns_joined_pair(f) => "int64_t".into(),
-            // Two results: `{int64_t, int64_t}` (C that compiles: one
-            // type the convention returns in the same two, `pair_type`).
+            // Go readability mode: recovered struct pointer, string, or tuple return.
+            (None, Some(_)) if self.go_mode() && self.go_return_type().is_some() => {
+                self.go_return_type().unwrap()
+            }
+            // Two results: `{int64_t, int64_t}` in C readability mode, `&str`
+            // or `(T1, T2)` in Rust readability mode, `(T1, T2)` in Go readability
+            // mode, or `pair_type` in C that compiles.
             (None, Some((a, _))) if f.returns2.is_some() => {
-                match f.returns2.and_then(|(b, _)| pair_type(&a, &b, f.full, self.pe_arm64())).filter(|_| self.ctx.compilable.get()) {
-                    Some((t, _)) => t.to_string(),
-                    None => format!("{{{}, {}}}", one(f.returns), one(f.returns2)),
+                if self.rust_mode() {
+                    if self.returns_rust_str() {
+                        "&str".into()
+                    } else {
+                        format!(
+                            "({}, {})",
+                            rust_type(&one(f.returns)),
+                            rust_type(&one(f.returns2))
+                        )
+                    }
+                } else if self.go_mode() {
+                    if self.returns_rust_str() {
+                        "string".into()
+                    } else {
+                        format!(
+                            "({}, {})",
+                            go_type(&one(f.returns)),
+                            go_type(&one(f.returns2))
+                        )
+                    }
+                } else {
+                    match f.returns2.and_then(|(b, _)| pair_type(&a, &b, f.full, self.pe_arm64())).filter(|_| self.ctx.compilable.get()) {
+                        Some((t, _)) => t.to_string(),
+                        None => format!("{{{}, {}}}", one(f.returns), one(f.returns2)),
+                    }
                 }
             }
             (None, Some(_)) if f.ret_decl.is_some() => f.ret_decl.as_ref().unwrap().text.clone(),
@@ -1690,6 +2169,17 @@ impl<'a> Printer<'a> {
         let ret = match &ret_mem {
             Some(t) => t.declare("").trim_end().to_string(),
             None => ret,
+        };
+        let ret = if self.rust_mode() {
+            rust_type(&ret)
+        } else if self.go_mode() {
+            if ret.starts_with('(') || ret == "string" {
+                ret
+            } else {
+                go_type(&ret)
+            }
+        } else {
+            ret
         };
         // 32-bit x86, stack parameters without a prototype: one the code
         // doesn't read before or between them (Lua's `luaV_modf(L, m, n)`
@@ -1731,25 +2221,44 @@ impl<'a> Printer<'a> {
             // (Its name as the body writes it: its own, or one from how
             // it is used.)
             let n = self.param_name(i as u32);
-            params.push(match self.param_decl(i as u32) {
-                // (A pointer to a struct with no name, `struct {...}*`
-                // (curve448's `niels_t`, an array of one, as a
-                // parameter): a `void*`, as such a variable is. Change 734,
-                // `KIRE_ANON_STRUCT_PARAM_KEPT`.)
-                Some((_, t))
-                    if self.ctx.compilable.get()
-                        && t.kind == super::proto::TKind::Pointer
-                        && t.text.contains("{...}")
-                        && !crate::switches::on("KIRE_ANON_STRUCT_PARAM_KEPT") =>
-                {
-                    declare(t, &n)
+            params.push(if self.rust_mode() {
+                let ty = match self.param_decl(i as u32) {
+                    Some((_, t)) => rust_type(t.declare("").trim_end()),
+                    None if self.param_is_float(i as u32) => rust_type(self.float_type(*w)),
+                    None => rust_type(&int_type(*w, true)),
+                };
+                format!("{n}: {ty}")
+            } else if self.go_mode() {
+                let ty = if let Some(gt) = self.go_var_types.get(&GoVar::Param(i as u32)) {
+                    format!("*{}", gt.name)
+                } else if self.go_var_itabs.contains_key(&GoVar::Param(i as u32)) {
+                    "*runtime.itab".into()
+                } else {
+                    match self.param_decl(i as u32) {
+                        Some((_, t)) => go_type(t.declare("").trim_end()),
+                        None if self.param_is_float(i as u32) => go_type(self.float_type(*w)),
+                        None => go_type(&int_type(*w, true)),
+                    }
+                };
+                format!("{n} {ty}")
+            } else {
+                match self.param_decl(i as u32) {
+                    // (A pointer to a struct with no name, `struct {...}*`
+                    // (curve448's `niels_t`, an array of one, as a
+                    // parameter): a `void*`, as such a variable is. Change 734,
+                    // `KIRE_ANON_STRUCT_PARAM_KEPT`.)
+                    Some((_, t))
+                        if self.ctx.compilable.get()
+                            && t.kind == super::proto::TKind::Pointer
+                            && t.text.contains("{...}")
+                            && !crate::switches::on("KIRE_ANON_STRUCT_PARAM_KEPT") =>
+                    {
+                        declare(t, &n)
+                    }
+                    Some((_, t)) => t.declare(&n),
+                    None if self.param_is_float(i as u32) => format!("{} {n}", self.float_type(*w)),
+                    None => format!("{} {n}", int_type(*w, true)),
                 }
-                Some((_, t)) if self.ctx.rust && !self.ctx.compilable.get() => {
-                    format_rust_type(&t.declare(&n))
-                }
-                Some((_, t)) => t.declare(&n),
-                None if self.param_is_float(i as u32) => format!("{} {n}", self.float_type(*w)),
-                None => format!("{} {n}", int_type(*w, true)),
             });
         }
         // (Slots past the last parameter the code uses: parameters too.)
@@ -1812,18 +2321,44 @@ impl<'a> Printer<'a> {
             params.push("void".into());
         }
         self.ret_text = ret.clone();
-        self.line(
-            super::proto::declare_text(&ret, &format!("{name}({})", params.join(", "))),
-            &[],
-        );
+        if self.rust_mode() {
+            let sig = if ret == "()" || ret == "void" {
+                format!("fn {display_name}({}) {{", params.join(", "))
+            } else {
+                format!("fn {display_name}({}) -> {ret} {{", params.join(", "))
+            };
+            self.line(sig, &[]);
+        } else if self.go_mode() {
+            let sig = if ret.is_empty() || ret == "void" {
+                format!("func {display_name}({}) {{", params.join(", "))
+            } else {
+                format!("func {display_name}({}) {ret} {{", params.join(", "))
+            };
+            self.line(sig, &[]);
+        } else {
+            self.line(
+                super::proto::declare_text(&ret, &format!("{display_name}({})", params.join(", "))),
+                &[],
+            );
+            self.line("{".into(), &[]);
+        }
 
-        self.line("{".into(), &[]);
         self.indent = 1;
         if let Some(t) = &ret_mem {
             let n = self.param_name(0);
             let ty = t.declare("").trim_end().to_string();
-            self.line(format!("{ty} {n}_value;"), &[]);
-            self.line(format!("{ty}* {n} = &{n}_value;"), &[]);
+            if self.rust_mode() {
+                let ty = rust_type(&ty);
+                self.line(format!("let mut {n}_value: {ty};"), &[]);
+                self.line(format!("let {n}: *mut {ty} = &mut {n}_value;"), &[]);
+            } else if self.go_mode() {
+                let ty = go_type(&ty);
+                self.line(format!("var {n}_value {ty}"), &[]);
+                self.line(format!("{n} := &{n}_value"), &[]);
+            } else {
+                self.line(format!("{ty} {n}_value;"), &[]);
+                self.line(format!("{ty}* {n} = &{n}_value;"), &[]);
+            }
         }
         // Stack variables (those inside a struct or array variable are part
         // of it).
@@ -1983,7 +2518,28 @@ impl<'a> Printer<'a> {
                         | super::proto::TKind::Pointer
                         | super::proto::TKind::Float
                 );
-            let mut decl = if zeroed {
+            let mut decl = if self.rust_mode() {
+                let ty = t.declare("").trim_end().to_string();
+                if zeroed {
+                    format!("{} = 0;", rust_let_decl(&ty, &name))
+                } else {
+                    format!("{};", rust_let_decl(&ty, &name))
+                }
+            } else if self.go_mode() {
+                let v = if *n == 0 {
+                    GoVar::Reg(*r)
+                } else {
+                    GoVar::Web(*r, *n)
+                };
+                if let Some(gt) = self.go_var_types.get(&v) {
+                    format!("var {name} *{};", gt.name)
+                } else if self.go_var_itabs.contains_key(&v) {
+                    format!("var {name} *runtime.itab;")
+                } else {
+                    let ty = t.declare("").trim_end().to_string();
+                    format!("{};", go_var_decl(&ty, &name))
+                }
+            } else if zeroed {
                 format!("{} = 0;", declare(t, &name))
             } else {
                 format!("{};", declare(t, &name))
@@ -2032,11 +2588,32 @@ impl<'a> Printer<'a> {
                 matches!(&s.kind, StmtKind::Assign(Loc::Flags, e) if flagsy(e) && !matches!(e, Expr::Loc(Loc::Flags)))
             });
         if flags_raw {
-            self.line(format!("uint32_t {};", self.flags_name()), &[]);
+            let d = if self.rust_mode() {
+                format!("let mut {}: u32;", self.flags_name())
+            } else if self.go_mode() {
+                format!("var {} uint32;", self.flags_name())
+            } else {
+                format!("uint32_t {};", self.flags_name())
+            };
+            self.line(d, &[]);
         } else if flags_bool {
-            self.line(format!("bool {};", self.flags_name()), &[]);
+            let d = if self.rust_mode() {
+                format!("let mut {}: bool;", self.flags_name())
+            } else if self.go_mode() {
+                format!("var {} bool;", self.flags_name())
+            } else {
+                format!("bool {};", self.flags_name())
+            };
+            self.line(d, &[]);
         } else if flags_word {
-            self.line(format!("uint32_t {};", self.flags_name()), &[]);
+            let d = if self.rust_mode() {
+                format!("let mut {}: u32;", self.flags_name())
+            } else if self.go_mode() {
+                format!("var {} uint32;", self.flags_name())
+            } else {
+                format!("uint32_t {};", self.flags_name())
+            };
+            self.line(d, &[]);
         }
         // The lifter's temporaries left after simplifying (a count
         // `repne scasb` gave, an operand kept for its flags).
@@ -2063,7 +2640,11 @@ impl<'a> Printer<'a> {
                 int_type(self.f.full, true)
             };
             let name = self.loc(&Loc::Temp(*t), self.f.full);
-            self.line(format!("{ty} {name};"), &[]);
+            if self.go_mode() {
+                self.line(format!("{};", go_var_decl(&ty, &name)), &[]);
+            } else {
+                self.line(format!("{ty} {name};"), &[]);
+            }
         }
         let flags_bool = flags_bool || !temps.is_empty();
         let slots: Vec<i64> = slots
@@ -2074,7 +2655,7 @@ impl<'a> Printer<'a> {
         if !slots.is_empty() || flags_bool {
             self.line(String::new(), &[]);
         }
-        let decl_end = self.lines.len();
+        let mut decl_end = self.lines.len();
         self.nodes(nodes);
         self.indent = 0;
         self.line("}".into(), &[]);
@@ -2092,7 +2673,10 @@ impl<'a> Printer<'a> {
                 continue;
             }
             let Some(k) = self.lines[..decl_end].iter().position(|l| {
-                l.trim_end().ends_with(&format!(" {name};")) && l.starts_with("    ")
+                l.starts_with("    ")
+                    && !l.contains(" = ")
+                    && (l.trim_end().ends_with(&format!(" {name};"))
+                        || (self.go_mode() && l.trim_start().starts_with(&format!("var {name} "))))
             }) else {
                 continue;
             };
@@ -2103,6 +2687,10 @@ impl<'a> Printer<'a> {
                 && self.lines[k - 1].trim_end().ends_with('{');
             for _ in 0..1 + usize::from(blank) {
                 self.lines.remove(k);
+                // (The body starts a line earlier: another name dropped had
+                // its first line, `value = values;`, looked at as a
+                // declaration, and taken. Change 1010.)
+                decl_end -= 1;
                 let removed = k as u32 + 1;
                 self.map.retain(|m| m.1 != removed);
                 for m in self.map.iter_mut() {
@@ -2148,6 +2736,24 @@ impl<'a> Printer<'a> {
                 }
             }
         }
+        if self.go_mode() {
+            for l in self.lines.iter_mut() {
+                // Strip trailing semicolons from Go statements (preserving
+                // trailing comments and `for init; cond; step {` headers).
+                if let Some(pos) = l.find(" //") {
+                    let (code, comment) = l.split_at(pos);
+                    let trimmed = code.trim_end();
+                    if let Some(no_semi) = trimmed.strip_suffix(';') {
+                        let pad = code.len().saturating_sub(no_semi.len()).max(1);
+                        *l = format!("{no_semi}{}{comment}", " ".repeat(pad));
+                    }
+                } else if let Some(no_semi) = l.trim_end().strip_suffix(';') {
+                    *l = no_semi.to_string();
+                } else if l.contains("{ break; }") {
+                    *l = l.replace("{ break; }", "{ break }");
+                }
+            }
+        }
         let mut text = self.lines.join("\n");
         text.push('\n');
         let mut data = self.data_refs.take();
@@ -2157,7 +2763,63 @@ impl<'a> Printer<'a> {
     }
 }
 
+/// Puts back the type hint a statement gave (`Printer::hinted`).
+pub(super) struct Hint<'p>(&'p std::cell::RefCell<Option<super::proto::CType>>, Option<super::proto::CType>);
+
+impl Drop for Hint<'_> {
+    fn drop(&mut self) {
+        *self.0.borrow_mut() = self.1.take();
+    }
+}
+
+impl Printer<'_> {
+    /// Which members of unions the code uses where only one can be meant
+    /// (`typing::Unions`). Change 981.
+    fn note_unions(&self) {
+        if !self.env_ref().records.values().any(|r| r.union) || crate::switches::on("KIRE_UNION_MEMBER_OFF") {
+            return;
+        }
+        self.unions.noting.set(true);
+        for s in self.f.blocks.iter().flat_map(|b| &b.stmts) {
+            let _hint = match &s.kind {
+                StmtKind::Assign(l, Expr::Load(..)) => Some(self.hinted(match l {
+                    Loc::Stack(o, _) => self.slot_type(*o),
+                    l => self.c_type(&Expr::Loc(*l)),
+                })),
+                _ => None,
+            };
+            for e in s.exprs() {
+                e.walk(&mut |x| {
+                    if let Expr::Load(a, w, fl) = x {
+                        let _ = super::typing::access(self, a, *w, *fl);
+                    }
+                });
+            }
+            if let StmtKind::Store(a, v, w) = &s.kind {
+                let _hint = self.hinted(if matches!(v, Expr::Load(..)) { None } else { self.c_type(v) });
+                let _ = super::typing::access(self, a, *w, v.is_float());
+            }
+        }
+        self.unions.noting.set(false);
+    }
+
+    /// While the result lives, a value read from a union is known to be of
+    /// type `t` (`typing::Types::hint`); a pointer type only.
+    pub(super) fn hinted(&self, t: Option<super::proto::CType>) -> Hint<'_> {
+        let t = t.filter(|t| t.kind == super::proto::TKind::Pointer);
+        Hint(&self.hint, self.hint.replace(t))
+    }
+}
+
 impl super::typing::Types for Printer<'_> {
+    fn hint(&self) -> Option<super::proto::CType> {
+        self.hint.borrow().clone()
+    }
+
+    fn unions(&self) -> Option<&super::typing::Unions> {
+        Some(&self.unions)
+    }
+
     fn env(&self) -> &super::ctypes::TypeEnv {
         self.env_ref()
     }
@@ -2222,6 +2884,15 @@ impl super::typing::Types for Printer<'_> {
                 .get(&o)
                 .or_else(|| self.slot_copies.get(&o))
         {
+            // (A register's worth of a struct: the member it is, `p.text`,
+            // by its place in it. Change 1003.)
+            if o >= super::passes::STRUCT_PARAMS
+                && width <= 8
+                && self.param_decl(*i).is_some_and(|d| d.1.kind == super::proto::TKind::Aggregate)
+                && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")
+            {
+                return super::typing::stack_access(self, o, width, false).map(|p| p.ty);
+            }
             return self.param_decl(*i).map(|d| d.1.clone());
         }
         let t = match self.var_info(var).and_then(|v| v.ty.clone()) {
@@ -2241,8 +2912,575 @@ impl Printer<'_> {
     /// struct or array the code uses it as before a type inferred from its
     /// first bytes).
     /// A stack slot's declaration (`int32_t var_14`, `double arg_1c`).
+    pub(super) fn rust_mode(&self) -> bool {
+        self.ctx.rust && !self.ctx.compilable.get()
+    }
+
+    pub(super) fn go_mode(&self) -> bool {
+        matches!(
+            self.f.conv,
+            crate::decompile::Conv::GoAmd64 | crate::decompile::Conv::GoArm64
+        ) && !self.ctx.compilable.get()
+    }
+
+    fn go_var_of_loc(&self, l: Loc) -> Option<GoVar> {
+        match l {
+            Loc::Reg(r) => {
+                if let Some(&(i, _)) = self.param_regs.get(&r) {
+                    Some(GoVar::Param(i))
+                } else {
+                    Some(GoVar::Reg(r))
+                }
+            }
+            Loc::Web(r, n) => Some(GoVar::Web(r, n)),
+            Loc::Stack(o, _) => Some(GoVar::Stack(o)),
+            _ => None,
+        }
+    }
+
+    fn go_var_of_expr(&self, e: &Expr) -> Option<GoVar> {
+        match e {
+            Expr::Param(i, _) => Some(GoVar::Param(*i)),
+            Expr::Loc(l) => self.go_var_of_loc(*l),
+            Expr::Load(a, w, false) if *w == self.f.full => match &**a {
+                Expr::StackAddr(o) => Some(GoVar::Stack(*o)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn go_type_of_expr(&self, e: &Expr) -> Option<&crate::langmeta::go::GoType> {
+        let v = self.go_var_of_expr(e)?;
+        self.go_var_types.get(&v).or_else(|| {
+            if let Expr::Loc(Loc::Reg(r)) = e {
+                self.go_var_types.get(&GoVar::Reg(*r))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn go_itab_of_expr(&self, e: &Expr) -> Option<&crate::langmeta::go::GoItab> {
+        let v = self.go_var_of_expr(e)?;
+        self.go_var_itabs.get(&v).or_else(|| {
+            if let Expr::Loc(Loc::Reg(r)) = e {
+                self.go_var_itabs.get(&GoVar::Reg(*r))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn infer_go_metadata(&mut self, fn_name: &str) {
+        use crate::langmeta::go::GoTypeKind;
+        let mut var_types: HashMap<GoVar, crate::langmeta::go::GoType> = HashMap::default();
+        let mut var_itabs: HashMap<GoVar, crate::langmeta::go::GoItab> = HashMap::default();
+
+        // 1. Pointer-receiver methods: `<pkg>.(*<Type>).<Method>` -> Param(0) is `*<Type>`.
+        if let Some((head, _method)) = fn_name.rsplit_once(").")
+            && let Some((pkg_path, ty)) = head.rsplit_once(".(*")
+            && !ty.is_empty()
+        {
+            let short_pkg = pkg_path.rsplit('/').next().unwrap_or(pkg_path);
+            let gt = (self.ctx.go_type_by_name)(&format!("{pkg_path}.{ty}"))
+                .or_else(|| (self.ctx.go_type_by_name)(&format!("{short_pkg}.{ty}")));
+            if let Some(gt) = gt.filter(|t| t.kind == GoTypeKind::Struct) {
+                var_types.insert(GoVar::Param(0), gt);
+            }
+        }
+
+        let const_addr = |e: &Expr| -> Option<u64> {
+            match e {
+                Expr::Global(a) => Some(*a),
+                Expr::Const(a, w) if *w == self.f.full => Some(*a),
+                _ => self.const_u64(e, 0, true),
+            }
+        };
+
+        // 2. Scan statements for `runtime.newobject(&type:T)` and `itab` checks/assigns.
+        for b in &self.f.blocks {
+            for s in &b.stmts {
+                match &s.kind {
+                    StmtKind::Call {
+                        callee,
+                        args,
+                        ret: Some(dst),
+                        ..
+                    } => {
+                        let owned_name = match callee {
+                            Callee::Addr(a) => (self.ctx.name_at)(*a),
+                            _ => None,
+                        };
+                        let n = match callee {
+                            Callee::Named(n) => Some(n.as_str()),
+                            Callee::Addr(_) => owned_name.as_deref(),
+                            Callee::Ptr(_) => None,
+                        };
+                        if n == Some("runtime.newobject")
+                            && let Some(arg0) = args.first()
+                            && let Some(addr) = const_addr(arg0)
+                            && let Some(gt) = (self.ctx.go_type_at)(addr)
+                            && gt.kind == GoTypeKind::Struct
+                            && let Some(v) = self.go_var_of_loc(*dst)
+                        {
+                            var_types.insert(v, gt);
+                        }
+                    }
+                    StmtKind::Assign(dst, rhs) => {
+                        if let Some(addr) = const_addr(rhs)
+                            && let Some(it) = (self.ctx.go_itab_at)(addr)
+                            && let Some(v) = self.go_var_of_loc(*dst)
+                        {
+                            var_itabs.insert(v, it);
+                        }
+                    }
+                    _ => {}
+                }
+                for e in s.exprs() {
+                    e.walk(&mut |x| {
+                        if let Expr::Cmp(
+                            crate::decompile::ir::CmpOp::Eq | crate::decompile::ir::CmpOp::Ne,
+                            a,
+                            b_e,
+                            _,
+                        ) = x
+                        {
+                            for (lhs, rhs) in [(&**a, &**b_e), (&**b_e, &**a)] {
+                                if let Some(addr) = const_addr(rhs)
+                                    && let Some(it) = (self.ctx.go_itab_at)(addr)
+                                    && let Some(v) = self.go_var_of_expr(lhs)
+                                {
+                                    var_itabs.entry(v).or_insert_with(|| it.clone());
+                                    if let GoVar::Param(k) = v
+                                        && let Some(inner) = it.typ.strip_prefix('*')
+                                        && let Some(gt) = (self.ctx.go_type_by_name)(inner)
+                                        && gt.kind == GoTypeKind::Struct
+                                    {
+                                        var_types.entry(GoVar::Param(k + 1)).or_insert(gt);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        // 3. Propagate Go types / itabs across simple copies.
+        for _ in 0..3 {
+            let mut changed = false;
+            for b in &self.f.blocks {
+                for s in &b.stmts {
+                    let pair = match &s.kind {
+                        StmtKind::Assign(dst, rhs) => {
+                            self.go_var_of_loc(*dst).zip(self.go_var_of_expr(rhs))
+                        }
+                        StmtKind::Store(Expr::StackAddr(o), rhs, w) if *w == self.f.full => {
+                            Some(GoVar::Stack(*o)).zip(self.go_var_of_expr(rhs))
+                        }
+                        _ => None,
+                    };
+                    if let Some((dst_v, src_v)) = pair {
+                        if !var_types.contains_key(&dst_v)
+                            && let Some(gt) = var_types.get(&src_v).cloned()
+                        {
+                            var_types.insert(dst_v, gt);
+                            changed = true;
+                        }
+                        if !var_itabs.contains_key(&dst_v)
+                            && let Some(it) = var_itabs.get(&src_v).cloned()
+                        {
+                            var_itabs.insert(dst_v, it);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.go_var_types = var_types;
+        self.go_var_itabs = var_itabs;
+
+        // 4. Detect paired `{ptr, len}` constant string stores into adjacent
+        // 8-byte struct fields or stack slots within each block.
+        let mut found_strs: HashMap<u64, Option<String>> = HashMap::default();
+        for b in &self.f.blocks {
+            let mut blk_consts: HashMap<Loc, u64> = HashMap::default();
+            // Stores grouped by `(base_key, offset) -> const_u64`.
+            // base_key: (kind: 0=Stack, 1=Param, 2=Reg, 3=Web; id1, id2)
+            let mut stores: Vec<((u8, i64, u16), i64, u64)> = Vec::new();
+            let resolve_const = |e: &Expr, bc: &HashMap<Loc, u64>| -> Option<u64> {
+                match e {
+                    Expr::Global(a) => Some(*a),
+                    Expr::Const(v, _) => Some(*v),
+                    Expr::Loc(l) => bc.get(l).copied().or_else(|| self.const_u64(e, 0, true)),
+                    _ => self.const_u64(e, 0, true),
+                }
+            };
+            let base_off = |addr: &Expr| -> Option<((u8, i64, u16), i64)> {
+                let (base, off) = match addr {
+                    Expr::Bin(crate::decompile::ir::BinOp::Add, x, c, _)
+                        if let Expr::Const(k, cw) = **c =>
+                    {
+                        (&**x, crate::decompile::ir::sign_extend(k, cw))
+                    }
+                    Expr::StackAddr(o) => return Some(((0, 0, 0), *o)),
+                    x => (x, 0),
+                };
+                match base {
+                    Expr::StackAddr(o) => Some(((0, 0, 0), o + off)),
+                    Expr::Param(i, _) => Some(((1, *i as i64, 0), off)),
+                    Expr::Loc(Loc::Reg(r)) => Some(((2, *r as i64, 0), off)),
+                    Expr::Loc(Loc::Web(r, w)) => Some(((3, *r as i64, *w), off)),
+                    _ => None,
+                }
+            };
+            for s in &b.stmts {
+                match &s.kind {
+                    StmtKind::Assign(Loc::Stack(o, 8), rhs) => {
+                        if let Some(v) = resolve_const(rhs, &blk_consts) {
+                            stores.push(((0, 0, 0), *o, v));
+                        }
+                    }
+                    StmtKind::Assign(l, rhs) => {
+                        if let Some(v) = resolve_const(rhs, &blk_consts) {
+                            blk_consts.insert(*l, v);
+                        } else {
+                            blk_consts.remove(l);
+                        }
+                    }
+                    StmtKind::Store(addr, rhs, 8) => {
+                        if let (Some((bk, off)), Some(v)) =
+                            (base_off(addr), resolve_const(rhs, &blk_consts))
+                        {
+                            stores.push((bk, off, v));
+                        }
+                    }
+                    StmtKind::Call { ret, ret2, .. } => {
+                        if let Some(l) = ret {
+                            blk_consts.remove(l);
+                        }
+                        if let Some(l) = ret2 {
+                            blk_consts.remove(l);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for &(bk, off, ptr_v) in &stores {
+                for &(bk2, off2, len_v) in &stores {
+                    if bk == bk2
+                        && off2 == off + 8
+                        && let Some(text) = self.slice_str_at(ptr_v, len_v)
+                    {
+                        found_strs
+                            .entry(ptr_v)
+                            .and_modify(|slot| {
+                                if slot.as_deref() != Some(text.as_str()) {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert(Some(text));
+                    }
+                }
+            }
+        }
+        for (a, s) in found_strs {
+            if let Some(s) = s {
+                self.go_str_consts.insert(a, s);
+            }
+        }
+    }
+
+    /// Resolve a memory access through a pointer with a known Go runtime
+    /// struct type into a named field access (`p.Name.ptr`, `p.Age`,
+    /// `p.Scores.len`).
+    pub(super) fn go_field_expr(&self, addr: &Expr, w: u8) -> Option<String> {
+        if !self.go_mode() {
+            return None;
+        }
+        let (base, off) = match addr {
+            Expr::Bin(crate::decompile::ir::BinOp::Add, b, c, _)
+                if let Expr::Const(k, cw) = **c =>
+            {
+                let off = crate::decompile::ir::sign_extend(k, cw);
+                if off < 0 {
+                    return None;
+                }
+                (&**b, off as u64)
+            }
+            x => (x, 0u64),
+        };
+        let gt = self.go_type_of_expr(base)?;
+        let suffix = self.go_struct_field_path(gt, off, w, 0)?;
+        Some(format!("{}.{suffix}", self.expr(base, 16)))
+    }
+
+    fn go_struct_field_path(
+        &self,
+        gt: &crate::langmeta::go::GoType,
+        off: u64,
+        w: u8,
+        depth: u32,
+    ) -> Option<String> {
+        use crate::langmeta::go::GoTypeKind;
+        if depth > 4 || gt.kind != GoTypeKind::Struct || gt.fields.is_empty() {
+            return None;
+        }
+        let ptr = self.f.full as u64;
+        let fld = gt
+            .fields
+            .iter()
+            .find(|f| off >= f.offset && off < f.offset + f.size)?;
+        let sub = off - fld.offset;
+        let name = if fld.name.is_empty() {
+            format!("f_{:x}", fld.offset)
+        } else {
+            fld.name.clone()
+        };
+        match fld.kind {
+            GoTypeKind::String if u64::from(w) == ptr => match sub {
+                0 => Some(format!("{name}.ptr")),
+                s if s == ptr => Some(format!("{name}.len")),
+                _ => None,
+            },
+            GoTypeKind::Slice if u64::from(w) == ptr => match sub {
+                0 => Some(format!("{name}.ptr")),
+                s if s == ptr => Some(format!("{name}.len")),
+                s if s == 2 * ptr => Some(format!("{name}.cap")),
+                _ => None,
+            },
+            GoTypeKind::Interface if u64::from(w) == ptr => match sub {
+                0 => Some(format!("{name}.tab")),
+                s if s == ptr => Some(format!("{name}.data")),
+                _ => None,
+            },
+            GoTypeKind::Struct => {
+                if let Some(inner) = (self.ctx.go_type_by_name)(&fld.ty)
+                    && let Some(rest) = self.go_struct_field_path(&inner, sub, w, depth + 1)
+                {
+                    return Some(format!("{name}.{rest}"));
+                }
+                (sub == 0 && u64::from(w) == fld.size).then_some(name)
+            }
+            _ if sub == 0 && u64::from(w) == fld.size => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Infer the Go return type from `return` statements (e.g. `*main.Person`,
+    /// `string`, or `(int64, error)`).
+    fn go_return_type(&self) -> Option<String> {
+        let callee_name = |c: &Callee| -> Option<String> {
+            match c {
+                Callee::Named(n) => Some(n.clone()),
+                Callee::Addr(a) => (self.ctx.name_at)(*a),
+                Callee::Ptr(_) => None,
+            }
+        };
+        let is_str_call = |c: &Callee| -> bool {
+            callee_name(c).is_some_and(|n| {
+                matches!(
+                    n.as_str(),
+                    "runtime.concatstring2"
+                        | "runtime.concatstring3"
+                        | "runtime.concatstring4"
+                        | "runtime.concatstring5"
+                        | "runtime.slicebytetostring"
+                        | "runtime.intstring"
+                        | "fmt.Sprintf"
+                        | "strings.TrimSpace"
+                        | "strings.ToLower"
+                        | "strings.ToUpper"
+                        | "strconv.Itoa"
+                )
+            })
+        };
+        let is_err_call = |c: &Callee| -> bool {
+            callee_name(c).is_some_and(|n| matches!(n.as_str(), "fmt.Errorf" | "errors.New"))
+        };
+        if self.f.returns2.is_some() {
+            let mut saw_error = false;
+            let mut non_error = false;
+            let mut saw_str = false;
+            let mut non_str = false;
+            let mut ret_count = 0usize;
+            for b in &self.f.blocks {
+                let prev_str_call = |a0: &Expr, a1: &Expr| -> bool {
+                    b.stmts.iter().rev().any(|st| {
+                        matches!(
+                            &st.kind,
+                            StmtKind::Call { callee, ret: Some(r1), ret2: Some(r2), .. }
+                                if is_str_call(callee)
+                                    && matches!(a0, Expr::Loc(l) if l == r1)
+                                    && matches!(a1, Expr::Loc(l) if l == r2)
+                        )
+                    })
+                };
+                for s in &b.stmts {
+                    if let StmtKind::Return(Some(e)) = &s.kind {
+                        ret_count += 1;
+                        match e {
+                            Expr::Call(c, args)
+                                if matches!(&**c, Callee::Named(n) if n == crate::decompile::passes::PAIR)
+                                    && args.len() == 2 =>
+                            {
+                                if self.rust_pair_str(&args[0], &args[1]).is_some()
+                                    || prev_str_call(&args[0], &args[1])
+                                {
+                                    saw_str = true;
+                                } else {
+                                    non_str = true;
+                                }
+                                let is_err_or_nil = if self.const_u64(&args[1], 0, false) == Some(0) {
+                                    true
+                                } else {
+                                    match &args[1] {
+                                        Expr::Global(a) | Expr::Const(a, _) => {
+                                            (self.ctx.go_itab_at)(*a)
+                                                .is_some_and(|it| it.inter == "error")
+                                                && {
+                                                    saw_error = true;
+                                                    true
+                                                }
+                                        }
+                                        Expr::Call(cc, _) if is_err_call(cc) => {
+                                            saw_error = true;
+                                            true
+                                        }
+                                        Expr::Loc(_) | Expr::Param(..) => {
+                                            if self
+                                                .go_itab_of_expr(&args[1])
+                                                .is_some_and(|it| it.inter == "error")
+                                            {
+                                                saw_error = true;
+                                            }
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                if !is_err_or_nil {
+                                    non_error = true;
+                                }
+                            }
+                            Expr::Call(c, _) if is_str_call(c) => {
+                                saw_str = true;
+                                non_error = true;
+                            }
+                            Expr::Call(c, _) if is_err_call(c) => {
+                                saw_error = true;
+                                non_str = true;
+                            }
+                            _ => {
+                                non_str = true;
+                                non_error = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if ret_count > 0 && saw_str && !non_str {
+                return Some("string".into());
+            }
+            if ret_count > 0 && saw_error && !non_error {
+                let first = match self.f.returns {
+                    Some((Loc::Reg(r), 4)) if r >= 16 => "float32".to_string(),
+                    Some((Loc::Reg(r), w)) if r >= 16 => go_type(self.float_type(w)),
+                    Some((_, w)) => go_type(&int_type(w, true)),
+                    None => "int64".to_string(),
+                };
+                return Some(format!("({first}, error)"));
+            }
+            return None;
+        }
+        // Single return: check if all returned values share one Go struct type.
+        let mut common: Option<String> = None;
+        for b in &self.f.blocks {
+            for s in &b.stmts {
+                if let StmtKind::Return(Some(e)) = &s.kind {
+                    if matches!(e, Expr::Const(0, _)) {
+                        continue;
+                    }
+                    let gt = self.go_type_of_expr(e)?;
+                    let ty = format!("*{}", gt.name);
+                    match &common {
+                        None => common = Some(ty),
+                        Some(prev) if prev == &ty => {}
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        common
+    }
+
+    /// Does every `return` statement in the function return a `{ptr, len}`
+    /// pair that decodes as a Rust `&str` slice?
+    fn returns_rust_str(&self) -> bool {
+        let mut count = 0usize;
+        for b in &self.f.blocks {
+            for s in &b.stmts {
+                if let StmtKind::Return(Some(e)) = &s.kind {
+                    let Expr::Call(c, args) = e else {
+                        return false;
+                    };
+                    if !matches!(&**c, Callee::Named(name) if name == crate::decompile::passes::PAIR)
+                        || args.len() != 2
+                        || self.rust_pair_str(&args[0], &args[1]).is_none()
+                    {
+                        return false;
+                    }
+                    count += 1;
+                }
+            }
+        }
+        count > 0
+    }
+
     fn slot_decl(&self, o: i64, w: u8) -> String {
         let name = self.slot_name(o);
+        if self.rust_mode() {
+            let ty = if let Some(t) = self.slot_type(o) {
+                t.declare("").trim_end().to_string()
+            } else if w == 32 {
+                "__m256".into()
+            } else if w == 16 {
+                "__m128".into()
+            } else if w > 8 {
+                format!("[u8; {w}]")
+            } else if self.f.float_slots.contains(&o) {
+                self.float_type(w).into()
+            } else {
+                int_type(w, true)
+            };
+            return rust_let_decl(&ty, &name);
+        }
+        if self.go_mode() {
+            if let Some(gt) = self.go_var_types.get(&GoVar::Stack(o)) {
+                return format!("var {name} *{}", gt.name);
+            }
+            if self.go_var_itabs.contains_key(&GoVar::Stack(o)) {
+                return format!("var {name} *runtime.itab");
+            }
+            let ty = if let Some(t) = self.slot_type(o) {
+                t.declare("").trim_end().to_string()
+            } else if w == 32 {
+                "[32]byte".into()
+            } else if w == 16 {
+                "[16]byte".into()
+            } else if w > 8 {
+                format!("[{w}]byte")
+            } else if self.f.float_slots.contains(&o) {
+                self.float_type(w).into()
+            } else {
+                int_type(w, true)
+            };
+            return go_var_decl(&ty, &name);
+        }
         // (A struct or array the code uses it as before a type inferred
         // from the first bytes.)
         if let Some(t) = self.slot_type(o) {
@@ -2431,7 +3669,10 @@ fn fold_step(step: &str, cond: &str) -> Option<String> {
     while let Some(k) = cond[from..].find(var) {
         let i = from + k;
         let j = i + var.len();
-        if !(i > 0 && word(i - 1)) && !word(j) {
+        // (Nor a member of its name: Lua's `pc++` before `fs->pc > i` was
+        // `fs->++pc > i`. Change 988.)
+        let member = cond[..i].ends_with("->") || cond[..i].ends_with('.');
+        if !(i > 0 && word(i - 1)) && !word(j) && !member {
             if at.is_some() {
                 return None;
             }
@@ -2482,6 +3723,9 @@ mod tests {
     #[test]
     fn a_step_folded_into_its_test() {
         assert_eq!(fold_step("i++", "i < n").as_deref(), Some("++i < n"));
+        // A member of the variable's name isn't it.
+        assert_eq!(fold_step("pc++", "fs->pc > i"), None);
+        assert_eq!(fold_step("pc++", "fs->pc > pc").as_deref(), Some("fs->pc > ++pc"));
         // Two steps don't fold into the test.
         assert_eq!(fold_step("rsi += 2, r8 += 112", "n != rsi"), None);
         assert_eq!(
@@ -2498,5 +3742,44 @@ mod tests {
             fold_step("rbx++", "*rbx != 0").as_deref(),
             Some("*++rbx != 0")
         );
+    }
+
+    #[test]
+    fn rust_type_formatting() {
+        assert_eq!(format_rust_type("ref$<str$>"), "&str");
+        assert_eq!(format_rust_type("ref$<slice2$<u64> >"), "&[u64]");
+        assert_eq!(format_rust_type("ref_mut$<slice2$<u8> >"), "&mut [u8]");
+        assert_eq!(
+            format_rust_type("enum2$<core::result::Result<u64,enum2$<sample::ParseErr> > >"),
+            "core::result::Result<u64,sample::ParseErr>"
+        );
+        assert_eq!(format_rust_type("tuple$<u64, u32>"), "(u64, u32)");
+        assert_eq!(format_rust_type("array$<u8, 16>"), "[u8; 16]");
+        assert_eq!(rust_type("int64_t"), "i64");
+        assert_eq!(rust_type("unsigned __int64"), "u64");
+        assert_eq!(rust_type("const uint8_t*"), "*const u8");
+        assert_eq!(rust_type("struct Foo*"), "*mut Foo");
+        assert_eq!(rust_type("void*"), "*mut u8");
+        assert_eq!(
+            rust_type("enum2$<core::result::Result<u64,enum2$<sample::ParseErr> > >"),
+            "core::result::Result<u64, sample::ParseErr>"
+        );
+    }
+
+    #[test]
+    fn go_type_formatting() {
+        assert_eq!(go_type("void"), "");
+        assert_eq!(go_type("int64_t"), "int64");
+        assert_eq!(go_type("uint64_t"), "uint64");
+        assert_eq!(go_type("uint8_t"), "uint8");
+        assert_eq!(go_type("double"), "float64");
+        assert_eq!(go_type("float"), "float32");
+        assert_eq!(go_type("void*"), "unsafe.Pointer");
+        assert_eq!(go_type("int64_t*"), "*int64");
+        assert_eq!(go_type("const uint8_t*"), "*uint8");
+        assert_eq!(go_type("struct Foo*"), "*Foo");
+        assert_eq!(go_type("int64_t[4]"), "[4]int64");
+        assert_eq!(go_var_decl("int64_t", "x"), "var x int64");
+        assert_eq!(go_var_decl("int64_t[2]", "arr"), "var arr [2]int64");
     }
 }

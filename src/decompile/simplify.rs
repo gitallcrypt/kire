@@ -165,8 +165,41 @@ fn b(e: Expr) -> Box<Expr> {
 }
 
 /// One simplification step at a node whose children are simplified.
-fn step(e: Expr) -> Expr {
+/// A constant compared as a float, or added, subtracted, multiplied or
+/// divided as one, is one, whatever it looks like: `x > 1e-10f`, whose
+/// constant out of memory had been taken for the number 0x2edbe6ff (not a
+/// `plain_float`) and compared with as such. Change 1008,
+/// `KIRE_FLOAT_OPERAND_BITS`.
+fn float_operands(e: Expr) -> Expr {
+    let one = |c: Expr| match c {
+        Expr::Const(v, w @ (4 | 8)) => {
+            let x = if w == 4 { f32::from_bits(v as u32) as f64 } else { f64::from_bits(v) };
+            if x.is_nan() || crate::switches::on("KIRE_FLOAT_OPERAND_BITS") { Expr::Const(v, w) } else { Expr::FConst(x, w) }
+        }
+        c => c,
+    };
+    let konst = |e: &Expr| matches!(e, Expr::Const(_, 4 | 8));
     match e {
+        Expr::Cmp(op, a, b, w)
+            // (Beside a float: `memcmp`'s result is compared by these too.)
+            if (konst(&a) || konst(&b))
+                && (a.is_float() || b.is_float())
+                && matches!(op, CmpOp::FLt | CmpOp::FLe | CmpOp::FGt | CmpOp::FGe | CmpOp::Eq | CmpOp::Ne) =>
+        {
+            Expr::Cmp(op, Box::new(one(*a)), Box::new(one(*b)), w)
+        }
+        Expr::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b, w) if konst(&a) || konst(&b) => {
+            Expr::Bin(op, Box::new(one(*a)), Box::new(one(*b)), w)
+        }
+        Expr::Flags(FlagOp::FCmp, a, b, w) if (konst(&a) || konst(&b)) && (a.is_float() || b.is_float()) => {
+            Expr::Flags(FlagOp::FCmp, Box::new(one(*a)), Box::new(one(*b)), w)
+        }
+        e => e,
+    }
+}
+
+fn step(e: Expr) -> Expr {
+    match float_operands(e) {
         Expr::Bin(op, x, y, w) => bin(op, *x, *y, w),
         Expr::Neg(x, w) => match *x {
             Expr::Const(v, _) => Expr::c(v.wrapping_neg(), w),
@@ -266,6 +299,20 @@ fn step(e: Expr) -> Expr {
             {
                 return simplify(Expr::Select(c, x, y2.clone()));
             }
+            // c ? x : (c ? y : z) is c ? x : z, and c ? (c ? x : y) : z is
+            // c ? x : z (`ldrgt r3, [pc, 16]; addgt r3, pc, r3`).
+            if let Expr::Select(c2, _, z) = &*y
+                && c == *c2
+                && !crate::switches::on("KIRE_SELECT_SAME_KEEP")
+            {
+                return simplify(Expr::Select(c, x, z.clone()));
+            }
+            if let Expr::Select(c2, x2, _) = &*x
+                && c == *c2
+                && !crate::switches::on("KIRE_SELECT_SAME_KEEP")
+            {
+                return simplify(Expr::Select(c, x2.clone(), y));
+            }
             match *c {
                 Expr::Const(v, _) => {
                     if v != 0 {
@@ -308,6 +355,19 @@ fn step(e: Expr) -> Expr {
             {
                 let from = width(a);
                 simplify(Expr::FloatToFloat(b(a.clone()), from, w))
+            }
+            // (A `float` constant set up as a vector's lanes, `movi v0.2s,
+            // #0x38, lsl #24`, clang's way for 1/32768: the constant.
+            // Change 1009, `KIRE_NEON_LOW_LANE_OFF`.)
+            Expr::Call(ref c, ref args)
+                if fl
+                    && let [Expr::Const(v, _)] = args.as_slice()
+                    && matches!(&**c, Callee::Named(n)
+                        if matches!((n.as_str(), w), ("vmov_n_u32" | "vmovq_n_u32", 4) | ("vmov_n_u64" | "vmovq_n_u64", 8)))
+                    && float_bits(*v, w).is_some()
+                    && !crate::switches::on("KIRE_NEON_LOW_LANE_OFF") =>
+            {
+                Expr::FConst(float_bits(*v, w).unwrap(), w)
             }
             x => Expr::Bits(b(x), w, fl),
         },
@@ -692,6 +752,26 @@ fn bin(op: BinOp, x: Expr, y: Expr, w: u8) -> Expr {
         && pure(&y)
     {
         return (**p).clone();
+    }
+    // (a & ~255 | b) & 1 (a byte register's bits put into the rest of the
+    // register, then one of them read: gcc's `mov eax, [m]; shr al, 1; and
+    // eax, 1`): b & 1. Change 980, `KIRE_MASKED_REST_OFF`.
+    if op == BinOp::And
+        && let (Expr::Bin(BinOp::Or, p, q, _), Some(m)) = (&x, c)
+        && !crate::switches::on("KIRE_MASKED_REST_OFF")
+    {
+        let may = |e: &Expr| match e {
+            Expr::Bin(BinOp::And, _, k, kw) => konst(k).map_or(u64::MAX, |k| k & all_ones(*kw)),
+            Expr::Zext(_, f, _) => all_ones(*f),
+            _ => u64::MAX,
+        };
+        let m = m & all_ones(w);
+        if may(p) & m == 0 && pure(p) {
+            return bin(BinOp::And, (**q).clone(), y, w);
+        }
+        if may(q) & m == 0 && pure(q) {
+            return bin(BinOp::And, (**p).clone(), y, w);
+        }
     }
     // zext(x) & mask-of-x
     if op == BinOp::And

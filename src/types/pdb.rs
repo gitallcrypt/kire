@@ -907,18 +907,20 @@ impl Base {
 
 impl Cx<'_, '_> {
     fn proto(&self, ty: TypeIndex, ptr: u32) -> Option<Proto> {
-        let (ret, list, this, cc) = match self.parse(ty)? {
+        let (ret, list, this, cc, cxx_result) = match self.parse(ty)? {
             TypeData::Procedure(f) => (
                 f.return_type,
                 f.argument_list,
                 None,
                 f.attributes.calling_convention(),
+                f.attributes.cxx_return_udt(),
             ),
             TypeData::MemberFunction(f) => (
                 Some(f.return_type),
                 f.argument_list,
                 f.this_pointer_type,
                 f.attributes.calling_convention(),
+                f.attributes.cxx_return_udt(),
             ),
             _ => return None,
         };
@@ -932,9 +934,12 @@ impl Cx<'_, '_> {
             // CV_CALL_NEAR_FAST, CV_CALL_THISCALL (32-bit code only: x64
             // has one convention).
             locals: Vec::new(),
+            regs: Vec::new(),
+            file: None,
             ret_parts: Vec::new(),
             param_parts: Vec::new(),
             ret_struct: false,
+            ret_memory: cxx_result && !crate::switches::on("KIRE_PDB_STRUCT_PARTS_OFF"),
             regparm: false,
             stdcall: false,
             reg_args: match cc {
@@ -943,6 +948,13 @@ impl Cx<'_, '_> {
                 _ => 0,
             },
         };
+        if let (Some(t), Some(TypeData::MemberFunction(f))) = (this, self.parse(ty))
+            && f.attributes.is_constructor()
+            && p.ret.is_void()
+            && !crate::switches::on("KIRE_CONSTRUCTORS_VOID")
+        {
+            p.ret = CType::constructed(self.ctype(t, ptr, 0));
+        }
         if let Some(t) = this {
             p.params.push(ProtoParam {
                 name: Some("this".into()),
@@ -963,6 +975,21 @@ impl Cx<'_, '_> {
                     continue;
                 }
                 arg_types.push(t);
+                // (A class with a destructor, on x64 and ARM64: a pointer
+                // to a copy the caller made, whatever its size; ARM64's
+                // `strtoull` gave `parse_integer` its 16-byte source in two
+                // registers. Change 1010, `KIRE_CXX_CLASSES_BY_VALUE`.)
+                let small = if self.arm64 { ty.size <= 16 } else { matches!(ty.size, 1 | 2 | 4 | 8) };
+                let ty = if ptr == 8
+                    && small
+                    && ty.kind == TKind::Aggregate
+                    && !crate::switches::on("KIRE_CXX_CLASSES_BY_VALUE")
+                    && self.destroyed(t, 0)
+                {
+                    crate::decompile::proto::pointer_to(ty, ptr)
+                } else {
+                    ty
+                };
                 p.params.push(ProtoParam {
                     name: None,
                     ty,
@@ -978,14 +1005,49 @@ impl Cx<'_, '_> {
         // returned as one `int64_t` (69 of MSVC ARM64's functions that
         // don't compile).
         if self.arm64 {
+            // (One to four `float`s or `double`s and nothing else: one in
+            // each vector register, as DWARF's. Change 1007,
+            // `KIRE_PDB_STRUCT_PARTS_OFF`.)
+            let of = |q: &CType, t: TypeIndex| -> Option<Vec<CType>> {
+                let new = !crate::switches::on("KIRE_PDB_STRUCT_PARTS_OFF");
+                if q.kind != TKind::Aggregate || !(1..=if new { 32 } else { 16 }).contains(&q.size) {
+                    return None;
+                }
+                let mut sc = Vec::new();
+                let known = self.scalars(t, 0, 0, &mut sc) && !sc.is_empty();
+                if !known || (!new && sc.iter().all(|x| x.1.is_float())) {
+                    return None;
+                }
+                super::dwarf::a64_parts(true, &sc, q.size)
+            };
+            let own = p.params.len() - arg_types.len();
+            let parts: Vec<Vec<CType>> = p
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, q)| i.checked_sub(own).and_then(|i| of(&q.ty, arg_types[i])).unwrap_or_default())
+                .collect();
+            if parts.iter().any(|v| !v.is_empty()) {
+                p.param_parts = parts;
+            }
+            if let Some(v) = ret.and_then(|r| of(&p.ret, r))
+                && (v.len() > 1 || v[0].is_float())
+                && !p.ret_memory
+            {
+                p.ret_parts = v;
+                p.ret_struct = true;
+            }
+        } else if ptr == 8 {
+            // Rust on x86-64 Win64 passes and returns 16-byte fat pointers
+            // (`&str`, `&[T]`, `&dyn Trait`) as ScalarPairs in two registers,
+            // never via Win64 by-address / `sret`.
             let word = crate::decompile::proto::base_type("uint64_t", 8);
             let parts: Vec<Vec<CType>> = p
                 .params
                 .iter()
-                .zip(&arg_types)
-                .map(|(q, &t)| {
-                    if q.ty.kind == TKind::Aggregate && (1..=16).contains(&q.ty.size) && self.plain_words(t) {
-                        vec![word.clone(); q.ty.size.div_ceil(8) as usize]
+                .map(|q| {
+                    if Proto::is_rust_fat_ptr(&q.ty) {
+                        vec![word.clone(), word.clone()]
                     } else {
                         Vec::new()
                     }
@@ -993,30 +1055,59 @@ impl Cx<'_, '_> {
                 .collect();
             if parts.iter().any(|v| !v.is_empty()) {
                 p.param_parts = parts;
+            } else if !crate::switches::on("KIRE_PDB_STRUCT_PARTS_OFF") {
+                // (C's of 1, 2, 4 or 8 bytes, as DWARF's: change 1007.)
+                super::dwarf::win64_abi(&mut p);
             }
-            if p.ret.kind == TKind::Aggregate
-                && (9..=16).contains(&p.ret.size)
-                && ret.is_some_and(|r| self.plain_words(r))
-            {
+            if Proto::is_rust_fat_ptr(&p.ret) {
                 p.ret_parts = vec![word.clone(), word];
+                p.ret_struct = true;
+            }
+        } else if ptr == 4
+            && p.ret.kind == TKind::Aggregate
+            && !matches!(p.ret.size, 0 | 1 | 2 | 4 | 8)
+            && Proto::small_structs32()
+        {
+            // (Three bytes, or five.)
+            p.ret_memory = true;
+        } else if ptr == 4 && p.ret.kind == TKind::Aggregate && p.ret.size == 8 && !p.ret_memory && Proto::small_structs32() {
+            // (Eight bytes in eax and edx: change 1007.)
+            p.ret_parts = vec![crate::decompile::proto::base_type("uint32_t", 4); 2];
+            p.ret_struct = true;
+        } else if ptr == 4 && p.ret.kind == TKind::Aggregate && p.ret.size == 4 && !p.ret_memory && Proto::small_structs32() {
+            // (A `float` in eax: the struct, not a number that is one.)
+            let mut sc = Vec::new();
+            if ret.is_some_and(|r| self.scalars(r, 0, 0, &mut sc)) && matches!(&sc[..], [(0, t)] if t.is_float()) {
+                p.ret_parts = vec![crate::decompile::proto::base_type("uint32_t", 4)];
                 p.ret_struct = true;
             }
         }
         Some(p)
     }
 
-    /// A struct (or union) that AAPCS64 passes in integer registers: its
-    /// complete type known, and not a homogeneous floating point aggregate
-    /// (all its members `float`, or all `double`), which goes in vector
-    /// registers instead.
-    fn plain_words(&self, ty: TypeIndex) -> bool {
-        let mut kinds: Vec<(bool, u64)> = Vec::new();
-        self.scalar_kinds(ty, 0, &mut kinds) && !kinds.is_empty() && !kinds.iter().all(|k| k.0)
+    /// Whether a class has a destructor of its own.
+    fn destroyed(&self, ty: TypeIndex, depth: u32) -> bool {
+        let Some(data) = self.parse(ty) else { return false };
+        let fields = match data {
+            TypeData::Modifier(m) if depth < 4 => return self.destroyed(m.underlying_type, depth + 1),
+            TypeData::Class(c) if c.properties.forward_reference() => {
+                let full = self.complete.and_then(|m| m.get(&*c.name.to_string()).copied());
+                return depth < 4 && full.is_some_and(|f| self.destroyed(f, depth + 1));
+            }
+            TypeData::Class(c) => c.fields,
+            _ => return false,
+        };
+        let Some(TypeData::FieldList(list)) = fields.and_then(|f| self.parse(f)) else { return false };
+        list.fields.iter().any(|f| match f {
+            TypeData::Method(m) => m.name.to_string().starts_with('~'),
+            TypeData::OverloadedMethod(m) => m.name.to_string().starts_with('~'),
+            _ => false,
+        })
     }
 
-    /// The scalars a type is made of: (floating point, size) each. False:
-    /// a part not known here.
-    fn scalar_kinds(&self, ty: TypeIndex, depth: u32, out: &mut Vec<(bool, u64)>) -> bool {
+    /// C's scalars of a type by offset, through structs, unions and
+    /// arrays; false where one can't be told (a class with bases, over 64).
+    fn scalars(&self, ty: TypeIndex, base: u64, depth: u32, out: &mut Vec<(u64, CType)>) -> bool {
         if depth > 8 || out.len() > 64 {
             return false;
         }
@@ -1035,55 +1126,32 @@ impl Cx<'_, '_> {
             }
         };
         let fields = match data {
-            TypeData::Primitive(p) => {
-                use pdb2::PrimitiveKind as P;
-                if p.indirection.is_some() {
-                    out.push((false, self.ptr as u64));
-                } else {
-                    let float = matches!(p.kind, P::F16 | P::F32 | P::F32PP | P::F64 | P::F80 | P::F128);
-                    out.push((float, self.size_of(ty, 0).unwrap_or(0)));
-                }
+            TypeData::Primitive(_) | TypeData::Pointer(_) | TypeData::Enumeration(_) | TypeData::Bitfield(_) => {
+                out.push((base, self.ctype(ty, self.ptr, 0)));
                 return true;
             }
-            TypeData::Pointer(_) | TypeData::Enumeration(_) | TypeData::Bitfield(_) => {
-                out.push((false, 0));
-                return true;
-            }
-            TypeData::Modifier(m) => return self.scalar_kinds(m.underlying_type, depth + 1, out),
+            TypeData::Modifier(m) => return self.scalars(m.underlying_type, base, depth + 1, out),
             TypeData::Array(a) => {
-                let mut one = Vec::new();
-                if !self.scalar_kinds(a.element_type, depth + 1, &mut one) {
-                    return false;
-                }
-                let n = self.size_of(ty, 0).unwrap_or(0) / self.size_of(a.element_type, 0).unwrap_or(1).max(1);
-                for _ in 0..n.min(64) {
-                    out.extend(one.iter().copied());
-                }
-                return true;
+                let one = self.size_of(a.element_type, 0).unwrap_or(0);
+                let total = self.size_of(ty, 0).unwrap_or(0);
+                return one > 0
+                    && total > 0
+                    && (0..total / one).all(|k| self.scalars(a.element_type, base + k * one, depth + 1, out));
             }
-            TypeData::Class(c) => {
-                fields_of(&c.name.to_string(), c.fields, c.properties.forward_reference())
-            }
-            TypeData::Union(u) => {
-                fields_of(&u.name.to_string(), Some(u.fields), u.properties.forward_reference())
-            }
+            TypeData::Class(c) => fields_of(&c.name.to_string(), c.fields, c.properties.forward_reference()),
+            TypeData::Union(u) => fields_of(&u.name.to_string(), Some(u.fields), u.properties.forward_reference()),
             _ => return false,
         };
         let Some(TypeData::FieldList(list)) = fields.and_then(|f| self.parse(f)) else {
             return false;
         };
-        for f in &list.fields {
-            match f {
-                TypeData::Member(m) => {
-                    if !self.scalar_kinds(m.field_type, depth + 1, out) {
-                        return false;
-                    }
-                }
-                TypeData::StaticMember(_) | TypeData::Method(_) | TypeData::OverloadedMethod(_) | TypeData::Nested(_) => {}
-                _ => return false,
-            }
-        }
-        true
+        // (Its members over several records: not all of them are here.)
+        list.continuation.is_none()
+            && list.fields.iter().all(|f| match f {
+                TypeData::Member(m) => self.scalars(m.field_type, base + m.offset, depth + 1, out),
+                TypeData::StaticMember(_) | TypeData::Method(_) | TypeData::OverloadedMethod(_) | TypeData::Nested(_) => true,
+                _ => false,
+            })
     }
 
     fn ctype(&self, ty: TypeIndex, ptr: u32, depth: u32) -> CType {

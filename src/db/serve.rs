@@ -4126,14 +4126,18 @@ pub(crate) fn binary_names(
             }
             // Functions by their qualified name; data (`vtable for X`) by
             // its symbol, which is a C identifier.
-            let n =
+            // (A function's static variable by the function's and its own.)
+            let own = r.2.as_deref().and_then(crate::decompile::static_local);
+            let object = own.clone().unwrap_or_else(|| r.1.clone());
+            let n = own.unwrap_or_else(|| {
                 r.2.as_deref()
                     .filter(|d| d.contains('('))
                     .map(function_qualified_name)
                     .map(str::to_string)
-                    .unwrap_or_else(|| r.1.clone());
+                    .unwrap_or_else(|| r.1.clone())
+            });
             if r.4.as_deref() == Some("object") && r.3.unwrap_or(0) > 0 {
-                sized.push((r.0 as u64, r.3.unwrap_or(0) as u64, r.1.clone()));
+                sized.push((r.0 as u64, r.3.unwrap_or(0) as u64, object));
             }
             names.entry(r.0 as u64).or_insert(n);
         }
@@ -5853,6 +5857,7 @@ fn unit_with(
             .collect(),
     };
     let mut texts = Vec::new();
+    let addrs: Vec<u64> = todo.iter().map(|f| f.0).collect();
     let mut done = Vec::new();
     let list: Vec<(u64, u64, String)> = todo
         .iter()
@@ -5917,7 +5922,11 @@ fn unit_with(
         Some((a, _)) => ctx.enter_fn(a),
         None => ctx.enter_base(),
     }
-    let unit = crate::decompile::compilable_with(ctx, types, &texts);
+    let unit = if only.is_some() {
+        crate::decompile::compilable_with(ctx, types, &texts)
+    } else {
+        crate::decompile::compilable_program(ctx, types, &addrs, &texts)
+    };
     if crate::switches::on("KIRE_EXPORT_TIME") {
         eprintln!("unit in {:.1}s", t0.elapsed().as_secs_f64());
     }

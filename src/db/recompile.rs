@@ -183,6 +183,14 @@ pub fn recipe(conn: &Connection, binary_id: i64, arch: Arch, pe: bool) -> Recipe
                     )
                     || bare.starts_with("fp:")
                     || bare.starts_with("arch:");
+                // (Not the convention of functions that name none (7-Zip's
+                // `/Gr`, fastcall): the unit's say theirs, and one that
+                // says none is cdecl, as the C runtime's are, whose
+                // arguments went into registers. Change 1010,
+                // `KIRE_MSVC_CONVENTION_FLAGS`.)
+                let ok = ok
+                    && (!matches!(bare, "Gd" | "Gr" | "Gz" | "Gv")
+                        || crate::switches::on("KIRE_MSVC_CONVENTION_FLAGS"));
                 ok.then(|| format!("/{bare}"))
             } else {
                 let ok = (bare.starts_with('m') || bare.starts_with('f'))
@@ -222,7 +230,12 @@ pub fn recipe(conn: &Connection, binary_id: i64, arch: Arch, pe: bool) -> Recipe
 // MSVC's C
 // ---------------------------------------------------------------------------
 
-const MSVC_HELPERS: &str = r#"typedef union __declspec(align(16)) { float f32[4]; double f64[2]; int64_t i64[2]; int32_t i32[4]; } __m128;
+const MSVC_HELPERS: &str = r#"#ifdef __cplusplus
+template<class T> struct __plain { typedef T t; };
+template<class T> struct __plain<T&> { typedef T t; };
+#define __typeof__(x) __plain<decltype((x))>::t
+#endif
+typedef union __declspec(align(16)) { float f32[4]; double f64[2]; int64_t i64[2]; int32_t i32[4]; } __m128;
 typedef union __declspec(align(32)) { float f32[8]; double f64[4]; int64_t i64[4]; int32_t i32[8]; __m128 v128[2]; } __m256;
 static __inline __m128 __vec_i64_(int64_t x) { __m128 v = {0}; v.i64[0] = x; return v; }
 static __inline __m128 __vec_i32_(int32_t x) { __m128 v = {0}; v.i32[0] = x; return v; }
@@ -286,13 +299,17 @@ void __debugbreak(void);
 unsigned short _byteswap_ushort(unsigned short);
 unsigned long _byteswap_ulong(unsigned long);
 unsigned __int64 _byteswap_uint64(unsigned __int64);
+void* _alloca(size_t);
+#pragma intrinsic(_byteswap_ushort, _byteswap_ulong, _byteswap_uint64, _alloca)
+#define __builtin_alloca(n) _alloca(n)
 long long _InterlockedExchange64(volatile long long *, long long);
 long long _InterlockedExchangeAdd64(volatile long long *, long long);
 long long _InterlockedCompareExchange64(volatile long long *, long long, long long);
 #define __builtin_trap() __debugbreak()
 unsigned __int64 __umulh(unsigned __int64, unsigned __int64);
 __int64 __mulh(__int64, __int64);
-static __inline __int64 __bsr(unsigned __int64 x) { int n = 63; while (n > 0 && !(x >> n)) n--; return n; }
+static __inline __int64 __bsr_(unsigned __int64 x) { int n = 63; while (n > 0 && !(x >> n)) n--; return n; }
+#define __bsr(x) __bsr_(sizeof(x) <= 4 ? (unsigned)(x) : (unsigned __int64)(x))
 #define __isunordered(a, b) ((a) != (a) || (b) != (b))
 #define __halt() __debugbreak()
 #define __stos1(d, v, n) __stosb((unsigned char*)(d), (unsigned char)(v), (size_t)(n))
@@ -325,6 +342,15 @@ double floor(double);
 double ceil(double);
 #define __builtin_floor(x) floor(x)
 #define __builtin_ceil(x) ceil(x)
+#define __builtin_sqrtf(x) ((float)sqrt((double)(x)))
+#define __builtin_floorf(x) ((float)floor((double)(x)))
+#define __builtin_ceilf(x) ((float)ceil((double)(x)))
+#define __builtin_trunc(x) ((x) < 0 ? ceil(x) : floor(x))
+#define __builtin_truncf(x) ((float)((x) < 0 ? ceil((double)(x)) : floor((double)(x))))
+#define __builtin_fmax(x, y) ((x) != (x) ? (y) : (y) != (y) ? (x) : (x) > (y) ? (x) : (y))
+#define __builtin_fmin(x, y) ((x) != (x) ? (y) : (y) != (y) ? (x) : (x) < (y) ? (x) : (y))
+#define __builtin_fmaxf(x, y) ((float)__builtin_fmax(x, y))
+#define __builtin_fminf(x, y) ((float)__builtin_fmin(x, y))
 #define __builtin_bswap16(x) _byteswap_ushort(x)
 #define __builtin_bswap32(x) _byteswap_ulong(x)
 #define __builtin_bswap64(x) _byteswap_uint64(x)
@@ -1602,6 +1628,13 @@ pub fn compile_unit(
     } else {
         unit.to_string()
     };
+    if r.family == "msvc" && crate::switches::on("KIRE_MSVC_AS_CLANG") {
+        // (An intrinsic of MSVC's that clang has in a header only.)
+        src = src.replace(
+            "__movsd((unsigned long*)(d), (unsigned long*)(s), (size_t)(n))",
+            "__builtin_memcpy((d), (s), 4 * (n))",
+        );
+    }
     let mut server = match via {
         Via::Server(s) => {
             let mut c = super::compile::Client::connect(s)?;

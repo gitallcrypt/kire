@@ -25,6 +25,11 @@
     "command": ["wsl.exe", "-e", "bash", "-lc", "cd /mnt/d/projects/decompile && CARGO_TARGET_DIR=$HOME/rso-target cargo build --release && KIRE=$HOME/rso-target/release/kire python3 -u tools/corpus/corpus.py --out $HOME/rso-corpus \"$@\"; s=$?; cp $HOME/rso-corpus/result.json target/corpus-result.json 2>/dev/null; exit $s", "corpus"],
     "args": true
   },
+  "msvc": {
+    "cwd": "D:\\projects\\decompile",
+    "command": ["python", "-u", "tools/corpus/corpus.py", "--msvc", "--out", "target/msvc-corpus"],
+    "args": true
+  },
   "patch": {
     "cwd": "D:\\projects\\decompile",
     "command": ["python", "tools/compile-mcp/patch_step.py"],

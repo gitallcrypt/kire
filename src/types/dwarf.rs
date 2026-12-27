@@ -41,6 +41,8 @@ struct Node {
     addr: Option<u64>,
     /// DW_AT_specification (a definition's declaration).
     spec: Option<usize>,
+    /// Declared inside a function's body.
+    inside: bool,
 }
 
 impl Node {
@@ -88,6 +90,7 @@ impl Default for Node {
             count: None,
             addr: None,
             spec: None,
+            inside: false,
         }
     }
 }
@@ -158,23 +161,57 @@ pub fn types_and_globals(file: &object::File<'_>) -> (Vec<TypeDef>, Vec<super::G
         return (Vec::new(), Vec::new());
     };
     let mut out = Vec::new();
+    let mut inside = Vec::new();
     let mut globals = Vec::new();
+    let mut begin = Vec::new();
     let mut units = dwarf.units();
     while let Ok(Some(header)) = units.next() {
         let Ok(unit) = dwarf.unit(header) else {
             continue;
         };
-        unit_types(&dwarf, &unit, &mut out, &mut globals);
+        begin.push(out.len());
+        unit_types(&dwarf, &unit, &mut out, &mut inside, &mut globals);
     }
+    several_types_across(&mut out, &begin);
+    out.extend(of_one_meaning(inside, &out));
     globals.sort_by_key(|g: &super::GlobalVar| g.address);
     globals.dedup_by_key(|g| g.address);
     (out, globals)
+}
+
+/// The types declared inside functions whose name means one thing in the
+/// whole program: none of another function, nor of the program's own, is
+/// called the same and differs. (`struct Sublist aSub[13]` in SQLite's
+/// `walMergesort`: a struct C was never given, and the array didn't
+/// compile. Change 976, `KIRE_FUNCTION_TYPES_OFF`.)
+fn of_one_meaning(inside: Vec<TypeDef>, all: &[TypeDef]) -> Vec<TypeDef> {
+    let all: std::collections::HashSet<&str> = all.iter().map(|t| t.name.as_str()).collect();
+    let text = |t: &TypeDef| format!("{:?} {:?} {:?} {:?}", t.kind, t.size, t.underlying, t.members);
+    // The name, its first definition, and whether every other is the same.
+    let mut found: std::collections::BTreeMap<String, (TypeDef, bool)> = Default::default();
+    for t in inside {
+        if all.contains(t.name.as_str()) {
+            continue;
+        }
+        match found.entry(t.name.clone()) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert((t, true));
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                if text(&e.get().0) != text(&t) {
+                    e.get_mut().1 = false;
+                }
+            }
+        }
+    }
+    found.into_values().filter(|f| f.1).map(|f| f.0).collect()
 }
 
 fn unit_types(
     dwarf: &gimli::Dwarf<Reader>,
     unit: &gimli::Unit<Reader>,
     out: &mut Vec<TypeDef>,
+    inside: &mut Vec<TypeDef>,
     globals: &mut Vec<super::GlobalVar>,
 ) {
     let mut nodes: Vec<Node> = Vec::new();
@@ -261,6 +298,24 @@ fn unit_types(
         {
             keep = true;
         }
+        // (And a type of the function's own, for its variables: the
+        // globals below don't see it, and `of_one_meaning` says whether it
+        // is given.)
+        let mut in_function = parent_idx.is_some_and(|p| nodes[p].inside);
+        if !keep
+            && matches!(
+                tag,
+                dw::DW_TAG_structure_type
+                    | dw::DW_TAG_union_type
+                    | dw::DW_TAG_enumeration_type
+                    | dw::DW_TAG_typedef
+            )
+            && matches!(parent, Some(None))
+            && !crate::switches::on("KIRE_FUNCTION_TYPES_OFF")
+        {
+            keep = true;
+            in_function = true;
+        }
         if !keep {
             stack.push((depth, None));
             continue;
@@ -268,12 +323,13 @@ fn unit_types(
         let mut n = Node {
             tag,
             parent: parent_idx,
+            inside: in_function,
             ..Default::default()
         };
         for a in e.attrs() {
             let v = a.value();
             match a.name() {
-                dw::DW_AT_name => n.name = string(v),
+                dw::DW_AT_name => n.name = string(v).map(template_numbers),
                 dw::DW_AT_type => {
                     if let AttributeValue::UnitRef(o) = v {
                         n.ty = Some(o.0);
@@ -354,6 +410,8 @@ fn unit_types(
         stack.push((depth, Some(idx)));
     }
 
+    // The unit's own source file.
+    let own_file = own_file(unit);
     let files: Vec<Option<String>> = {
         let mut v = Vec::new();
         if let Some(lp) = &unit.line_program {
@@ -378,8 +436,113 @@ fn unit_types(
     // by the typedef's name, `niels_s[1]`, not `struct {...}[1]`, which
     // C that compiles made an opaque struct. Change 735,
     // `KIRE_ANON_TYPEDEF_NAME_OFF`.)
-    let mut anon_named: HashMap<usize, usize> = HashMap::default();
-    if !crate::switches::on("KIRE_ANON_TYPEDEF_NAME_OFF") {
+    // (And one no other typedef names, `typedef struct { int a, b; }
+    // vec_t[2];`: C can't be given an array of a struct without a name, so
+    // it is `vec_t_element` (BusyBox's `diffreg`). Change 976,
+    // `KIRE_ARRAY_ELEMENT_NAME_OFF`.)
+    if !crate::switches::on("KIRE_ARRAY_ELEMENT_NAME_OFF") {
+        let unnamed = |t: usize| {
+            nodes[t].name.is_none()
+                && !nodes[t].declaration
+                && matches!(nodes[t].tag, dw::DW_TAG_structure_type | dw::DW_TAG_union_type)
+        };
+        let to = |i: usize| nodes[i].ty.and_then(|o| index.get(&o)).copied();
+        let typedefs = || (0..nodes.len()).filter(|&i| nodes[i].tag == dw::DW_TAG_typedef && nodes[i].name.is_some());
+        let named: std::collections::HashSet<usize> = typedefs().filter_map(to).collect();
+        let found: Vec<(usize, String)> = typedefs()
+            .filter_map(|i| {
+                let a = to(i).filter(|&a| nodes[a].tag == dw::DW_TAG_array_type)?;
+                let t = to(a).filter(|&t| unnamed(t) && !named.contains(&t))?;
+                Some((t, format!("{}_element", nodes[i].name.as_deref()?)))
+            })
+            .collect();
+        for (t, name) in found {
+            nodes[t].name.get_or_insert(name);
+        }
+    }
+    // (A member's own struct or union without a name, `struct SingleRequest
+    // { ... union { struct FTP *ftp; ... } p; }`: named after both,
+    // `SingleRequest_p`, so its members are known: `data->req.p.ftp`, not
+    // `*(int64_t*)&data->req.p`. Change 981,
+    // `KIRE_MEMBER_RECORD_NAME_OFF`.)
+    if !crate::switches::on("KIRE_MEMBER_RECORD_NAME_OFF") {
+        let record = |t: usize| {
+            matches!(
+                nodes[t].tag,
+                dw::DW_TAG_structure_type | dw::DW_TAG_union_type | dw::DW_TAG_class_type
+            ) && !nodes[t].declaration
+        };
+        let mut of_typedef: HashMap<usize, String> = HashMap::default();
+        for n in nodes.iter().filter(|n| n.tag == dw::DW_TAG_typedef) {
+            if let (Some(name), Some(&t)) = (&n.name, n.ty.and_then(|o| index.get(&o)))
+                && record(t)
+                && nodes[t].name.is_none()
+            {
+                of_typedef.entry(t).or_insert_with(|| name.clone());
+            }
+        }
+        let mut taken: std::collections::HashSet<String> = nodes.iter().filter(|n| is_aggregate(n.tag)).filter_map(|n| n.name.clone()).collect();
+        let mut work: Vec<(usize, String)> = (0..nodes.len())
+            .filter(|&i| record(i))
+            .filter_map(|i| Some((i, nodes[i].name.clone().or_else(|| of_typedef.get(&i).cloned())?)))
+            .collect();
+        work.reverse();
+        let mut seen: std::collections::HashSet<usize> = work.iter().map(|w| w.0).collect();
+        let mut names: Vec<(usize, String)> = Vec::new();
+        while let Some((r, name)) = work.pop() {
+            for &c in &nodes[r].children {
+                let m = &nodes[c];
+                if m.tag != dw::DW_TAG_member || m.bit_size.is_some() {
+                    continue;
+                }
+                // (Its type, or an array's elements.)
+                let mut to = m.ty.and_then(|o| index.get(&o)).copied();
+                for _ in 0..4 {
+                    match to {
+                        Some(t)
+                            if matches!(
+                                nodes[t].tag,
+                                dw::DW_TAG_array_type | dw::DW_TAG_const_type | dw::DW_TAG_volatile_type
+                            ) =>
+                        {
+                            to = nodes[t].ty.and_then(|o| index.get(&o)).copied();
+                        }
+                        _ => break,
+                    }
+                }
+                let Some(t) = to.filter(|&t| record(t) && nodes[t].name.is_none()) else { continue };
+                if !seen.insert(t) {
+                    continue;
+                }
+                // (An anonymous member: its members are the record's own.)
+                let Some(member) = &m.name else {
+                    work.push((t, name.clone()));
+                    continue;
+                };
+                let mut new = format!("{name}_{member}");
+                while !taken.insert(new.clone()) {
+                    new.push('_');
+                }
+                work.push((t, new.clone()));
+                names.push((t, new));
+            }
+        }
+        // (Beside the record, not inside it, where clang has them: the
+        // name says it all, and `(anonymous)::siginfo_t__sifields::...`
+        // came before what it holds in C that compiles: 700 functions of
+        // OpenSSL's and BusyBox's. Change 988.)
+        for (t, name) in names {
+            nodes[t].name = Some(name);
+            nodes[t].parent = None;
+        }
+    }
+    // (The program's own types, and with those inside functions.)
+    let own: HashMap<usize, usize> = index.iter().filter(|x| !nodes[*x.1].inside).map(|x| (*x.0, *x.1)).collect();
+    let named_by_typedef = |index: &HashMap<usize, usize>| {
+        let mut anon_named: HashMap<usize, usize> = HashMap::default();
+        if crate::switches::on("KIRE_ANON_TYPEDEF_NAME_OFF") {
+            return anon_named;
+        }
         for (i, n) in nodes.iter().enumerate() {
             if n.tag == dw::DW_TAG_typedef
                 && n.name.is_some()
@@ -393,12 +556,16 @@ fn unit_types(
                 anon_named.entry(t).or_insert(i);
             }
         }
-    }
+        anon_named
+    };
     let cx = Cx {
         nodes: &nodes,
-        index: &index,
-        anon_named,
+        index: &own,
+        anon_named: named_by_typedef(&own),
+        aliases: Default::default(),
     };
+    let aliases = several_types(&cx);
+    let cx = Cx { aliases: aliases.clone(), ..cx };
     for (i, n) in nodes.iter().enumerate() {
         let Some(address) = n.addr.filter(|a| *a != 0) else {
             continue;
@@ -418,6 +585,12 @@ fn unit_types(
             size: cx.size_of(ty, 0),
         });
     }
+    let with_inside = Cx {
+        nodes: &nodes,
+        index: &index,
+        anon_named: named_by_typedef(&index),
+        aliases,
+    };
     for (i, n) in nodes.iter().enumerate() {
         let kind = match n.tag {
             dw::DW_TAG_structure_type => Kind::Struct,
@@ -430,6 +603,16 @@ fn unit_types(
         if n.declaration || n.name.is_none() {
             continue;
         }
+        // (One inside a function only when it is plain data.)
+        if n.inside
+            && n.children
+                .iter()
+                .any(|&c| matches!(nodes[c].tag, dw::DW_TAG_subprogram | dw::DW_TAG_inheritance))
+        {
+            continue;
+        }
+        let cx = if n.inside { &with_inside } else { &cx };
+        let out = if n.inside { &mut *inside } else { &mut *out };
         // Only types visible by name: at namespace or class scope.
         if n.parent.is_some_and(|p| {
             !matches!(nodes[p].tag, dw::DW_TAG_namespace) && !is_aggregate(nodes[p].tag)
@@ -452,9 +635,13 @@ fn unit_types(
                 Some((bi, k))
             });
         let (body, kind) = anonymous.unwrap_or((i, kind));
+        if kind == Kind::Typedef && cx.aliases.contains(&i) {
+            continue;
+        }
         let b = &nodes[body];
         let mut t = TypeDef::new(kind, cx.qualified(i), FROM_DWARF);
         t.size = b.byte_size;
+        t.units.extend(own_file.clone());
         t.line = n.decl_line.map(|l| l as u32);
         t.file = n
             .decl_file
@@ -502,7 +689,7 @@ fn unit_types(
                     if m.name.is_none()
                         && !m.declaration
                         && m.bit_size.is_none()
-                        && anonymous_record(&cx, m.ty).is_some() =>
+                        && anonymous_record(cx, m.ty).is_some() =>
                 {
                     // A struct or union with neither a name nor a member
                     // name (C11's anonymous members, `union { int i; float
@@ -512,7 +699,7 @@ fn unit_types(
                         .location
                         .or(if t.kind == Kind::Union { Some(0) } else { None })
                         .unwrap_or(0);
-                    flatten_anonymous(&cx, m.ty, base, access, &mut t.members, 0);
+                    flatten_anonymous(cx, m.ty, base, access, &mut t.members, 0);
                     continue;
                 }
                 dw::DW_TAG_member | dw::DW_TAG_variable => {
@@ -651,6 +838,94 @@ struct Cx<'a> {
     /// A struct, union or enum with no name of its own, by the typedef
     /// that names it (`typedef struct { ... } trio_s;`).
     anon_named: HashMap<usize, usize>,
+    /// Typedefs of one name and several types (`several_types`).
+    aliases: std::collections::HashSet<usize>,
+}
+
+/// The typedefs in namespaces and classes whose name another of the unit
+/// has for another type: GCC names an alias template's instances without
+/// their arguments, `std::__ptr_rebind` for `T*` and `T**` alike, and a
+/// `deque`'s end was a pointer to a pointer, stepped by 8 for 4. Types are
+/// named by what such a one stands for. Change 1012,
+/// `KIRE_ALIAS_TEMPLATES_BY_NAME`.
+fn several_types(cx: &Cx) -> std::collections::HashSet<usize> {
+    let mut found: HashMap<String, (Vec<usize>, String, bool)> = HashMap::new();
+    if crate::switches::on("KIRE_ALIAS_TEMPLATES_BY_NAME") {
+        return Default::default();
+    }
+    for (i, n) in cx.nodes.iter().enumerate() {
+        if n.tag != dw::DW_TAG_typedef || n.name.is_none() || n.parent.is_none() || n.inside {
+            continue;
+        }
+        let of = n.ty.map(|o| cx.type_name(o, 0)).unwrap_or_default();
+        match found.entry(cx.qualified(i)) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((vec![i], of, false));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let e = e.get_mut();
+                e.0.push(i);
+                e.2 |= e.1 != of;
+            }
+        }
+    }
+    found.into_values().filter(|f| f.2).flat_map(|f| f.0).collect()
+}
+
+/// The same of names that are one type in each unit, but not in all: by
+/// the unit's own. `units`: where each unit's types begin.
+fn several_types_across(out: &mut Vec<TypeDef>, units: &[usize]) {
+    if crate::switches::on("KIRE_ALIAS_TEMPLATES_BY_NAME") {
+        return;
+    }
+    let mut first: HashMap<&str, &str> = HashMap::new();
+    let mut several: std::collections::HashSet<String> = Default::default();
+    for t in out.iter().filter(|t| t.kind == Kind::Typedef && t.name.contains("::")) {
+        let of = t.underlying.as_deref().unwrap_or("");
+        if *first.entry(&t.name).or_insert(of) != of {
+            several.insert(t.name.clone());
+        }
+    }
+    // (Of a template's own name, not a class's: `C<T>::type` is one type in
+    // every unit, spelled two ways.)
+    several.retain(|n| !n.contains('<'));
+    if several.is_empty() {
+        return;
+    }
+    for (k, &from) in units.iter().enumerate() {
+        let to = units.get(k + 1).copied().unwrap_or(out.len());
+        let own: HashMap<String, String> = out[from..to]
+            .iter()
+            .filter(|t| t.kind == Kind::Typedef && several.contains(&t.name))
+            .map(|t| (t.name.clone(), t.underlying.clone().unwrap_or_default()))
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        let said = |text: &mut String| {
+            for _ in 0..4 {
+                let Some((n, at)) = own.keys().find_map(|n| stands_alone(text, n).map(|at| (n, at))) else { break };
+                text.replace_range(at..at + n.len(), &own[n]);
+            }
+        };
+        for t in &mut out[from..to] {
+            if let Some(u) = &mut t.underlying {
+                said(u);
+            }
+            for m in &mut t.members {
+                said(&mut m.type_name);
+            }
+        }
+    }
+    out.retain(|t| t.kind != Kind::Typedef || !several.contains(&t.name));
+}
+
+/// Where `name` stands in `text` as a whole qualified name.
+fn stands_alone(text: &str, name: &str) -> Option<usize> {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':');
+    text.match_indices(name)
+        .map(|m| m.0)
+        .find(|&i| !text[..i].ends_with(part) && !text[i + name.len()..].starts_with(|c| part(c) || c == '<'))
 }
 
 impl Cx<'_> {
@@ -727,7 +1002,9 @@ impl Cx<'_> {
             | dw::DW_TAG_union_type
             | dw::DW_TAG_enumeration_type
             | dw::DW_TAG_typedef => {
-                if n.name.is_some() {
+                if n.name.is_some() && self.aliases.contains(&i) {
+                    inner(self)
+                } else if n.name.is_some() {
                     self.qualified(i)
                 } else if n.tag != dw::DW_TAG_typedef
                     && let Some(&t) = self.anon_named.get(&i)
@@ -885,6 +1162,14 @@ struct PDie {
     artificial: bool,
     /// `DW_AT_prototyped` (change 684).
     prototyped: bool,
+    /// A class's own DW_AT_calling_convention (clang's): passed and
+    /// returned by reference (true) or by value.
+    by_ref: Option<bool>,
+    /// `= default` in the class, or `= delete`.
+    defaulted: bool,
+    /// A thunk to a virtual function (`_ZThn8_...`): clang lists none of
+    /// its parameters.
+    thunk: bool,
     children: Vec<usize>,
     /// The enclosing entry (a namespace or class, for qualified names).
     parent: Option<usize>,
@@ -896,9 +1181,15 @@ struct PDie {
     /// are memory the same (`tin` at RSP+4 in most of the function, a
     /// constant in the rest).
     listed: bool,
+    /// A variable of a function inlined here (or of a block in it).
+    inner: bool,
     /// DW_AT_frame_base: None, Some(None) for DW_OP_call_frame_cfa,
     /// Some(Some(r)) for DW_OP_reg r.
     frame_base: Option<Option<u16>>,
+    /// What is added to that for the frame base (`DW_OP_call_frame_cfa;
+    /// DW_OP_consts -144; DW_OP_plus`, clang's in functions that push a
+    /// call's arguments).
+    frame_base_plus: i64,
     /// DW_AT_data_member_location (a constant).
     member_offset: Option<u64>,
     /// Has a DW_AT_location (or DW_AT_const_value: known, but in no
@@ -908,6 +1199,9 @@ struct PDie {
     /// (DW_AT_const_value) or the caller's (DW_OP_GNU_parameter_ref) in
     /// a clone GCC made without it (`.isra`, `.constprop`).
     not_passed: bool,
+    /// ... a constant: a number, or the address of something (`DW_OP_addr
+    /// X; DW_OP_stack_value`, a string's).
+    constant: bool,
     /// DW_AT_calling_convention DW_CC_nocall: not called as the source's
     /// prototype says (clang changed it: a parameter nothing reads
     /// dropped, the rest moving up).
@@ -915,6 +1209,11 @@ struct PDie {
     /// The register a parameter is in where its location starts (from this
     /// address on; 0: everywhere).
     entry_reg: Option<(u64, u16)>,
+    /// A variable's or parameter's registers by address (from, to), where
+    /// its location is a list of places.
+    regs: Vec<(u16, u64, u64)>,
+    /// How deep in the unit it is.
+    depth: u8,
 }
 
 /// The register of a location that is one (`DW_OP_reg5`).
@@ -992,6 +1291,10 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
     let ptr: u32 = if object::Object::is_64(file) { 8 } else { 4 };
     let arch = object::Object::architecture(file);
     let elf = file.format() == object::BinaryFormat::Elf;
+    let pe = matches!(file.format(), object::BinaryFormat::Pe | object::BinaryFormat::Coff);
+    // (32-bit x86's struct results: FreeBSD's small ones in registers.)
+    let in_memory = elf
+        && !matches!(object::Object::flags(file), object::FileFlags::Elf { os_abi: object::elf::ELFOSABI_FREEBSD, .. });
     // Where the frame base is from the stack pointer on entry: the CFA
     // (above the return address on x86), or the frame pointer after the
     // usual `push rbp; mov rbp, rsp` (DWARF register number, offset).
@@ -1024,12 +1327,18 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
     // in another unit (Rust, LTO).
     let mut dies: HashMap<usize, PDie> = HashMap::new();
     let mut funcs: Vec<(usize, bool)> = Vec::new();
+    // (Each unit's first function, and its file.)
+    let mut unit_of: Vec<(usize, Option<std::sync::Arc<str>>)> = Vec::new();
     let mut units = dwarf.units();
     while let Ok(Some(header)) = units.next() {
         let Ok(unit) = dwarf.unit(header) else {
             continue;
         };
+        let n = funcs.len();
         unit_dies(&dwarf, &unit, &mut dies, &mut funcs);
+        if funcs.len() > n {
+            unit_of.push((n, own_file(&unit)));
+        }
     }
     // (Unix's; Windows x64 has its own order.)
     let int_regs: &[u16] = match arch {
@@ -1040,26 +1349,91 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
         object::Architecture::Arm => &[0, 1, 2, 3],
         _ => &[],
     };
-    let cx = PCx { dies: &dies, ptr, int_regs };
+    // The sizes of the classes some unit only declares, by name: clang
+    // leaves the whole of one to the unit with its constructor, and a
+    // `tinyxml2::XMLDocument doc` of another's had none, what is read of it
+    // (`doc._errorID`) taken for variables of their own. Change 976,
+    // `KIRE_DECLARED_CLASS_SIZE_OFF`.
+    let mut sizes: HashMap<String, Option<u32>> = HashMap::default();
+    let mut whole: HashMap<String, usize> = HashMap::default();
+    if !crate::switches::on("KIRE_DECLARED_CLASS_SIZE_OFF") {
+        let class = |d: &PDie| {
+            matches!(gimli::DwTag(d.tag), dw::DW_TAG_class_type | dw::DW_TAG_structure_type) && d.name.is_some()
+        };
+        let named = PCx { dies: &dies, ptr, int_regs, whole: &HashMap::default(), sizes: &HashMap::default() };
+        for (&o, d) in dies.iter().filter(|(_, d)| class(d) && d.byte_size.is_none()) {
+            sizes.insert(named.qualified(o, d.name.as_deref().unwrap_or("")), None);
+        }
+        if !sizes.is_empty() {
+            let mut apart: crate::hmap::HashSet<String> = Default::default();
+            for (&o, d) in dies.iter().filter(|(_, d)| class(d)) {
+                let Some(n) = d.byte_size else { continue };
+                let name = named.qualified(o, d.name.as_deref().unwrap_or(""));
+                if let Some(s) = sizes.get_mut(&name) {
+                    if s.is_some_and(|s| s != n as u32) {
+                        apart.insert(name.clone());
+                    }
+                    *s = Some(n as u32);
+                    let w = whole.entry(name).or_insert(o);
+                    *w = (*w).min(o);
+                }
+            }
+            // (Two of a name that differ: neither.)
+            for n in apart {
+                sizes.remove(&n);
+            }
+        }
+    }
+    let cx = PCx { dies: &dies, ptr, int_regs, whole: &whole, sizes: &sizes };
     let mut out = Vec::new();
-    for (f, rust) in funcs {
+    for (i, (f, rust)) in funcs.into_iter().enumerate() {
         if let Some(mut p) = cx.proto(f) {
+            p.file = unit_of.partition_point(|u| u.0 <= i).checked_sub(1).and_then(|u| unit_of[u].1.clone());
+            if !rust && !crate::switches::on("KIRE_CXX_CLASSES_BY_VALUE") {
+                cx.cxx_abi(f, &mut p);
+            }
             if rust {
                 cx.rust_abi(f, &mut p);
             } else if ptr == 8
                 // (Win64, MinGW's DWARF: small structs by value differ.)
                 && (arch == object::Architecture::Aarch64
                     || elf)
+                || arch == object::Architecture::Arm && elf
+                || pe && arch == object::Architecture::X86_64 && !crate::switches::on("KIRE_WIN64_STRUCT_PARTS_OFF")
             {
-                cx.c_abi(f, &mut p, arch);
+                if pe && arch == object::Architecture::X86_64 {
+                    win64_abi(&mut p);
+                } else {
+                    cx.c_abi(f, &mut p, arch);
+                }
+            }
+            if !rust && arch == object::Architecture::I386 && Proto::small_structs32() {
+                cx.i386_abi(f, &mut p, in_memory);
             }
             p.locals = cx.locals(f, frame);
+            if !rust {
+                p.regs = cx.in_registers(f, arch);
+            }
             out.push((dies[&f].low_pc.unwrap_or(0), p));
         }
     }
     out.sort_by_key(|p| p.0);
     out.dedup_by_key(|p| p.0);
     out
+}
+
+/// A unit's own source file.
+fn own_file(unit: &gimli::Unit<Reader>) -> Option<std::sync::Arc<str>> {
+    unit.name.as_ref().and_then(|n| {
+        let text = |r: &Reader| gimli::Reader::to_string_lossy(r).ok().map(|s| s.into_owned());
+        let name = text(n)?;
+        let dir = unit.comp_dir.as_ref().and_then(text).unwrap_or_default();
+        Some(if name.starts_with('/') || name.get(1..2) == Some(":") || dir.is_empty() {
+            name.into()
+        } else {
+            format!("{dir}/{name}").into()
+        })
+    })
 }
 
 /// Where a function's frame base is, from the stack pointer on entry.
@@ -1103,6 +1477,10 @@ fn unit_dies(
     // Inside a function inlined somewhere, or a call site: nothing the
     // prototypes need (and most of the entries of optimized code).
     let mut skip_below: Option<isize> = None;
+    // (But for its variables at one place on the stack: `inner`.)
+    let mut inlined: Option<isize> = None;
+    let inner = !crate::switches::on("KIRE_INNER_LOCALS_OFF");
+    let in_regs = !crate::switches::on("KIRE_REGISTER_LOCALS_OFF");
     while let Ok(Some(e)) = cursor.next_dfs() {
         let depth = e.depth();
         if let Some(d) = skip_below {
@@ -1112,6 +1490,37 @@ fn unit_dies(
             skip_below = None;
         }
         let tag = e.tag();
+        if inlined.is_some_and(|d| depth <= d) {
+            inlined = None;
+        }
+        if inner && tag == dw::DW_TAG_inlined_subroutine {
+            // (What its variables are then put under: the function or the
+            // block it is in, not the entry before it.)
+            while inlined.is_none() && stack.last().is_some_and(|s| s.0 >= depth) {
+                stack.pop();
+            }
+            inlined = inlined.or(Some(depth));
+            continue;
+        }
+        if inlined.is_some() {
+            if tag == dw::DW_TAG_lexical_block {
+                continue;
+            }
+            let on_stack = tag == dw::DW_TAG_variable
+                && e.attrs()
+                    .iter()
+                    .find(|a| a.name() == dw::DW_AT_location)
+                    .is_some_and(|a| match expr_bytes(&a.value()) {
+                        Some(b) => fbreg_of(&b).is_some() || breg_of(&b).is_some(),
+                        // (A list of places: known below, where one is on
+                        // the stack.)
+                        None => true,
+                    });
+            if !on_stack {
+                skip_below = Some(depth);
+                continue;
+            }
+        }
         if tag == dw::DW_TAG_inlined_subroutine
             || tag == dw::DW_TAG_call_site
             || tag == dw::DW_TAG_GNU_call_site
@@ -1122,7 +1531,7 @@ fn unit_dies(
             skip_below = Some(depth);
             continue;
         }
-        while stack.last().is_some_and(|s| s.0 >= depth) {
+        while inlined.is_none() && stack.last().is_some_and(|s| s.0 >= depth) {
             stack.pop();
         }
         let off = base + e.offset().0;
@@ -1131,7 +1540,10 @@ fn unit_dies(
         {
             parent.children.push(off);
         }
-        stack.push((depth, off));
+        let parent = stack.last().map(|s| s.1);
+        if inlined.is_none() {
+            stack.push((depth, off));
+        }
         if tag == dw::DW_TAG_formal_parameter
             || tag == dw::DW_TAG_variable
             || tag == dw::DW_TAG_base_type
@@ -1140,13 +1552,16 @@ fn unit_dies(
         }
         let mut d = PDie {
             tag: e.tag().0,
-            parent: stack.iter().rev().nth(1).map(|s| s.1),
+            depth: depth.clamp(0, 255) as u8,
+            inner: inlined.is_some(),
+            parent,
             ..Default::default()
         };
         for a in e.attrs() {
             let v = a.value();
             match a.name() {
-                dw::DW_AT_name => d.name = string(v),
+                dw::DW_AT_name => d.name = string(v).map(template_numbers),
+                dw::DW_AT_linkage_name => d.thunk = string(v).is_some_and(|n| n.starts_with("_ZT")),
                 dw::DW_AT_type => d.ty = target(&v),
                 dw::DW_AT_byte_size => d.byte_size = v.udata_value(),
                 dw::DW_AT_encoding => {
@@ -1159,6 +1574,21 @@ fn unit_dies(
                     d.located = true;
                     d.fbreg = expr_bytes(&v).and_then(|b| fbreg_of(&b));
                     d.breg = expr_bytes(&v).and_then(|b| breg_of(&b));
+                    if in_regs
+                        && let Ok(Some(o)) = dwarf.attr_locations_offset(unit, v.clone())
+                        && let Ok(mut list) = dwarf.locations(unit, o)
+                    {
+                        let enc = unit.encoding();
+                        while let Ok(Some(l)) = list.next() {
+                            let (a, b) = (l.range.begin, l.range.end);
+                            if a < b && let Some(r) = reg_of(l.data, enc) {
+                                match d.regs.last_mut() {
+                                    Some(x) if x.0 == r && x.2 == a => x.2 = b,
+                                    _ => d.regs.push((r, a, b)),
+                                }
+                            }
+                        }
+                    }
                     if tag == dw::DW_TAG_variable
                         && let Ok(Some(o)) = dwarf.attr_locations_offset(unit, v.clone())
                         && let Ok(mut list) = dwarf.locations(unit, o)
@@ -1179,6 +1609,17 @@ fn unit_dies(
                         let enc = unit.encoding();
                         if let AttributeValue::Exprloc(e) = &v {
                             d.not_passed |= refers_to_caller(e.clone(), enc);
+                            let mut ops = e.clone().operations(enc);
+                            if let (
+                                Ok(Some(gimli::Operation::Address { .. })),
+                                Ok(Some(gimli::Operation::StackValue)),
+                                Ok(None),
+                            ) = (ops.next(), ops.next(), ops.next())
+                                && !crate::switches::on("KIRE_CONSTANT_PARAMS_OFF")
+                            {
+                                d.not_passed = true;
+                                d.constant = true;
+                            }
                             d.entry_reg = reg_of(e.clone(), enc).map(|r| (0, r));
                         } else if let Ok(Some(o)) = dwarf.attr_locations_offset(unit, v.clone())
                             && let Ok(mut list) = dwarf.locations(unit, o)
@@ -1196,18 +1637,40 @@ fn unit_dies(
                         }
                     }
                 }
+                dw::DW_AT_defaulted => d.defaulted |= v.udata_value() == Some(1) || matches!(v, AttributeValue::Data1(1)),
+                dw::DW_AT_deleted => d.defaulted |= matches!(v, AttributeValue::Flag(true)),
                 dw::DW_AT_calling_convention => {
+                    d.by_ref = match &v {
+                        AttributeValue::CallingConvention(c) => Some(c.0),
+                        v => v.udata_value().map(|x| x as u8),
+                    }
+                    .and_then(|c| match c {
+                        4 => Some(true),
+                        5 => Some(false),
+                        _ => None,
+                    });
                     d.nocall = matches!(v, AttributeValue::CallingConvention(c) if c == dw::DW_CC_nocall)
                         || v.udata_value() == Some(dw::DW_CC_nocall.0 as u64);
                 }
                 dw::DW_AT_const_value if tag == dw::DW_TAG_formal_parameter => {
                     d.located = true;
                     d.not_passed = true;
+                    d.constant = true;
                 }
                 dw::DW_AT_frame_base => {
                     d.frame_base = expr_bytes(&v).and_then(|b| match b.as_slice() {
                         [0x9c] => Some(None),
                         [r @ 0x50..=0x6f] => Some(Some((*r - 0x50) as u16)),
+                        // (Change 976: BusyBox's `print_shm` lost `struct
+                        // shmid_ds shmds`. `KIRE_FRAME_BASE_CFA_PLUS_OFF`.)
+                        [0x9c, 0x11, n @ .., 0x22] if !crate::switches::on("KIRE_FRAME_BASE_CFA_PLUS_OFF") => {
+                            let mut r = gimli::EndianSlice::new(n, gimli::LittleEndian);
+                            let k = gimli::Reader::read_sleb128(&mut r).ok()?;
+                            gimli::Reader::is_empty(&r).then(|| {
+                                d.frame_base_plus = k;
+                                None
+                            })
+                        }
                         _ => None,
                     })
                 }
@@ -1240,12 +1703,59 @@ fn unit_dies(
     }
 }
 
+/// AArch64: the registers a struct of `size` bytes is passed or returned
+/// in, by its scalars and where they are (`known`: all of them): a
+/// homogeneous floating point aggregate, one to four `float`s or `double`s,
+/// one in each vector register (change 1004; before, two `double`s only);
+/// another of up to 16 bytes eight in each integer one.
+pub(super) fn a64_parts(known: bool, sc: &[(u64, CType)], size: u32) -> Option<Vec<CType>> {
+    let n = size.div_ceil(8) as usize;
+    let floats = known && !sc.is_empty() && sc.iter().all(|(_, t)| t.is_float());
+    let w = sc.first().map_or(0, |x| x.1.size);
+    let one_kind = floats
+        && matches!(w, 4 | 8)
+        && sc.len() <= 4
+        && sc.len() as u32 * w == size
+        && sc.iter().enumerate().all(|(k, (o, t))| t.size == w && *o == u64::from(w) * k as u64);
+    let new = !crate::switches::on("KIRE_A64_STRUCT_PARTS_OFF");
+    if floats && (one_kind && new || !new) {
+        return (new || sc.len() == n && sc.iter().all(|(_, t)| t.size == 8))
+            .then(|| sc.iter().map(|x| x.1.clone()).collect());
+    }
+    if size > 16 {
+        return None;
+    }
+    Some(vec![super::super::decompile::proto::base_type("uint64_t", 8); n])
+}
+
+/// Win64's structs by value: one of 1, 2, 4 or 8 bytes is in the integer
+/// register (or stack slot) of its place, whatever its members are; others
+/// go by address (`Proto::by_address`). Change 1005.
+pub(super) fn win64_abi(p: &mut Proto) {
+    let word = super::super::decompile::proto::base_type("uint64_t", 8);
+    let parts: Vec<Vec<CType>> = p
+        .params
+        .iter()
+        .map(|q| match q.ty.size {
+            1 | 2 | 4 | 8 if q.ty.kind == TKind::Aggregate => vec![word.clone()],
+            _ => Vec::new(),
+        })
+        .collect();
+    if parts.iter().any(|v| !v.is_empty()) {
+        p.param_parts = parts;
+    }
+}
+
 struct PCx<'a> {
     dies: &'a HashMap<usize, PDie>,
     ptr: u32,
     /// The registers integers and pointers are passed in, by DWARF's
     /// numbers; none where this isn't known.
     int_regs: &'a [u16],
+    /// Where a class only declared in some unit is whole, by name.
+    whole: &'a HashMap<String, usize>,
+    /// The sizes of classes declared in some unit, by qualified name.
+    sizes: &'a HashMap<String, Option<u32>>,
 }
 
 impl PCx<'_> {
@@ -1257,44 +1767,65 @@ impl PCx<'_> {
     /// aren't what the whole list says and are what the list without them
     /// says. Change 972, `KIRE_DROPPED_PARAMS_OFF`.
     fn dropped(&self, f: usize, list: &[usize]) -> Vec<usize> {
-        let formal: Vec<usize> = list
-            .iter()
-            .copied()
-            .filter(|c| self.dies.get(c).is_some_and(|d| d.tag == dw::DW_TAG_formal_parameter.0))
-            .collect();
+        let formal = self.formal(list);
         let gone: Vec<usize> = formal.iter().copied().filter(|c| !self.dies[c].located).collect();
-        let Some(start) = self.dies.get(&f).and_then(|d| d.low_pc) else { return Vec::new() };
         if gone.is_empty() || self.int_regs.is_empty() || crate::switches::on("KIRE_DROPPED_PARAMS_OFF") {
             return Vec::new();
         }
-        // Each parameter's register were `list` all that is passed; how many
-        // of the known ones say so, and whether none says otherwise.
-        let fits = |list: &[usize]| -> Option<(usize, bool)> {
-            let (mut next, mut known, mut all) = (0, 0, true);
-            for c in list {
-                let ty = self.chain(*c).iter().find_map(|x| x.ty).map(|t| self.ctype(t, 0))?;
-                match ty.kind {
-                    TKind::Float => continue,
-                    TKind::Aggregate => return None,
-                    _ if ty.size > self.ptr => return None,
-                    _ => {}
-                }
-                let r = self.int_regs.get(next).copied();
-                next += 1;
-                if let Some((at, got)) = self.dies[c].entry_reg
-                    && (at == 0 || at == start)
-                {
-                    known += 1;
-                    all &= Some(got) == r;
-                }
-            }
-            Some((known, all))
-        };
         let rest: Vec<usize> = formal.iter().copied().filter(|c| !gone.contains(c)).collect();
-        match (fits(&formal), fits(&rest)) {
+        match (self.fits(f, &formal), self.fits(f, &rest)) {
             (Some((_, false)), Some((1.., true))) => gone,
             _ => Vec::new(),
         }
+    }
+
+    /// The parameters a clone of GCC's was made without because each is a
+    /// constant (`write_str_to_file.constprop.0`, its `fname` always
+    /// "/proc/timer_stats"; it had been given two arguments, the second
+    /// what a register held). None: not only constants, or the others not
+    /// all in the registers they are then passed in. Change 976,
+    /// `KIRE_CONSTANT_PARAMS_OFF`.
+    fn constants(&self, f: usize, list: &[usize]) -> Option<Vec<usize>> {
+        if self.int_regs.is_empty() || crate::switches::on("KIRE_CONSTANT_PARAMS_OFF") {
+            return None;
+        }
+        let (gone, rest): (Vec<usize>, Vec<usize>) = self.formal(list).iter().partition(|c| self.dies[c].not_passed);
+        let known = gone.iter().all(|c| self.dies[c].constant) && rest.iter().all(|c| self.dies[c].located);
+        (known && self.fits(f, &rest) == Some((rest.len(), true))).then_some(gone)
+    }
+
+    /// The parameters in `list` (not `...`).
+    fn formal(&self, list: &[usize]) -> Vec<usize> {
+        list.iter()
+            .copied()
+            .filter(|c| self.dies.get(c).is_some_and(|d| d.tag == dw::DW_TAG_formal_parameter.0))
+            .collect()
+    }
+
+    /// Each parameter's register were `list` all that function `f` is
+    /// passed: how many of the known ones say so, and whether none says
+    /// otherwise.
+    fn fits(&self, f: usize, list: &[usize]) -> Option<(usize, bool)> {
+        let start = self.dies.get(&f).and_then(|d| d.low_pc)?;
+        let (mut next, mut known, mut all) = (0, 0, true);
+        for c in list {
+            let ty = self.chain(*c).iter().find_map(|x| x.ty).map(|t| self.ctype(t, 0))?;
+            match ty.kind {
+                TKind::Float => continue,
+                TKind::Aggregate => return None,
+                _ if ty.size > self.ptr => return None,
+                _ => {}
+            }
+            let r = self.int_regs.get(next).copied();
+            next += 1;
+            if let Some((at, got)) = self.dies[c].entry_reg
+                && (at == 0 || at == start)
+            {
+                known += 1;
+                all &= Some(got) == r;
+            }
+        }
+        Some((known, all))
     }
 
     /// Follow DW_AT_abstract_origin / DW_AT_specification.
@@ -1338,6 +1869,11 @@ impl PCx<'_> {
             .map(|(k, d)| (k, params_of(d)))
             .find(|l| !l.1.is_empty())
             .unwrap_or_default();
+        // (`void f(void)` it isn't: what it jumps on to takes them. Change
+        // 1010, `KIRE_THUNK_TAKES_NOTHING`.)
+        if list.is_empty() && chain.iter().any(|d| d.thunk) && !crate::switches::on("KIRE_THUNK_TAKES_NOTHING") {
+            return None;
+        }
         // The code's own entry lists them: one without a location is never
         // read (optimized out).
         let concrete = from == 0 && chain.first().is_some_and(|d| d.low_pc.is_some());
@@ -1345,14 +1881,18 @@ impl PCx<'_> {
         // `.constprop`): the source's prototype does not say what is in
         // which register (the rest move up, a pointer's fields may come
         // instead), so none.
+        // (But where all it left out are constants and the rest are where
+        // they then are.)
+        let mut dropped = Vec::new();
         if concrete
             && list
                 .iter()
                 .any(|c| self.dies.get(c).is_some_and(|d| d.not_passed))
         {
-            return None;
+            dropped = self.constants(f, &list)?;
+        } else if concrete {
+            dropped = self.dropped(f, &list);
         }
-        let dropped = if concrete { self.dropped(f, &list) } else { Vec::new() };
         // The same for clang's: a function it changed (DW_CC_nocall) with
         // a parameter nothing reads before one that is passed (dropped,
         // the rest moved up: `cw_out_do_write` without `flush_all`).
@@ -1376,9 +1916,12 @@ impl PCx<'_> {
             regparm: false,
             stdcall: false,
             locals: Vec::new(),
+            regs: Vec::new(),
+            file: None,
             ret_parts: Vec::new(),
             param_parts: Vec::new(),
             ret_struct: false,
+            ret_memory: false,
         };
         for c in list {
             if dropped.contains(&c) {
@@ -1412,7 +1955,144 @@ impl PCx<'_> {
                 unused: concrete && !d.located,
             });
         }
+        // (A parameter pack's, each `__args`: one name each, as C takes
+        // them. Change 1012, `KIRE_PACK_NAMES_KEPT`.)
+        if !crate::switches::on("KIRE_PACK_NAMES_KEPT") {
+            for i in 1..p.params.len() {
+                let Some(n) = p.params[i].name.clone() else { continue };
+                let taken = |p: &Proto, n: &str| p.params.iter().enumerate().any(|(j, q)| j != i && q.name.as_deref() == Some(n));
+                if p.params[..i].iter().any(|q| q.name.as_ref() == Some(&n)) {
+                    let free = (2..).map(|k| format!("{n}_{k}")).find(|m| !taken(&p, m));
+                    p.params[i].name = free;
+                }
+            }
+        }
         Some(p)
+    }
+
+    /// C++'s classes that can't be copied as their bytes (one with a
+    /// destructor or a copy constructor of its own, or virtual functions):
+    /// passed as a pointer to a copy, and returned through a hidden
+    /// pointer whatever their size, in every convention of the Itanium C++
+    /// ABI (7-Zip's 16-byte `UString`, taken for two registers). Change
+    /// 1010, `KIRE_CXX_CLASSES_BY_VALUE`.
+    fn cxx_abi(&self, f: usize, p: &mut Proto) {
+        let chain = self.chain(f);
+        if p.ret.kind == TKind::Aggregate
+            && let Some(rt) = chain.iter().find_map(|d| d.ty)
+            && self.by_reference(rt, 0)
+        {
+            p.ret_memory = true;
+        }
+        let list: Vec<usize> = chain
+            .iter()
+            .map(|d| {
+                d.children
+                    .iter()
+                    .copied()
+                    .filter(|c| self.dies.get(c).is_some_and(|x| x.tag == dw::DW_TAG_formal_parameter.0))
+                    .collect::<Vec<_>>()
+            })
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
+        if list.len() != p.params.len() {
+            return;
+        }
+        for (q, &c) in p.params.iter_mut().zip(&list) {
+            if q.ty.kind == TKind::Aggregate
+                && let Some(t) = self.chain(c).iter().find_map(|x| x.ty)
+                && self.by_reference(t, 0)
+            {
+                q.ty = crate::decompile::proto::pointer_to(q.ty.clone(), self.ptr);
+            }
+        }
+    }
+
+    /// Is a class passed by reference (`cxx_abi`)? clang says so in the
+    /// class's entry; GCC doesn't, so by its members.
+    fn by_reference(&self, t: usize, depth: u32) -> bool {
+        let Some(d) = self.dies.get(&t).filter(|_| depth < 8) else {
+            return false;
+        };
+        match gimli::DwTag(d.tag) {
+            dw::DW_TAG_typedef | dw::DW_TAG_const_type | dw::DW_TAG_volatile_type | dw::DW_TAG_array_type => {
+                d.ty.is_some_and(|x| self.by_reference(x, depth + 1))
+            }
+            dw::DW_TAG_class_type | dw::DW_TAG_structure_type | dw::DW_TAG_union_type => {
+                if let Some(r) = d.by_ref {
+                    return r;
+                }
+                let name = d.name.as_deref().unwrap_or("");
+                if d.byte_size.is_none() {
+                    return self
+                        .whole
+                        .get(&self.qualified(t, name))
+                        .is_some_and(|&w| w != t && self.by_reference(w, depth + 1));
+                }
+                // (A template's constructors are named without its
+                // arguments.)
+                let bare = name.split('<').next().unwrap_or(name);
+                d.children.iter().any(|c| {
+                    let Some(m) = self.dies.get(c) else { return false };
+                    let n = m.name.as_deref().unwrap_or("");
+                    match gimli::DwTag(m.tag) {
+                        dw::DW_TAG_inheritance => m.ty.is_some_and(|x| self.by_reference(x, depth + 1)),
+                        dw::DW_TAG_member => {
+                            n.starts_with("_vptr")
+                                || m.member_offset.is_some() && m.ty.is_some_and(|x| self.by_reference(x, depth + 1))
+                        }
+                        dw::DW_TAG_subprogram if !m.artificial && !m.defaulted => {
+                            n.starts_with('~') || n == bare && !bare.is_empty() && self.copies(m, t)
+                        }
+                        _ => false,
+                    }
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Is a type a class without members of its own or its bases'?
+    fn empty_class(&self, t: usize, depth: u32) -> bool {
+        let Some(d) = self.dies.get(&t).filter(|_| depth < 8) else {
+            return false;
+        };
+        match gimli::DwTag(d.tag) {
+            dw::DW_TAG_typedef | dw::DW_TAG_const_type | dw::DW_TAG_volatile_type => d.ty.is_some_and(|x| self.empty_class(x, depth + 1)),
+            dw::DW_TAG_class_type | dw::DW_TAG_structure_type => {
+                d.byte_size == Some(1)
+                    && d.children.iter().filter_map(|c| self.dies.get(c)).all(|m| match gimli::DwTag(m.tag) {
+                        dw::DW_TAG_inheritance => m.ty.is_some_and(|x| self.empty_class(x, depth + 1)),
+                        // (A static one has no place in it.)
+                        dw::DW_TAG_member => m.member_offset.is_none(),
+                        _ => true,
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Is a constructor its class `t`'s copy or move constructor: `this`,
+    /// then one reference to the class?
+    fn copies(&self, m: &PDie, t: usize) -> bool {
+        let ps: Vec<&PDie> = m
+            .children
+            .iter()
+            .filter_map(|c| self.dies.get(c))
+            .filter(|p| p.tag == dw::DW_TAG_formal_parameter.0 && !p.artificial)
+            .collect();
+        let [p] = ps.as_slice() else { return false };
+        let mut at = match p.ty.and_then(|x| self.dies.get(&x)) {
+            Some(r) if matches!(gimli::DwTag(r.tag), dw::DW_TAG_reference_type | dw::DW_TAG_rvalue_reference_type) => r.ty,
+            _ => return false,
+        };
+        while let Some(x) = at {
+            if x == t {
+                return true;
+            }
+            at = self.dies.get(&x).filter(|d| d.tag == dw::DW_TAG_const_type.0).and_then(|d| d.ty);
+        }
+        false
     }
 
     /// C's small structs by value (x86-64 SysV, AArch64): passed and
@@ -1421,6 +2101,9 @@ impl PCx<'_> {
     fn c_abi(&self, f: usize, p: &mut Proto, arch: object::Architecture) {
         let arm = match arch {
             object::Architecture::X86_64 => false,
+            object::Architecture::Arm if !crate::switches::on("KIRE_ARM_STRUCT_PARTS_OFF") => {
+                return self.arm32_abi(f, p);
+            }
             object::Architecture::Aarch64 => true,
             _ => return,
         };
@@ -1450,7 +2133,11 @@ impl PCx<'_> {
                 .iter()
                 .zip(&types)
                 .map(|(q, t)| match t {
-                    Some(t) if q.ty.kind == TKind::Aggregate && (1..=16).contains(&q.ty.size) => {
+                    // (AArch64: up to four `double`s in registers.)
+                    Some(t)
+                        if q.ty.kind == TKind::Aggregate
+                            && (1..=if arm { 32 } else { 16 }).contains(&q.ty.size) =>
+                    {
                         self.eightbytes(*t, q.ty.size, arm).unwrap_or_default()
                     }
                     _ => Vec::new(),
@@ -1459,12 +2146,116 @@ impl PCx<'_> {
             if parts.iter().any(|v| !v.is_empty()) {
                 p.param_parts = parts;
             }
+            // (A C++ class with nothing in it, `std::forward_iterator_tag`:
+            // passed in no register and nowhere on the stack. Change 1012,
+            // `KIRE_EMPTY_CLASSES_PASSED`.)
+            if !arm && !crate::switches::on("KIRE_EMPTY_CLASSES_PASSED") {
+                for i in (0..types.len()).rev() {
+                    if p.params[i].ty.kind == TKind::Aggregate && p.params[i].ty.size == 1 && types[i].is_some_and(|t| self.empty_class(t, 0)) {
+                        p.params.remove(i);
+                        if i < p.param_parts.len() {
+                            p.param_parts.remove(i);
+                        }
+                    }
+                }
+            }
         }
+        // (Up to 8 bytes: one register, xmm0 where all of it is floating
+        // point; in rax it is a number, as before.)
         if p.ret.kind == TKind::Aggregate
-            && (9..=16).contains(&p.ret.size)
+            && !p.ret_memory
+            && (1..=if arm { 32 } else { 16 }).contains(&p.ret.size)
             && let Some(rt) = chain.iter().find_map(|d| d.ty)
             && let Some(v) = self.eightbytes(rt, p.ret.size, arm)
-            && v.len() == 2
+            && (v.len() >= 2
+                || (v.len() == 1 && v[0].is_float() && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")))
+        {
+            p.ret_parts = v;
+            p.ret_struct = true;
+        }
+    }
+
+    /// 32-bit x86's struct results: on Linux all through memory; on Windows
+    /// (MinGW) and FreeBSD those of 1, 2, 4 and 8 bytes in eax and edx, one of a single
+    /// `float` or `double` not told here. Change 1007.
+    fn i386_abi(&self, f: usize, p: &mut Proto, in_memory: bool) {
+        if p.ret.kind != TKind::Aggregate || p.ret.size == 0 || p.ret_memory {
+            return;
+        }
+        if in_memory || !matches!(p.ret.size, 1 | 2 | 4 | 8) {
+            p.ret_memory = true;
+            return;
+        }
+        let mut sc: Vec<(u64, CType)> = Vec::new();
+        if p.ret.size == 8
+            && let Some(rt) = self.chain(f).iter().find_map(|d| d.ty)
+            && self.c_scalars(rt, 0, 0, 8, &mut sc)
+            && !sc.iter().all(|(_, t)| t.is_float())
+        {
+            p.ret_parts = vec![super::super::decompile::proto::base_type("uint32_t", 4); 2];
+            p.ret_struct = true;
+        }
+    }
+
+    /// 32-bit ARM's structs by value (hard float): a word in each of r0-r3
+    /// and on the stack after, or one to four `float`s or `double`s in
+    /// vector registers; a result of those only in vector registers.
+    /// Change 1004.
+    fn arm32_abi(&self, f: usize, p: &mut Proto) {
+        let chain = self.chain(f);
+        let types: Vec<Option<usize>> = chain
+            .iter()
+            .map(|d| {
+                d.children
+                    .iter()
+                    .copied()
+                    .filter(|c| self.dies.get(c).is_some_and(|x| x.tag == dw::DW_TAG_formal_parameter.0))
+                    .collect::<Vec<_>>()
+            })
+            .find(|l| !l.is_empty())
+            .unwrap_or_default()
+            .iter()
+            .map(|&c| self.chain(c).iter().find_map(|x| x.ty))
+            .collect();
+        let parts = |t: usize, size: u32| -> Option<Vec<CType>> {
+            let mut sc: Vec<(u64, CType)> = Vec::new();
+            let known = self.c_scalars(t, 0, 0, 64, &mut sc);
+            let w = sc.first().map_or(0, |x| x.1.size);
+            if known
+                && (1..=4).contains(&sc.len())
+                && matches!(w, 4 | 8)
+                && sc.len() as u32 * w == size
+                && sc.iter().enumerate().all(|(k, (o, t))| t.is_float() && t.size == w && *o == u64::from(w) * k as u64)
+            {
+                return Some(sc.into_iter().map(|x| x.1).collect());
+            }
+            // (Eight bytes of it aligned to eight: from an even register.)
+            let even = size.is_multiple_of(8) && sc.iter().any(|(o, t)| t.size == 8 && o % 8 == 0);
+            let name = if even { super::super::decompile::proto::EVEN_WORD } else { "uint32_t" };
+            Some(vec![super::super::decompile::proto::base_type(name, 4); size.div_ceil(4) as usize])
+        };
+        if types.len() == p.params.len() {
+            let all: Vec<Vec<CType>> = p
+                .params
+                .iter()
+                .zip(&types)
+                .map(|(q, t)| match t {
+                    Some(t) if q.ty.kind == TKind::Aggregate && (1..=64).contains(&q.ty.size) => {
+                        parts(*t, q.ty.size).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            if all.iter().any(|v| !v.is_empty()) {
+                p.param_parts = all;
+            }
+        }
+        if p.ret.kind == TKind::Aggregate
+            && !p.ret_memory
+            && (1..=32).contains(&p.ret.size)
+            && let Some(rt) = chain.iter().find_map(|d| d.ty)
+            && let Some(v) = parts(rt, p.ret.size)
+            && v[0].is_float()
         {
             p.ret_parts = v;
             p.ret_struct = true;
@@ -1478,17 +2269,11 @@ impl PCx<'_> {
     /// packed in eight bytes, more than two parts in vector registers).
     fn eightbytes(&self, t: usize, size: u32, arm: bool) -> Option<Vec<CType>> {
         let mut sc: Vec<(u64, CType)> = Vec::new();
-        let known = self.c_scalars(t, 0, 0, &mut sc);
+        let known = self.c_scalars(t, 0, 0, if arm { 32 } else { 16 }, &mut sc);
         let n = size.div_ceil(8) as u64;
         let word = super::super::decompile::proto::base_type("uint64_t", 8);
-        let floats = known && !sc.is_empty() && sc.iter().all(|(_, t)| t.is_float());
         if arm {
-            if floats {
-                // A homogeneous floating point aggregate: one per register.
-                return (sc.len() as u64 == n && sc.iter().all(|(_, t)| t.size == 8))
-                    .then(|| sc.iter().map(|x| x.1.clone()).collect());
-            }
-            return Some(vec![word; n as usize]);
+            return a64_parts(known, &sc, size);
         }
         let mut out = Vec::new();
         for k in 0..n {
@@ -1497,10 +2282,18 @@ impl PCx<'_> {
                 .filter(|(o, t)| *o < 8 * k + 8 && o + t.size as u64 > 8 * k)
                 .collect();
             if known && !inside.is_empty() && inside.iter().all(|(_, t)| t.is_float()) {
-                if inside.len() != 1 || inside[0].1.size != 8 {
+                if inside.len() == 1 && inside[0].1.size == 8 {
+                    out.push(inside[0].1.clone());
+                    continue;
+                }
+                if crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF") {
                     return None;
                 }
-                out.push(inside[0].1.clone());
+                // (One or two floats in a vector register: its low four
+                // or eight bytes. Change 1003.)
+                let end = inside.iter().map(|(o, t)| o + t.size as u64).max().unwrap_or(0) - 8 * k;
+                let (name, w) = if end > 4 { ("double", 8) } else { ("float", 4) };
+                out.push(super::super::decompile::proto::base_type(name, w));
             } else if known && inside.len() == 1 && inside[0].0 == 8 * k && inside[0].1.size == 8 {
                 out.push(inside[0].1.clone());
             } else {
@@ -1512,8 +2305,8 @@ impl PCx<'_> {
 
     /// C's scalars of type `t` by offset (into structs, unions and
     /// arrays). False: a type not all of which is known here.
-    fn c_scalars(&self, t: usize, base: u64, depth: u32, out: &mut Vec<(u64, CType)>) -> bool {
-        if depth > 8 || out.len() > 32 || base >= 16 {
+    fn c_scalars(&self, t: usize, base: u64, depth: u32, most: u64, out: &mut Vec<(u64, CType)>) -> bool {
+        if depth > 8 || out.len() > 32 || base >= most {
             return depth <= 8 && out.len() <= 32;
         }
         let Some(d) = self.dies.get(&t) else {
@@ -1525,7 +2318,7 @@ impl PCx<'_> {
             | dw::DW_TAG_volatile_type
             | dw::DW_TAG_restrict_type
             | dw::DW_TAG_atomic_type => match d.ty {
-                Some(x) => self.c_scalars(x, base, depth + 1, out),
+                Some(x) => self.c_scalars(x, base, depth + 1, most, out),
                 None => false,
             },
             dw::DW_TAG_base_type | dw::DW_TAG_pointer_type | dw::DW_TAG_enumeration_type => {
@@ -1542,7 +2335,7 @@ impl PCx<'_> {
                 d.children.iter().all(|c| match self.dies.get(c) {
                     Some(x) if x.tag == dw::DW_TAG_member.0 => match x.ty {
                         Some(ty) => {
-                            self.c_scalars(ty, base + x.member_offset.unwrap_or(0), depth + 1, out)
+                            self.c_scalars(ty, base + x.member_offset.unwrap_or(0), depth + 1, most, out)
                         }
                         None => false,
                     },
@@ -1557,7 +2350,7 @@ impl PCx<'_> {
                 if es == 0 || total == 0 {
                     return false;
                 }
-                (0..total / es).all(|k| self.c_scalars(e, base + k * es, depth + 1, out))
+                (0..total / es).all(|k| self.c_scalars(e, base + k * es, depth + 1, most, out))
             }
             _ => false,
         }
@@ -1797,6 +2590,70 @@ impl PCx<'_> {
         }
     }
 
+    /// The function's variables and parameters, and those of what is
+    /// inlined in it, that are in registers, with where. Change 979,
+    /// `KIRE_REGISTER_LOCALS_OFF`.
+    fn in_registers(&self, f: usize, arch: object::Architecture) -> Vec<crate::decompile::proto::ProtoReg> {
+        let number = |r: u16| -> Option<u8> {
+            match arch {
+                // (DWARF's order: rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp.)
+                object::Architecture::X86_64 => match r {
+                    0..=7 => Some([0u8, 2, 1, 3, 6, 7, 5, 4][r as usize]),
+                    8..=15 => Some(r as u8),
+                    _ => None,
+                },
+                object::Architecture::I386 => (r < 8).then_some(r as u8),
+                object::Architecture::Aarch64 => (r < 31).then_some(r as u8),
+                object::Architecture::Arm => (r < 15).then_some(r as u8),
+                object::Architecture::Mips => (r < 32).then_some(r as u8),
+                _ => None,
+            }
+        };
+        let Some(top) = self.dies.get(&f).map(|d| d.depth) else { return Vec::new() };
+        let mut out: Vec<crate::decompile::proto::ProtoReg> = Vec::new();
+        let mut work = vec![f];
+        while let Some(o) = work.pop() {
+            let Some(d) = self.dies.get(&o) else { continue };
+            for &c in &d.children {
+                let Some(x) = self.dies.get(&c) else { continue };
+                if x.tag == dw::DW_TAG_lexical_block.0 {
+                    work.push(c);
+                    continue;
+                }
+                if x.regs.is_empty() {
+                    continue;
+                }
+                let chain = self.chain(c);
+                let Some(name) = chain.iter().find_map(|y| y.name.clone()) else { continue };
+                let Some(t) = chain.iter().find_map(|y| y.ty) else { continue };
+                let ty = self.local_type(t);
+                for &(r, a, b) in &x.regs {
+                    let Some(reg) = number(r) else { continue };
+                    let level = x.depth.saturating_sub(top);
+                    match out
+                        .iter_mut()
+                        .rev()
+                        .find(|p| p.reg == reg && p.level == level && p.name == name && p.ty == ty)
+                    {
+                        Some(p) => p.ranges.push((a, b)),
+                        None => out.push(crate::decompile::proto::ProtoReg {
+                            name: name.clone(),
+                            ty: ty.clone(),
+                            reg,
+                            ranges: vec![(a, b)],
+                            level,
+                        }),
+                    }
+                }
+            }
+        }
+        for p in &mut out {
+            p.ranges.sort_unstable();
+        }
+        out.sort_by(|a, b| a.level.cmp(&b.level).then(a.ranges[0].cmp(&b.ranges[0])));
+        out
+    }
+
     /// The function's local variables kept on the stack (in it and its
     /// lexical blocks, not in functions inlined into it).
     fn locals(&self, f: usize, frame: Frame) -> Vec<crate::decompile::proto::ProtoLocal> {
@@ -1804,8 +2661,11 @@ impl PCx<'_> {
         // the frame base is the stack pointer itself. None: no frame base
         // the variables' `DW_OP_fbreg` can be read from; those at
         // `DW_OP_breg` of the stack pointer still are.)
+        // (A frame base below the CFA: clang's at -O2, inner blocks' slots
+        // shared as with the stack pointer's, below.)
+        let plus = self.chain(f).iter().find(|d| d.frame_base.is_some()).map_or(0, |d| d.frame_base_plus);
         let based = self.chain(f).iter().find_map(|d| d.frame_base).and_then(|base| match base {
-            None => Some((frame.cfa, false)),
+            None => Some((frame.cfa + plus, false)),
             Some(r) => match frame.fp {
                 Some((fp, off)) if fp == r => Some((off, false)),
                 _ if frame.sp == Some(r) => Some((0, true)),
@@ -1819,17 +2679,35 @@ impl PCx<'_> {
         let (base, after_prologue) = based.unwrap_or((0, true));
         let mut out: Vec<crate::decompile::proto::ProtoLocal> = Vec::new();
         let mut work = vec![f];
+        // Variables of inlined functions, and of inner blocks where slots
+        // are shared: arrays and structs, below.
+        let mut shared: Vec<(i64, usize)> = Vec::new();
+        // And those there only some of the time (a list of places), no
+        // evidence but against: BusyBox's `do_iproute` has `rth` and
+        // `addr` of different inlined functions on the same bytes.
+        let mut others: Vec<(i64, usize)> = Vec::new();
+        let mut blocks: Vec<usize> = Vec::new();
         while let Some(o) = work.pop() {
             let Some(d) = self.dies.get(&o) else { continue };
             for &c in &d.children {
                 let Some(x) = self.dies.get(&c) else { continue };
+                if x.inner {
+                    match (x.fbreg, x.breg, based) {
+                        (Some(at), _, Some((base, _))) if !x.listed => shared.push((base + at, c)),
+                        (Some(at), _, Some((base, _))) => others.push((base + at, c)),
+                        (_, Some((r, at)), Some((base, true))) if frame.sp == Some(r) => others.push((base + at, c)),
+                        _ => {}
+                    }
+                    continue;
+                }
                 match gimli::DwTag(x.tag) {
                     // (From the stack pointer after the prologue, clang's at
                     // -O2: only the function's own; an inner block's slot
                     // is often reused for other values elsewhere, which
                     // the type would then be wrong for: Lua's `io_` on a
                     // double's slot.)
-                    dw::DW_TAG_lexical_block if !after_prologue => work.push(c),
+                    dw::DW_TAG_lexical_block if !after_prologue && plus == 0 => work.push(c),
+                    dw::DW_TAG_lexical_block => blocks.push(c),
                     dw::DW_TAG_variable => {
                         // (Or from the stack pointer after the prologue,
                         // `DW_OP_breg31 WSP+1092`: the function's own only,
@@ -1855,9 +2733,10 @@ impl PCx<'_> {
                         // single value's slot is often another's too.
                         // Change 972, `KIRE_LISTED_LOCALS_OFF`.
                         if x.listed {
-                            let ty = self.ctype(t, 0);
+                            let ty = self.local_type(t);
                             let end = offset + i64::from(ty.size);
                             if ty.kind != TKind::Aggregate
+                                || ty.size == 0
                                 || ty.size <= self.ptr
                                     && !ty.text.contains('[')
                                 || crate::switches::on("KIRE_LISTED_LOCALS_OFF")
@@ -1866,6 +2745,13 @@ impl PCx<'_> {
                                 continue;
                             }
                         }
+                        // (An array of no size known, `char buf[n]` where the
+                        // code says how many: no declaration C takes.
+                        // BusyBox's `evalvar`. Change 977.)
+                        let sized = self.local_type(t);
+                        if sized.text.contains("[]") {
+                            continue;
+                        }
                         // A slot reused by another scope: the first keeps it.
                         if out.iter().any(|l| l.offset == offset) {
                             continue;
@@ -1873,7 +2759,7 @@ impl PCx<'_> {
                         out.push(crate::decompile::proto::ProtoLocal {
                             offset,
                             name,
-                            ty: self.ctype(t, 0),
+                            ty: self.local_type(t),
                             after_prologue,
                             from_fp: false,
                         });
@@ -1882,8 +2768,85 @@ impl PCx<'_> {
                 }
             }
         }
+        // The blocks not looked into above, and the inlined functions'
+        // variables in them.
+        while let Some(o) = blocks.pop() {
+            for &c in self.dies.get(&o).map_or(&[][..], |d| &d.children) {
+                let Some(x) = self.dies.get(&c) else { continue };
+                match gimli::DwTag(x.tag) {
+                    dw::DW_TAG_lexical_block => blocks.push(c),
+                    dw::DW_TAG_variable => {
+                        if let (Some(at), Some((base, _)), false) = (x.fbreg, based, x.listed) {
+                            shared.push((base + at, c));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // An array or a struct of an inlined function (clang and gcc give
+        // it a place of its own, often shared with another's in the same
+        // function: the tar header in BusyBox's `archivefile`, which had
+        // been a buffer for each of its fields a call fills). Where only
+        // variables of the one type are on those bytes. Change 976,
+        // `KIRE_INNER_LOCALS_OFF`.
+        if !crate::switches::on("KIRE_INNER_LOCALS_OFF") {
+            let mut found: Vec<(i64, String, CType)> = Vec::new();
+            for (offset, c) in shared {
+                let chain = self.chain(c);
+                let (Some(name), Some(t)) =
+                    (chain.iter().find_map(|y| y.name.clone()), chain.iter().find_map(|y| y.ty))
+                else {
+                    continue;
+                };
+                found.push((offset, name, self.local_type(t)));
+            }
+            let others: Vec<(i64, CType)> = others
+                .into_iter()
+                .filter_map(|(o, c)| Some((o, self.local_type(self.chain(c).iter().find_map(|y| y.ty)?))))
+                .filter(|(_, t)| t.kind == TKind::Aggregate && t.size > self.ptr)
+                .collect();
+            let end = |o: i64, t: &CType| o + i64::from(t.size.max(1));
+            for (o, name, ty) in &found {
+                // (Not an array of no size known: one as long as the code
+                // says, `char p[n]`, BusyBox's `argstr`.)
+                let whole = ty.kind == TKind::Aggregate
+                    && ty.size > 0
+                    && !ty.text.contains("[]")
+                    && (ty.size > self.ptr || ty.text.contains('['));
+                let apart = |o2: i64, t2: &CType| end(*o, ty) <= o2 || end(o2, t2) <= *o;
+                if !whole
+                    || !found.iter().all(|(o2, _, t2)| apart(*o2, t2) || o2 == o && t2.text == ty.text)
+                    || !others.iter().all(|(o2, t2)| apart(*o2, t2) || o2 == o && t2.text == ty.text)
+                    || !out.iter().all(|l| apart(l.offset, &l.ty))
+                {
+                    continue;
+                }
+                out.push(crate::decompile::proto::ProtoLocal {
+                    offset: *o,
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    after_prologue,
+                    from_fp: false,
+                });
+            }
+        }
         out.sort_by_key(|l| l.offset);
         out
+    }
+
+    /// A variable's type, the size of a class this unit only declares from
+    /// the unit that has it.
+    fn local_type(&self, t: usize) -> CType {
+        let mut ty = self.ctype(t, 0);
+        if ty.kind == TKind::Aggregate && ty.size == 0 && ty.pointee.is_none() {
+            let bare = ty.text.trim_start_matches("const ").trim_start_matches("volatile ");
+            let bare = ["class ", "struct "].iter().find_map(|k| bare.strip_prefix(k)).unwrap_or(bare);
+            if let Some(Some(n)) = self.sizes.get(bare) {
+                ty.size = *n;
+            }
+        }
+        ty
     }
 
     /// `name` with the namespaces and classes around the entry at `off`
@@ -1961,7 +2924,14 @@ impl PCx<'_> {
             dw::DW_TAG_typedef => {
                 let mut t = inner(self);
                 if let Some(n) = &d.name {
-                    t.text = n.clone();
+                    // (With its namespace or class, as the types have it:
+                    // `NArchive::N7z::CNum`, else a type nothing defines.
+                    // Change 1010, `KIRE_TYPEDEF_NAMES_BARE`.)
+                    t.text = if crate::switches::on("KIRE_TYPEDEF_NAMES_BARE") {
+                        n.clone()
+                    } else {
+                        self.qualified(off, n)
+                    };
                 }
                 t
             }
@@ -2075,7 +3045,13 @@ impl PCx<'_> {
                 text: d
                     .name
                     .as_ref()
-                    .map(|n| format!("enum {n}"))
+                    .map(|n| {
+                        if crate::switches::on("KIRE_TYPEDEF_NAMES_BARE") {
+                            format!("enum {n}")
+                        } else {
+                            format!("enum {}", self.qualified(off, n))
+                        }
+                    })
                     .unwrap_or_else(|| "enum {...}".into()),
                 size: d.byte_size.unwrap_or(4) as u32,
                 kind: TKind::Uint,
@@ -2123,6 +3099,72 @@ impl PCx<'_> {
             },
             _ => unknown(),
         }
+    }
+}
+
+/// A template's numbers without the suffix of their type: GCC names one
+/// class `_Tuple_impl<0, T>` in one unit and `_Tuple_impl<0UL, T>` in
+/// another, and one's members were asked of the other. Change 1012,
+/// `KIRE_TEMPLATE_NUMBERS_AS_WRITTEN`.
+fn template_numbers(name: String) -> String {
+    if !name.contains('<') || !name.contains(['L', 'U', 'l', 'u']) || crate::switches::on("KIRE_TEMPLATE_NUMBERS_AS_WRITTEN") {
+        return name;
+    }
+    let b = name.as_bytes();
+    let mut out = String::with_capacity(name.len());
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        if !b[i].is_ascii_digit() || i == 0 || word(b[i - 1]) || !matches!(b[i - 1], b'<' | b' ' | b',' | b'-' | b'(') {
+            i += 1;
+            continue;
+        }
+        let digits = i + b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let end = digits + b[digits..].iter().take_while(|c| matches!(c, b'u' | b'U' | b'l' | b'L')).count();
+        if end > digits && matches!(b.get(end), Some(b',' | b'>' | b' ' | b')')) {
+            out.push_str(&name[from..digits]);
+            from = end;
+        }
+        i = end.max(i + 1);
+    }
+    out.push_str(&name[from..]);
+    out
+}
+
+#[cfg(test)]
+mod template_number_tests {
+    #[test]
+    fn an_alias_templates_instances_by_their_types() {
+        use super::*;
+        let typedef = |n: &str, of: &str| {
+            let mut t = TypeDef::new(Kind::Typedef, n.to_string(), FROM_DWARF);
+            t.underlying = Some(of.to_string());
+            t
+        };
+        let mut l = vec![
+            typedef("std::rebind", "a*"),
+            typedef("D<a>::end", "std::rebind"),
+            typedef("ns::same", "int"),
+            typedef("std::rebind", "b**"),
+            typedef("D<b>::end", "std::rebind"),
+            typedef("D<b>::other", "std::rebind_t"),
+            typedef("ns::same", "int"),
+        ];
+        several_types_across(&mut l, &[0, 3]);
+        let got: Vec<(&str, &str)> = l.iter().map(|t| (t.name.as_str(), t.underlying.as_deref().unwrap())).collect();
+        assert_eq!(
+            got,
+            [("D<a>::end", "a*"), ("ns::same", "int"), ("D<b>::end", "b**"), ("D<b>::other", "std::rebind_t"), ("ns::same", "int")]
+        );
+    }
+
+    #[test]
+    fn suffixes_left_out() {
+        let t = |s: &str| super::template_numbers(s.to_string());
+        assert_eq!(t("_Tuple_impl<0UL, a::B*, C<1ul> >"), "_Tuple_impl<0, a::B*, C<1> >");
+        assert_eq!(t("aligned<16u, -2L>"), "aligned<16, -2>");
+        assert_eq!(t("X<a0UL, 0xful, b<3> >"), "X<a0UL, 0xful, b<3> >");
+        assert_eq!(t("plain0UL"), "plain0UL");
     }
 }
 

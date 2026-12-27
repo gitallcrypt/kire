@@ -798,6 +798,7 @@ impl Stmt {
                 ret2,
                 clobbers,
                 callee,
+                arg_regs,
                 ..
             } => {
                 let mut v = clobbers.clone();
@@ -810,7 +811,16 @@ impl Stmt {
                 // (`rep movs` and `rep stos`, lifted as `__movs8` and
                 // `__stos1`, leave the flags as they were: `cmp byte
                 // [rsp+8], 0; rep movsb; jns`.)
-                if !keeps_flags(callee) {
+                // (Nor does a call that stands for the stores of a string
+                // built in place, `built::rewrite`, change anything: MinGW
+                // SQLite's `pragmaVtabConnect` compares, stores "CREATE
+                // TABLE x", then branches; it had become `if (!flags)`,
+                // which nothing sets. Change 976, `KIRE_BUILT_CALL_FLAGS`.)
+                let stores = matches!(callee, Callee::Named(_))
+                    && clobbers.is_empty()
+                    && arg_regs.is_empty()
+                    && !crate::switches::on("KIRE_BUILT_CALL_FLAGS");
+                if !stores && !keeps_flags(callee) {
                     v.push(Loc::Flags);
                 }
                 v

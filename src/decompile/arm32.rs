@@ -145,7 +145,7 @@ pub fn decode(code: &[u8], start: u64, a: u64, thumb: bool) -> Option<Insn> {
             .decode(&mut U8Reader::new(bytes))
             .ok();
         // (VFP, which yaxpeax doesn't know, is lifted from the word.)
-        if ins.is_none() && !(wide && is_vfp(word, true)) {
+        if ins.is_none() && !(wide && (is_vfp(word, true) || crate::disasm::arm32::neon(word, true).is_some())) {
             return None;
         }
         let cond = ins
@@ -164,10 +164,14 @@ pub fn decode(code: &[u8], start: u64, a: u64, thumb: bool) -> Option<Insn> {
         let b = code.get(off..off + 4)?;
         let word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let cond = cond_of(word >> 28);
-        let ins = if is_vfp(word, false) || is_media(word) {
+        let ins = if is_vfp(word, false) || is_media(word) || crate::disasm::arm32::neon(word, false).is_some() {
             None
         } else {
-            Some(InstDecoder::armv7().decode(&mut U8Reader::new(b)).ok()?)
+            match InstDecoder::armv7().decode(&mut U8Reader::new(b)) {
+                Ok(i) => Some(i),
+                Err(_) if crate::disasm::arm32::half_multiply(word).is_some() => None,
+                Err(_) => return None,
+            }
         };
         Some(Insn {
             len: 4,
@@ -186,6 +190,47 @@ fn is_vfp(word: u32, thumb: bool) -> bool {
     (thumb && word >> 28 == 0xe || !thumb && word >> 28 != 15)
         && matches!(top, 0xc..=0xe)
         && matches!(word >> 8 & 15, 10 | 11)
+}
+
+/// `smmul`, `smmla` and `smmls`: the high half of a signed product, added
+/// to or taken from a register, rounded with an `r` at the end (a division
+/// by a constant: `x / 7`). Change 1004.
+fn high_product(w: u32, thumb: bool) -> Option<StmtKind> {
+    let r = |lo: u32| (w >> lo & 15) as u8;
+    let (d, a, n, m, minus, round) = if thumb {
+        match (w >> 20, w >> 5 & 7) {
+            (0xfb5, 0) => (r(8), r(12), r(16), r(0), false, w >> 4 & 1 == 1),
+            (0xfb6, 0) => (r(8), r(12), r(16), r(0), true, w >> 4 & 1 == 1),
+            _ => return None,
+        }
+    } else {
+        if w >> 28 == 15 || w >> 20 & 0xff != 0x75 || w >> 4 & 1 == 0 {
+            return None;
+        }
+        let minus = match w >> 6 & 3 {
+            0 => false,
+            3 => true,
+            _ => return None,
+        };
+        (r(16), r(12), r(0), r(8), minus, w >> 5 & 1 == 1)
+    };
+    let wide = |x: u8| Expr::sext(Expr::reg(x), 4, 8);
+    let mut p = Expr::bin(BinOp::Mul, wide(n), wide(m), 8);
+    let high = |p: Expr| Expr::trunc(Expr::bin(BinOp::Shr, p, Expr::c(32, 8), 8), 4);
+    let v = if !minus && !round {
+        // (No carry from the low half.)
+        if a == 15 { high(p) } else { Expr::bin(BinOp::Add, Expr::reg(a), high(p), 4) }
+    } else {
+        if a != 15 {
+            let first = Expr::bin(BinOp::Shl, wide(a), Expr::c(32, 8), 8);
+            p = Expr::bin(if minus { BinOp::Sub } else { BinOp::Add }, first, p, 8);
+        }
+        if round {
+            p = Expr::bin(BinOp::Add, p, Expr::c(0x8000_0000, 8), 8);
+        }
+        high(p)
+    };
+    Some(StmtKind::Assign(Loc::Reg(d), v))
 }
 
 /// ARM state's media instructions yaxpeax doesn't decode (ubfx, uxtb,
@@ -1768,7 +1813,7 @@ impl<'a> Lifter<'a> {
                 writes: vec![Loc::Reg(0)],
             }),
             O::UDF | O::BKPT => out.push(StmtKind::NoReturn),
-            _ => return None,
+            _ => return self.lift_word(i, pc),
         }
         Some(out)
     }
@@ -1778,6 +1823,64 @@ impl<'a> Lifter<'a> {
     fn lift_word(&mut self, i: &Insn, pc: u64) -> Option<Vec<StmtKind>> {
         let w = i.word;
         let mut out = Vec::new();
+        // pkhbt, pkhtb: one register's half beside another's. (Change 1004.)
+        if let Some((d, n, m, imm, tb)) = match i.thumb {
+            false if w >> 28 != 15 && w & 0x0ff0_0030 == 0x0680_0010 => {
+                Some((w >> 12 & 15, w >> 16 & 15, w & 15, w >> 7 & 31, w >> 6 & 1 == 1))
+            }
+            true if w & 0xfff0_8010 == 0xeac0_0000 => Some((
+                w >> 8 & 15,
+                w >> 16 & 15,
+                w & 15,
+                (w >> 12 & 7) << 2 | w >> 6 & 3,
+                w >> 5 & 1 == 1,
+            )),
+            _ => None,
+        } {
+            let (n, m) = (Expr::reg(n as u8), Expr::reg(m as u8));
+            let (n_bits, m_bits) = if tb { (0xffff_0000, 0xffff) } else { (0xffff, 0xffff_0000) };
+            let m = match (tb, imm) {
+                (true, 0) => Expr::bin(BinOp::Sar, m, Expr::c(31, 4), 4),
+                (_, 0) => m,
+                (true, k) => Expr::bin(BinOp::Sar, m, Expr::c(k as u64, 4), 4),
+                (false, k) => Expr::bin(BinOp::Shl, m, Expr::c(k as u64, 4), 4),
+            };
+            let v = Expr::bin(
+                BinOp::Or,
+                Expr::bin(BinOp::And, n, Expr::c(n_bits, 4), 4),
+                Expr::bin(BinOp::And, m, Expr::c(m_bits, 4), 4),
+                4,
+            );
+            return Some(vec![StmtKind::Assign(Loc::Reg(d as u8), v)]);
+        }
+        if let Some(s) = high_product(w, i.thumb) {
+            return Some(vec![s]);
+        }
+        if !i.thumb
+            && let Some(h) = crate::disasm::arm32::half_multiply(w)
+        {
+            let half = |r: u8, top: bool| {
+                if top {
+                    Expr::bin(BinOp::Sar, Expr::reg(r), Expr::c(16, 4), 4)
+                } else {
+                    Expr::sext(Expr::trunc(Expr::reg(r), 2), 2, 4)
+                }
+            };
+            let m = half(h.m, h.m_top);
+            let p = match h.n_top {
+                Some(t) => Expr::bin(BinOp::Mul, half(h.n, t), m, 4),
+                // (The product's upper 32 of 48 bits.)
+                None => {
+                    let p = Expr::bin(BinOp::Mul, Expr::sext(Expr::reg(h.n), 4, 8), Expr::sext(m, 4, 8), 8);
+                    Expr::trunc(Expr::bin(BinOp::Shr, p, Expr::c(16, 8), 8), 4)
+                }
+            };
+            let v = match h.a {
+                Some(a) => Expr::bin(BinOp::Add, Expr::reg(a), p, 4),
+                None => p,
+            };
+            return Some(vec![StmtKind::Assign(Loc::Reg(h.d), v)]);
+        }
         if !i.thumb && is_media(w) {
             let r = |lo: u32| (w >> lo & 15) as u8;
             let (rd, rn, rm) = (r(12), r(16), r(0));
@@ -1861,7 +1964,35 @@ impl<'a> Lifter<'a> {
         if is_vfp(w, i.thumb) {
             return self.vfp(i, pc);
         }
-        None
+        // (A constant or a whole register put in NEON's d and q registers:
+        // clang clears a `double` with `vmov.i32 d0, #0`. Change 1004.)
+        match crate::disasm::arm32::neon(w, i.thumb)? {
+            crate::disasm::arm32::Neon::Const { d, n, value, .. } => {
+                let v = f64::from_bits(value);
+                for k in 0..n {
+                    let e = if v.is_nan() {
+                        Expr::Bits(Box::new(Expr::Const(value, 8)), 8, true)
+                    } else {
+                        Expr::FConst(v, 8)
+                    };
+                    out.push(StmtKind::Assign(Loc::Reg(D0 + d + k), e));
+                }
+            }
+            crate::disasm::arm32::Neon::Or { d, a, b, n } => {
+                let whole = |r: u8| Expr::Bits(Box::new(Expr::reg(D0 + r)), 8, true);
+                let bits = |r: u8| Expr::Bits(Box::new(Expr::reg(D0 + r)), 8, false);
+                for k in 0..n {
+                    let e = if a == b {
+                        whole(a + k)
+                    } else {
+                        let or = Expr::bin(BinOp::Or, bits(a + k), bits(b + k), 8);
+                        Expr::Bits(Box::new(or), 8, true)
+                    };
+                    out.push(StmtKind::Assign(Loc::Reg(D0 + d + k), e));
+                }
+            }
+        }
+        Some(out)
     }
 
     fn vfp(&mut self, i: &Insn, pc: u64) -> Option<Vec<StmtKind>> {
@@ -2293,6 +2424,22 @@ pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
     let addrs: Vec<u64> = d.insns.keys().copied().collect();
     // (Instructions taken into a conditional block with the one before.)
     let mut taken_to = 0u64;
+    // Constants registers were given under a condition whose flags are
+    // still those: what the next instruction under the same one reads
+    // (`ldrgt r3, [pc, #16]; addgt r3, pc, r3`, a function's address:
+    // SQLite's `sqlite3_wal_autocheckpoint`; each a choice of its own, the
+    // address had been put together by the code, `(char*)&f + 24 + r3`).
+    // Change 976, `KIRE_SELECT_SAME_KEEP`.
+    let mut chosen: Vec<(ConditionCode, Loc, Expr)> = Vec::new();
+    let targets: crate::hmap::HashSet<u64> = d
+        .insns
+        .iter()
+        .filter_map(|(&a, i)| match flow(i, a) {
+            Flow::Jump(t) | Flow::Call(t) => Some(t),
+            _ => None,
+        })
+        .chain(d.tables.values().flatten().copied())
+        .collect();
     for (k, &a) in addrs.iter().enumerate() {
         if a < taken_to {
             continue;
@@ -2303,6 +2450,11 @@ pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
         if blocks.starts_at(a, &d.leaders) {
             blocks.start(a, true);
             lifter.block_start();
+        }
+        // (A block of its own starts at each such instruction; only where
+        // something else leads is what was chosen before not known.)
+        if targets.contains(&a) || k == 0 || !matches!(flow(&d.insns[&addrs[k - 1]], addrs[k - 1]), Flow::Next) {
+            chosen.clear();
         }
         let saved = d.saves.get(&a).map(|r| StmtKind::Assign(TABLE_INDEX, Expr::reg(*r)));
         let mut kinds = if let Some(targets) = d.tables.get(&a) {
@@ -2319,6 +2471,34 @@ pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
             kinds.insert(0, s);
         }
         let noreturn = matches!(flow(i, a), Flow::Call(t) if noreturn_call(t, ctx));
+        if i.cond != ConditionCode::AL && !i.it && !crate::switches::on("KIRE_SELECT_SAME_KEEP") {
+            for s in &mut kinds {
+                if let StmtKind::Assign(_, e) = s
+                    && chosen.iter().any(|(c, l, _)| *c == i.cond && e.count_loc(*l) > 0)
+                {
+                    for (_, l, v) in chosen.iter().filter(|(c, ..)| *c == i.cond) {
+                        *e = std::mem::replace(e, Expr::Const(0, 4)).subst(*l, v);
+                    }
+                    *e = super::simplify::simplify(std::mem::replace(e, Expr::Const(0, 4)));
+                }
+            }
+        }
+        // (What it writes isn't what it was; new flags, and none is.)
+        for s in &kinds {
+            match s {
+                StmtKind::Assign(Loc::Flags | LOW_A | LOW_B, _) => chosen.clear(),
+                StmtKind::Assign(l, _) => chosen.retain(|(_, x, _)| x != l),
+                StmtKind::Store(..) | StmtKind::Nop => {}
+                _ => chosen.clear(),
+            }
+        }
+        if i.cond != ConditionCode::AL && !i.it {
+            for s in &kinds {
+                if let StmtKind::Assign(l, e @ (Expr::Const(..) | Expr::Global(_))) = s {
+                    chosen.push((i.cond, *l, e.clone()));
+                }
+            }
+        }
         if i.cond != ConditionCode::AL && !i.it {
             let cond = lifter.cond(i.cond);
             // Writes registers only: a choice for each. (The flags too: a

@@ -3261,7 +3261,24 @@ pub fn recover_with(
     // function (by address) with a parameter of it, or what holds it.
     let mut names: Vec<(usize, String, String)> = Vec::new();
     let mut taken: HashSet<String> = HashSet::default();
-    let fname = |f: u64| name_of(f).unwrap_or_else(|| format!("sub_{f:x}"));
+    let fname = |f: u64| match name_of(f) {
+        Some(n) if n.starts_with("_R") || n.starts_with("_ZN") => {
+            let d = crate::symbols::demangle(&n);
+            let base = match d.rsplit_once("::h") {
+                Some((b, h)) if h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit()) => b,
+                _ => d.as_str(),
+            };
+            let leaf = base.rsplit("::").next().unwrap_or(base);
+            let clean = ident(leaf);
+            if clean.is_empty() {
+                format!("sub_{f:x}")
+            } else {
+                clean
+            }
+        }
+        Some(n) => n,
+        None => format!("sub_{f:x}"),
+    };
     let mut want = |c: usize, base: String, _anchor: &str, types: &mut HashMap<usize, String>| {
         if types.contains_key(&c) {
             return None;
