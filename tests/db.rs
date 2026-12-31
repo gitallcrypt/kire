@@ -569,7 +569,7 @@ fn functions_elf_macho_and_objects() {
     let o = Project::new("fn-obj");
     o.run(&["add", &fx("dbobj/main.o"), &fx("dbobj/libab.a")]);
     let calls = o.run(&["calls", "main.o", "main"]);
-    assert_has(&calls, "api => libab.a(a.o)!api @ 0");
+    assert_has(&calls, "api => libab.a(a.o)!api @ 10000");
     assert_has(&calls, "missing_fn => not resolved");
 }
 
@@ -620,6 +620,126 @@ fn thumb_function_pointers_are_the_functions() {
     let (ok, out, err) = old.try_run_env(&["export-c", "armpic-thumb"], &env);
     assert!(ok, "{err}");
     assert!(out.contains("(char*)&sub_5e0 + 1"), "{out}");
+}
+
+#[test]
+fn a_cpp_library_calls_its_own_functions_and_virtual_methods() {
+    // ownlib.cpp (change 1042): a shared library's own exports called
+    // through its import table, by their names and prototypes; a hidden
+    // result beside a parameter called `result`; a virtual method's hidden
+    // result, its pair of registers.
+    let p = Project::new("ownlib");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/ownlib.so")]);
+    let c = p.run(&["export-c", "ownlib.so"]);
+    assert_has(&c, "store__Status__Status(returned, 2, \"no path\");");
+    assert_has(&c, "store__Status__Status(&t, n_2, \"finished\");");
+    assert_has(&c, "struct store__Status* returned, struct store__Env* this, char* path, struct store__File** result)");
+    assert_has(&c, "file->vtbl->sync(&s, file);");
+    assert_has(&c, "ret1 = file->vtbl->name(file);");
+    // The destructor that frees too, which debug information leaves out.
+    assert_has(&c, "file->vtbl->delete_File(file);");
+    // (An object in an unnamed namespace by its symbol, not cut to
+    // `store::`.)
+    assert_has(&c, "&_ZN5store12_GLOBAL__N_1L5stepsE");
+    let old = Project::new("ownlib0");
+    let env = [("KIRE_OWN_IMPORTS_OFF", "1"), ("KIRE_HIDDEN_RESULT_NAME_KEPT", "1")];
+    let (ok, _, err) = old.try_run_env(&["add", "--no-deps", "--no-guess-names", &fx("decompile/ownlib.so")], &env);
+    assert!(ok, "{err}");
+    let (ok, out, err) = old.try_run_env(&["export-c", "ownlib.so"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("_ZN5store6StatusC1EiPKc(result, 2, \"no path\");"), "{out}");
+}
+
+#[test]
+fn classes_of_one_name_in_two_functions() {
+    // ownclass.cpp (change 1044): `struct State` in two functions, each
+    // named by its own; and the hidden pointer to a result beside a
+    // parameter moved to its register.
+    let p = Project::new("ownclass");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/ownclass.so")]);
+    let c = p.run(&["export-c", "ownclass.so"]);
+    assert_has(&c, "    struct store__Table__find__State state;");
+    assert_has(&c, "    struct store__Table__total__State state;");
+    assert_has(&c, "    struct store__Table__total__State* s;");
+    assert_has(&c, "    state.found = 0;");
+    assert_has(&c, "    return state.sum;");
+    assert_has(&c, "    result->state = 0;\n    return result;");
+    let old = Project::new("ownclass0");
+    let env = [("KIRE_FUNCTION_TYPES_BARE", "1"), ("KIRE_HIDDEN_RESULT_A_VARIABLE", "1")];
+    let (ok, _, err) = old.try_run_env(&["add", "--no-deps", "--no-guess-names", &fx("decompile/ownclass.so")], &env);
+    assert!(ok, "{err}");
+    let (ok, out, err) = old.try_run_env(&["export-c", "ownclass.so"], &env);
+    assert!(ok, "{err}");
+    assert!(out.contains("*(int8_t*)((char*)&state + 4) = 0;"), "{out}");
+    assert!(out.contains("path_2 = result;"), "{out}");
+}
+
+#[test]
+fn long_doubles_on_the_x87_stack() {
+    // longdouble.c (change 1045): 80-bit values in memory, on the stack of
+    // a call and in st(0), and a format's arguments in its order.
+    let p = Project::new("longdouble");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/longdouble.so")]);
+    let c = p.run(&["export-c", "longdouble.so"]);
+    assert!(!c.contains("__asm"), "{c}");
+    assert_has(&c, "    t->sum += v;");
+    assert_has(&c, "    return t->sum / (long double)count;");
+    assert_has(&c, " = strtold(s, &end);");
+    assert_has(&c, "fabsl(v) > 0xffffffffffffffffp16320L");
+    assert_has(&c, "\"%.17Lf\" : \"%.17Lg\", v);");
+    assert_has(&c, "return llroundl((long double)x);");
+    assert_has(&c, "\"%Lf %d %f %Lf\", x, 5, w, v) + 1;");
+    assert_has(&c, "__snprintf_chk(buf, n, 2, -1, fmt, v);");
+    assert_has(&c, "\"%g of %d\\n\", xmm0, n);");
+    let old = [("KIRE_LONG_DOUBLE_OFF", "1"), ("KIRE_FORMAT_ORDER_OFF", "1")];
+    let (ok, out, err) = p.try_run_env(&["export-c", "longdouble.so"], &old);
+    assert!(ok, "{err}");
+    assert!(out.contains("__asm(\"fld st, tbyte ptr [rdi]\");"), "{out}");
+    assert!(out.contains("\"%g of %d\\n\", n, xmm0);"), "{out}");
+    // clang: `mov al, 1` alone, and strings without a conversion.
+    let p = Project::new("longdoublec");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/longdouble-clang.so")]);
+    let c = p.run(&["export-c", "longdouble-clang.so"]);
+    assert!(!c.contains("__asm"), "{c}");
+    assert_has(&c, "return snprintf(buf, n, v > 0.0 ? \"inf\" : \"-inf\");");
+    assert_has(&c, "printf(\"%g of %d\\n\", xmm0, n);");
+}
+
+#[test]
+fn arm_flags_read_later_pool_halves_and_pairs_from_pointers() {
+    // flags32.s (change 1046): `-x` for a negative `x`, whose compare's
+    // flags are read after a `movs`; a `double` stored by its halves; both
+    // halves of what a pointer's function gives.
+    let p = Project::new("flags32");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/flags32")]);
+    let c = p.run(&["export-c", "flags32"]);
+    assert_has(&c, "0.0 > a2 ? (int32_t)(__f64_bits(a2) >> 32) ^ 0x80000000");
+    assert_has(&c, "a1->f_0 = 0xffc00000;\n    a1->f_4 = 0x41dfffff;");
+    assert_has(&c, "(uint32_t)(pair_ >> 32);");
+    let old = [("KIRE_A32_FLAGS_AT_VCMP", "1"), ("KIRE_A32_POOL_WORDS_OFF", "1"), ("KIRE_PAIR_READ_UNSAID", "1")];
+    let (ok, out, err) = p.try_run_env(&["export-c", "flags32"], &old);
+    assert!(ok, "{err}");
+    assert!(!out.contains("^ 0x80000000"), "{out}");
+    assert!(out.contains("*(int32_t*)((char*)&costs + 12);"), "{out}");
+}
+
+#[test]
+fn a_pointer_compared_with_a_function_is_called_as_it() {
+    // ownlib.cpp's Layer (change 1043): GCC's row of guesses at a virtual
+    // method; the pointer called was compared with `Layer::fetch`, which
+    // says what it takes and gives. On AArch64 its result goes where x8
+    // says, which nothing else does.
+    let p = Project::new("ownliba64");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/ownlib-arm64.so")]);
+    let c = p.run(&["export-c", "ownlib-arm64.so"]);
+    assert_has(&c, "*(struct store__Status*)result = ((struct store__Status (*)())x2)(x0_2, to);");
+    // (And the last one, called without a comparison.)
+    assert_has(&c, "((struct store__Status (*)())*(int64_t*)(*(int64_t*)x0_3 + 16))(x0_3, to);");
+    // (Two registers.)
+    assert_has(&c, "return ((struct store__Slice (*)())x2)(x0);");
+    let (ok, out, err) = p.try_run_env(&["export-c", "ownlib-arm64.so"], &[("KIRE_COMPARED_CALLEE_OFF", "1")]);
+    assert!(ok, "{err}");
+    assert!(out.contains("((int64_t (*)())x2)(x0_2);"), "{out}");
 }
 
 #[test]
@@ -799,7 +919,9 @@ fn an_x86_function_that_only_jumps_over_its_padding_is_a_thunk() {
     let fns = objdump(&["--functions", &fx("decompile/pushes32.exe")]);
     assert!(fns.lines().any(|l| l.starts_with("004133f0        5 ")), "{fns}");
     assert!(fns.lines().any(|l| l.starts_with("00413400 ") && l.contains("__ftoi2")), "{fns}");
-    let off = objdump_env(&["--functions", &fx("decompile/pushes32.exe")], &[("KIRE_X86_PADDED_THUNK_OFF", "1")]);
+    // (A long jump by so few bytes says so too, change 1054.)
+    let off = [("KIRE_X86_PADDED_THUNK_OFF", "1"), ("KIRE_LONG_JUMP_NEAR_OFF", "1")];
+    let off = objdump_env(&["--functions", &fx("decompile/pushes32.exe")], &off);
     assert!(off.lines().any(|l| l.starts_with("004133f0       8c ")), "{off}");
 }
 
@@ -1136,6 +1258,85 @@ fn projects_from_version_1_are_upgraded() {
     );
     let out = p.run(&["add", "--no-deps", &fx("hello")]);
     assert_has(&out, "unchanged, 13 functions found");
+}
+
+/// Change 1055: an object file is laid out as a program and its
+/// relocations applied before it is decompiled, so what it calls, reads and
+/// prints is named. part.c.
+#[test]
+fn object_files_decompiled_with_their_relocations() {
+    for file in ["part.o", "part_pic.o", "part_32.o", "part_a64.o"] {
+        let out = objdump(&["--decompile", &fx(&format!("objects/{file}"))]);
+        for want in [
+            "    other(3);\n",
+            "    if (verbose != 0) {",
+            "\"a %s of %d\\n\"",
+            "= items;",
+            "strcmp(",
+            "puts(\"four\")",
+            "count++;",
+            "case 5:",
+        ] {
+            // (`verbose` in a variable first, where it is returned.)
+            let want2 = if want.contains("verbose") { "= verbose;" } else { want };
+            assert!(out.contains(want) || out.contains(want2), "{file}, {want}: {out}");
+        }
+        assert!(!out.contains("while (true)"), "{file}: {out}");
+    }
+    // clang's table of strings by distance, change 1056.
+    let c = objdump(&["--decompile=show", &fx("objects/part_pic.o")]);
+    assert!(c.contains("// note: show_strings: \"file\", \"link\", \"folder\"\n"), "{c}");
+    assert!(c.contains("= show_strings[") && !c.contains("reltable"), "{c}");
+    // As it had been: a call of the next instruction.
+    let off = objdump_env(&["--decompile=h", &fx("objects/part_a64.o")], &[("KIRE_OBJECTS_AS_THEY_ARE", "1")]);
+    assert!(off.contains("while (true)"), "{off}");
+    // In a project: still an object, linked to the others there.
+    let o = Project::new("objectfiles");
+    o.run(&["add", &fx("objects/part.o")]);
+    let f = o.run(&["functions", "part.o"]);
+    assert!(f.contains("other -> other") && f.contains("size_of"), "{f}");
+}
+
+/// Change 1054: functions a stripped program hides. MSVC's code built for
+/// size has no padding between them, its x64 clean-up pieces are referred
+/// to by nothing, and a computed goto's labels aren't functions where no
+/// unwind data says so. starts32.s, starts64.s, labels.c.
+#[test]
+fn where_functions_start_without_padding_or_unwind_data() {
+    let found = |file: &str, off: &str| -> Vec<u64> {
+        let mut c = kire_cmd();
+        c.args(["--functions", &fx(&format!("starts/{file}"))]);
+        for o in off.split_whitespace() {
+            c.env(o, "1");
+        }
+        let out = c.output().expect("run kire");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| u64::from_str_radix(l.split(' ').next()?, 16).ok())
+            .collect()
+    };
+    // `_start`, `_worker`, `_make`, ..., `_fail`, in order.
+    let all: Vec<u64> = [0, 0x11, 0x1a, 0x24, 0x34, 0x39, 0x46, 0x53, 0x5d, 0x67, 0x7b, 0x83, 0x86]
+        .iter()
+        .map(|o| 0x401000 + o)
+        .collect();
+    assert_eq!(found("starts32.exe", ""), all);
+    for (off, missed) in [
+        ("KIRE_REF_AFTER_RET_OFF", 0x401011),
+        ("KIRE_LONG_JUMP_NEAR_OFF", 0x401024),
+        ("KIRE_METHOD_TABLES_OFF", 0x40105d),
+        ("KIRE_METHOD_TABLES_OFF KIRE_EH_PROLOG_START_OFF", 0x401067),
+    ] {
+        assert!(!found("starts32.exe", off).contains(&missed), "{off}");
+    }
+    let pieces = [0x14000103e, 0x14000104a];
+    let f = found("starts64.exe", "");
+    assert!(pieces.iter().all(|p| f.contains(p)), "{f:x?}");
+    assert!(!found("starts64.exe", "KIRE_CLEANUPS_NOT_FOUND").contains(&pieces[0]));
+    for (file, functions, labels) in [("labels", 10, 10), ("labels_a64", 10, 10)] {
+        assert_eq!(found(file, "").len(), functions, "{file}");
+        assert_eq!(found(file, "KIRE_LABEL_TABLES_OFF").len(), functions + labels, "{file}");
+    }
 }
 
 #[test]
@@ -2674,8 +2875,8 @@ fn remainders_of_a_sum_as_remainders() {
     // Fletcher-16: the sum kept in a copy while its register gets the
     // quotient, and the last remainder read after the loop.
     let d = decompiled("decompile/adler", "page_ok");
-    assert_has(&d, "eax = (uint32_t)edi % 255;");
-    assert_has(&d, "((uint32_t)edi % 255 << 8 | ecx)");
+    assert_has(&d, "eax = edi % 255;");
+    assert_has(&d, "(edi % 255 << 8 | ecx)");
     assert!(!d.contains("/ 255"), "{d}");
     // MSVC's form: `xor edx, edx` two instructions before its `div`.
     let d = decompiled("decompile/divzero.o", "adl2");
@@ -3139,6 +3340,200 @@ fn aarch64_switch_table_set_before_its_loop() {
 }
 
 #[test]
+fn aarch64_chains_of_float_compares_and_pools() {
+    // fccmp.s: Microsoft's `fccmpe` with N and C both set had stayed
+    // assembly, and what it tested was lost. Change 1058.
+    let c = objdump(&["--decompile", &fx("decompile/fccmp")]);
+    assert!(!c.contains("fccmpe") && !c.contains("__flags"), "{c}");
+    assert!(c.contains("return (float)a2 >= (float)a1 && (float)a4 >= (float)a3;"), "{c}");
+    // (A constant after the function is no code.)
+    assert!(!c.contains("bc.hi") && !c.contains("not reached"), "{c}");
+    let p = Project::new("fccmp-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/fccmp")]);
+    for (f, args, want) in [
+        ("both_le", ["1", "1", "2", "3"], 1),
+        ("both_le", ["1", "2", "3", "2"], 0),
+        ("both_le", ["2", "1", "1", "2"], 0),
+        ("both_lt", ["1", "2", "1", "2"], 1),
+        ("both_lt", ["1", "1", "1", "2"], 0),
+        ("both_lt", ["2", "1", "1", "2"], 0),
+        ("both_lt", ["1", "2", "2", "2"], 0),
+        ("between", ["2", "1", "2", "2"], 1),
+        ("between", ["1", "2", "3", "3"], 0),
+        ("between", ["3", "1", "2", "3"], 0),
+        ("between", ["2", "1", "3", "1"], 0),
+    ] {
+        let mut a = vec!["run", "fccmp", f];
+        a.extend(args);
+        assert_has(&p.run(&a), &format!("= {want} (0x{want})"));
+    }
+}
+
+#[test]
+fn a_byte_passed_and_returned_with_the_rest_of_its_register_left() {
+    // bytes64.s: `mov dl, 1` before a call and `mov al, 1` before a return,
+    // Microsoft's `bool`s. Change 1061.
+    let run = |off: &str| {
+        let mut c = kire_cmd();
+        c.args(["--decompile", &fx("decompile/bytes64")]);
+        if !off.is_empty() {
+            c.env(off, "1");
+        }
+        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+    };
+    let c = run("");
+    assert_has(&c, "int32_t ask(int32_t* a1)\n");
+    assert_has(&c, "return flag(a1, 1) + 1;");
+    assert_has(&c, "uint8_t start(int64_t* a1)\n");
+    assert!(!c.contains("& -256"), "{c}");
+    assert_has(&run("KIRE_BYTE_ARGS_WHOLE"), "return flag(a1, a2 & -256 | 1) + 1;");
+    assert_has(&run("KIRE_BOOL_RESULT_ALL_PATHS"), "& -256 | 1;");
+    // (`xor al, al`: `return 0;`. Change 1062.)
+    let check = &c[c.find("// check at").unwrap()..];
+    assert_has(check, "uint8_t check(int32_t* a1, int8_t a2)\n");
+    assert_has(check, "return 0;");
+    assert_has(&run("KIRE_BYTE_CLEARED_KEPT"), "return rax & -256;");
+}
+
+#[test]
+fn avx_low_lanes_and_the_rounding_cvtpd2dq() {
+    // avxlow.s: `vmovss xmm1, xmm0, xmm1`, `vcmpltsd` and `cvtpd2dq` of
+    // Microsoft's maths library. Change 1060.
+    let c = objdump(&["--decompile", &fx("decompile/avxlow")]);
+    assert!(c.contains("(double)a1 < (double)a2 ? -1 : 0"), "{c}");
+    assert!(c.contains("_mm_cvtpd_epi32((double)a1 * 0.5)"), "{c}");
+    let p = Project::new("avxlow");
+    p.run(&["add", "--no-deps", &fx("decompile/avxlow")]);
+    for (args, want) in [
+        (vec!["low_of", "0x1111222233334444", "0x5555666677778888"], "(0x1111222277778888)"),
+        (vec!["less", "1", "2"], "= -1 "),
+        (vec!["less", "2", "2"], "= 0 "),
+        (vec!["half", "5"], "= 2 "),
+        (vec!["half", "7"], "= 4 "),
+    ] {
+        let mut a = vec!["run", "avxlow"];
+        a.extend(args);
+        assert_has(&p.run(&a), want);
+    }
+}
+
+#[test]
+fn except_filters_are_in_their_brackets() {
+    // filters.c, by MSVC for three machines: a filter that is one
+    // expression is written in the `__except`. Change 1065.
+    for (file, access, logged, two) in [
+        ("eh/filters.exe", "1400010d0", "140001060", "140001000"),
+        ("eh/filters-x86.exe", "401170", "4010b0", "401000"),
+        ("eh/filters-arm64.exe", "140001108", "140001088", "140001008"),
+    ] {
+        let c = objdump(&["--decompile", &fx(file)]);
+        let one = |a: &str| {
+            let s = &c[c.find(&format!("\n// sub_{a} at")).unwrap()..];
+            s[..s.find("\n}").unwrap()].to_string()
+        };
+        assert_has(&one(access), "__except (_exception_code() == EXCEPTION_ACCESS_VIOLATION) {");
+        let l = one(logged);
+        assert_has(&l, "(_exception_code(), _exception_info(), ");
+        // (One `__try`, not another around keeping the value; the value
+        // returned.)
+        assert_eq!(l.matches("__try {").count(), 1, "{l}");
+        assert_has(&l, "return result;");
+        // More than an expression: by its name or address, its code apart.
+        assert_has(&one(two), "__except (filter ");
+        assert_has(&c, " += 3;\n    return g_");
+        // What the C library's start-up passes on, through ARM64's stubs too.
+        assert_has(&c, "__except (_seh_filter_exe(_exception_code(), _exception_info())) {");
+        assert!(!c.contains("__except_filter"), "{file}");
+    }
+    let c = objdump(&["--decompile", &fx("eh/filters-arm64.exe")]);
+    assert_has(&c, "_initterm_e(0x140002188, 0x1400021a0)");
+}
+
+#[test]
+fn arm64_windows_funclets_find_their_functions_variables() {
+    // funclets-arm64.exe, by MSVC: a clean-up piece reads its function's
+    // x29, a `__finally` block gets it as its second argument. Change 1063.
+    let c = objdump(&["--decompile", &fx("eh/funclets-arm64.exe")]);
+    let one = |a: &str| {
+        let s = &c[c.find(&format!("\n// sub_{a} at")).unwrap()..];
+        s[..s.find("\n}").unwrap()].to_string()
+    };
+    assert_has(&one("1400010a0"), "// an exception going through here runs: sub_140001028(&var_20);");
+    // (The second object's is `small_one`'s, folded into one: not that
+    // function's variable.)
+    let two = one("1400010f0");
+    assert_has(&two, "// an exception going through here runs: sub_140001028(&var_1c);");
+    assert_has(&two, "// an exception going through here runs: sub_140001028(&var_20);");
+    // The normal way out has a copy of its own.
+    assert_has(&one("140001048"), "if (_abnormal_termination()) {\n            sub_140001168(var_20);");
+    // Alone, a parameter, and no result.
+    let piece = one("140001250");
+    assert_has(&piece, "void sub_140001250(int64_t a1, int64_t a2)");
+    assert_has(&piece, "sub_140001028(a2 - 28);");
+}
+
+#[test]
+fn aarch64_fused_multiply_adds_are_rounded_once() {
+    // fma.s: a * a - c is 2^-54 fused, 0 as a multiply and a subtraction.
+    // Change 1064.
+    let (a, c) = ("0x3ff0000002000000", "0x3ff0000004000000");
+    let p = Project::new("fma-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/fma")]);
+    assert_has(&p.run(&["run", "fma", "nmsub", a, a, c]), "(0x3c90000000000000)");
+    assert_has(&p.run(&["run", "fma", "msub", a, a, c]), "(0xbc90000000000000)");
+    // C that compiles says so; the readable view is the source's.
+    let c = p.run(&["export-c", "fma"]);
+    assert_has(&c, "__fused_madd(-__bits_double(a1), __bits_double(a2), __bits_double(a3))");
+    assert_has(&c, "__bits_double(a1) * __bits_double(a2) + __bits_double(a3)");
+    let c = objdump(&["--decompile", &fx("decompile/fma")]);
+    assert!(!c.contains("__fused_madd"), "{c}");
+}
+
+#[test]
+fn what_the_corpus_at_1067_found() {
+    // worse.c: a plain `char` that is unsigned in the program, read before
+    // a pointer; eight-byte numbers over a struct with a gap; a `double`
+    // made negative by clang's `xorps`, not two `float`s. worse-thumb.s: a
+    // bit tested by shifting it into the sign, of a byte printed unsigned.
+    // Change 1068.
+    let p = Project::new("worse");
+    p.run(&["add", "--no-deps", &fx("decompile/worse.so")]);
+    let c = p.run(&["export-c", "worse.so"]);
+    assert_has(&c, "return (uint8_t)text[-1];");
+    assert!(!c.contains("s->at = 1;"), "{c}");
+    assert_has(&c, "r = -r;");
+    let c = objdump(&["--decompile=level", "--compilable", &fx("decompile/worse-thumb.o")]);
+    assert_has(&c, "if ((int32_t)((uint32_t)*(uint8_t*)(");
+    // The readable view has the struct's members.
+    let c = objdump(&["--decompile", &fx("decompile/worse.so")]);
+    assert!(!c.contains("_mm_xor_ps"), "{c}");
+}
+
+#[test]
+fn what_is_too_large_in_an_archive_is_said() {
+    // The limit's variable, change 1069: demo.jar's class over 2 KB.
+    let jar = fx("java/demo.jar");
+    let c = objdump_env(&["-x", &jar], &[("KIRE_MAX_JAR_ENTRY", "2K")]);
+    assert_has(&c, "(3 classes; left out: demo/Modern.class (over 2 KB; KIRE_MAX_JAR_ENTRY)):");
+    assert!(!objdump(&["-x", &jar]).contains("left out"));
+}
+
+#[test]
+fn aarch64_one_lane_of_several_registers() {
+    // lanes.s: `ld4 {v0.b, v1.b, v2.b, v3.b}[0], [x1], #4`, as in
+    // Microsoft's `memcpy`; what the registers held is no parameter.
+    // Change 1059.
+    let c = objdump(&["--decompile", &fx("decompile/lanes")]);
+    assert!(c.contains("void copy7(void* a1, void* a2)\n"), "{c}");
+    assert!(c.contains("vst1q_lane_u8(a1 + 3, v3, 0);") && !c.contains("ld4 {"), "{c}");
+    assert!(c.contains("copy7(&var_20, &var_30);"), "{c}");
+    let p = Project::new("lanes-a64");
+    p.run(&["add", "--no-deps", &fx("decompile/lanes")]);
+    assert_has(&p.run(&["run", "lanes", "swap", "0x1122334455667788"]), "(0x5566778811223344)");
+    assert_has(&p.run(&["run", "lanes", "seven", "0x1122334455667788"]), "(0x22334455667788)");
+}
+
+#[test]
 fn aarch64_trap_does_not_return() {
     // trapa64.c (item 7, change 949): clang's `brk #1` (gcc's is
     // `brk #0x3e8`) is `__builtin_trap()`, which doesn't come back; as
@@ -3153,6 +3548,11 @@ fn aarch64_trap_does_not_return() {
     assert!(!body.contains("__breakpoint"), "{body}");
     assert_has(&p.run(&["run", "trapa64", "checked", "--", "-3"]), "traps (`__builtin_trap()`)");
     assert_has(&p.run(&["run", "trapa64", "checked", "4"]), "= 8 (0x8)");
+    // Microsoft's trap after a function's last jump says nothing; one that
+    // is reached stays. Change 1057.
+    let c = objdump(&["--decompile=f", &fx("decompile/endtrap.o")]);
+    assert!(!c.contains("svc") && !c.contains("not reached"), "{c}");
+    assert_has(&objdump(&["--decompile=g", &fx("decompile/endtrap.o")]), "svc #0x3");
 }
 
 #[test]
@@ -3419,6 +3819,284 @@ fn cpp_standard_library_in_c_that_compiles() {
     let c = unit("_ZN3app6numberB5cxx11El", &[]);
     assert_has(&c, "((char*)&_ZTTNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE + 16)");
     let _ = std::fs::remove_dir_all(&units);
+}
+
+#[test]
+fn cpp_functions_in_two_parts_and_small_structs() {
+    // cppparts.cpp (change 1016), gcc's.
+    let units = std::env::temp_dir().join(format!("kire-cppparts-{}", std::process::id()));
+    std::fs::create_dir_all(&units).unwrap();
+    let project = |name: &str, off: &[(&str, &str)]| {
+        let p = Project::new(name);
+        let (ok, _, err) = p.try_run_env(&["add", "--no-deps", &fx("decompile/cppparts")], off);
+        assert!(ok, "{err}");
+        p
+    };
+    let unit = |p: &Project, f: &str, off: &[(&str, &str)]| {
+        let src = units.join("u.c");
+        let (ok, _, err) = p.try_run_env(&["recompile", "cppparts", f, "--source", src.to_str().unwrap()], off);
+        assert!(ok, "{err}");
+        let c = std::fs::read_to_string(&src).unwrap();
+        if off.is_empty()
+            && let Ok(o) = Command::new("clang").args(["-std=gnu17", "-fsyntax-only", "-w"]).arg(&src).output()
+        {
+            assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+        }
+        c
+    };
+    let p = project("cppparts", &[]);
+    // Its debug information says two ranges, no start; what it throws is
+    // in the other, `app::code.cold`.
+    let code = "_ZN3app4codeERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEi";
+    let c = unit(&p, code, &[]);
+    assert_has(&c, "int app__code(std__string* s, int most)\n{");
+    assert_has(&c, "(obj, \"empty\");");
+    assert!(!c.contains("(char*)app__code"), "{c}");
+    let off = [("KIRE_SPLIT_FUNCTIONS_UNREAD", "1"), ("KIRE_COLD_PARTS_AS_FUNCTIONS", "1")];
+    let c = unit(&project("cppparts-off", &off), code, &off);
+    assert_has(&c, "return ((int64_t (*)())((char*)app__code + 0x");
+    assert!(!c.contains("std__string* s"), "{c}");
+    // Structs of two registers.
+    let header = "_ZN3app6headerEPNS_3OutEPKcm";
+    assert_has(&unit(&p, header, &[]), "app__Out__write(o, (struct app__Text){\"name\", 4}, (struct app__Text){s, n});");
+    let c = unit(&p, header, &[("KIRE_STRUCT_WORDS_AS_ARRAY", "1")]);
+    assert_has(&c, "*(struct app__Text*)(uint64_t[2]){\"name\", 4}");
+    // Pointers to members, and a class's static one.
+    let c = unit(&p, "_ZN3app3useEPNS_5ShapeE", &[]);
+    assert_has(&c, "    int64_t op[2];\n    int64_t field;\n");
+    let c = unit(&p, "_ZN3app4seedEv", &[]);
+    assert_has(&c, "return _ZN3app6Config7currentE->seed;");
+    assert_has(&c, "extern app__Config* _ZN3app6Config7currentE;");
+    // Typedefs of a class of an anonymous namespace.
+    let widest = "_ZN3appL6widestERKSt6vectorINS_12_GLOBAL__N_16ColumnESaIS2_EE";
+    let c = unit(&p, widest, &[]);
+    assert!(!c.contains("::"), "{c}");
+    let c = unit(&p, widest, &[("KIRE_LOCAL_TYPE_NAMES_CUT", "1")]);
+    assert_has(&c, "::pointer");
+    let _ = std::fs::remove_dir_all(&units);
+}
+
+#[test]
+fn a_class_another_build_describes_has_its_members_types_declared() {
+    // tagged.cpp (change 1018), gcc's and clang's build in one project.
+    let p = Project::new("tagged");
+    let fxs = [fx("decompile/tagged-gcc"), fx("decompile/tagged-clang")];
+    p.run(&["add", "--no-deps", "--no-guess-names", &fxs[0], &fxs[1]]);
+    let dir = std::env::temp_dir().join(format!("kire-tagged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("u.c");
+    let args = ["recompile", "tagged-clang", "_Z7kind_ofPK6Traitsi", "--source", src.to_str().unwrap()];
+    let declared = "typedef struct lib__Place__Impl lib__Place__Impl;";
+    p.run(&args);
+    let c = std::fs::read_to_string(&src).unwrap();
+    assert_has(&c, declared);
+    assert_has(&c, "    lib__Place__Impl* impl;");
+    let (_, _, err) = p.try_run_env(&args, &[("KIRE_TAGGED_MEMBERS_UNDECLARED", "1")]);
+    let c = std::fs::read_to_string(&src).unwrap();
+    assert!(!c.contains(declared), "{err}\n{c}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_type_only_a_function_pointer_names_is_declared() {
+    // twosizes.c (change 1047): `void (*f)(int, Buffer_T**, long long*)`.
+    let p = Project::new("fnptrtype");
+    p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/twosizes.exe")]);
+    let dir = std::env::temp_dir().join(format!("kire-fnptrtype-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("u.c");
+    p.run(&["recompile", "twosizes.exe", "bind", "--source", src.to_str().unwrap()]);
+    let c = std::fs::read_to_string(&src).unwrap();
+    assert_has(&c, "typedef struct Buffer_T Buffer_T;");
+    assert!(!c.contains("extern int64_t Buffer_T;"), "{c}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn virtual_calls_and_library_classes_as_the_source_has_them() {
+    // cppvirtual.cpp (change 1017), gcc's.
+    let units = std::env::temp_dir().join(format!("kire-cppvirtual-{}", std::process::id()));
+    std::fs::create_dir_all(&units).unwrap();
+    for (name, abi) in [("cppvirtual", "x86-64"), ("cppvirtual-arm64", "arm64")] {
+        let p = Project::new(name);
+        let (ok, _, err) = p.try_run_env(&["add", "--no-deps", &fx(&format!("decompile/{name}"))], &[]);
+        assert!(ok, "{err}");
+        let unit = |f: &str, off: &[(&str, &str)]| {
+            let src = units.join("u.c");
+            let (ok, _, err) = p.try_run_env(&["recompile", name, f, "--source", src.to_str().unwrap()], off);
+            assert!(ok, "{err}");
+            let c = std::fs::read_to_string(&src).unwrap();
+            if off.is_empty()
+                && let Ok(o) = Command::new("clang").args(["-std=gnu17", "-fsyntax-only", "-w"]).arg(&src).output()
+            {
+                assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+            }
+            c
+        };
+        let off = [("KIRE_VIRTUAL_PROTOS_OFF", "1")];
+        // A struct of two registers, both of them; one returned so.
+        let fail = "_ZN3app4failEPNS_8SettingsENS_4TextE";
+        assert_has(&unit(fail, &[]), "s->vtbl->failed(s, why, 7);");
+        assert!(!unit(fail, &off).contains("failed(s, why, 7)"), "{abi}");
+        let header = "_ZN3app6headerERNS_6ReportEPKNS_8SettingsE";
+        let c = unit(header, &[]);
+        assert_has(&c, "struct app__Text (*name)();");
+        assert_has(&c, "= s->vtbl->name(s);");
+        assert!(!unit(header, &off).contains("vtbl->name(s)"), "{abi}");
+        // A class through memory, a `double`, a `bool`.
+        assert_has(&unit("_ZN3app6lengthERKNS_8SettingsE", &[]), "= s->vtbl->about(s);");
+        let c = unit("_ZN3app5shownERKNS_8SettingsEd", &[]);
+        assert_has(&c, "double (*least)();");
+        assert_has(&c, "uint8_t (*quiet)();");
+        // A library function's arguments, its own parameters still in place.
+        let ended = "_ZN3app5endedERSoc";
+        let c = unit(ended, &[]);
+        assert!(c.contains("_ZNSo3putEc(o, "), "{abi}: {c}");
+        // What a vector's first pointer is behind its empty allocator.
+        let total = "_ZN3app5totalERKNS_6ReportE";
+        assert_has(&unit(total, &[]), "_M_start");
+        assert!(!unit(total, &[("KIRE_EMPTY_BASES_FIRST", "1")]).contains("_M_start)"), "{abi}");
+    }
+    let _ = std::fs::remove_dir_all(&units);
+    // The readable view.
+    let out = objdump(&[&fx("decompile/cppvirtual"), "--decompile=total", "-C"]);
+    assert_has(&out, "= r->all._M_impl._M_start;");
+    assert_has(&out, "app::Settings** ");
+    let out = objdump(&[&fx("decompile/cppvirtual"), "--decompile=shorter", "-C"]);
+    assert_has(&out, "= \"\";");
+    let out = objdump(&[&fx("decompile/cppvirtual"), "--decompile=length", "-C"]);
+    assert_has(&out, " = s->about();");
+    assert!(!out.contains("*(std::string*)&"), "{out}");
+}
+
+#[test]
+fn the_librarys_inlined_code_as_the_source_has_it() {
+    // cppstrings.cpp (changes 1019, 1020), gcc's and clang's.
+    let view = |name: &str, f: &str, off: &[(&str, &str)]| {
+        objdump_env(&[&fx(&format!("decompile/{name}")), &format!("--decompile={f}"), "-C"], off)
+    };
+    let kept = [("KIRE_INLINED_LIBRARY_KEPT", "1")];
+    let calls = [("KIRE_OPERATORS_AS_CALLS", "1")];
+    for name in ["cppstrings", "cppstrings-arm64", "cppstrings-clang"] {
+        // Made from text, long and short; freed.
+        let c = view(name, "named", &[]);
+        assert_has(&c, "    s = \"the name of a thing that is long\";");
+        assert_has(&c, "    o << s;\n    s.~string();\n    return;");
+        let c = view(name, "named", &calls);
+        assert_has(&c, "std::string::string(&s, \"the name of a thing that is long\");");
+        assert_has(&c, "std::operator<<(o, &s);\n    std::string::~string(&s);\n    return;");
+        let c = view(name, "brief", &[]);
+        assert_has(&c, "    s = \"option\";");
+        assert_has(&c, "    o << s << '\\n';\n    s.~string();");
+        // Copied: its four branches are one line.
+        let c = view(name, "copied", &[]);
+        assert_has(&c, "    s = from;");
+        assert!(!c.contains("_M_create") && !c.contains("if ("), "{c}");
+        let c = view(name, "copied", &kept);
+        assert!(c.contains("_M_create") && !c.contains("s = from"), "{c}");
+        // Longer than the string itself holds, its characters in pieces.
+        let c = view(name, "about", &calls);
+        assert_has(&c, "std::string::string(result, \"a longer text than fits in the string itself\");");
+        // Empty ones, in a function that calls nothing.
+        let c = view(name, "Log::Log", &[]);
+        assert_has(&c, "    this->head = \"\";\n    this->body = \"\";\n    this->lines = 0;");
+        // What the stream is told.
+        let c = view(name, "table", &calls);
+        for said in ["std::setw(16)", "std::left", "\"count: \"", "std::hex"] {
+            assert_has(&c, &format!("std::operator<<(o, {said});"));
+        }
+        assert_has(&c, "    std::ostream::operator<<(o, n);\n    return;");
+        let c = view(name, "table", &[]);
+        assert_has(&c, " << \"count: \" << n << '\\n';\n    o << std::hex << n;\n    return;");
+        assert!(!view(name, "table", &kept).contains("std::hex"));
+        // A string made only to be written: where it is written.
+        let c = view(name, "app::report", &[]);
+        let own = &c[c.find("void app::report(std::ostream& o").unwrap()..];
+        assert_has(own, "    o << \"[started name='\" << app::escaped(name) << \"']\\n\" << std::flush;\n    return;\n}");
+        assert!(!own.contains("~string"), "{c}");
+        let c = view(name, "report", &calls);
+        assert_has(&c, " = app::escaped(name);");
+        assert_has(&c, "std::string::~string(&");
+    }
+    // C that compiles says what the machine does.
+    let p = Project::new("cppstrings");
+    let (ok, _, err) = p.try_run_env(&["add", "--no-deps", &fx("decompile/cppstrings")], &[]);
+    assert!(ok, "{err}");
+    let src = p.dir.join("u.c");
+    let unit = |off: &[(&str, &str)]| {
+        let f = "_ZN3app6copiedERNS_3LogERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE";
+        let (ok, _, err) = p.try_run_env(&["recompile", "cppstrings", f, "--source", src.to_str().unwrap()], off);
+        assert!(ok, "{err}");
+        std::fs::read_to_string(&src).unwrap()
+    };
+    let c = unit(&[]);
+    assert_has(&c, "_M_create");
+    assert_eq!(c, unit(&kept));
+}
+
+#[test]
+fn a_loop_from_the_first_instruction_and_a_callee_with_two_results() {
+    // entryloop.c (change 1021), clang's, stripped.
+    let p = Project::new("entryloop");
+    let (ok, _, err) = p.try_run_env(&["add", "--no-deps", &fx("decompile/entryloop")], &[]);
+    assert!(ok, "{err}");
+    let src = p.dir.join("u.c");
+    let unit = |f: &str, off: &[(&str, &str)]| {
+        let (ok, _, err) = p.try_run_env(&["recompile", "entryloop", f, "--source", src.to_str().unwrap()], off);
+        assert!(ok, "{err}");
+        std::fs::read_to_string(&src).unwrap()
+    };
+    // `n = n->up` in a loop the function starts with.
+    let c = unit("0x1150", &[]);
+    assert_has(&c, "while (a1->f_10 != 2) {\n        a1->f_10 = 2;\n        a1 = a1->f_8;");
+    assert!(!unit("0x1150", &[("KIRE_ENTRY_IN_LOOP", "1")]).contains("a1 = a1->f_8;"));
+    // The second result read is the callee's second, not the first's sign.
+    let c = unit("0x11a0", &[]);
+    assert_has(&c, "unsigned __int128 pair_ = sub_1170(");
+    assert_has(&c, "unsigned __int128 sub_1170();");
+    assert_has(&unit("0x11a0", &[("KIRE_PAIR_CALLEES_AS_ONE", "1")]), "int64_t sub_1170();");
+}
+
+#[test]
+fn blocks_a_goto_reaches_after_a_catchs_code_have_their_labels() {
+    // catchgoto.cpp (change 1022), clang's.
+    let p = Project::new("catchgoto");
+    let (ok, _, err) = p.try_run_env(&["add", "--no-deps", &fx("decompile/catchgoto")], &[]);
+    assert!(ok, "{err}");
+    let src = p.dir.join("u.c");
+    let unlabelled = |off: &[(&str, &str)]| {
+        let f = "_Z9last_partPKclPl";
+        let (ok, _, err) = p.try_run_env(&["recompile", "catchgoto", f, "--source", src.to_str().unwrap()], off);
+        assert!(ok, "{err}");
+        let c = std::fs::read_to_string(&src).unwrap();
+        let to: Vec<&str> = c.split("goto ").skip(1).filter_map(|t| t.split(';').next()).filter(|t| t.starts_with("L_")).collect();
+        assert!(!to.is_empty(), "{c}");
+        to.into_iter().filter(|t| !c.contains(&format!("{t}:"))).count()
+    };
+    assert_eq!(unlabelled(&[]), 0);
+    assert!(unlabelled(&[("KIRE_GOTO_BLOCKS_IN_CATCH", "1")]) > 0);
+}
+
+#[test]
+fn a_stack_check_that_leaves_its_value_says_nothing_is_returned() {
+    // leftguard.c (change 1016), stripped: `said` is called only through a
+    // pointer, so no caller says it.
+    for (name, said, length) in [("leftguard", "0x11b0", "0x1200"), ("leftguard-arm64", "0x8e0", "0x954")] {
+        let off = [("KIRE_CHECK_LEAVES_NOTHING_OFF", "1")];
+        let head = |off: &[(&str, &str)], f: &str| {
+            let p = Project::new(if off.is_empty() { name } else { "leftguard-off" });
+            let (ok, _, err) = p.try_run_env(&["add", "--no-deps", &fx(&format!("decompile/{name}"))], off);
+            assert!(ok, "{err}");
+            let src = p.dir.join("u.c");
+            let (ok, _, err) = p.try_run_env(&["recompile", name, f, "--source", src.to_str().unwrap()], off);
+            assert!(ok, "{err}");
+            std::fs::read_to_string(&src).unwrap()
+        };
+        let sub = |f: &str| format!("sub_{}(int32_t a1)\n{{", &f[2..]);
+        assert_has(&head(&[], said), &format!("void {}", sub(said)));
+        assert_has(&head(&[], length), &format!("int32_t {}", sub(length)));
+        assert_has(&head(&off, said), &format!("int32_t {}", sub(said)));
+    }
 }
 
 #[test]
@@ -3920,7 +4598,7 @@ fn virtual_calls() {
     assert_has(&out, "d.base_Named.vptr = &zoo::Dog::vtable_32;");
     let out = decompiled("types/zoo.exe", "mainCRTStartup");
     assert_has(&out, "zoo::Dog d;                     // [sp-0x38]");
-    assert_has(&out, "d.base_Animal.vptr = &zoo::Dog::vtable;");
+    assert_has(&out, "d.vptr = &zoo::Dog::vtable;");
     assert_has(&out, "esi = ?describe@zoo@@YAHAEBVAnimal@1@@Z(&d);");
     // Stripped: classes from RTTI. A function in a vtable takes `this`, a
     // stack slot a vtable is stored in is an object of the class, and calls
@@ -3934,7 +4612,7 @@ fn virtual_calls() {
     assert_has(&out, "zoo::Dog var_88;                // [sp-0x88]");
     // Bases from RTTI where the class keeps their vtable pointers; a
     // virtual base where the vtable says a complete object has it.
-    assert_has(&out, "var_88.base_Animal.vptr = &zoo::Dog::vtable;");
+    assert_has(&out, "var_88.vptr = &zoo::Dog::vtable;");
     assert_has(&out, "var_58.base_Animal.vptr = &zoo::Bird::vtable_16;");
     assert_has(&out, "sub_1169(&var_58.base_Animal)");
     // A float constant copied with integer moves, where nothing types it.
@@ -4589,9 +5267,9 @@ fn decompile_constants_as_c_reads_them() {
     assert_has(&out, "fflush(stdout);");
     let out = decompiled("decompile/arith", "tell");
     assert_has(&out, ", stderr);");
-    // 16 bytes from a constant in memory: the constant.
+    // 16 bytes from a constant in memory: each member's part of it.
     let out = decompiled("decompile/arith", "sizes_init");
-    assert_has(&out, "__vec_u64x2(0x400, 0x0)");
+    assert_has(&out, "s->size = 1024;\n    s->n = 0;");
     // 8-bit arithmetic compared: at 8 bits (C would do it in `int`, where
     // 127 + 1 doesn't wrap).
     let out = decompiled("decompile/arith", "how");
@@ -4612,7 +5290,7 @@ fn decompile_constants_as_c_reads_them() {
         "double memreal.isra.0(const char* z, int32_t n, int8_t enc)",
     );
     let out = decompiled("decompile/arith", "mem_sum");
-    assert_has(&out, "memreal.isra.0(a->z, a->n, (uint8_t)a->enc)");
+    assert_has(&out, "memreal.isra.0(a->z, a->n, a->enc)");
     // A signed parameter shifted logically: unsigned first (`n >> 31` is
     // -1 for a negative `int`, the machine's `shr` 1).
     let out = decompiled("decompile/arith", "halves");
@@ -4785,9 +5463,9 @@ fn decompile_option() {
     // the vtable says a complete object has it; a double from the
     // constant pool.
     assert_has(&out, "class zoo::Dog d;               // [sp-0x88]");
-    assert_has(&out, "d.base_Animal.legs_ = 4;");
+    assert_has(&out, "d.legs_ = 4;");
     assert_has(&out, "ebx = zoo::describe(&d);");
-    assert_has(&out, "b.base_Animal.legs_ = 2;");
+    assert_has(&out, "b.legs_ = 2;");
     assert_has(&out, "zoo::describe(&b.base_Animal)");
     assert_has(&out, "b.wingspan = 30.0;");
     assert!(!out.contains("0x2058"), "{out}");
@@ -6806,13 +7484,13 @@ fn registers_split_into_variables() {
         h.to_str().unwrap(),
         &fx("decompile/structs-O2"),
     ]);
-    // Named after the struct they point to.
-    assert_has(&out, "    struct node* node_2;\n    struct node* node;\n");
+    // Named after the member it is loaded from, and the struct it points to.
+    assert_has(&out, "    struct node* head;\n    struct node* node;\n");
     // The copy rbx = rax merged: one variable.
     assert_has(&out, "    node = malloc(40);\n    node->value = ebp;");
     assert_has(&out, "eax_2 = ebp + ebp;");
-    assert_has(&out, "node_2 = to->head;");
-    assert_has(&out, "node->next = node_2;");
+    assert_has(&out, "head = to->head;");
+    assert_has(&out, "node->next = head;");
     // A call's result used once is written where it is used.
     let out = objdump(&["--decompile=report", &fx("decompile/structs-O2")]);
     // (The struct the whole program says a1 points to.)
@@ -7223,9 +7901,9 @@ fn decompile_structs_by_value() {
         assert_has(&out, "if (v.kind == 5) {");
         assert_has(&out, "free(v.ptr);");
         let out = decompiled(file, "main");
-        assert_has(&out, "val st1;");
-        assert_has(&out, "st3 = val_pair(st1, st2);");
-        assert_has(&out, "val_free(st2)");
+        assert_has(&out, "val ret1;");
+        assert_has(&out, "ret3 = val_pair(ret1, ret2);");
+        assert_has(&out, "val_free(ret2)");
     }
 }
 
@@ -7236,7 +7914,7 @@ fn decompile_narrow_indexes_and_rows() {
     // variable (zlib's `crc32_z` doubled in size with each step).
     let f = "decompile/narrowidx";
     let out = decompiled(f, "steps");
-    assert_has(&out, "crc_2 = (uint32_t)crc_2 >> 8 ^ table[(uint8_t)(crc_2 ^ p[3])];");
+    assert_has(&out, "crc_2 = crc_2 >> 8 ^ table[(uint8_t)(crc_2 ^ p[3])];");
     let out = decompiled(f, "tail");
     assert_has(&out, "table[(uint8_t)(*p_2 ^ crc_2)]");
     // The rows of an array of arrays, the first too.
@@ -7394,7 +8072,8 @@ fn decompile_what_the_batch_at_976_found() {
 fn types_declared_inside_functions() {
     // functypes.c (change 976): `struct Sublist` of the function's own is
     // given to C and its fields are named; `struct Pair`, which two
-    // functions declare differently, isn't taken for either.
+    // functions declare differently, is each one's own (change 1044;
+    // before, neither).
     let p = Project::new("functypes");
     p.run(&["add", "--no-deps", &fx("decompile/functypes")]);
     let c = p.run(&["export-c", "functypes"]);
@@ -7403,7 +8082,9 @@ fn types_declared_inside_functions() {
     let body = c.split("/* kire: merge */").nth(1).unwrap_or("");
     let body = &body[..body.find("\n}").unwrap_or(body.len())];
     assert!(body.contains("->nList") && body.contains("->aList"), "{body}");
-    assert!(!c.contains("double x;"), "{c}");
+    assert_has(&c, "struct first__Pair p[4];");
+    assert_has(&c, "struct second__Pair p[4];");
+    assert_has(&c, "struct second__Pair {\n    double x;\n}");
     assert_has(&c, "typedef vec_t_element vec_t[2];");
     assert_has(&c, "struct vec_t_element {");
 }
@@ -8733,7 +9414,7 @@ fn tables_of_structs_walked_and_indexed() {
     let c = compilable_source("rows", &["popped"], true);
     assert_has(&c[0], "s->top - (int64_t)n - 1");
     let c = compilable_source("rows-clang", &["weigh"], true);
-    assert_has(&c[0], "sizes[(int8_t)sil]");
+    assert_has(&c[0], "sizes[(int8_t)kind]");
 }
 
 #[test]
@@ -8791,7 +9472,9 @@ fn structs_by_value_on_arm() {
         assert_has(&c[2], "result.y = (a.y + b.y) * 0.5;");
         assert_has(&c[3], "middle((point){d0, d1}, (point){d9, 1.0});");
         assert_has(&c[4], "s.kind");
-        assert_has(&c[4], "* s.at[0]");
+        // (AArch64's `fmadd`, change 1064.)
+        let fused = c[4].contains("__fused_madd(") && c[4].contains("s.at[0], ");
+        assert!(if f == "byvalue-a64" { fused } else { c[4].contains("* s.at[0]") }, "{}", c[4]);
         assert!(!c[5].contains("return *"), "{}", c[5]);
     }
     // ARM's result through memory: what the hidden pointer points at.
@@ -9438,7 +10121,7 @@ fn declared_thiscall_enums_and_variables_by_shown_name() {
             tool(
                 4,
                 "set_variable",
-                json!({ "function_id": "loader_step", "var": "state", "name": "s" }),
+                json!({ "function_id": "loader_step", "var": "st", "name": "s" }),
             ),
             tool(
                 5,
@@ -9451,11 +10134,11 @@ fn declared_thiscall_enums_and_variables_by_shown_name() {
     let d = text(&r, 2);
     assert!(!d.contains("ecx is read before"), "{d}");
     for want in [
-        "state = self->st;",
-        "enum mode esi;",
-        "if (esi != TIME) {",
-        "state->mode = FLAGS;",
-        "state->mode = DONE;",
+        "st = self->st;",
+        "enum mode mode;",
+        "if (mode != TIME) {",
+        "st->mode = FLAGS;",
+        "st->mode = DONE;",
     ] {
         assert_has(&d, want);
     }
@@ -9662,17 +10345,19 @@ fn window_procedures_read_as_event_handlers() {
     let out = objdump(&["--decompile", &fx("gui/gui.exe")]);
     for want in [
         "LRESULT sub_401140(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)",
-        "if (msg == WM_TIMER) {",
-        "if (msg != WM_COMMAND) {",
-        "if (msg != WM_DESTROY) {",
+        // (MSVC's tests of the message, one after another, are the
+        // source's `switch` again: change 1049.)
+        "    switch (msg) {\n    case WM_DESTROY:\n",
+        "    case WM_COMMAND:\n",
+        "    case WM_TIMER:\n",
         "INT_PTR sub_4012b0(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)",
         "if (msg != WM_INITDIALOG) {",
         "void sub_401220(HWND hwnd, UINT msg, UINT_PTR id, DWORD time)",
         "+= id;",
         // Resource ids by what they are: the menu items the commands
         // are, the dialog and the string loaded.
-        "if (wparam_2 == 1003 /* menu \"&Help > &About...\" */) {",
-        "if (wparam_2 != 1001 /* menu \"&File > &Open...\" */) {",
+        "case 1003: /* menu \"&Help > &About...\" */\n",
+        "case 1001: /* menu \"&File > &Open...\" */\n",
         "101 /* dialog \"About GUI test\" */, hwnd, sub_4012b0, 0);",
         "2001 /* \"Open which database?\" */, text, 64);",
     ] {
@@ -10122,9 +10807,7 @@ fn msvc_gui_program_followed() {
         "401460: sub_401460 named ThreadProc",
         "4011d0: sub_4011d0 named EnumWindowsProc",
         "Window class \"MsvcGui\": MsvcGui_WndProc (registered in WinMain)",
-        // (WM_CREATE's thread is started by code it shares with the
-        // Count windows command, after the switch.)
-        "): SetTimer, CreateThread, CloseHandle\n",
+        "): SetTimer, CloseHandle, CreateThread\n",
         "    1001 menu \"&File > &Open...\" (line ",
         "): DialogBoxParamA\n",
         "    1002 menu \"&File > &Save\" (line ",
@@ -10771,7 +11454,7 @@ fn functions_by_ordinal_named_from_the_table() {
     assert!(!off.contains("XInputGetStateEx") && !off.contains("#23("), "{off}");
     let off = objdump_env(
         &["--decompile", &fx("lookup/ordinals.exe")],
-        &[("KIRE_ORDINAL_TABLE_OFF", "1"), ("KIRE_ORDINAL_NAMES_OFF", "1")],
+        &[("KIRE_ORDINAL_TABLE_OFF", "1"), ("KIRE_ORDINAL_MADE_NAMES_OFF", "1")],
     );
     assert_has(&off, "#23(");
 }
@@ -11183,7 +11866,7 @@ fn a_struct_used_as_a_number_is_its_bits() {
     let p = Project::new("structop");
     p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/structop")]);
     let c = p.run(&["export-c", "structop"]);
-    assert_has(&c, "((union { TIME s_; uint64_t i_; }){ (*c->now)(c->arg) }).i_ / 0x3b9aca00");
+    assert_has(&c, "((union { TIME s_; uint64_t i_; }){ (*c->now)(c->arg) }).i_ / 1000000000");
     // (By its member since change 1003.)
     assert_has(&c, "if (deadline.t == -1) {");
     let before = ("KIRE_STRUCT_FLOAT_PARTS_OFF", "1");
@@ -11233,10 +11916,15 @@ fn a_register_named_as_a_parameter_at_any_width_is_renamed() {
     // `ossl_rlayer_fatal`, 2 clang and 2 gcc first errors).
     let p = Project::new("regparam");
     p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/regparam")]);
+    // (`va_start` since change 1052, which has neither.)
     let c = p.run(&["export-c", "regparam"]);
+    assert!(c.contains("va_start(") && !c.contains("al_r"), "{c}");
+    let written = ("KIRE_VA_START_WRITTEN_OUT", "1");
+    let (ok, c, err) = p.try_run_env(&["export-c", "regparam"], &[written]);
+    assert!(ok, "{err}");
     assert_has(&c, "int8_t al_r = 0;");
     assert!(!c.contains("int8_t al = 0;"), "{c}");
-    let (ok, out, err) = p.try_run_env(&["export-c", "regparam"], &[("KIRE_REG_PARAM_WIDTHS_OFF", "1")]);
+    let (ok, out, err) = p.try_run_env(&["export-c", "regparam"], &[written, ("KIRE_REG_PARAM_WIDTHS_OFF", "1")]);
     assert!(ok, "{err}");
     assert!(out.contains("int8_t al = 0;"), "{out}");
 }
@@ -11393,8 +12081,10 @@ fn a_variable_isnt_named_after_a_struct_only_declared() {
     p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/opaquevar")]);
     let c = p.run(&["export-c", "opaquevar"]);
     assert!(!c.contains("stack_st_void* stack_st_void"), "{c}");
+    // (The member they are loaded from, since change 1033.)
+    assert_has(&c, "stack_st_void* sk;");
     // (737's rule names it so too: both off.)
-    let env = [("KIRE_OPAQUE_TYPE_VAR_NAME", "1"), ("KIRE_BARE_TYPE_VAR_NAME", "1"), ("KIRE_REGISTER_LOCALS_OFF", "1")];
+    let env = [("KIRE_OPAQUE_TYPE_VAR_NAME", "1"), ("KIRE_BARE_TYPE_VAR_NAME", "1"), ("KIRE_REGISTER_LOCALS_OFF", "1"), ("KIRE_MEMBER_NAMES_OFF", "1")];
     let (ok, out, err) = p.try_run_env(&["export-c", "opaquevar"], &env);
     assert!(ok, "{err}");
     assert!(out.contains("stack_st_void* stack_st_void;"), "{out}");
@@ -11445,8 +12135,14 @@ fn a_struct_result_jumped_on_through_a_pointer_is_the_struct() {
     let p = Project::new("structtail");
     p.run(&["add", "--no-deps", "--no-guess-names", &fx("decompile/structtail")]);
     let c = p.run(&["export-c", "structtail"]);
-    assert_has(&c, "return ((TIME (*)())rax)(c->arg);");
-    let (ok, out, err) = p.try_run_env(&["export-c", "structtail"], &[("KIRE_STRUCT_TAIL_PTR_OFF", "1")]);
+    // (By its type since change 1032, whose variable has the member's.)
+    assert_has(&c, "return (*now)(c->arg);");
+    let untyped = [("KIRE_FUNCTION_POINTER_VARS_OFF", "1"), ("KIRE_MEMBER_NAMES_OFF", "1")];
+    let (ok, out, err) = p.try_run_env(&["export-c", "structtail"], &untyped);
+    assert!(ok, "{err}");
+    assert_has(&out, "return ((TIME (*)())rax)(c->arg);");
+    let env = [untyped[0], untyped[1], ("KIRE_STRUCT_TAIL_PTR_OFF", "1")];
+    let (ok, out, err) = p.try_run_env(&["export-c", "structtail"], &env);
     assert!(ok, "{err}");
     assert!(out.contains("return ((int64_t (*)())rax)(c->arg);"), "{out}");
 }
@@ -11491,6 +12187,9 @@ fn an_address_below_a_stack_array_is_the_arrays() {
     let p = Project::new("arm-adrpc");
     p.run(&["add", "--no-deps", "--no-guess-names", &fx("arm/adrpc")]);
     let c = p.run(&["export-c", "adrpc"]);
+    // (Round numbers in decimal since change 1048.)
+    assert_has(&c, "return (ms + 43200000) / 86400000;");
+    let (_, c, _) = p.try_run_env(&["export-c", "adrpc"], &[("KIRE_ROUND_NUMBERS_HEX", "1")]);
     assert_has(&c, "return (ms + 0x2932e00) / 0x5265c00;");
     // otab.s: Thumb's table of offsets from its own start (`adr r2,
     // table; ldr.w ip, [r2, ip, lsl #2]; add r2, ip; bx r2`), its cases
@@ -12318,21 +13017,21 @@ fn a_struct_passed_on_the_stack_is_the_parameter() {
     assert_has(&c, " = *(__m128*)&in;");
     // A struct in two registers of which one is read after, and one
     // passed straight on.
-    assert_has(&c, "st1 = mk(3);");
+    assert_has(&c, "ret1 = mk(3);");
     assert_has(&c, "return use2(mk2(");
     // Change 969: one of 16 bytes with too few registers left, passed on
     // from its own variable, and made where the function's own came for a
     // call that is a jump.
     assert_has(&c, "val h1(void* st, val in, val a, val b)\n{");
-    assert_has(&c, "st1 = mk(kindof(b));\n        drop(a);\n        drop(b);");
-    assert_has(&c, "q.n = st1.n;\n    return h1(st, st3, st2, q);");
+    assert_has(&c, "ret1 = mk(kindof(b));\n        drop(a);\n        drop(b);");
+    assert_has(&c, "q.n = ret1.n;\n    return h1(st, ret3, ret2, q);");
     let (ok, out, err) = p.try_run_env(
         &["export-c", "stackstruct"],
         &[("KIRE_X64_STACK_STRUCT_ARGS_OFF", "1"), ("KIRE_STRUCT_RESULT_HALF_OFF", "1")],
     );
     assert!(ok, "{err}");
     assert!(out.contains("check(__unknown(\"/* struct */\"))"), "{out}");
-    assert!(out.contains("*(int64_t*)&st1 = mk(3);"), "{out}");
+    assert!(out.contains("*(int64_t*)&ret1 = mk(3);"), "{out}");
 }
 
 #[test]
@@ -12382,7 +13081,8 @@ fn floats_as_compilers_write_them_for_sse2() {
     assert_has(&c, "#define __bsr(x) ((int64_t)(sizeof(x) <= 4 ? 31 - ");
     // An unsigned variable's bits converted signed; a pointer to a function
     // that gives a `double`.
-    assert_has(&c, "xmm0 = ((double (*)())r13)(p, t, n);");
+    assert_has(&c, "double (*r13)(float*, float*, int);");
+    assert_has(&c, "xmm0 = (*r13)(p, t, n);");
     // A `float` in a register that is a `double` at other times.
     assert_has(&c, "xmm5_2 = down(a[3]);");
     assert_has(&c, "(double)((float)xmm4_3 + xmm5_2)");
@@ -12394,6 +13094,7 @@ fn floats_as_compilers_write_them_for_sse2() {
             ("KIRE_FLOAT_OPERAND_BITS", "1"),
             ("KIRE_FLOAT_LONG_DIGITS", "1"),
             ("KIRE_FLOAT_RESULT_PTR_OFF", "1"),
+            ("KIRE_FUNCTION_POINTER_VARS_OFF", "1"),
         ],
     );
     assert_has(&old, "    double xmm1;\n\n    if (n <= 0) {\n        return 0.0f;");
@@ -12447,4 +13148,27 @@ fn mingw_main_structs_and_tail_arguments() {
     assert_has(&out, "    __main();");
     assert_has(&out, "use(s, e, \"5\", &x)");
     assert_has(&out, "e = r;\n    res(l, t, a, b, e);");
+}
+
+#[test]
+fn an_empty_class_and_two_lanes_added_on_arm64() {
+    // classret.cpp (change 1031).
+    let c = compilable_source("classret-arm64", &["_ZN3StrC2EPKc", "_ZNK6Counts5totalEv"], false);
+    assert_has(&c[0], "(struct Tag){}");
+    assert_has(&c[1], "#define vpaddd_u64(v)");
+    // A parameter pack's parameters (change 1035).
+    let c = compilable_source("classret-arm64", &["_Z7lengthsIJR3StrS1_EEmRKS0_DpOT_"], false);
+    assert_has(&c[0], "(struct Str* first, struct Str* a2, struct Str* a3)");
+}
+
+#[test]
+fn names_that_are_types_and_structs_through_pointers() {
+    // servekit.c (changes 1039 and 1040).
+    let c = compilable_source("servekit", &["dict_used", "set_limits", "fire", "tau"], false);
+    assert_has(&c[0], "dict_used(dict* dict_, int how)");
+    assert_has(&c[1], "*(int64_t*)&pos_inf = 0x7ff0000000000000;");
+    assert_has(&c[2], "((int64_t (*)())callback)(&var_28, var_28, var_20, data);");
+    assert!(!c[3].contains("__lo_f64(x)"), "{}", c[3]);
+    let c = compilable_source("servekit-arm64", &["log_text"], false);
+    assert_has(&c[0], "fmt, *(va_list*)ap_2)");
 }

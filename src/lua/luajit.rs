@@ -221,7 +221,7 @@ pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
         };
 
         let code_offset = r.pos as u64;
-        let mut code = Vec::with_capacity(sizebc.min(1_000_000));
+        let mut code = Vec::with_capacity(sizebc.min(4096));
         for _ in 0..sizebc {
             code.push(r.u32()?);
         }
@@ -241,7 +241,7 @@ pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
 
         // GC constants are serialized from highest index down to 0, so we reverse
         // them to match LuaJIT's `KGC[d]` indexing (`sizekgc - 1 - d` -> `constants[d]`).
-        let mut kgc_rev: Vec<LuaConst> = Vec::with_capacity(sizekgc);
+        let mut kgc_rev: Vec<LuaConst> = Vec::with_capacity(sizekgc.min(4096));
         let mut children: Vec<LuaProto> = Vec::new();
         for _ in 0..sizekgc {
             let tp = r.uleb128()?;
@@ -310,7 +310,7 @@ pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
         }
         kgc_rev.reverse();
 
-        let mut lj_num_consts = Vec::with_capacity(sizekn);
+        let mut lj_num_consts = Vec::with_capacity(sizekn.min(4096));
         for _ in 0..sizekn {
             let (lo, is_num) = r.uleb128_33()?;
             if is_num {

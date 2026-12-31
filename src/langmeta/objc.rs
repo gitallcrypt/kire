@@ -29,8 +29,7 @@ impl Mem<'_, '_> {
         s.data.get(off..off.checked_add(len)?)
     }
     fn u32(&self, addr: u64) -> Option<u32> {
-        self.bytes(addr, 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        crate::util::bytes::u32_le(self.bytes(addr, 4)?, 0)
     }
     fn i32(&self, addr: u64) -> Option<i32> {
         self.u32(addr).map(|v| v as i32)
@@ -38,7 +37,7 @@ impl Mem<'_, '_> {
     /// A pointer: rebased in place, or a chained fixup (the target in the
     /// low bits). Binds (to other images) have no address here.
     fn ptr(&self, addr: u64) -> Option<u64> {
-        let raw = u64::from_le_bytes(self.bytes(addr, 8)?.try_into().unwrap());
+        let raw = crate::util::bytes::u64_le(self.bytes(addr, 8)?, 0)?;
         if raw == 0 {
             return None;
         }
@@ -191,4 +190,129 @@ pub fn methods(obj: &Obj) -> Vec<Method> {
         add('+', &full, m.ptr(cat + 24));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Arch, Obj, Section};
+    use std::borrow::Cow;
+    use std::sync::{Mutex, OnceLock};
+
+    fn make_section<'a>(name: &str, vma: u64, code: bool, data: Vec<u8>) -> Section<'a> {
+        let len = data.len() as u64;
+        Section {
+            index: None,
+            name: name.into(),
+            size: len,
+            header_size: len,
+            vma,
+            lma: vma,
+            file_off: 0,
+            align_pow: 3,
+            flags: Vec::new(),
+            contents: true,
+            alloc: true,
+            code,
+            data: Cow::Owned(data),
+        }
+    }
+
+    fn make_obj<'a>(sections: Vec<Section<'a>>) -> Obj<'a> {
+        Obj {
+            path: "synthetic.macho".into(),
+            data: &[],
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections,
+            bits64: true,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(true),
+            pdata: OnceLock::new(),
+            dotnet: OnceLock::new(),
+            jvm: OnceLock::new(),
+            lua: OnceLock::new(),
+            wasm: OnceLock::new(),
+            pyc: OnceLock::new(),
+            mips_got_calls: OnceLock::new(),
+            arm_code: Mutex::new(None),
+            machine: None,
+            format_name: "mach-o-arm64".into(),
+            arch_name: "aarch64".into(),
+            arch: Arch::Aarch64,
+            relocatable: false,
+        }
+    }
+
+    #[test]
+    fn decodes_objc_pointers_class_ro_and_classic_and_relative_method_lists() {
+        let base = 0x1_0000_0000u64;
+        let data_vma = base + 0x8000;
+        let mut buf = vec![0u8; 0x300];
+        let write_u64 = |b: &mut [u8], off: usize, v: u64| {
+            b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_cstr = |b: &mut [u8], off: usize, s: &[u8]| {
+            b[off..off + s.len()].copy_from_slice(s);
+            b[off + s.len()] = 0;
+        };
+
+        // Pointer decoding test slots at +0x00..+0x28
+        write_u64(&mut buf, 0x00, 0); // null -> None
+        write_u64(&mut buf, 0x08, (1u64 << 63) | (1u64 << 62) | 0x1234); // arm64e bind -> None
+        write_u64(&mut buf, 0x10, (1u64 << 63) | 0x4200); // arm64e auth rebase -> base + 0x4200
+        write_u64(&mut buf, 0x18, (0x5u64 << 40) | 0x1000); // chained fixup -> base + 0x1000
+        write_u64(&mut buf, 0x20, 0x1234_5678); // plain pointer
+
+        // Strings at +0x40..
+        write_cstr(&mut buf, 0x40, b"Dog");
+        write_cstr(&mut buf, 0x50, b"bark");
+        write_cstr(&mut buf, 0x60, b"sit:");
+
+        // Class at +0x80: data pointer at +32 (+0xa0) with low tag bit set -> class_ro at +0x100
+        write_u64(&mut buf, 0x80 + 32, (data_vma + 0x100) | 1);
+        // class_ro at +0x100: name at +24, baseMethods at +32
+        write_u64(&mut buf, 0x100 + 24, data_vma + 0x40);
+        write_u64(&mut buf, 0x100 + 32, data_vma + 0x140);
+
+        // Classic method_list_t at +0x140: entsize=24, count=1
+        write_u32(&mut buf, 0x140, 24);
+        write_u32(&mut buf, 0x144, 1);
+        write_u64(&mut buf, 0x148, data_vma + 0x50); // sel "bark"
+        write_u64(&mut buf, 0x158, base + 0x4000);   // imp
+
+        // Relative method_list_t at +0x180: flags = 0x8000_0000 | 12, count = 1
+        // Entry at +0x188: name_off -> selref at +0x1a0 -> "sit:", imp_off -> +0x200
+        write_u32(&mut buf, 0x180, 0x8000_0000 | 12);
+        write_u32(&mut buf, 0x184, 1);
+        write_u32(&mut buf, 0x188, (0x1a0i32 - 0x188i32) as u32); // name rel to e
+        write_u32(&mut buf, 0x190, (0x200i32 - 0x190i32) as u32); // imp rel to e+8
+        write_u64(&mut buf, 0x1a0, data_vma + 0x60);              // selref -> "sit:"
+
+        let obj = make_obj(vec![make_section("__DATA.__objc_data", data_vma, false, buf)]);
+        let m = Mem { obj: &obj, base };
+
+        assert_eq!(m.ptr(data_vma), None);
+        assert_eq!(m.ptr(data_vma + 0x08), None);
+        assert_eq!(m.ptr(data_vma + 0x10), Some(base + 0x4200));
+        assert_eq!(m.ptr(data_vma + 0x18), Some(base + 0x1000));
+        assert_eq!(m.ptr(data_vma + 0x20), Some(0x1234_5678));
+
+        let (cls_name, ml) = class_ro(&m, data_vma + 0x80).expect("class_ro");
+        assert_eq!(cls_name, "Dog");
+        assert_eq!(ml, Some(data_vma + 0x140));
+
+        let classic = methods_of(&m, data_vma + 0x140);
+        assert_eq!(classic, vec![("bark".into(), base + 0x4000)]);
+
+        let rel = methods_of(&m, data_vma + 0x180);
+        assert_eq!(rel, vec![("sit:".into(), data_vma + 0x200)]);
+
+        // Out-of-bounds / truncated reads must return empty/None without panicking.
+        assert!(methods_of(&m, data_vma + 0x2fc).is_empty());
+        assert!(class_ro(&m, data_vma + 0x2f0).is_none());
+    }
 }

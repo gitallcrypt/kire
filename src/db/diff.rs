@@ -1329,18 +1329,23 @@ pub fn facts_cli(conn: &Connection, binary: &str, generic: bool, out: &mut Strin
     Ok(())
 }
 
+pub struct CliOpts {
+    pub ignore_names: bool,
+    pub all: bool,
+    pub carry: bool,
+    pub carry_possible: bool,
+    pub as_json: bool,
+}
+
 /// `db diff A B`.
-#[allow(clippy::too_many_arguments)]
-pub fn cli(
-    conn: &Connection,
-    a: &str,
-    b: &str,
-    ignore_names: bool,
-    all: bool,
-    carry: bool,
-    carry_possible: bool,
-    as_json: bool,
-) -> Result<String, String> {
+pub fn cli(conn: &Connection, a: &str, b: &str, opts: &CliOpts) -> Result<String, String> {
+    let CliOpts {
+        ignore_names,
+        all,
+        carry,
+        carry_possible,
+        as_json,
+    } = *opts;
     let ba = super::query::one(conn, a)?;
     let bb = super::query::one(conn, b)?;
     let d = compare(load(conn, ba.id)?, load(conn, bb.id)?, ignore_names);

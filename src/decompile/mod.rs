@@ -38,6 +38,9 @@ pub mod dispatch;
 pub mod emit;
 pub mod emulate;
 mod implied;
+mod inlined;
+mod lanes;
+mod varargs;
 mod ir;
 mod lift;
 pub mod looked_up;
@@ -55,11 +58,14 @@ pub mod proto;
 mod recover;
 pub mod simplify;
 mod split;
+mod string_tables;
 pub(crate) mod ssa;
 pub mod structs;
 mod structure;
+mod trees;
 pub mod typing;
 mod unflatten;
+mod virtuals;
 pub mod vmir;
 mod x86;
 
@@ -103,6 +109,9 @@ pub(crate) type TypesMemo = std::sync::Arc<std::sync::Mutex<Option<std::sync::Ar
 pub struct Ctx<'a> {
     /// Bytes at a virtual address.
     pub read: std::sync::Arc<dyn Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync + 'a>,
+    /// A shared library's import entries (PLT) for functions of its own,
+    /// and where those are.
+    pub own_stubs: std::sync::Arc<HashMap<u64, u64>>,
     /// The import an import slot (IAT entry, GOT entry) is for.
     pub slot_name: std::sync::Arc<dyn Fn(u64) -> Option<String> + Send + Sync + 'a>,
     /// A GOT slot holding a data object's address (`stdout`): what it
@@ -176,6 +185,11 @@ pub struct Ctx<'a> {
     /// A 64-bit PE's image base: C that compiles names an address nothing
     /// else names from `__ImageBase` there (`exprs::image_address`).
     pub image_base64: Option<u64>,
+    /// 32-bit x86: where an ELF file's GOT starts (`got_relative`).
+    pub got: Vec<u64>,
+    /// An object file laid out by Kire: where the stubs of the functions it
+    /// only calls are (`objlink::laid_out`).
+    pub stub_area: Option<(u64, u64)>,
     /// A PE's Control Flow Guard pointers (check, dispatch; 0 for none):
     /// `guard_calls`.
     pub guard_ptrs: Option<(u64, u64)>,
@@ -273,6 +287,17 @@ pub struct Ctx<'a> {
     stand_ins: std::sync::Arc<std::sync::RwLock<HashMap<u64, u64>>>,
     /// Prototypes of the binary's functions (debug information).
     protos: std::cell::RefCell<HashMap<u64, proto::Proto>>,
+    /// The prototypes in classes' vtables, for the types they were made
+    /// with (`virtuals`), and those of the virtual calls of the function
+    /// at hand, by slot.
+    slot_protos: std::cell::RefCell<Option<(usize, std::sync::Arc<virtuals::SlotProtos>)>>,
+    vcalls: std::cell::RefCell<HashMap<i64, proto::Proto>>,
+    /// The code is made to be read, not to be run or compared: the library's
+    /// code put inline may be said by its name (`inlined`).
+    printing: std::cell::Cell<bool>,
+    /// Functions are named as C++ writes them (the command line's `-C`):
+    /// those reached through the import table too.
+    pub demangled: bool,
     /// C that compiles: the own names of 32-bit ARM's base-convention
     /// helpers it calls by address (`keep_base_abi_proto`).
     renamed_base_abi: std::cell::RefCell<HashMap<u64, String>>,
@@ -478,6 +503,7 @@ impl<'a> Ctx<'a> {
     pub fn fork(&self) -> Ctx<'a> {
         Ctx {
             read: self.read.clone(),
+            own_stubs: self.own_stubs.clone(),
             slot_name: self.slot_name.clone(),
             slot_data: self.slot_data.clone(),
             slot_init: self.slot_init.clone(),
@@ -507,6 +533,8 @@ impl<'a> Ctx<'a> {
             in_image: self.in_image.clone(),
             image_base64: self.image_base64,
             guard_ptrs: self.guard_ptrs,
+            got: self.got.clone(),
+            stub_area: self.stub_area,
             inside: self.inside.clone(),
             called: self.called.clone(),
             starts: self.starts.clone(),
@@ -535,6 +563,10 @@ impl<'a> Ctx<'a> {
             implied: self.implied.clone(),
             stand_ins: self.stand_ins.clone(),
             protos: std::cell::RefCell::new(self.protos.borrow().clone()),
+            slot_protos: std::cell::RefCell::new(self.slot_protos.borrow().clone()),
+            vcalls: Default::default(),
+            printing: Default::default(),
+            demangled: self.demangled,
             renamed_base_abi: std::cell::RefCell::new(self.renamed_base_abi.borrow().clone()),
             lifted: self.lifted.clone(),
             keep_lifted: std::cell::Cell::new(self.keep_lifted.get()),
@@ -904,7 +936,17 @@ impl<'a> Ctx<'a> {
                 proto::arm_base_abi_proto(name)
             };
         }
+        if !self.compilable.get()
+            && let Some(p) = inlined::said_proto(name)
+        {
+            return Some(p);
+        }
         let mut p = proto::library(name, self.ptr)?;
+        // (`long double`: on x86-64 Linux, where its values are read.)
+        let long = |t: &proto::CType| t.is_float() && t.size == 16;
+        if self.conv != Some(Conv::SysV) && (long(&p.ret) || p.params.iter().any(|x| long(&x.ty))) {
+            return None;
+        }
         if self.abi.wchar != 2 {
             p.ret.wide_chars(self.abi.wchar);
             p.params.iter_mut().for_each(|q| q.ty.wide_chars(self.abi.wchar));
@@ -969,7 +1011,8 @@ impl<'a> Ctx<'a> {
                     .init_proto(p)
                     .or_else(|| self.pointer_proto(p))
                     .or_else(|| self.slot_proto(p))
-                    .or_else(|| self.looked_up_var_proto(p)),
+                    .or_else(|| self.looked_up_var_proto(p))
+                    .or_else(|| self.vcall_proto(c)),
             },
         }
     }
@@ -1269,7 +1312,10 @@ fn cached_summary(obj: &Obj, ctx: &Ctx, t: u64, depth: u32) -> Option<passes::Su
     }
     // Mark as in progress (recursion).
     ctx.summaries.borrow_mut().insert((t, depth), None);
+    // (The virtual calls known are another function's: change 1017.)
+    let vcalls = ctx.vcalls.take();
     let s = summarize(obj, ctx, t, depth);
+    *ctx.vcalls.borrow_mut() = vcalls;
     ctx.summaries.borrow_mut().insert((t, depth), s.clone());
     s
 }
@@ -1296,10 +1342,50 @@ fn summarize(obj: &Obj, ctx: &Ctx, start: u64, depth: u32) -> Option<passes::Sum
     Some(s)
 }
 
+/// 32-bit x86's position-independent code reaches a table from the GOT,
+/// `mov eax, [ebx + eax*4 - 168]`: at its address, `names[k]`, not `(char*)
+/// &_GLOBAL_OFFSET_TABLE_ + k * 4 - 168`. (Not any global: `table[i - 1]` is
+/// `table + i*4 - 4`.) Change 1053, `KIRE_FROM_GOT_KEPT`.
+fn got_relative(f: &mut passes::Func, got: &[u64]) {
+    use ir::{BinOp, Expr};
+    if crate::switches::on("KIRE_FROM_GOT_KEPT") {
+        return;
+    }
+    // The GOT's start in a sum, and the numbers added to it.
+    fn split(e: &Expr, got: &[u64], base: &mut Option<u64>, off: &mut u64, rest: &mut Vec<Expr>) {
+        match e {
+            Expr::Bin(BinOp::Add, a, b, 4) => {
+                split(a, got, base, off, rest);
+                split(b, got, base, off, rest);
+            }
+            Expr::Global(g) if base.is_none() && got.contains(g) => *base = Some(*g),
+            Expr::Const(c, _) => *off = off.wrapping_add(*c),
+            e => rest.push(e.clone()),
+        }
+    }
+    for s in f.all_stmts_mut() {
+        s.map_exprs(&mut |e| {
+            e.map(&mut |x| {
+                if !matches!(x, Expr::Bin(BinOp::Add, .., 4)) {
+                    return x;
+                }
+                let (mut base, mut off, mut rest) = (None, 0u64, Vec::new());
+                split(&x, got, &mut base, &mut off, &mut rest);
+                let Some(g) = base.filter(|_| off != 0 && !rest.is_empty()) else { return x };
+                let at = Expr::Global(g.wrapping_add(off) & 0xffff_ffff);
+                rest.into_iter().fold(at, |a, b| Expr::bin(BinOp::Add, a, b, 4))
+            })
+        });
+    }
+}
+
 /// Is the code at `a` a stub that jumps through an import slot (a PLT
 /// entry: `jmp [rip+x]`, after `endbr64` and `bnd`; AArch64's `adrp, ldr,
 /// add, br x17`)?
 fn import_stub(ctx: &Ctx, a: u64) -> bool {
+    if ctx.stub_area.is_some_and(|(from, to)| (from..to).contains(&a)) {
+        return true;
+    }
     if ctx.arm32 && !crate::switches::on("KIRE_ARM32_PLT_STUB_OFF") {
         return arm32_plt_stub(ctx, a);
     }
@@ -1307,8 +1393,21 @@ fn import_stub(ctx: &Ctx, a: u64) -> bool {
         return false;
     };
     let mut b: &[u8] = &b;
-    if b.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) {
+    if b.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) || b.starts_with(&[0xf3, 0x0f, 0x1e, 0xfb]) {
         b = &b[4..];
+    }
+    // 32-bit x86: the slot by its address, `jmp [0x804c00c]`, or from the
+    // GOT's in ebx, `jmp [ebx+12]`, followed by the entry's number (`push
+    // 0`) or its padding. (Read as x86-64's, no slot was there, and an
+    // entry was a function that returns nothing.) Change 1053,
+    // `KIRE_X86_PLT_STUB_OFF`.
+    if ctx.x86 && ctx.ptr == 4 && !crate::switches::on("KIRE_X86_PLT_STUB_OFF") {
+        if b.starts_with(&[0xff, 0x25]) {
+            let slot = b.get(2..6).map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+            return slot.is_some_and(|d| (ctx.slot_name)(d.into()).is_some());
+        }
+        return b.starts_with(&[0xff, 0xa3])
+            && b.get(6..).is_some_and(|n| n.starts_with(&[0x68]) || n.starts_with(&[0x66, 0x0f, 0x1f, 0x44]) || n.starts_with(&[0x66, 0x90]));
     }
     if b.first() == Some(&0xf2) {
         b = &b[1..];
@@ -1320,6 +1419,20 @@ fn import_stub(ctx: &Ctx, a: u64) -> bool {
         // The slot: an import's.
         let next = a + (16 - b.len() as u64) + 6;
         return disp.is_some_and(|d| (ctx.slot_name)(next.wrapping_add(d as i64 as u64)).is_some());
+    }
+    // Windows on ARM: `adrp x16, page; ldr x16, [x16, #n]; br x16`, the
+    // slot an import's. (Taken for a function that takes and gives nothing
+    // without a prototype: `_seh_filter_exe()`.) Change 1065,
+    // `KIRE_ARM64_IMPORT_STUB_OFF`.
+    if b.len() >= 12 && b[8..12] == [0x00, 0x02, 0x1f, 0xd6] && !crate::switches::on("KIRE_ARM64_IMPORT_STUB_OFF") {
+        let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let (page, load) = (w(0), w(4));
+        if page & 0x9f00_001f == 0x9000_0010 && load & 0xffc0_03ff == 0xf940_0210 {
+            let imm = (page >> 5 & 0x7_ffff) << 2 | page >> 29 & 3;
+            let pages = i64::from((imm << 11) as i32 >> 11) << 12;
+            let slot = (a & !0xfff).wrapping_add_signed(pages) + u64::from(load >> 10 & 0xfff) * 8;
+            return (ctx.slot_name)(slot).is_some();
+        }
     }
     // AArch64: br x17 as the fourth instruction.
     b.len() >= 16 && b[12..16] == [0x20, 0x02, 0x1f, 0xd6]
@@ -1466,6 +1579,9 @@ pub(crate) fn lifted(obj: &Obj, ctx: &Ctx, start: u64, size: u64) -> Option<(pas
     // their stubs elsewhere. AArch64: the globals given a function looked
     // up by name, loaded into a register and called through it.)
     if ctx.pe || ctx.mips.is_some() {
+        if ctx.pe && f.conv == Conv::Aapcs64 {
+            passes::import_slot_loads(&mut f, &|g| (ctx.slot_name)(g));
+        }
         passes::import_reg_callees(&mut f, &|g| (ctx.slot_name)(g));
     } else if f.conv == Conv::Aapcs64 && !ctx.looked_up.is_empty() {
         passes::import_reg_callees(&mut f, &|g| ctx.looked_up.get(&g).cloned());
@@ -1838,6 +1954,38 @@ fn result_bits(
     }
     let ssa = ssa::Ssa::build(f);
     let mut best = 0u8;
+    // (One path that leaves the rest of the register and gives 0, 1 or a
+    // comparison's result is a `bool`'s, whatever the others give: `mov
+    // al, 1` beside `return result;` of a call through a pointer, or
+    // `xor al, al` of 0x9800. SDL3's x64 build has 45 such functions, all
+    // `bool` in the source. Change 1061, `KIRE_BOOL_RESULT_ALL_PATHS`.)
+    let any_path = !crate::switches::on("KIRE_BOOL_RESULT_ALL_PATHS") && f.full == 8;
+    let mut merged = false;
+    let mut unknown = false;
+    fn bool_merge(e: &Expr) -> bool {
+        let Expr::Bin(BinOp::Or, x, y, _) = e else { return false };
+        let one = |y: &Expr| match y {
+            Expr::Const(c, _) => *c <= 1,
+            Expr::Zext(c, 1, _) => matches!(**c, Expr::Cmp(..) | Expr::LNot(_) | Expr::LAnd(..) | Expr::LOr(..) | Expr::Cond(..)),
+            Expr::Cmp(..) | Expr::LNot(_) | Expr::LAnd(..) | Expr::LOr(..) => true,
+            _ => false,
+        };
+        matches!(&**x, Expr::Bin(BinOp::And, _, k, 8)
+            if matches!(**k, Expr::Const(k, _) if k == !0xff))
+            && one(y)
+    }
+    macro_rules! know {
+        ($e:expr) => {
+            match $e {
+                Some(x) => x,
+                None if any_path => {
+                    unknown = true;
+                    continue;
+                }
+                None => return None,
+            }
+        };
+    }
     // (Values to look at: an expression where it is, or a statement
     // defining a location.)
     let mut work: Vec<(usize, usize, Option<Expr>)> = Vec::new();
@@ -1852,7 +2000,7 @@ fn result_bits(
                     tail: true,
                     callee: c,
                     ..
-                } => best = best.max(bits_of(c)?),
+                } => best = best.max(know!(bits_of(c))),
                 _ => {}
             }
         }
@@ -1871,28 +2019,32 @@ fn result_bits(
             }
             match &f.blocks[bi].stmts[si].kind {
                 StmtKind::Assign(_, e) => work.push((bi, si, Some(e.clone()))),
-                StmtKind::Call { callee: c, .. } => best = best.max(bits_of(c)?),
-                _ => return None,
+                StmtKind::Call { callee: c, .. } => best = best.max(know!(bits_of(c))),
+                _ => know!(None),
             }
             continue;
         };
         let (mut locs, mut calls) = (Vec::new(), Vec::new());
-        best = best.max(kind(&e, &mut locs, &mut calls)?);
+        merged |= bool_merge(&e);
+        best = best.max(know!(kind(&e, &mut locs, &mut calls)));
         for c in calls {
-            best = best.max(bits_of(&c)?);
+            best = best.max(know!(bits_of(&c)));
         }
         for l in locs {
             if zero_here(f, bi, si, l) {
                 continue;
             }
-            let v = ssa.var(l)?;
-            for d in ssa.reaching(f, bi, si, v, 64)? {
+            let v = know!(ssa.var(l));
+            for d in know!(ssa.reaching(f, bi, si, v, 64)) {
                 let ssa::Def::Stmt(b2, s2) = d else {
-                    return None;
+                    know!(None)
                 };
                 work.push((b2, s2, None));
             }
         }
+    }
+    if unknown {
+        return merged.then_some(8);
     }
     match best {
         9 => Some(8),
@@ -2016,6 +2168,7 @@ pub(crate) fn summarize_with(
             _ => x86::XMM0,
         })
     });
+    library_calls(&mut f, ctx);
     passes::call_args(
         &mut f,
         callee,
@@ -2057,6 +2210,9 @@ pub(crate) fn summarize_with(
         };
         given.or(needed.then_some((int_ret, 8)))
     }, &|c| void_by_proto(ctx, c));
+    if (left_nothing(&f) || for_the_unwinder(obj, ctx, start)) && f.proto.is_none() {
+        passes::make_void(&mut f);
+    } else
     // A caller reads a second result: the function returns a pair.
     if f.proto.is_none()
         && ctx
@@ -2514,7 +2670,14 @@ pub(crate) fn summarize_with(
                     && (ctx.read)(a, full as usize)
                         .is_some_and(|b| (ctx.is_code)(read_ptr_endian(&b, full, ctx.is_big_endian()))) =>
                 {
-                    (unnamed_class(a), 0)
+                    // (Its symbol names it, in a program built without
+                    // RTTI: `_ZTVN7leveldb21InternalKeyComparatorE`, two
+                    // pointers before. Change 1043, `KIRE_VTABLE_SYMBOL_OFF`.)
+                    let named = (ctx.name_at)(a.wrapping_sub(2 * full))
+                        .filter(|n| n.starts_with("_ZTV") && !crate::switches::on("KIRE_VTABLE_SYMBOL_OFF"))
+                        .and_then(|n| class_of_symbol(&n))
+                        .filter(|c| env.records.contains_key(c));
+                    (named.unwrap_or_else(|| unnamed_class(a)), 0)
                 }
                 None => return None,
             };
@@ -3803,6 +3966,7 @@ fn user_vars_into(
     reg_name: &dyn Fn(u8, u8) -> String,
 ) {
     debug_vars_into(f);
+    results_fill_their_slots(ctx, f);
     register_vars_into(ctx, f);
     class_types_into(ctx, start, f);
     let Some(vars) = ctx.user_vars.borrow().get(&start).cloned() else {
@@ -4023,6 +4187,46 @@ fn local_place(f: &passes::Func, l: &proto::ProtoLocal) -> Option<i64> {
     Some(base + l.offset)
 }
 
+/// The classes calls return into the stack: where, and the class.
+fn results_into_slots(ctx: &Ctx, f: &passes::Func) -> Vec<(i64, proto::CType)> {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .filter_map(|s| match &s.kind {
+            ir::StmtKind::Call { callee, hints, .. } => match hints.into.as_deref()? {
+                ir::Expr::StackAddr(o) => Some((*o, ctx.ret_mem_of(callee, f.conv)?)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A class returned into a variable smaller than it is, where the compiler
+/// has a temporary share the variable's place (`r.append(status.ToString())`
+/// where a `Slice` is later): the variable is as big as the class, not
+/// written over into the next. LevelDB's `CorruptionReporter::Corruption`.
+/// Change 1043, `KIRE_RESULT_PAST_ITS_SLOT`.
+fn results_fill_their_slots(ctx: &Ctx, f: &mut passes::Func) {
+    if crate::switches::on("KIRE_RESULT_PAST_ITS_SLOT") {
+        return;
+    }
+    for (o, t) in results_into_slots(ctx, f) {
+        let end = o + i64::from(t.size);
+        let next = f.vars.iter().any(|(v, i)| matches!(v, typing::Var::Stack(p) if *p > o && *p < end) && i.debug);
+        if let Some(i) = f.vars.get_mut(&typing::Var::Stack(o))
+            && let Some(have) = &i.ty
+            && have.kind == proto::TKind::Aggregate
+            && have.size > 0
+            && have.size < t.size
+            && !next
+            && end <= 0
+        {
+            i.ty = Some(t);
+        }
+    }
+}
+
 /// Debug information's names and types of the stack variables (`r`,
 /// `shapes::Rect` for `var_88`).
 fn debug_vars_into(f: &mut passes::Func) {
@@ -4074,6 +4278,38 @@ fn debug_vars_into(f: &mut passes::Func) {
                 ty: Some(l.ty).filter(|t| t.text != "?"),
                 debug: true,
             };
+        }
+    }
+}
+
+/// C that compiles: a parameter named as a type (Redis's `quicklist*
+/// quicklist`, `dict* dict`) hides it from the declarations and casts
+/// after it: `quicklist_` (a stack variable's is change 925's). Change 1039,
+/// `KIRE_NAMED_AS_TYPES`.
+fn names_apart_from_types(ctx: &Ctx, f: &mut passes::Func) {
+    if crate::switches::on("KIRE_NAMED_AS_TYPES") {
+        return;
+    }
+    let env = ctx.types.borrow().clone();
+    let is_type = |n: &str| env.typedefs.contains_key(n) || (!n.contains(' ') && env.records.contains_key(n));
+    let mut taken: crate::hmap::HashSet<String> = f
+        .param_decls
+        .iter()
+        .flatten()
+        .map(|p| p.0.clone())
+        .chain(f.vars.values().filter_map(|v| v.name.clone()))
+        .chain(f.debug_names.values().cloned())
+        .collect();
+    for (n, t) in f.param_decls.iter_mut().flatten() {
+        // (A tag hides nothing, `struct mail* mail`, `char* param` beside a
+        // `struct param`; a C++ class is a type by its name, `Frame* Frame`.)
+        let named = env.typedefs.contains_key(&*n)
+            || t.text.trim_start_matches("const ").trim_end_matches(['*', '&', ' ']) == n;
+        if is_type(n) && named {
+            while taken.contains(&*n) || is_type(n) {
+                n.push('_');
+            }
+            taken.insert(n.clone());
         }
     }
 }
@@ -4249,6 +4485,7 @@ fn register_vars_into(ctx: &Ctx, f: &mut passes::Func) {
             });
         }
     }
+    let says_more = !crate::switches::on("KIRE_VOID_BESIDE_A_TYPE");
     let mut found: Vec<(typing::Var, Option<usize>, Option<proto::CType>)> = Vec::new();
     for (v, (sets, uses)) in &seen {
         let sets: Vec<&Vec<usize>> = sets.iter().filter(|s| !s.is_empty()).collect();
@@ -4279,7 +4516,13 @@ fn register_vars_into(ctx: &Ctx, f: &mut passes::Func) {
             && (!stepped.contains(v) || ty.pointee.as_deref().is_none_or(sized))
             && ty.size == u32::from(full)
             && ty.pointee.as_ref().is_some_and(|x| !x.is_void() && x.text != "?")
-            && all().all(|i| regs[i].ty.text == ty.text);
+            && all().all(|i| {
+                // (A `void*` of a macro's there too, FreeType's
+                // `FT_Pointer _tmp_` beside `FT_Service_PsInfo service`:
+                // the one that says more. Change 1032.)
+                let t = &regs[i].ty;
+                t.text == ty.text || (says_more && t.pointee.as_deref().is_some_and(proto::CType::is_void))
+            });
         if one.is_some() || pointer {
             found.push((*v, one, pointer.then(|| ty.clone())));
         }
@@ -4334,7 +4577,7 @@ fn void_param_vars(ctx: &Ctx, f: &mut passes::Func) {
     let regs = p.regs.clone();
     let params = p.params.clone();
     let full = f.full;
-    let mut made: Vec<(Loc, Loc, usize)> = Vec::new();
+    let mut made: Vec<(Loc, Loc, usize, bool)> = Vec::new();
     for (i, (l, _)) in f.params.iter().enumerate() {
         let (Loc::Reg(r), Some(q)) = (l, params.get(i)) else { continue };
         let bare = q.ty.text.replace("const ", "").replace("void const", "void").replace(' ', "");
@@ -4357,11 +4600,23 @@ fn void_param_vars(ctx: &Ctx, f: &mut passes::Func) {
             None
         };
         let Some(of) = of else { continue };
-        if f.blocks.iter().flat_map(|b| &b.stmts).any(|s| match &s.kind {
+        // (Its register given another value further on, `mov rdi,
+        // [rdi+0x108]` before a call: those places that read the parameter
+        // itself, where there are some. FreeType's `BDF_Face_Done`,
+        // `BDF_Face bdfface = (BDF_Face)face;`. Change 1034,
+        // `KIRE_PARAM_VAR_ONE_VALUE`.)
+        let reused = f.blocks.iter().flat_map(|b| &b.stmts).any(|s| match &s.kind {
                 StmtKind::Assign(x, _) => x == l,
                 StmtKind::Call { ret, ret2, .. } => [ret, ret2].into_iter().flatten().any(|x| x == l),
                 _ => false,
-            })
+            });
+        if reused
+            && (crate::switches::on("KIRE_PARAM_VAR_ONE_VALUE")
+                || !f.blocks.iter().flat_map(|b| &b.stmts).flat_map(|s| s.exprs()).any(|e| {
+                    let mut own = false;
+                    e.walk(&mut |x| own |= matches!(x, Expr::Param(n, _) if *n as usize == i));
+                    own
+                }))
         {
             continue;
         }
@@ -4370,6 +4625,17 @@ fn void_param_vars(ctx: &Ctx, f: &mut passes::Func) {
             .filter(|v| Some(&v.name) == q.name.as_ref() && v.ty.text == q.ty.text)
             .flat_map(|v| v.ranges.iter().map(|x| (v.reg, x.0, x.1)))
             .collect();
+        // (The hidden pointer to a result: no variable of the source's, and
+        // what debug information has in its register is the next parameter,
+        // moved there: LevelDB's `path_2 = result` in `GetTestDirectory`.
+        // Change 1044, `KIRE_HIDDEN_RESULT_A_VARIABLE`.)
+        if own.is_empty()
+            && q.name.as_deref().is_some_and(|n| matches!(n, "result" | "returned" | "returned_"))
+            && q.ty.text == p.ret.text
+            && !crate::switches::on("KIRE_HIDDEN_RESULT_A_VARIABLE")
+        {
+            continue;
+        }
         // (At one place all along: its register.)
         if own.is_empty() {
             own.push((*r, 0, u64::MAX));
@@ -4395,6 +4661,14 @@ fn void_param_vars(ctx: &Ctx, f: &mut passes::Func) {
         let Some(&(k, first)) = same.iter().max_by_key(|(i, v)| (there(v), std::cmp::Reverse(*i))) else { continue };
         let rest: u64 = same.iter().filter(|(_, v)| !typing::same_record(&v.ty, &first.ty)).map(|(_, v)| there(v)).sum();
         if rest > 0 && (rest * 3 > there(first) || crate::switches::on("KIRE_OPAQUE_PARAM_VAR_OFF")) {
+            continue;
+        }
+        // (A struct's own pointer, and a larger one's only in a part of the
+        // code, an inlined function's `FT_Renderer render` in FreeType's
+        // `FT_Remove_Module(library, module)`: the parameter as it is, cast
+        // there.)
+        let all: u64 = own.iter().map(|y| y.2.saturating_sub(y.1)).sum();
+        if reused && of > 0 && there(first) * 2 < all && all < u64::MAX / 2 {
             continue;
         }
         let mut web = 0;
@@ -4423,14 +4697,14 @@ fn void_param_vars(ctx: &Ctx, f: &mut passes::Func) {
                 });
             }
         }
-        made.push((*l, Loc::Web(*r, web + 1), k));
+        made.push((*l, Loc::Web(*r, web + 1), k, reused));
     }
-    for (param, var, k) in made {
+    for (param, var, k, reused) in made {
         let i = f.params.iter().position(|(l, _)| *l == param).unwrap_or(usize::MAX) as u32;
         for s in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
             s.map_exprs(&mut |e| {
                 e.map(&mut |x| match x {
-                    Expr::Loc(l) if l == param => Expr::Loc(var),
+                    Expr::Loc(l) if l == param && !reused => Expr::Loc(var),
                     Expr::Param(k, _) if k == i => Expr::Loc(var),
                     x => x,
                 })
@@ -4439,7 +4713,9 @@ fn void_param_vars(ctx: &Ctx, f: &mut passes::Func) {
         let at = f.blocks.first().and_then(|b| b.stmts.first()).and_then(|s| s.addrs.first()).copied();
         if let Some(b) = f.blocks.first_mut() {
             let addrs = at.into_iter().collect();
-            b.stmts.insert(0, ir::Stmt { kind: StmtKind::Assign(var, Expr::Loc(param)), addrs });
+            // (The value it comes with, where the register has others.)
+            let from = if reused { Expr::Param(i, full) } else { Expr::Loc(param) };
+            b.stmts.insert(0, ir::Stmt { kind: StmtKind::Assign(var, from), addrs });
         }
         if let (Loc::Web(r, n), Some(v)) = (var, typing::Var::of_loc(&var, full)) {
             f.debug_names.insert((r, n), regs[k].name.clone());
@@ -5027,6 +5303,12 @@ pub(crate) fn proto_ret(obj: &Obj, p: &proto::Proto) -> Option<ir::Loc> {
     if p.ret.is_void() {
         return None;
     }
+    let pe = obj
+        .file
+        .as_ref()
+        .is_some_and(|f| {
+            matches!(f.format(), object::BinaryFormat::Pe | object::BinaryFormat::Coff)
+        });
     match (obj.arch, p.ret.is_float()) {
         // 32-bit x86: on the x87 stack.
         (Arch::X86, true) => Some(ir::Loc::Reg(x86::FPU0)),
@@ -5039,6 +5321,8 @@ pub(crate) fn proto_ret(obj: &Obj, p: &proto::Proto) -> Option<ir::Loc> {
         (Arch::Mips, true) if p.ret.size == 4 => Some(ir::Loc::Reg(mips::F0)),
         (Arch::Mips, true) => Some(ir::Loc::Reg(mips::D0)),
         (Arch::Mips, false) => Some(ir::Loc::Reg(2)),
+        // (`long double`, on the x87 stack; Windows has it as a `double`.)
+        (_, true) if p.ret.is_x87(Conv::SysV) && !pe => Some(ir::Loc::Reg(x86::FPU0)),
         (_, true) => Some(ir::Loc::Reg(x86::XMM0)),
         (_, false) => Some(ir::Loc::Reg(x86::RAX)),
     }
@@ -5567,13 +5851,11 @@ pub fn is_noreturn(name: &str) -> bool {
             | "terminate"
             | "pthread_exit"
             | "Unwind_Resume"
-    ) || n.starts_with("ZSt20__throw")
-        || n.starts_with("ZSt17__throw")
-        || n.starts_with("ZSt16__throw")
-        || n.starts_with("ZSt19__throw")
-        || n.starts_with("ZSt21__throw")
-        || n.starts_with("ZSt24__throw")
-        || n.starts_with("ZSt25__throw")
+    ) || n
+        // (libstdc++'s, all of them: by their names' lengths, 28's
+        // `std::__throw_bad_array_new_length` wasn't one. Change 1016.)
+        .strip_prefix("ZSt")
+        .is_some_and(|r| r.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with("__throw_"))
         || n.starts_with("ZSt9terminate")
         || go_noreturn(name)
         || rust_noreturn(name)
@@ -5881,6 +6163,21 @@ pub fn call_regs(conv: Conv) -> (Vec<ir::Loc>, Vec<ir::Loc>) {
     }
 }
 
+/// The functions an ELF file both has and gives to others (its dynamic
+/// symbols), by name.
+fn own_exports(obj: &Obj) -> HashMap<String, u64> {
+    use object::{Object, ObjectSymbol};
+    let Some(file) = obj.file.as_ref().filter(|f| f.format() == object::BinaryFormat::Elf) else {
+        return HashMap::default();
+    };
+    // (32-bit ARM: a Thumb function's address without its low bit.)
+    let even = if obj.arch == Arch::Arm { !1 } else { !0 };
+    file.dynamic_symbols()
+        .filter(|s| s.is_definition() && s.kind() == object::SymbolKind::Text && s.address() != 0)
+        .filter_map(|s| Some((s.name().ok()?.to_string(), s.address() & even)))
+        .collect()
+}
+
 /// The context for an object file: its sections, imports and strings.
 /// `names` gives the names of functions and data (from the function
 /// finder, the symbols or the project database).
@@ -5925,6 +6222,7 @@ pub fn context_with<'a>(
     let mut relocated: std::collections::BTreeMap<u64, u64> = Default::default();
     let mut data_slots: crate::hmap::HashSet<u64> = Default::default();
     let mut slot_init: HashMap<u64, String> = Default::default();
+    let mut own_stubs: HashMap<u64, u64> = Default::default();
     let mips_info = if obj.arch == Arch::Mips {
         mips::info(obj).map(std::sync::Arc::new)
     } else {
@@ -5956,11 +6254,28 @@ pub fn context_with<'a>(
             let b: [u8; 4] = s.data.get(o..o + 4)?.try_into().ok()?;
             Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) } as u64)
         };
+        // A shared library's own functions it calls through its import
+        // table (the PLT; another library may stand in for them): their
+        // slots and entries, to where they are. Called as imports they had
+        // no name but the symbol's and no prototype: 71 of LevelDB's 184,
+        // `_ZNK7leveldb6Status8ToStringB5cxx11Ev(s)` without the pointer
+        // to its result. Change 1042, `KIRE_OWN_IMPORTS_OFF`.
+        let defined = if crate::switches::on("KIRE_OWN_IMPORTS_OFF") { HashMap::default() } else { own_exports(obj) };
+        let own = |n: &str| defined.get(n.split('@').next().unwrap_or(n)).copied();
+        if !defined.is_empty() {
+            let plt = match obj.arch {
+                Arch::X86 | Arch::X86_64 => crate::disasm::x86::plt_symbols(obj, &got.plt_names),
+                Arch::Aarch64 => crate::disasm::arm64::plt_symbols(obj, &got.plt_names),
+                Arch::Arm => crate::disasm::arm32::plt_symbols(obj, &got.plt_names),
+                Arch::Mips | Arch::Other => Vec::new(),
+            };
+            own_stubs = plt.iter().filter_map(|s| Some((s.addr, own(&s.name)?))).collect();
+        }
         for (a, n) in got.plt_names {
-            let target = n
+            let target = own(&n).or_else(|| n
                 .strip_prefix("*ABS*+0x")
                 .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-                .map(|t| if rel { t.wrapping_add(place(a).unwrap_or(0)) & 0xffff_ffff } else { t });
+                .map(|t| if rel { t.wrapping_add(place(a).unwrap_or(0)) & 0xffff_ffff } else { t }));
             if let Some(t) = target {
                 relocated.insert(a, t);
             }
@@ -6019,6 +6334,32 @@ pub fn context_with<'a>(
                     data_slots.insert(a);
                 }
                 slots.entry(a).or_insert(name);
+            }
+        }
+        // (An executable linked at a fixed address has no relocation for a
+        // GOT entry of its own functions and data: what the entry holds,
+        // clang's `adrp x8, :got:z_alloc; ldr x8, [x8, ...]` in a static
+        // AArch64 program: `s.zalloc = z_alloc`, not `*(int64_t*)0x1020a88`.
+        // Change 1036, `KIRE_FIXED_GOT_OFF`.)
+        let fixed = obj.file.as_ref().is_some_and(|f| object::Object::kind(f) == object::ObjectKind::Executable);
+        if fixed && !matches!(obj.arch, Arch::Mips) && !crate::switches::on("KIRE_FIXED_GOT_OFF") {
+            let w = if obj.bits64 { 8usize } else { 4 };
+            for s in obj.sections.iter().filter(|s| s.alloc && s.contents && s.name == ".got") {
+                for (k, b) in s.data.chunks_exact(w).enumerate() {
+                    let a = s.vma + (k * w) as u64;
+                    let t = read_ptr_endian(b, w as u64, false);
+                    let Some(to) = obj.sections.iter().find(|s| s.alloc && s.contains(t)) else { continue };
+                    if t == 0 || relocated.contains_key(&a) || slots.contains_key(&a) || data_slots.contains(&a) {
+                        continue;
+                    }
+                    relocated.insert(a, t);
+                    if !to.code {
+                        data_slots.insert(a);
+                    }
+                    if let Some(n) = names(t) {
+                        slots.insert(a, n);
+                    }
+                }
             }
         }
     }
@@ -6420,6 +6761,7 @@ pub fn context_with<'a>(
     };
     Ctx {
         read: std::sync::Arc::new(read),
+        own_stubs: std::sync::Arc::new(own_stubs),
         slot_name: std::sync::Arc::new(slot_name),
         slot_data: std::sync::Arc::new(move |a| data_slots.contains(&a)),
         slot_init: std::sync::Arc::new(slot_init),
@@ -6429,7 +6771,9 @@ pub fn context_with<'a>(
         pe,
         x86: obj.arch != Arch::Aarch64,
         arm32: obj.arch == Arch::Arm,
-        pic: obj.bits64
+        // (32-bit x86's too, since change 1053: `add ebx, 0x2fca` is the way
+        // to the GOT, not address 0x2fca of a library linked at 0.)
+        pic: (obj.bits64 || obj.arch == Arch::X86 && !crate::functions::text_relocated(obj) && !crate::switches::on("KIRE_PC_THUNK_CALLED"))
             && obj.is_elf()
             && obj
                 .file
@@ -6497,6 +6841,12 @@ pub fn context_with<'a>(
         }),
         image_base64: (pe && obj.bits64).then(|| crate::types::image_base(obj)).filter(|b| *b > 0),
         guard_ptrs: if pe { crate::types::guard_pointers(obj) } else { None },
+        got: if !obj.bits64 && matches!(obj.arch, Arch::X86) && !pe {
+            obj.sections.iter().filter(|s| matches!(s.name.as_str(), ".got" | ".got.plt" | ".kire.got")).map(|s| s.vma).collect()
+        } else {
+            Vec::new()
+        },
+        stub_area: obj.sections.iter().find(|s| s.name == ".kire.stubs").map(|s| (s.vma, s.vma + s.size)),
         inside: std::sync::Arc::new(inside),
         called: None,
         starts: std::sync::Arc::new(Vec::new()),
@@ -6525,6 +6875,10 @@ pub fn context_with<'a>(
         implied: Default::default(),
         stand_ins: Default::default(),
         protos: Default::default(),
+        slot_protos: Default::default(),
+        printing: Default::default(),
+        demangled: false,
+        vcalls: Default::default(),
         renamed_base_abi: Default::default(),
         lifted: Default::default(),
         keep_lifted: Default::default(),
@@ -8257,6 +8611,8 @@ fn prepare_with(
         escaped: Default::default(),
         slot_webs: Default::default(),
         values_apart: false,
+        gives_nothing: false,
+        sparse: Default::default(),
         debug_names: Default::default(),
         shared_objects: Default::default(),
         vcall_pops: Default::default(),
@@ -8276,6 +8632,7 @@ fn prepare_with(
             .collect(),
         tries: Vec::new(),
         try_regions: Vec::new(),
+        filters: Default::default(),
         held_pads: Vec::new(),
         eh32_sp_slot: eh32(obj, ctx, start).map(|e| {
             if e.scheme == crate::eh::Scheme::Seh {
@@ -8461,6 +8818,9 @@ fn prepare_with(
             }
         }
     }
+    if !raw && !ctx.compilable.get() && !crate::switches::on("KIRE_FILTERS_BY_NAME") {
+        except_filters(&mut f, &msvc_regions);
+    }
     // (A catch funclet's own ranges are those of the try blocks around
     // the one it catches for: where the flattened lists split.)
     let enclosing: Vec<Vec<crate::eh::Action>> = ctx
@@ -8473,10 +8833,11 @@ fn prepare_with(
         &mut f,
         &msvc_regions,
         &enclosing,
-        crate::eh::establisher_offset(obj, start).or_else(|| eh32(obj, ctx, start).map(|_| -4)),
+        funclet_frame(obj, ctx, start).or_else(|| eh32(obj, ctx, start).map(|_| -4)),
         &names,
         eh32(obj, ctx, start).is_some(),
     );
+    arm64_funclet_frame(obj, ctx, start, &mut f);
     if matches!(conv, Conv::GoAmd64 | Conv::GoArm64) && !raw {
         go_stack_check(&mut f, ctx);
         go_wrapper_prologue(&mut f);
@@ -8484,7 +8845,36 @@ fn prepare_with(
         go_zero_xmm15(&mut f);
     }
     f.link();
+    // A loop that starts with the function's first instruction (clang's
+    // `while (n->state != 2) { ...; n = n->up; }`, no prologue before it;
+    // GCC has its `endbr64`): a block of its own before it, which nothing
+    // comes back to. What the function is given was taken for the loop's
+    // value all along, `n = n->up` lost, and the way in with it. Change
+    // 1021, `KIRE_ENTRY_IN_LOOP`.
+    if !raw && f.blocks.first().is_some_and(|b| !b.preds.is_empty()) && !crate::switches::on("KIRE_ENTRY_IN_LOOP") {
+        let to = f.blocks[0].start;
+        let own = (1..).map(|k| to.wrapping_sub(k)).find(|a| f.index_of(*a).is_none()).unwrap_or(to);
+        f.blocks.insert(
+            0,
+            ir::Block {
+                start: own,
+                stmts: vec![ir::Stmt::new(ir::StmtKind::Jump(to), to)],
+                succs: Vec::new(),
+                preds: Vec::new(),
+            },
+        );
+        f.link();
+    }
     // Calls and tail jumps to jump thunks: to where they lead.
+    if !ctx.own_stubs.is_empty() {
+        for st in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+            if let ir::StmtKind::Call { callee: ir::Callee::Addr(t), .. } = &mut st.kind
+                && let Some(to) = ctx.own_stubs.get(t)
+            {
+                *t = *to;
+            }
+        }
+    }
     if !arm {
         for b in &mut f.blocks {
             for st in &mut b.stmts {
@@ -8607,7 +8997,12 @@ fn constant_reads(f: &mut passes::Func, ctx: &Ctx) -> bool {
             && !ctx.arm32
             && ctx.mips.is_none()
             && !crate::switches::on("KIRE_A64_POOL_CONSTS_OFF");
-        if (fl && (w == 4 || w == 8) || w == 8 || a64 && w == 4)
+        // (32-bit ARM: a word of one too, a `double` stored by its halves,
+        // `add r2, pc, #240; ldm r2, {r2, r3}; strd r2, r3, [r4, #40]`,
+        // SQLite's `pragmaVtabBestIndex`. Change 1046,
+        // `KIRE_A32_POOL_WORDS_OFF`.)
+        let a32 = ctx.arm32 && !crate::switches::on("KIRE_A32_POOL_WORDS_OFF");
+        if (fl && (w == 4 || w == 8) || w == 8 || (a64 || a32) && w == 4)
             && (ctx.arm32 || a64)
             && (ctx.inside)(g).is_some()
             && (ctx.name_at)(g).is_none()
@@ -8625,8 +9020,7 @@ fn constant_reads(f: &mut passes::Func, ctx: &Ctx) -> bool {
             // divisor. On AArch64 not one that is an address in the
             // binary: a pointer, which the loader moves.)
             if !fl {
-                if a64
-                    && w == 8
+                if (a64 && w == 8 || a32 && w == 4)
                     && ((ctx.code_from)(v, 1).is_some() || (ctx.inside)(v).is_some() || (ctx.rodata)(v, 1).is_some())
                 {
                     return None;
@@ -8646,6 +9040,12 @@ fn constant_reads(f: &mut passes::Func, ctx: &Ctx) -> bool {
             || (!fl && (ctx.string_at)(g).is_some())
         {
             return None;
+        }
+        // (A `long double`: the number where a `double` is exactly it; the
+        // printer writes the others.)
+        if fl && w == simplify::X87_W {
+            let bytes = (ctx.rodata)(g, 10)?;
+            return simplify::long_value(&bytes).map(|x| Expr::FConst(x, w));
         }
         let v = (ctx.constant)(g, w)?;
         // Read into a float register: the float when it is a plausible one
@@ -8674,9 +9074,29 @@ fn constant_reads(f: &mut passes::Func, ctx: &Ctx) -> bool {
             _ => Expr::Const(v, w),
         })
     };
+    let thread_block =
+        ctx.pe && !ctx.x86 && !ctx.arm32 && ctx.mips.is_none() && !crate::switches::on("KIRE_X18_A_VARIABLE");
     for s in f.all_stmts_mut() {
         s.map_exprs(&mut |e| {
             e.map(&mut |x| match x {
+                // (Windows on ARM64 keeps the thread's block in x18: a word
+                // of it, by MSVC's intrinsic, as x86-64's `gs:` is; it was
+                // read through a variable nothing sets, `x18 = 0;
+                // *(int64_t*)(x18 + 8)`, MSVC's
+                // `__scrt_acquire_startup_lock`. Change 1047,
+                // `KIRE_X18_A_VARIABLE`.)
+                Expr::Load(a, w @ (1 | 2 | 4 | 8), false)
+                    if thread_block && let Some(at) = arm64::teb_offset(&a) =>
+                {
+                    changed = true;
+                    let size = match w {
+                        1 => "byte",
+                        2 => "word",
+                        4 => "dword",
+                        _ => "qword",
+                    };
+                    Expr::Call(Box::new(ir::Callee::Named(format!("__readx18{size}"))), vec![Expr::c(at, 4)])
+                }
                 Expr::Load(a, w, fl) => match *a {
                     Expr::Global(g) if let Some(v) = value(g, w, fl) => {
                         changed = true;
@@ -8990,6 +9410,144 @@ fn errno_calls(f: &mut passes::Func, ctx: &Ctx) -> bool {
     hit
 }
 
+/// Whether what `f` was taken to return is what a stack check left (and not
+/// a floating point number, which has a register of its own).
+fn left_nothing(f: &passes::Func) -> bool {
+    f.gives_nothing && f.returns.is_none_or(|(l, _)| l == ir::Loc::Reg(f.ret_regs.0))
+}
+
+/// Whether a return of `f` comes right after a check of the stack
+/// protector's (`fails`: the blocks it reports in) that leaves the guard,
+/// its address or the canary in the result register: `mov rax, [rsp+8];
+/// sub rax, fs:0x28; jne`, AArch64's `adrp x0; ldr x0`. A compiler does so
+/// only where nothing is returned, and takes another register else. Change
+/// 1016, `KIRE_CHECK_LEAVES_NOTHING_OFF`.
+fn left_by_check(f: &passes::Func, fails: &[u64], guard: &dyn Fn(&ir::Expr) -> bool) -> bool {
+    use ir::StmtKind;
+    let ret = ir::Loc::Reg(f.ret_regs.0);
+    // (The register's last value in a block is the check's:
+    // Some(false) another, None not set there.)
+    let last = |b: &ir::Block| {
+        let mut known: Vec<(ir::Loc, ir::Expr)> = Vec::new();
+        let mut found = None;
+        for s in &b.stmts {
+            if let StmtKind::Assign(l @ ir::Loc::Reg(_), e) = &s.kind {
+                let mut v = e.clone();
+                for (k, x) in &known {
+                    v = v.subst(*k, x);
+                }
+                let v = simplify::simplify(v);
+                known.retain(|(k, _)| k != l);
+                if *l == ret {
+                    found = Some(guard(e) || guard(&v));
+                }
+                // (A small one: the guard is a load and a compare. The
+                // rounds of a hash in one block, each made of those before,
+                // doubled it at every step: Redis's `add` took all memory.
+                // Change 1038.)
+                if !v.larger_than(64) {
+                    known.push((*l, v));
+                }
+            } else {
+                let defs = s.defs();
+                if defs.contains(&ret) {
+                    found = Some(false);
+                }
+                known.retain(|(k, _)| !defs.contains(k));
+            }
+        }
+        found
+    };
+    f.blocks.iter().any(|b| {
+        matches!(b.stmts.last().map(|s| &s.kind), Some(StmtKind::Return(_)))
+            && last(b).is_none()
+            && f.blocks.iter().any(|p| {
+                matches!(p.stmts.last().map(|s| &s.kind), Some(StmtKind::Branch(_, t, e))
+                    if *t == b.start && fails.contains(e) || *e == b.start && fails.contains(t))
+                    && last(p) == Some(true)
+            })
+    })
+}
+
+/// What a stack protector's check that passes says of the flags, for the
+/// instructions before its branch that run by the same flags (32-bit ARM's
+/// `eors r2, r3, r2; movweq r1, #...; bne fail`): they run. Left as they
+/// were, `luaE_setdebt(g, -2000)` in Lua's `luaC_step` was `debt = (var_28 ^
+/// __stack_chk_guard) == 0 ? -2000 : debt`. Change 1025.
+fn flags_of_passed_checks(f: &mut passes::Func, fails: &[u64]) {
+    use ir::{Expr, Loc, StmtKind};
+    let of_flags = |e: &Expr| match e {
+        Expr::Cond(c, x) if **x == Expr::Loc(Loc::Flags) => Some(*c),
+        _ => None,
+    };
+    let sets = |b: &ir::Block| b.stmts.iter().any(|s| s.defs().contains(&Loc::Flags));
+    // The condition that holds where each block starts.
+    let mut known: crate::hmap::HashMap<u64, ir::Cc> = Default::default();
+    let mut seen: crate::hmap::HashSet<usize> = Default::default();
+    loop {
+        let mut more = Vec::new();
+        for (i, b) in f.blocks.iter().enumerate() {
+            let Some(last) = b.stmts.last() else { continue };
+            let (holds, to) = match &last.kind {
+                StmtKind::Branch(c, t, e) => {
+                    let Some(c) = of_flags(c) else { continue };
+                    if fails.contains(t) {
+                        (c.negate(), None)
+                    } else if fails.contains(e) {
+                        (c, None)
+                    } else {
+                        let (Some(a), Some(b)) = (known.get(t), known.get(e)) else { continue };
+                        if a != b {
+                            continue;
+                        }
+                        if c == *a {
+                            (c, Some(*t))
+                        } else if c.negate() == *a {
+                            (*a, Some(*e))
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+                StmtKind::Jump(t) if let Some(k) = known.get(t) => (*k, None),
+                _ => continue,
+            };
+            let open = !sets(b) && !known.contains_key(&b.start);
+            if open || to.is_some() || !seen.contains(&i) {
+                seen.insert(i);
+                more.push((i, holds, to, open));
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        for (i, holds, to, open) in more {
+            let b = &mut f.blocks[i];
+            if open {
+                known.insert(b.start, holds);
+            }
+            if let (Some(t), Some(s)) = (to, b.stmts.last_mut()) {
+                s.kind = StmtKind::Jump(t);
+            }
+            // The values chosen by them, after they were set.
+            let from = b.stmts.iter().rposition(|s| s.defs().contains(&Loc::Flags)).map_or(0, |i| i + 1);
+            for s in &mut b.stmts[from..] {
+                if !matches!(s.kind, StmtKind::Assign(..) | StmtKind::Store(..)) {
+                    continue;
+                }
+                s.map_exprs(&mut |e| match e {
+                    Expr::Select(c, a, b) => match of_flags(&c) {
+                        Some(c) if c == holds => *a,
+                        Some(c) if c.negate() == holds => *b,
+                        _ => Expr::Select(c, a, b),
+                    },
+                    e => e,
+                });
+            }
+        }
+    }
+}
+
 /// The checks compilers add against stack overflows, which the source
 /// doesn't have: the stack protector's (`if (canary != fs:0x28)
 /// __stack_chk_fail();`, GCC and Clang) and MSVC's /GS
@@ -9038,12 +9596,48 @@ fn stack_checks(f: &mut passes::Func, ctx: &Ctx) -> bool {
                 matches!(
                     &s.kind,
                     StmtKind::Call { callee, .. }
-                        if is(callee, "stack_chk_fail") || is_stripped_ssp_fail(callee)
+                        // (32-bit x86 position-independent code's goes
+                        // through one of its own. Change 1053.)
+                        if is(callee, "stack_chk_fail") || is(callee, "stack_chk_fail_local") || is_stripped_ssp_fail(callee)
                 )
             })
         })
         .map(|b| b.start)
         .collect();
+    // (And those that only save registers and go on there: AArch64's GCC
+    // shares one call among the function's ends, `stp x21, x22, [sp, #80]`
+    // before it where they weren't saved yet; left, it ran on out of the
+    // function. Change 1016, `KIRE_STACK_CHECK_SAVES_KEPT`.)
+    let mut fails = fails;
+    let sp = if ctx.x86 { x86::RSP } else { arm64::SP };
+    while !fails.is_empty() && !crate::switches::on("KIRE_STACK_CHECK_SAVES_KEPT") {
+        let more: Vec<u64> = f
+            .blocks
+            .iter()
+            .filter(|b| b.start != f.blocks[0].start && !fails.contains(&b.start))
+            .filter(|b| {
+                b.stmts.split_last().is_some_and(|(last, rest)| {
+                    matches!(&last.kind, StmtKind::Jump(t) if fails.contains(t))
+                        && rest.iter().all(|s| {
+                            match &s.kind {
+                                StmtKind::Store(at, ir::Expr::Loc(ir::Loc::Reg(_)), _) => {
+                                    let mut read = Vec::new();
+                                    at.reads(&mut read);
+                                    !read.is_empty() && read.iter().all(|l| *l == ir::Loc::Reg(sp))
+                                }
+                                StmtKind::Nop => true,
+                                _ => false,
+                            }
+                        })
+                })
+            })
+            .map(|b| b.start)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        fails.extend(more);
+    }
     let mut canary = false;
     // (In the block that made the check, a register given the guard's
     // address or value, `x0 = &__stack_chk_guard` (AArch64: `adrp; ldr`),
@@ -9072,6 +9666,19 @@ fn stack_checks(f: &mut passes::Func, ctx: &Ctx) -> bool {
         });
         hit
     };
+    if !fails.is_empty() && !crate::switches::on("KIRE_CHECK_LEAVES_NOTHING_OFF") {
+        f.gives_nothing = left_by_check(f, &fails, &|e| {
+            let mut hit = reads_guard(e);
+            // (x86's: `sub rax, fs:0x28`.)
+            e.walk(&mut |x| {
+                hit |= matches!(x, ir::Expr::Call(c, _) if matches!(&**c, Callee::Named(n) if n.starts_with("__readfs") || n.starts_with("__readgs")));
+            });
+            hit
+        });
+    }
+    if !fails.is_empty() && !crate::switches::on("KIRE_CHECK_FLAGS_KNOWN_OFF") {
+        flags_of_passed_checks(f, &fails);
+    }
     let guard_regs = !crate::switches::on("KIRE_GUARD_REG_DEAD_OFF");
     // (The loads through such a register, the guard's value read for the
     // check or for the prologue's copy, `ldr x1, [x2]`: given its address
@@ -9193,6 +9800,17 @@ fn stack_checks(f: &mut passes::Func, ctx: &Ctx) -> bool {
         }
         if canary {
             f.blocks.retain(|b| !fails.contains(&b.start));
+            // (What still ran into one, after a call that doesn't return:
+            // `__throw_bad_array_new_length()` just before it.)
+            if !crate::switches::on("KIRE_STACK_CHECK_SAVES_KEPT") {
+                for b in &mut f.blocks {
+                    if let Some(s) = b.stmts.last_mut()
+                        && matches!(&s.kind, StmtKind::Jump(t) if fails.contains(t))
+                    {
+                        s.kind = StmtKind::NoReturn;
+                    }
+                }
+            }
             f.notes.push(
                 "the stack protector's check (__stack_chk_fail) left out: added by the compiler"
                     .into(),
@@ -9365,6 +9983,23 @@ pub(crate) fn final_ir(
         f.notes.push(format!("passed as a callback: {}", cb.text));
         f.proto = Some(p);
     }
+    // One that ends by jumping on to a function giving nothing gives
+    // nothing itself, whatever its debug information says: a clone of GCC's
+    // that dropped a result nobody read (`vector::emplace_back.isra.0`,
+    // which had returned 0 there). Change 1016, `KIRE_CLONE_RESULTS_KEPT`.
+    if let Some(p) = &f.proto
+        && !p.ret.is_void()
+        && p.ret.kind != proto::TKind::Aggregate
+        && f.blocks.iter().flat_map(|b| &b.stmts).any(|s| {
+            matches!(&s.kind, ir::StmtKind::Call { callee: c @ ir::Callee::Addr(a), tail: true, .. }
+                if !ctx.known_noreturn(*a) && ctx.callee_proto(c).is_some_and(|q| q.ret.is_void()))
+        })
+        && !crate::switches::on("KIRE_CLONE_RESULTS_KEPT")
+    {
+        let mut p = p.clone();
+        p.ret = proto::CType::void();
+        f.proto = Some(p);
+    }
     let debug = crate::switches::on("KIRE_DECOMPILE_DEBUG");
     let dump = |f: &passes::Func, what: &str| {
         if debug {
@@ -9399,6 +10034,9 @@ pub(crate) fn final_ir(
     // their stubs elsewhere. AArch64: the globals given a function looked
     // up by name, loaded into a register and called through it.)
     if ctx.pe || ctx.mips.is_some() {
+        if ctx.pe && f.conv == Conv::Aapcs64 {
+            passes::import_slot_loads(&mut f, &|g| (ctx.slot_name)(g));
+        }
         passes::import_reg_callees(&mut f, &|g| (ctx.slot_name)(g));
     } else if f.conv == Conv::Aapcs64 && !ctx.looked_up.is_empty() {
         passes::import_reg_callees(&mut f, &|g| ctx.looked_up.get(&g).cloned());
@@ -9412,6 +10050,11 @@ pub(crate) fn final_ir(
         }
         cached_summary(obj, ctx, t, 0)
     };
+    ctx.vcalls.borrow_mut().clear();
+    let vcalls = virtuals::virtual_calls(&mut f, ctx);
+    *ctx.vcalls.borrow_mut() = vcalls;
+    virtuals::compared_callees(&mut f, ctx);
+    library_calls(&mut f, ctx);
     passes::call_args(
         &mut f,
         &summary,
@@ -9586,7 +10229,8 @@ pub(crate) fn final_ir(
     if f.proto.is_some() {
         // The prototype knows.
         passes::proto_returns(&mut f);
-    } else if ctx.known_ref().get(&start).is_some_and(|k| k.ret.is_none()) {
+    } else if left_nothing(&f) || for_the_unwinder(obj, ctx, start) || ctx.known_ref().get(&start).is_some_and(|k| k.ret.is_none()) {
+        // (Or the stack protector's check left its own in the register.)
         // The whole-program analysis found that no caller reads a result.
         passes::make_void(&mut f);
     } else if ctx
@@ -9642,6 +10286,15 @@ pub(crate) fn final_ir(
     if ssa::stack_elements(&mut f) {
         passes::propagate(&mut f);
     }
+    // The standard library's code put inline: the readable view has it as
+    // the source does.
+    if ctx.printing.get() && !ctx.compilable.get() && inlined::as_source(&mut f, ctx) {
+        passes::propagate(&mut f);
+        if inlined::joined(&mut f, ctx) {
+            passes::propagate(&mut f);
+            inlined::joined(&mut f, ctx);
+        }
+    }
     // Strings built by stores: the call they stand for (what fed the
     // stores goes with them).
     let typed = typed_other(&f);
@@ -9658,6 +10311,10 @@ pub(crate) fn final_ir(
         passes::merge_condition_regions(&mut f);
     }
     f.simplify_all();
+    // (Flags whose conditions were joined just now.)
+    if !crate::switches::on("KIRE_FLAGS_JOINED_KEPT") {
+        passes::flags_webs(&mut f);
+    }
     // Division by constants, remainders and tests of divisibility the
     // compiler wrote as multiplications.
     if arith::rewrite(&mut f) | arith::rewrite_across(&mut f) {
@@ -9674,6 +10331,7 @@ pub(crate) fn final_ir(
     split::shared_objects(&mut f, ctx);
     // Registers holding unrelated values: a variable for each.
     split::variables(&mut f);
+    passes::low_bytes(&mut f);
     // (The readable view: a call whose result struct recovery typed
     // stays in its variable, which is declared with the struct (change
     // 536): `eax->f_8`, not `*(int8_t*)(f(...) + 8)`.)
@@ -9726,6 +10384,53 @@ pub(crate) fn final_ir(
                 .collect()
         })
         .unwrap_or_default();
+    // (Of several built in one buffer the longest, and what is read of it
+    // whole, `*(__m128*)&dst`: with the first one's nine bytes, "Eggplant",
+    // the others wrote over what lay after it. Dear ImGui's
+    // `ExampleAppDocuments::ExampleAppDocuments`. Change 1050,
+    // `KIRE_FIRST_STRING_SIZE`.)
+    let mut strings = strings;
+    if !crate::switches::on("KIRE_FIRST_STRING_SIZE") {
+        let mut most: HashMap<i64, (usize, usize)> = HashMap::default();
+        for s in &strings {
+            if let ir::Expr::StackAddr(o) = s.dest {
+                let m = most.entry(o).or_insert((0, 0));
+                *m = (m.0.max(s.bytes.len()), m.1 + 1);
+            }
+        }
+        most.retain(|_, m| m.1 > 1);
+        if !most.is_empty() {
+            let mut slots: Vec<(i64, i64)> = Vec::new();
+            for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+                for l in s.defs() {
+                    if let ir::Loc::Stack(o, w) = l {
+                        slots.push((o, i64::from(w)));
+                    }
+                }
+                for e in s.exprs() {
+                    e.walk(&mut |x| match x {
+                        ir::Expr::Loc(ir::Loc::Stack(o, w)) => slots.push((*o, i64::from(*w))),
+                        ir::Expr::Load(a, w, _) if let ir::Expr::StackAddr(o) = **a => slots.push((o, i64::from(*w))),
+                        _ => {}
+                    });
+                }
+            }
+            slots.sort_unstable();
+            for s in &mut strings {
+                if let ir::Expr::StackAddr(o) = s.dest
+                    && let Some(&(n, _)) = most.get(&o)
+                {
+                    let mut end = o + n as i64;
+                    for &(a, w) in &slots {
+                        if a >= o && a < end {
+                            end = end.max(a + w);
+                        }
+                    }
+                    s.bytes.resize((end - o) as usize, 0);
+                }
+            }
+        }
+    }
     for s in strings {
         if let ir::Expr::StackAddr(o) = s.dest
             && !described
@@ -9745,6 +10450,22 @@ pub(crate) fn final_ir(
                 });
         }
     }
+    if ctx.arm32 {
+        passes::floats_chosen(&mut f);
+    }
+    passes::stores_of_built_vectors(&mut f);
+    let two = f.proto.as_ref().is_some_and(|p| p.ret.kind == proto::TKind::Aggregate && p.ret.size == 8);
+    let vector = match (ctx.x86, ctx.arm32) {
+        (true, false) => Some(x86::XMM0),
+        (true, true) => None,
+        _ => Some(arm64::V0),
+    };
+    if !ctx.got.is_empty() {
+        got_relative(&mut f, &ctx.got);
+    }
+    lanes::split(&mut f, two.then_some(2), vector, &*ctx.rodata);
+    varargs::starting(&mut f, ctx.compilable.get());
+    passes::alloca_addresses(&mut f);
     passes::split_jump_targets(&mut f);
     passes::merge_dispatch(&mut f);
     // (MIPS: a call through t9 holding a function's address: of it.)
@@ -9769,7 +10490,10 @@ fn decompile_inner(
     size: u64,
     name: &str,
 ) -> Result<Output, String> {
-    let (mut f, bits) = final_ir(obj, ctx, start, size)?;
+    ctx.printing.set(true);
+    let ir = final_ir(obj, ctx, start, size);
+    ctx.printing.set(false);
+    let (mut f, bits) = ir?;
     // Data its calls decode, decoded by running them.
     f.decoded = decoders::decoded(&f, obj, ctx, start);
     if let Some(note) = library_stub(obj, ctx, start) {
@@ -9826,6 +10550,7 @@ fn decompile_inner(
     void_param_vars(ctx, &mut f);
     flag_copies(ctx, &mut f);
     whole_stores(ctx, &mut f);
+    trees::tree_switches(&mut f);
     structure::merge_tests(&mut f);
     let cfg_loops = structure::Structurer::new(&f).loop_count();
     if !crate::switches::on("KIRE_NO_SPLIT") {
@@ -9939,6 +10664,7 @@ fn decompile_inner(
     if f.try_regions.is_empty() && f.entry_seeds.is_empty() && structure::drop_unreached(&mut nodes) > 0 {
         left = structure::goto_targets(&nodes);
     }
+    structure::merge_same_cases(&mut nodes, &f, &left);
     let gotos: crate::hmap::HashSet<usize> = st.gotos.iter().copied().filter(|b| left.contains(b)).collect();
     if crate::switches::on("KIRE_GOTO_STATS") {
         for r in st.goto_report() {
@@ -9950,7 +10676,9 @@ fn decompile_inner(
         .try_regions
         .iter()
         .flat_map(|r| r.clauses.iter().map(|c| c.1))
+        .chain(f.filters.values().copied())
         .collect();
+    let mut filters: crate::hmap::HashMap<u64, ir::Expr> = Default::default();
     let mut handlers = if clause_code.is_empty() || crate::switches::on("KIRE_TRY_BLOCKS_OFF") {
         Default::default()
     } else {
@@ -9979,7 +10707,35 @@ fn decompile_inner(
                     .all(|c| c.0 == "cleanup")
             })
             .collect();
-        structure::take_handlers(&mut nodes, &f, &clause_code, &back, &cleanups)
+        let mut handlers = structure::take_handlers(&mut nodes, &f, &clause_code, &back, &cleanups);
+        // (A filter that is one expression: in the `__except`'s brackets.
+        // Another: shown at the end, as it was.)
+        for (t, c) in f.filters.clone() {
+            let Some(mut body) = handlers.remove(&c) else { continue };
+            let at = f.index_of(c);
+            match (filter_expression(&f, &body), at) {
+                (Some(e), Some(i)) => {
+                    f.blocks[i].stmts = vec![ir::Stmt::new(filter_value(e.clone()), c)];
+                    filters.insert(t, e);
+                }
+                _ => {
+                    for st in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+                        filter_returned(st);
+                    }
+                    body.iter_mut().for_each(|n| {
+                        if let structure::Node::Stmt(s) = n {
+                            filter_returned(s);
+                        }
+                    });
+                    if let Some(n) = f.entry_notes.get(&c) {
+                        nodes.push(structure::Node::Comment(format!("{n}:")));
+                    }
+                    nodes.extend(body);
+                }
+            }
+        }
+        structure::repeat_handler_tails(&mut handlers);
+        handlers
     };
     // A landing pad's code for each clause: where its selector tests lead
     // for the clause's value (each clause's code then has a place of its
@@ -10077,8 +10833,13 @@ fn decompile_inner(
     // Names and types people gave the variables.
     user_vars_into(ctx, start, &mut f, &reg_name);
     recheck_float_slots(&mut f);
+    if ctx.compilable.get() {
+        names_apart_from_types(ctx, &mut f);
+    }
+    string_tables::say(&mut f, ctx);
     let mut printer = print::Printer::new(&f, ctx, &reg_name, &gotos);
     printer.handler_nodes = handlers;
+    printer.filters = filters;
     // A window or dialog procedure (its parameters printed `msg`,
     // `wparam`): each message's own code.
     let dispatch = window_procedure(&printer.param_names())
@@ -10117,7 +10878,10 @@ fn decompile_inner(
         })
         .unwrap_or_default();
     let vars = printer.vars();
-    let (text, mut map, data) = printer.function(name, start, &nodes);
+    let (mut text, mut map, data) = printer.function(name, start, &nodes);
+    if !ctx.compilable.get() {
+        text = inlined::named_strings(text);
+    }
     map.sort();
     map.dedup_by_key(|m| m.0);
     Ok(Output {
@@ -10307,6 +11071,306 @@ fn try_blocks(
     }
 }
 
+/// The registers an ARM64 Windows funclet at `start` is called with its
+/// function's frame in, each from its second argument.
+pub fn funclet_registers(obj: &Obj, ctx: &Ctx, start: u64) -> Vec<(u8, i64)> {
+    if obj.arch != crate::model::Arch::Aarch64 || crate::switches::on("KIRE_ARM64_FUNCLET_FRAMES_OFF") {
+        return Vec::new();
+    }
+    // (The function around it, not a funclet around this one.)
+    let up = |a: u64| ctx.eh.at_start(a).iter().find_map(|e| e.parent);
+    let Some(mut parent) = up(start) else { return Vec::new() };
+    for _ in 0..8 {
+        match up(parent) {
+            Some(p) if p != parent => parent = p,
+            _ => break,
+        }
+    }
+    frame_registers(obj, ctx, parent)
+}
+
+/// The registers the ARM64 Windows function at `start` keeps its frame in,
+/// from what it gives its funclets as their second argument.
+fn frame_registers(obj: &Obj, ctx: &Ctx, start: u64) -> Vec<(u8, i64)> {
+    let Some(frame) = crate::eh::arm64_frame(obj, start) else { return Vec::new() };
+    let given = match frame.regs.iter().find(|r| r.0 == 29) {
+        Some(r) if seh_tables(ctx, start) => r.1,
+        _ => 0,
+    };
+    frame.regs.iter().map(|r| (r.0, r.1 - given)).collect()
+}
+
+/// The frame the funclets of the function at `start` get as their second
+/// argument, from the stack pointer at entry. ARM64's with structured
+/// exceptions get the function's x29 (`mov x29, x1`), and with C++'s the
+/// stack pointer as it came.
+fn funclet_frame(obj: &Obj, ctx: &Ctx, start: u64) -> Option<i64> {
+    let e = crate::eh::establisher_offset(obj, start)?;
+    if obj.arch != crate::model::Arch::Aarch64 || !seh_tables(ctx, start) {
+        return Some(e);
+    }
+    let f = crate::eh::arm64_frame(obj, start)?;
+    f.regs.iter().find(|r| r.0 == 29).map(|r| r.1 + f.pushed)
+}
+
+/// Is the function at `start` a piece the unwinder runs, a `__finally`
+/// block or (ARM64) a clean-up? It returns nothing. (x64's tables name
+/// destructors themselves as clean-ups.)
+fn for_the_unwinder(obj: &Obj, ctx: &Ctx, start: u64) -> bool {
+    let arm64 = obj.arch == crate::model::Arch::Aarch64;
+    !crate::switches::on("KIRE_ARM64_FUNCLET_FRAMES_OFF")
+        && ctx.eh.at_start(start).iter().any(|e| {
+            e.parent.is_some()
+                && matches!(e.role.as_deref(), Some("__finally" | "cleanup"))
+                && arm64
+        })
+}
+
+/// Are the exception tables of the function at `start` those of `__try`?
+fn seh_tables(ctx: &Ctx, start: u64) -> bool {
+    ctx.eh.at_start(start).iter().any(|e| e.scheme == crate::eh::Scheme::Seh)
+}
+
+/// The end of a `__try` block MSVC gives a range of its own, one that only
+/// keeps a register in the frame (`return *p;`'s value): nothing there can
+/// fail, and as a block of its own it is a second `__try` with the same
+/// `__except`. Left out. Change 1065, `KIRE_QUIET_TRY_KEPT`.
+fn quiet_ends_of_try(f: &mut passes::Func) {
+    use ir::{Expr, StmtKind};
+    if crate::switches::on("KIRE_QUIET_TRY_KEPT") {
+        return;
+    }
+    let fails = |e: &Expr| {
+        let mut hit = false;
+        e.walk(&mut |x| hit |= !matches!(x, Expr::Const(..) | Expr::Loc(_) | Expr::Param(..) | Expr::StackAddr(_) | Expr::Global(_)));
+        hit
+    };
+    let quiet = |r: &passes::TryRegion| {
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .filter(|s| s.addrs.iter().any(|a| (r.begin..r.end).contains(a)))
+            .all(|s| match &s.kind {
+                StmtKind::Nop | StmtKind::Jump(_) => true,
+                StmtKind::Assign(_, e) | StmtKind::Store(Expr::StackAddr(_), e, _) => !fails(e),
+                _ => false,
+            })
+    };
+    let out: Vec<usize> = (0..f.try_regions.len())
+        .filter(|&i| {
+            let r = &f.try_regions[i];
+            r.seh
+                && quiet(r)
+                && f.try_regions.iter().enumerate().any(|(k, o)| k != i && o.clauses == r.clauses && !quiet(o))
+        })
+        .collect();
+    let gone: Vec<(u64, u64)> = out.iter().map(|&i| (f.try_regions[i].begin, f.try_regions[i].end)).collect();
+    f.tries.retain(|t| !gone.contains(&(t.0, t.1)));
+    let mut i = 0;
+    f.try_regions.retain(|_| {
+        i += 1;
+        !out.contains(&(i - 1))
+    });
+}
+
+/// What an `__except` block's filter gives: a call of this, no function of
+/// the program's, with it.
+const FILTER: &str = "__except_filter";
+
+/// `__except` filters in code, by the block they are for; 32-bit's are
+/// the function's own code, what one leaves in eax its value, whatever the
+/// function returns. Change 1065.
+fn except_filters(f: &mut passes::Func, regions: &[(u64, u64, Vec<crate::eh::Action>)]) {
+    for a in regions.iter().flat_map(|r| &r.2) {
+        let Some(c) = a.filter_code() else { continue };
+        if f.filters.insert(a.target(), c).is_some() || f.conv != Conv::Cdecl32 {
+            continue;
+        }
+        let value = ir::Expr::reg(f.ret_regs.0);
+        if let Some(b) = f.blocks.iter_mut().find(|b| b.start == c)
+            && matches!(b.stmts.last().map(|s| &s.kind), Some(ir::StmtKind::Return(_)))
+            && let Some(last) = b.stmts.pop()
+        {
+            let at = last.addrs.first().copied().unwrap_or(c);
+            b.stmts.push(ir::Stmt::new(filter_value(value), at));
+            b.stmts.push(ir::Stmt::new(ir::StmtKind::NoReturn, at));
+        }
+    }
+}
+
+fn named_call(n: &str, args: Vec<ir::Expr>) -> ir::Expr {
+    ir::Expr::Call(Box::new(ir::Callee::Named(n.into())), args)
+}
+
+fn filter_value(e: ir::Expr) -> ir::StmtKind {
+    ir::StmtKind::Call {
+        ret: None,
+        ret2: None,
+        callee: ir::Callee::Named(FILTER.into()),
+        args: vec![e],
+        clobbers: Vec::new(),
+        arg_regs: Vec::new(),
+        tail: false,
+        hints: Default::default(),
+    }
+}
+
+/// A filter shown at the end, not in the `__except`'s brackets: its value
+/// returned, as code of its own says it.
+fn filter_returned(st: &mut ir::Stmt) {
+    if let ir::StmtKind::Call { callee: ir::Callee::Named(n), args, .. } = &mut st.kind
+        && n == FILTER
+    {
+        st.kind = ir::StmtKind::Return(args.pop());
+    }
+}
+
+/// What statements that do nothing else give: what they return, or what
+/// `FILTER` is called with. Variables set on the way are written out.
+fn only_value<'a>(stmts: impl Iterator<Item = &'a ir::Stmt>) -> Option<ir::Expr> {
+    use ir::{Callee, Expr, Loc, StmtKind};
+    let calls = |e: &Expr| {
+        let mut n = 0;
+        e.walk(&mut |x| n += usize::from(matches!(x, Expr::Call(..))));
+        n
+    };
+    let mut set: Vec<(Loc, Expr)> = Vec::new();
+    let mut value: Option<Expr> = None;
+    // (A call whose result nothing takes: the value, where it is last.)
+    let mut last: Option<Expr> = None;
+    let mut called = 0;
+    for st in stmts {
+        let known = |e: &Expr| {
+            e.clone().map(&mut |x| match &x {
+                Expr::Loc(l) => set.iter().rev().find(|s| s.0 == *l).map_or(x, |s| s.1.clone()),
+                _ => x,
+            })
+        };
+        if value.is_some() && !matches!(st.kind, StmtKind::Nop | StmtKind::NoReturn) {
+            return None;
+        }
+        match &st.kind {
+            StmtKind::Nop | StmtKind::Jump(_) | StmtKind::NoReturn => {}
+            StmtKind::Call { callee: Callee::Named(n), args, .. } if n == FILTER => value = Some(known(args.first()?)),
+            StmtKind::Return(Some(e)) => value = Some(known(e)),
+            StmtKind::Return(None) => value = Some(last.take()?),
+            StmtKind::Assign(l @ (Loc::Reg(_) | Loc::Stack(..)), e) => {
+                let e = known(e);
+                called += calls(&e);
+                set.push((*l, e));
+            }
+            // (Its own frame's: registers kept, its arguments.)
+            StmtKind::Store(Expr::StackAddr(_), e, _) if calls(e) == 0 => {}
+            StmtKind::Store(a, Expr::Param(0, _), _) if a.only_param(1) => {}
+            StmtKind::Call { ret, ret2: None, callee, args, .. } if last.is_none() => {
+                let e = Expr::Call(Box::new(callee.clone()), args.iter().map(known).collect());
+                called += calls(&e);
+                match ret {
+                    Some(l) => set.push((*l, e)),
+                    None => last = Some(e),
+                }
+            }
+            _ => return None,
+        }
+    }
+    // (Every call it makes is in it, once.)
+    value.filter(|e| last.is_none() && (called == 0 || calls(e) == called))
+}
+
+/// x64 and ARM64: the filters, functions of their own given the
+/// exception's record and the function's frame, brought into `f` where
+/// they are one expression.
+fn bring_filters(obj: &Obj, ctx: &Ctx, f: &mut passes::Func, frame: i64) {
+    use ir::{Expr, Loc, StmtKind};
+    let filters: Vec<(u64, u64)> = f.filters.iter().map(|(t, c)| (*t, *c)).collect();
+    for (target, c) in filters {
+        if f.blocks.iter().any(|b| b.start == c) {
+            continue;
+        }
+        let Some(fe) = ctx.eh.at_start(c).iter().find(|e| e.end > e.start) else { continue };
+        let Ok((g, _)) = final_ir(obj, ctx, c, fe.end - fe.start) else { continue };
+        let mut e = match only_value(g.rpo_from(0).into_iter().flat_map(|b| &g.blocks[b].stmts)) {
+            Some(e) => e,
+            None => continue,
+        };
+        let mut ok = true;
+        e.walk(&mut |x| {
+            if matches!(x, Expr::Loc(Loc::Stack(..) | Loc::Reg(_)) | Expr::StackAddr(_)) || matches!(x, Expr::Param(k, _) if *k > 1) {
+                ok = false;
+            }
+        });
+        if !ok {
+            continue;
+        }
+        e = e.map(&mut |x| match x {
+            Expr::Param(0, _) => named_call("_exception_info", Vec::new()),
+            Expr::Param(1, _) => Expr::StackAddr(frame),
+            x => x,
+        });
+        f.entry_notes.insert(c, format!("exception filter for {target:#x}"));
+        f.blocks.push(ir::Block {
+            start: c,
+            stmts: vec![ir::Stmt::new(filter_value(e), c), ir::Stmt::new(StmtKind::NoReturn, c)],
+            succs: Vec::new(),
+            preds: Vec::new(),
+        });
+    }
+}
+
+/// The value of a filter whose code is `body` (`filter_value`), and only
+/// that: what `__except` has in its brackets.
+fn filter_expression(f: &passes::Func, body: &[structure::Node]) -> Option<ir::Expr> {
+    use ir::{Callee, Expr, Loc};
+    let mut stmts: Vec<&ir::Stmt> = Vec::new();
+    for n in body {
+        match n {
+            structure::Node::Block(b) => stmts.extend(&f.blocks.get(*b)?.stmts),
+            structure::Node::Stmt(s) => stmts.push(s),
+            structure::Node::Label(_) => {}
+            _ => return None,
+        }
+    }
+    // (32-bit: the runtime leaves the exception's record at `[ebp-0x14]`.)
+    let x86 = f.conv == Conv::Cdecl32;
+    let is_info = |e: &Expr| matches!(e, Expr::Call(c, _) if matches!(&**c, Callee::Named(n) if n == "_exception_info"));
+    let e = only_value(stmts.into_iter())?.map(&mut |x| match x {
+        Expr::Loc(Loc::Stack(-0x18, 4)) if x86 => named_call("_exception_info", Vec::new()),
+        Expr::Load(a, 4, _) if x86 && matches!(*a, Expr::StackAddr(-0x18)) => named_call("_exception_info", Vec::new()),
+        x => x,
+    });
+    Some(e.map(&mut |x| match x {
+        Expr::Load(a, 4, _) if matches!(&*a, Expr::Load(b, _, _) if is_info(b)) => named_call("_exception_code", Vec::new()),
+        x => x,
+    }))
+}
+
+/// ARM64 Windows: a funclet is called with the registers its function
+/// keeps its frame in as they were there (`add x0, x26, #0x1978`), and with
+/// the frame as its second argument, as x64's: those registers worked out
+/// from it, so that what it reads through them is the function's variables
+/// where it is brought in (`inline_funclets`), and a parameter where it
+/// stands alone, not a register nothing sets. Change 1063.
+fn arm64_funclet_frame(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
+    use ir::{BinOp, Expr, Loc, Stmt, StmtKind};
+    if f.conv != Conv::Aapcs64 {
+        return;
+    }
+    for (r, off) in funclet_registers(obj, ctx, start) {
+        let l = Loc::Reg(r);
+        // (Kept in its own frame, not a use.)
+        let saved = |s: &Stmt| matches!(&s.kind, StmtKind::Store(_, Expr::Loc(x), 8) if *x == l);
+        let read = f.blocks.iter().flat_map(|b| &b.stmts).any(|s| s.uses().contains(&l) && !saved(s));
+        let Some(b) = f.blocks.iter_mut().find(|b| b.start == start) else { return };
+        if !read {
+            continue;
+        }
+        let at = b.stmts.iter().position(saved).map_or(0, |k| k + 1);
+        let from = b.stmts.get(at).or(b.stmts.last()).and_then(|s| s.addrs.first()).copied().unwrap_or(start);
+        let e = Expr::bin(BinOp::Add, Expr::reg(1), Expr::c(off as u64, 8), 8);
+        b.stmts.insert(at, Stmt::new(StmtKind::Assign(l, e), from));
+    }
+}
+
 /// The funclets of `f`'s `try` blocks (MSVC x64: a catch or `__finally`
 /// block compiled as a function of its own, given the function's frame as
 /// its second argument) brought into `f` as code reached only by an
@@ -10316,7 +11380,7 @@ fn try_blocks(
 /// arguments (the exception).
 fn inline_funclets(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
     let x86 = eh32(obj, ctx, start);
-    let Some(frame) = crate::eh::establisher_offset(obj, start).or_else(|| x86.map(|_| -4)) else {
+    let Some(frame) = funclet_frame(obj, ctx, start).or_else(|| x86.map(|_| -4)) else {
         return;
     };
     if let Some(fe) = x86 {
@@ -10340,6 +11404,7 @@ fn inline_funclets(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
             }
         }
     }
+    quiet_ends_of_try(f);
     if f.try_regions.is_empty() || crate::switches::on("KIRE_TRY_BLOCKS_OFF") {
         return;
     }
@@ -10368,9 +11433,28 @@ fn inline_funclets(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
             continue;
         }
         let Some(fe) = ctx.eh.at_start(t).iter().find(|e| {
-            e.end > e.start && (e.parent == Some(start) || owner != start)
+            // (Or the piece of two functions, folded into one by the
+            // linker, which names one of them. Change 1063.)
+            e.end > e.start
+                && (e.parent == Some(start)
+                    || owner != start
+                    || what == "cleanup" && !crate::switches::on("KIRE_ARM64_FUNCLET_FRAMES_OFF"))
         }) else {
             continue;
+        };
+        // (ARM64: its registers were worked out from the frame of the
+        // function its tables name.)
+        let frame = match fe.parent {
+            Some(p) if p != start && obj.arch == crate::model::Arch::Aarch64 => {
+                let theirs = funclet_registers(obj, ctx, t);
+                let ours = frame_registers(obj, ctx, start);
+                match (theirs.as_slice(), ours.as_slice()) {
+                    ([a], [b]) if a.0 == b.0 => frame + b.1 - a.1,
+                    (a, b) if a == b => frame,
+                    _ => continue,
+                }
+            }
+            _ => frame,
         };
         // Its own try blocks (a try in a catch): the clauses of its ranges
         // the function's own ranges don't end with (FuncInfo lists the
@@ -10547,6 +11631,11 @@ fn inline_funclets(obj: &Obj, ctx: &Ctx, start: u64, f: &mut passes::Func) {
                 level: 0,
             });
         }
+    }
+    if x86.is_none() && !f.filters.is_empty() {
+        let n = f.blocks.len();
+        bring_filters(obj, ctx, f, frame);
+        brought |= f.blocks.len() > n;
     }
     // 32-bit MSVC: catch blocks are code of the function's, ending with
     // the address it goes on at (`mov eax, cont; ret`).
@@ -12052,6 +13141,36 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
     }
 }
 
+/// GCC's `f.cold`, the part of `f` with its unlikely code: `f` and what is
+/// after it (`.cold`).
+pub fn cold_of(name: &str) -> Option<(&str, &str)> {
+    let i = name.find(".cold")?;
+    let rest = &name[i + 5..];
+    (i > 0 && (rest.is_empty() || rest.starts_with('.')) && !crate::switches::on("KIRE_COLD_PARTS_AS_FUNCTIONS")).then(|| name.split_at(i))
+}
+
+/// Each `.cold` part by the name its function has, `Session::cli.cold`:
+/// demangled they had the function's own, which was then the one with its
+/// address after it (`Session::cli_1c5c0`), and wasn't found to have the
+/// part, so the code jumping there and back read as calls. `raw`: the
+/// functions by their symbols. Change 1016, `KIRE_COLD_PARTS_AS_FUNCTIONS`.
+pub fn name_cold_parts<'a, S: std::hash::BuildHasher>(
+    raw: impl Iterator<Item = (&'a str, u64)>,
+    names: &std::collections::HashMap<u64, String, S>,
+) -> Vec<(u64, String)> {
+    // (Not two static functions of one name: whose part is whose isn't said.)
+    let mut at: HashMap<&str, Option<u64>> = HashMap::default();
+    for (n, a) in raw {
+        at.entry(n).and_modify(|x| *x = x.filter(|x| *x == a)).or_insert(Some(a));
+    }
+    at.iter()
+        .filter_map(|(n, a)| {
+            let (of, rest) = cold_of(n)?;
+            Some(((*a)?, format!("{}{rest}", names.get(&(*at.get(of)?)?)?)))
+        })
+        .collect()
+}
+
 /// The names of functions (from the function finder) and data (symbols).
 pub fn names_of(
     obj: &Obj,
@@ -12098,7 +13217,11 @@ pub fn names_of(
         names.entry(*a).or_insert_with(|| n.clone());
     }
     if demangle {
+        let raw: Vec<(String, u64)> = names.iter().map(|(a, n)| (n.clone(), *a)).collect();
         for v in names.values_mut() {
+            if cold_of(v).is_some() {
+                continue;
+            }
             let d = crate::symbols::demangle_any(v);
             // Functions by their qualified name (`zoo::Dog::sound`); other
             // demangled names (`vtable for X`) aren't C names: keep those.
@@ -12128,6 +13251,9 @@ pub fn names_of(
             for a in &addrs[1..] {
                 names.insert(*a, format!("{n}_{a:x}"));
             }
+        }
+        for (a, n) in name_cold_parts(raw.iter().map(|(n, a)| (n.as_str(), *a)), &names) {
+            names.insert(a, n);
         }
     }
     names
@@ -12297,6 +13423,11 @@ pub fn qualified_name(demangled: &str) -> &str {
             _ => {}
         }
     }
+    // (Not a scope: `leveldb::crc32c::(anonymous namespace)::kTable`, data,
+    // was `leveldb::crc32c::`. Change 1042, `KIRE_ANONYMOUS_DATA_CUT`.)
+    let open = open.filter(|&i| {
+        !demangled[i..].starts_with("(anonymous namespace)") || crate::switches::on("KIRE_ANONYMOUS_DATA_CUT")
+    });
     let head = match open {
         Some(i) => &demangled[..i],
         None => demangled,
@@ -12317,6 +13448,8 @@ pub fn qualified_name(demangled: &str) -> &str {
     // MSVC's quoted names (`` `vector deleting destructor' ``).
     let mut angle = 0i32;
     let mut quoted = false;
+    let mut round = 0i32;
+    let whole = !crate::switches::on("KIRE_ANONYMOUS_NAMES_CUT");
     let mut start = 0;
     for (i, c) in head.char_indices() {
         // (From `operator` on it is all name: a conversion's type,
@@ -12341,7 +13474,13 @@ pub fn qualified_name(demangled: &str) -> &str {
             '\'' => quoted = false,
             '<' => angle += 1,
             '>' => angle -= 1,
-            ' ' if angle == 0 && !quoted => start = i + 1,
+            // (And a function's arguments, `f(int, char)::Local::g`, and
+            // `Catch::(anonymous namespace)::print`, which had been
+            // `namespace)::print`. Change 1016,
+            // `KIRE_ANONYMOUS_NAMES_CUT`.)
+            '(' if whole => round += 1,
+            ')' if whole => round -= 1,
+            ' ' if angle == 0 && round == 0 && !quoted => start = i + 1,
             _ => {}
         }
     }
@@ -12419,6 +13558,33 @@ pub fn debug_protos(
             crate::debuginfo::Kind::Pdb => {
                 out.extend(crate::types::pdb_protos(&d.path, obj));
             }
+        }
+    }
+    // A clone of GCC's (`.isra`) that takes a value instead of the pointer to
+    // it, `const ImVec2&` passed as two `float`s: debug information leaves
+    // that parameter without a place. The body had read registers nothing
+    // set, `xmm3 = xmm0`, and its callers passed none of them: Dear ImGui's
+    // `CalcWindowSizeAfterConstraint.isra.0`. Change 1050,
+    // `KIRE_ISRA_POINTERS_KEPT`.
+    let split = |p: &proto::Proto| p.params.iter().any(|q| q.unused && q.ty.kind == proto::TKind::Pointer);
+    if out.values().any(split) && !crate::switches::on("KIRE_ISRA_POINTERS_KEPT") {
+        use object::{Object, ObjectSymbol};
+        let mut drop = |file: &object::File| {
+            for s in file.symbols() {
+                if s.name().is_ok_and(|n| n.contains(".isra.")) && out.get(&s.address()).is_some_and(split) {
+                    out.remove(&s.address());
+                }
+            }
+        };
+        if let Some(file) = obj.file.as_ref() {
+            drop(file);
+        }
+        if let Some(d) = debug
+            && matches!(d.kind, crate::debuginfo::Kind::Dwarf)
+            && let Ok(bytes) = std::fs::read(&d.path)
+            && let Ok(file) = object::File::parse(&*bytes)
+        {
+            drop(&file);
         }
     }
     out
@@ -12604,7 +13770,7 @@ pub struct UnitTypes {
 /// `names_at` names them; the last's type had won (`curve_list[0].comment`
 /// in `EC_get_builtin_curves`, no such member). Change 749,
 /// `KIRE_GLOBAL_NAME_FIRST_OFF`.
-fn typed_globals(env: &ctypes::TypeEnv) -> HashMap<String, proto::CType> {
+fn typed_globals(env: &ctypes::TypeEnv, data: &[(u64, u64, String)]) -> HashMap<String, proto::CType> {
     let mut typed: HashMap<String, proto::CType> = HashMap::default();
     let last = crate::switches::on("KIRE_GLOBAL_NAME_FIRST_OFF");
     for (n, t) in env.globals.values() {
@@ -12619,7 +13785,32 @@ fn typed_globals(env: &ctypes::TypeEnv) -> HashMap<String, proto::CType> {
     for (a, (n, t)) in &env.globals {
         typed.insert(format!("{}_{a:x}", emit::ident(n)), t.clone());
     }
+    // (By the symbol's own name too, where the code has it: a function's
+    // static variable, `getInternal::s_instance`. Change 1016,
+    // `KIRE_MANGLED_GLOBALS_UNTYPED`.)
+    if !crate::switches::on("KIRE_MANGLED_GLOBALS_UNTYPED") {
+        for (a, _, n) in data {
+            if let Some((_, t)) = env.globals.get(a) {
+                let n = emit::ident(&static_local(n).unwrap_or_else(|| n.clone()));
+                typed.entry(n).or_insert_with(|| t.clone());
+            }
+        }
+    }
     typed
+}
+
+/// The type of the global the C names `n`: by its C++ name too, where the
+/// code has the symbol's own (a class's static member,
+/// `_ZN5Catch7Context14currentContextE`, which had been an `int64_t` read
+/// through as a pointer). Change 1016, `KIRE_MANGLED_GLOBALS_UNTYPED`.
+fn typed_global(typed: &HashMap<String, proto::CType>, n: &str) -> Option<proto::CType> {
+    if let Some(t) = typed.get(n) {
+        return Some(t.clone());
+    }
+    if !n.starts_with("_Z") || crate::switches::on("KIRE_MANGLED_GLOBALS_UNTYPED") {
+        return None;
+    }
+    typed.get(&emit::ident(&crate::symbols::demangle(n))).cloned()
 }
 
 /// The classes members and bases name that no unit of the program has
@@ -12651,7 +13842,7 @@ impl UnitTypes {
         env.extend(&ctx.types.borrow());
         let by_name: HashMap<String, u64> = funcs.iter().map(|(n, a)| (n.clone(), *a)).collect();
         let sizes: HashMap<String, u64> = data.iter().map(|(_, s, n)| (n.clone(), *s)).collect();
-        let typed = typed_globals(&env);
+        let typed = typed_globals(&env, data);
         let mut odd: Vec<String> = funcs.iter().map(|f| f.0.clone()).collect();
         odd.extend(data.iter().map(|d| d.2.clone()));
         odd.extend(env.globals.values().map(|g| g.0.clone()));
@@ -12773,6 +13964,9 @@ pub fn compilable_with(ctx: &Ctx, u: &UnitTypes, texts: &[String]) -> String {
         match s.ret {
             Some(ir::Loc::Reg(r)) if r == arm64::V0 && wide => Some("__m128"),
             Some(ir::Loc::Reg(r)) if (r == x86::XMM0 || r == arm64::V0) && float4 => Some("float"),
+            Some(ir::Loc::Reg(r)) if simplify::is_fpu(r) && s.ret_type.as_ref().is_some_and(|t| t.is_x87(Conv::SysV)) => {
+                Some("long double")
+            }
             Some(ir::Loc::Reg(r)) if r == x86::XMM0 || r == arm64::V0 || simplify::is_fpu(r) => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::D0 => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::S0 => Some("float"),
@@ -12780,7 +13974,7 @@ pub fn compilable_with(ctx: &Ctx, u: &UnitTypes, texts: &[String]) -> String {
         }
     };
     let global = |n: &str| sizes.get(real(n).as_str()).copied();
-    let global_type = |n: &str| typed.get(n).cloned();
+    let global_type = |n: &str| typed_global(typed, n);
     let noreturn = |n: &str| -> bool {
         let n = real(n);
         is_noreturn(&n)
@@ -13090,7 +14284,7 @@ pub fn compilable_many_at(
     env.extend(&ctx.types.borrow());
     let by_name: HashMap<&str, u64> = funcs.iter().map(|(n, a)| (n.as_str(), *a)).collect();
     let sizes: HashMap<&str, u64> = data.iter().map(|(_, s, n)| (n.as_str(), *s)).collect();
-    let typed = typed_globals(&env);
+    let typed = typed_globals(&env, data);
     let mut odd: Vec<String> = funcs.iter().map(|f| f.0.clone()).collect();
     odd.extend(data.iter().map(|d| d.2.clone()));
     odd.extend(env.globals.values().map(|g| g.0.clone()));
@@ -13149,6 +14343,9 @@ pub fn compilable_many_at(
         match s.ret {
             Some(ir::Loc::Reg(r)) if r == arm64::V0 && wide => Some("__m128"),
             Some(ir::Loc::Reg(r)) if (r == x86::XMM0 || r == arm64::V0) && float4 => Some("float"),
+            Some(ir::Loc::Reg(r)) if simplify::is_fpu(r) && s.ret_type.as_ref().is_some_and(|t| t.is_x87(Conv::SysV)) => {
+                Some("long double")
+            }
             Some(ir::Loc::Reg(r)) if r == x86::XMM0 || r == arm64::V0 || simplify::is_fpu(r) => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::D0 => Some("double"),
             Some(ir::Loc::Reg(r)) if arm32_too && r == arm32::S0 => Some("float"),
@@ -13156,7 +14353,7 @@ pub fn compilable_many_at(
         }
     };
     let global = |n: &str| sizes.get(real(n).as_str()).copied();
-    let global_type = |n: &str| typed.get(n).cloned();
+    let global_type = |n: &str| typed_global(&typed, n);
     let noreturn = |n: &str| -> bool {
         let n = real(n);
         is_noreturn(&n)
@@ -13321,6 +14518,7 @@ pub fn dump(
         )
     }));
     let mut ctx = context_with(obj, Box::new(move |a| names2.get(&a).cloned()), sized);
+    ctx.demangled = demangle && !compile && !crate::switches::on("KIRE_SLOT_NAMES_MANGLED");
     // Direct `call` targets, so a basic-block-reordered function's chunks
     // (jumped to, never called) can be told from a tail-called function.
     let called: crate::hmap::HashSet<u64> = found
@@ -13379,7 +14577,7 @@ pub fn dump(
             );
         }
         // The structs recovered, when the whole program is shown.
-        if pattern.is_empty() && !a.structs.decls.is_empty() && !compile {
+        if pattern.is_empty() && start.is_none() && stop.is_none() && !a.structs.decls.is_empty() && !compile {
             let _ = writeln!(
                 out,
                 "\n// Structs from how the program uses its pointers (names and fields made up).\n"
@@ -13869,6 +15067,14 @@ pub(crate) fn signature_types(
             || sym.starts_with("_ZN")
                 && !crate::switches::on("KIRE_VIRTUAL_THIS_OFF")
                 && ctx.method_classes().contains_key(&start));
+    // (A clone of GCC's, `ImDrawList::PathArcTo(ImVec2 const&, float, float,
+    // float, int) [clone .part.0]`, may leave parameters out: as many as the
+    // name says doesn't mean there is no `this`. It had `ImVec2* this_2, int
+    // center`. Change 1050, `KIRE_CLONE_PARAMS_COUNTED`.)
+    let clone = [".part.", ".isra.", ".constprop."].iter().any(|c| sym.contains(c));
+    if clone && !method && sym.starts_with("_ZN") && !crate::switches::on("KIRE_CLONE_PARAMS_COUNTED") {
+        return out;
+    }
     let mut kinds: Vec<(Option<proto::CType>, bool, Option<u32>)> = Vec::new();
     if method {
         let Some((scope, _, _)) = method_scope(&d) else {
@@ -13947,6 +15153,104 @@ pub(crate) fn signature_types(
         }
     }
     out
+}
+
+/// Each call of a C++ library function of another file: the arguments its
+/// name declares (`library_args`).
+fn library_calls(f: &mut passes::Func, ctx: &Ctx) {
+    if !matches!(f.conv, Conv::SysV | Conv::Aapcs64) || crate::switches::on("KIRE_LIBRARY_ARGS_UNSAID") {
+        return;
+    }
+    for s in f.blocks.iter_mut().flat_map(|b| &mut b.stmts) {
+        let ir::StmtKind::Call { callee, hints, .. } = &mut s.kind else { continue };
+        let name = match callee {
+            ir::Callee::Named(n) => Some(n.clone()),
+            ir::Callee::Addr(a) if import_stub(ctx, *a) => (ctx.name_at)(*a),
+            _ => None,
+        };
+        match name.and_then(|n| library_args(&n)) {
+            Some((m, true)) => hints.regargs = Some(m),
+            Some((m, false)) => hints.maxargs = Some(m),
+            None => {}
+        }
+    }
+}
+
+/// The argument registers a C++ library function (Itanium names) takes, by
+/// what its name declares, and whether that many exactly (or at most): `std::ios_base::~ios_base()` one, its
+/// object; `std::ostream::put(char)` two. None where the name doesn't say:
+/// a class by value, `...`, a class returned (a pointer to it goes first).
+/// Change 1017, `KIRE_LIBRARY_ARGS_UNSAID`.
+pub(crate) fn library_args(name: &str) -> Option<(usize, bool)> {
+    let bare = name.split('@').next().unwrap_or(name);
+    // (Demangled already, as the command line's `-C` gives them.)
+    let shown = bare.starts_with("std::");
+    if !(shown || bare.starts_with("_ZNS") || bare.starts_with("_ZNKS") || bare.starts_with("_ZS")) {
+        return None;
+    }
+    // (Without its arguments: those whose name alone says.)
+    if shown && !bare.contains('(') {
+        return match bare {
+            "std::ostream::put" => Some((2, true)),
+            // (A number written may be in a register of floats.)
+            "std::ostream::operator<<" | "std::istream::operator>>" => Some((2, false)),
+            "std::ostream::flush" | "std::ios_base::~ios_base" | "std::locale::~locale" => Some((1, true)),
+            n if n.starts_with("std::__ostream_insert<") => Some((3, true)),
+            _ => None,
+        };
+    }
+    let d = if shown { bare.to_string() } else { crate::symbols::demangle_any(bare) };
+    let (scope, last, args) = method_scope(&d)?;
+    if d.contains("[abi:") || scope.contains("filesystem") || scope.contains("chrono") {
+        return None;
+    }
+    let own = |s: &str| {
+        // (The class's own name, without its arguments and scope.)
+        let s = s.split('<').next().unwrap_or(s);
+        s.rsplit("::").next().unwrap_or(s).to_string()
+    };
+    let made = last.starts_with('~') || own(last) == own(scope);
+    // (A result that may be a class, for which a pointer is passed.)
+    let gives = last.contains("throw") || matches!(last, "put" | "write" | "flush" | "seekp" | "init" | "clear" | "setstate" | "close")
+        || last.starts_with("operator") && last.contains('=')
+        || matches!((scope, last), ("std::ostream", "operator<<") | ("std::istream", "operator>>"))
+        || last.starts_with("_M_insert<")
+        || last.starts_with("_Rb_tree_")
+        || last.starts_with("__ostream_insert<");
+    if !made && !gives {
+        return None;
+    }
+    let namespace = matches!(scope, "std" | "std::__detail" | "std::__cxx11");
+    let mut n = usize::from(!namespace);
+    // (The virtual bases' table, for a stream's base-object constructor.)
+    let table =
+        made && scope.contains("stream") && !scope.contains("streambuf") && (shown || bare.contains("C2E") || bare.contains("D2E"));
+    n += usize::from(table);
+    let mut depth = 0;
+    let mut from = 0;
+    let mut each = Vec::new();
+    for (i, c) in args.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                each.push(args[from..i].trim());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    each.push(args[from..].trim());
+    for a in each.into_iter().filter(|a| !a.is_empty() && *a != "void") {
+        n += match a {
+            "double" | "float" | "long double" => 0,
+            "bool" | "char" | "signed char" | "unsigned char" | "short" | "unsigned short" | "int" | "unsigned int"
+            | "long" | "unsigned long" | "long long" | "unsigned long long" | "wchar_t" => 1,
+            a if a.ends_with(['*', '&']) || a.ends_with("* const") || a.starts_with("std::_Ios_") => 1,
+            _ => return None,
+        };
+    }
+    Some((n, !table))
 }
 
 /// A demangled function's scope, its own name and its arguments:
@@ -14099,6 +15403,27 @@ mod cpp_this_tests {
         assert_eq!(class_of_symbol("_ZN2ns3Foo3setEi"), None);
         assert_eq!(class_of_symbol("_ZN2ns1fEi"), None);
         assert_eq!(class_of_symbol("main"), None);
+    }
+
+    #[test]
+    fn arguments_library_names_declare() {
+        use super::library_args;
+        assert_eq!(library_args("_ZNSt8ios_baseD2Ev"), Some((1, true)));
+        assert_eq!(library_args("_ZNSo3putEc@GLIBCXX_3.4"), Some((2, true)));
+        assert_eq!(library_args("_ZNSo9_M_insertIdEERSoT_"), Some((1, true)));
+        assert_eq!(library_args("_ZSt16__throw_bad_castv"), Some((0, true)));
+        assert_eq!(library_args("_ZSt20__throw_length_errorPKc"), Some((1, true)));
+        assert_eq!(library_args("std::ios_base::~ios_base()"), Some((1, true)));
+        assert_eq!(library_args("std::ostream::put"), Some((2, true)));
+        assert_eq!(library_args("std::ostream::operator<<"), Some((2, false)));
+        assert_eq!(library_args("_ZNSolsEi@GLIBCXX_3.4"), Some((2, true)));
+        assert_eq!(library_args("_ZNSo9_M_insertIdEERSoT_"), Some((1, true)));
+        // The virtual bases' table too.
+        assert_eq!(library_args("_ZNSdD2Ev"), Some((2, false)));
+        // What may return a class through a pointer: not said.
+        assert_eq!(library_args("_ZNKSt8ios_base6getlocEv"), None);
+        assert_eq!(library_args("printf"), None);
+        assert_eq!(library_args("_ZN5Catch3runEv"), None);
     }
 
     #[test]

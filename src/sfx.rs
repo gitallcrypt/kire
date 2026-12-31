@@ -6,6 +6,8 @@
 //! - **NSIS** (`\xef\xbe\xad\xdeNullsoftInst`, non-solid and solid zlib/LZMA)
 //! - **Inno Setup** (`Inno Setup Setup Data (...)` + `zlb\x1a` streams)
 
+use crate::util::left_out;
+use crate::util::limits::{INNO_STREAM, NSIS_ITEM, SEVENZ_FOLDER};
 use std::io::{Cursor, Read};
 
 pub const CAB_MAGIC: &[u8; 8] = b"MSCF\0\0\0\0";
@@ -198,7 +200,10 @@ fn parse_sz_streams_info(r: &mut SzReader<'_>) -> Result<SzStreamsInfo, String> 
             K_END => break,
             K_PACK_INFO => {
                 info.pack_pos = r.num()?;
-                let num_pack = r.num()? as usize;
+                let num_pack = usize::try_from(r.num()?)
+                    .ok()
+                    .filter(|&n| n <= 65_536)
+                    .ok_or("7z too many pack streams")?;
                 loop {
                     match r.u8()? {
                         K_END => break,
@@ -216,13 +221,19 @@ fn parse_sz_streams_info(r: &mut SzReader<'_>) -> Result<SzStreamsInfo, String> 
                 match r.u8()? {
                     K_END => break,
                     K_FOLDER => {
-                        let num_folders = r.num()? as usize;
+                        let num_folders = usize::try_from(r.num()?)
+                            .ok()
+                            .filter(|&n| n <= 65_536)
+                            .ok_or("7z too many folders")?;
                         let external = r.u8()?;
                         if external != 0 {
                             return Err("7z external folder data not supported".into());
                         }
                         for _ in 0..num_folders {
-                            let num_coders = r.num()? as usize;
+                            let num_coders = usize::try_from(r.num()?)
+                                .ok()
+                                .filter(|&n| n <= 64)
+                                .ok_or("7z too many coders")?;
                             let mut coders = Vec::with_capacity(num_coders);
                             let mut total_in = 0usize;
                             let mut total_out = 0usize;
@@ -233,14 +244,22 @@ fn parse_sz_streams_info(r: &mut SzReader<'_>) -> Result<SzStreamsInfo, String> 
                                 let has_attrs = (flags & 0x20) != 0;
                                 let method = r.bytes(id_size)?.to_vec();
                                 let (in_s, out_s) = if is_complex {
-                                    (r.num()? as usize, r.num()? as usize)
+                                    (
+                                        usize::try_from(r.num()?).map_err(|_| "7z stream count overflow")?,
+                                        usize::try_from(r.num()?).map_err(|_| "7z stream count overflow")?,
+                                    )
                                 } else {
                                     (1, 1)
                                 };
-                                total_in += in_s;
-                                total_out += out_s;
+                                total_in = total_in
+                                    .checked_add(in_s)
+                                    .ok_or("7z coder stream count overflow")?;
+                                total_out = total_out
+                                    .checked_add(out_s)
+                                    .ok_or("7z coder stream count overflow")?;
                                 let props = if has_attrs {
-                                    let psz = r.num()? as usize;
+                                    let psz = usize::try_from(r.num()?)
+                                        .map_err(|_| "7z coder props size overflow")?;
                                     r.bytes(psz)?.to_vec()
                                 } else {
                                     Vec::new()
@@ -298,7 +317,7 @@ fn parse_sz_streams_info(r: &mut SzReader<'_>) -> Result<SzStreamsInfo, String> 
                                 let mut sum = 0u64;
                                 for _ in 0..cnt.saturating_sub(1) {
                                     let sz = r.num()?;
-                                    sum += sz;
+                                    sum = sum.saturating_add(sz);
                                     info.substream_sizes.push(sz);
                                 }
                                 if cnt > 0 {
@@ -330,7 +349,7 @@ fn parse_sz_streams_info(r: &mut SzReader<'_>) -> Result<SzStreamsInfo, String> 
 }
 
 fn decode_sz_folder(packed: &[u8], folder: &SzFolder) -> Result<Vec<u8>, String> {
-    const MAX_OUT: usize = 128 * 1024 * 1024;
+    let most = SEVENZ_FOLDER.bytes();
     let mut buf = packed.to_vec();
     // Apply coders in reverse order if chained (e.g. [BCJ, LZMA2] -> decode LZMA2, then BCJ),
     // or forward for single coder.
@@ -345,23 +364,28 @@ fn decode_sz_folder(packed: &[u8], folder: &SzFolder) -> Result<Vec<u8>, String>
             [0x00] => {} // Copy
             [0x03, 0x01, 0x01] => {
                 // LZMA1
-                if coder.props.len() != 5 {
-                    return Err("invalid 7z LZMA1 props length".into());
-                }
-                let props: [u8; 5] = coder.props[..5].try_into().unwrap();
-                buf = crate::firmware::lzma::decompress_lzma_props(&props, &buf, unpack_sz, MAX_OUT)?;
+                let props: [u8; 5] = coder
+                    .props
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid 7z LZMA1 props length".to_string())?;
+                buf = crate::firmware::lzma::decompress_lzma_props(&props, &buf, unpack_sz, most)?;
             }
             [0x21] => {
                 // LZMA2
                 let prop = *coder.props.first().ok_or("missing 7z LZMA2 dict prop")?;
-                buf = crate::firmware::lzma::decompress_lzma2_raw(&buf, prop, MAX_OUT)?;
+                buf = crate::firmware::lzma::decompress_lzma2_raw(&buf, prop, most)?;
             }
             [0x04, 0x01, 0x08] => {
                 // Deflate
-                let mut dec = flate2::read::DeflateDecoder::new(&buf[..]);
+                let dec = flate2::read::DeflateDecoder::new(&buf[..]);
                 let mut out = Vec::new();
-                dec.read_to_end(&mut out)
+                dec.take(most as u64 + 1)
+                    .read_to_end(&mut out)
                     .map_err(|e| format!("7z deflate failed: {e}"))?;
+                if out.len() > most {
+                    return Err(format!("7z deflate output exceeded cap of {most} bytes"));
+                }
                 buf = out;
             }
             [0x03, 0x03, 0x01, 0x03] => {
@@ -401,8 +425,8 @@ fn parse_7z_header(data: &[u8]) -> Result<SzParsed, String> {
     if data.len() < 32 || &data[0..6] != SEVENZ_MAGIC {
         return Err("not a 7-zip archive".into());
     }
-    let next_off = u64::from_le_bytes(data[12..20].try_into().unwrap()) as usize;
-    let next_size = u64::from_le_bytes(data[20..28].try_into().unwrap()) as usize;
+    let next_off = crate::util::bytes::u64_le(data, 12).ok_or("not a 7-zip archive")? as usize;
+    let next_size = crate::util::bytes::u64_le(data, 20).ok_or("not a 7-zip archive")? as usize;
     let hdr_start = 32usize.checked_add(next_off).ok_or("7z header offset overflow")?;
     let hdr_end = hdr_start.checked_add(next_size).ok_or("7z header size overflow")?;
     let mut hdr_bytes = data
@@ -417,8 +441,15 @@ fn parse_7z_header(data: &[u8]) -> Result<SzParsed, String> {
         if enc.folders.is_empty() || enc.pack_sizes.is_empty() {
             return Err("7z encoded header has no folder".into());
         }
-        let pstart = 32 + enc.pack_pos as usize;
-        let pend = pstart + enc.pack_sizes[0] as usize;
+        let pstart = usize::try_from(enc.pack_pos)
+            .ok()
+            .and_then(|p| 32usize.checked_add(p))
+            .ok_or("7z encoded header offset overflow")?;
+        let plen = usize::try_from(enc.pack_sizes[0])
+            .map_err(|_| "7z encoded header size overflow")?;
+        let pend = pstart
+            .checked_add(plen)
+            .ok_or("7z encoded header size overflow")?;
         let packed = data.get(pstart..pend).ok_or("7z encoded header payload out of bounds")?;
         hdr_bytes = decode_sz_folder(packed, &enc.folders[0])?;
     }
@@ -440,7 +471,10 @@ fn parse_7z_header(data: &[u8]) -> Result<SzParsed, String> {
                 streams = parse_sz_streams_info(&mut r)?;
             }
             K_FILES_INFO => {
-                let num_files = r.num()? as usize;
+                let num_files = usize::try_from(r.num()?)
+                    .ok()
+                    .filter(|&n| n <= 1_000_000)
+                    .ok_or("7z too many files")?;
                 empty_streams = vec![false; num_files];
                 loop {
                     let prop = r.u8()?;
@@ -536,24 +570,37 @@ pub fn list_7z(data: &[u8]) -> String {
 pub fn extract_7z(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let parsed = parse_7z_header(data)?;
     // Decompress each folder and slice into substreams
-    let mut substreams: Vec<Vec<u8>> = Vec::new();
-    let mut pack_off = 32usize + parsed.streams.pack_pos as usize;
+    let mut substreams: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut pack_off = usize::try_from(parsed.streams.pack_pos)
+        .ok()
+        .and_then(|p| 32usize.checked_add(p))
+        .ok_or("7z pack offset overflow")?;
     let mut sub_idx = 0usize;
 
     for (fi, folder) in parsed.streams.folders.iter().enumerate() {
-        let psize = *parsed.streams.pack_sizes.get(fi).ok_or("7z missing pack size")? as usize;
+        let psize = usize::try_from(*parsed.streams.pack_sizes.get(fi).ok_or("7z missing pack size")?)
+            .map_err(|_| "7z pack size overflow")?;
+        let pack_end = pack_off.checked_add(psize).ok_or("7z pack offset overflow")?;
         let packed = data
-            .get(pack_off..pack_off + psize)
+            .get(pack_off..pack_end)
             .ok_or("7z folder data truncated")?;
-        pack_off += psize;
-        let decoded = decode_sz_folder(packed, folder)?;
+        pack_off = pack_end;
         let cnt = *parsed.streams.num_substreams.get(fi).unwrap_or(&1);
+        // (Too large: its files left out, said below by their names.)
+        let decoded = match decode_sz_folder(packed, folder) {
+            Err(e) if e.contains(" cap ") => {
+                substreams.extend((0..cnt).map(|_| None));
+                sub_idx += cnt;
+                continue;
+            }
+            d => d?,
+        };
         let mut cursor = 0usize;
         for _ in 0..cnt {
             let sz = *parsed.streams.substream_sizes.get(sub_idx).unwrap_or(&(decoded.len() as u64)) as usize;
             sub_idx += 1;
             let end = cursor.saturating_add(sz).min(decoded.len());
-            substreams.push(decoded[cursor..end].to_vec());
+            substreams.push(Some(decoded[cursor..end].to_vec()));
             cursor = end;
         }
     }
@@ -571,8 +618,10 @@ pub fn extract_7z(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             }
             continue;
         }
-        if let Some(bytes) = substreams.get(stream_i) {
-            out.push((clean, bytes.clone()));
+        match substreams.get(stream_i) {
+            Some(Some(bytes)) => out.push((clean, bytes.clone())),
+            Some(None) => left_out::note(&clean, &SEVENZ_FOLDER.over()),
+            None => {}
         }
         stream_i += 1;
     }
@@ -602,8 +651,8 @@ pub fn list_nsis(data: &[u8]) -> String {
     if data.len() < 28 || &data[4..20] != NSIS_MAGIC {
         return "NSIS installer".into();
     }
-    let header_size = u32::from_le_bytes(data[20..24].try_into().unwrap());
-    let archive_size = u32::from_le_bytes(data[24..28].try_into().unwrap());
+    let header_size = crate::util::bytes::u32_le(data, 20).unwrap_or(0);
+    let archive_size = crate::util::bytes::u32_le(data, 24).unwrap_or(0);
     format!(
         "NSIS installer payload (header={header_size} bytes, archive={archive_size} bytes; unpack extracts script/files)"
     )
@@ -623,7 +672,9 @@ pub fn extract_nsis(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut pos = 0usize;
     let mut idx = 0usize;
     while pos + 4 <= body.len() && idx < 256 {
-        let raw_len = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap());
+        let Some(raw_len) = crate::util::bytes::u32_le(body, pos) else {
+            break;
+        };
         let compressed = (raw_len & 0x8000_0000) != 0;
         let len = (raw_len & 0x7fff_ffff) as usize;
         if len == 0 || pos + 4 + len > body.len() {
@@ -633,32 +684,38 @@ pub fn extract_nsis(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let payload = if compressed {
             decompress_nsis_chunk(slice)
         } else {
-            Some(slice.to_vec())
+            Unpacked::Bytes(slice.to_vec())
         };
-        if let Some(bytes) = payload {
-            let name = if idx == 0 {
-                "nsis_header.bin".to_string()
-            } else {
-                let ext = if bytes.starts_with(b"MZ") { "exe" } else { "bin" };
-                format!("nsis_file_{idx}.{ext}")
-            };
-            out.push((name, bytes));
-            pos += 4 + len;
-            idx += 1;
-        } else {
-            break;
+        match payload {
+            Unpacked::Bytes(bytes) => {
+                let name = if idx == 0 {
+                    "nsis_header.bin".to_string()
+                } else {
+                    let ext = if bytes.starts_with(b"MZ") { "exe" } else { "bin" };
+                    format!("nsis_file_{idx}.{ext}")
+                };
+                out.push((name, bytes));
+            }
+            Unpacked::TooLarge => left_out::note(&format!("nsis_file_{idx}"), &NSIS_ITEM.over()),
+            Unpacked::No => break,
         }
+        pos += 4 + len;
+        idx += 1;
     }
 
     // Fallback: solid NSIS stream starting right at `body` (LZMA or raw deflate)
-    if out.is_empty()
-        && let Some(solid) = decompress_nsis_chunk(body)
-    {
+    let solid = if out.is_empty() { decompress_nsis_chunk(body) } else { Unpacked::No };
+    if let Unpacked::TooLarge = solid {
+        left_out::note("the solid payload", &NSIS_ITEM.over());
+    }
+    if let Unpacked::Bytes(solid) = solid {
         // Solid stream starts with [u32 header_len, header_bytes, (u32 file_len, file_bytes)*]
         let mut cur = 0usize;
         let mut fi = 0usize;
         while cur + 4 <= solid.len() && fi < 256 {
-            let flen = u32::from_le_bytes(solid[cur..cur + 4].try_into().unwrap()) as usize;
+            let Some(flen) = crate::util::bytes::u32_le(&solid, cur).map(|v| v as usize) else {
+                break;
+            };
             if flen == 0 || cur + 4 + flen > solid.len() {
                 break;
             }
@@ -684,23 +741,33 @@ pub fn extract_nsis(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
-fn decompress_nsis_chunk(slice: &[u8]) -> Option<Vec<u8>> {
+enum Unpacked {
+    Bytes(Vec<u8>),
+    TooLarge,
+    /// Not compressed in a way known here.
+    No,
+}
+
+fn decompress_nsis_chunk(slice: &[u8]) -> Unpacked {
+    let most = NSIS_ITEM.bytes();
     // Try raw deflate first (NSIS default zlib mode)
-    let mut dec = flate2::read::DeflateDecoder::new(slice);
+    let dec = flate2::read::DeflateDecoder::new(slice);
     let mut buf = Vec::new();
-    if dec.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-        return Some(buf);
+    if dec.take(most as u64 + 1).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+        return if buf.len() <= most { Unpacked::Bytes(buf) } else { Unpacked::TooLarge };
     }
     // Try NSIS LZMA (5-byte props + raw LZMA1 stream)
-    if slice.len() >= 10 && slice[0] < 225 {
-        let props: [u8; 5] = slice[..5].try_into().ok()?;
-        if let Ok(out) = crate::firmware::lzma::decompress_lzma_props(&props, &slice[5..], None, 64 * 1024 * 1024)
-            && !out.is_empty()
-        {
-            return Some(out);
-        }
+    if slice.len() >= 10
+        && slice[0] < 225
+        && let Ok(props) = <[u8; 5]>::try_from(&slice[..5])
+    {
+        return match crate::firmware::lzma::decompress_lzma_props(&props, &slice[5..], None, most) {
+            Ok(out) if !out.is_empty() => Unpacked::Bytes(out),
+            Err(e) if e.contains(" cap ") => Unpacked::TooLarge,
+            _ => Unpacked::No,
+        };
     }
-    None
+    Unpacked::No
 }
 
 // ===========================================================================
@@ -740,10 +807,15 @@ pub fn extract_inno(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 && rest[zpos + skip] == 0x78
                 && matches!(rest[zpos + skip + 1], 0x01 | 0x5e | 0x9c | 0xda)
             {
-                let mut dec = flate2::read::ZlibDecoder::new(&rest[zpos + skip..]);
+                let most = INNO_STREAM.bytes();
+                let dec = flate2::read::ZlibDecoder::new(&rest[zpos + skip..]);
                 let mut buf = Vec::new();
-                if dec.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                    found = Some(buf);
+                if dec.take(most as u64 + 1).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    if buf.len() <= most {
+                        found = Some(buf);
+                    } else {
+                        left_out::note(&format!("the stream at 0x{:x}", zpos + skip), &INNO_STREAM.over());
+                    }
                     break;
                 }
             }
@@ -770,8 +842,21 @@ pub fn extract_inno(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 // ===========================================================================
 
 /// Attempt to extract an embedded CAB, 7z, NSIS, or Inno Setup payload from
-/// `data` without running the executable stub.
+/// `data` without running the executable stub. What is left out is said in
+/// the summary, or in the error.
 pub fn extract_sfx(data: &[u8], overlay_from: usize) -> Option<Result<SfxExtracted, String>> {
+    let (r, left) = crate::util::left_out::during(|| extract_payload(data, overlay_from));
+    let Some(left) = left else { return r };
+    Some(match r? {
+        Ok(mut x) => {
+            x.summary.push_str(&format!("; {left}"));
+            Ok(x)
+        }
+        Err(e) => Err(format!("{e}; {left}")),
+    })
+}
+
+fn extract_payload(data: &[u8], overlay_from: usize) -> Option<Result<SfxExtracted, String>> {
     // 1. 7-Zip SFX (overlay or standalone)
     if let Some(at) = find_7z(data, overlay_from).or_else(|| find_7z(data, 0)) {
         return Some(extract_7z(&data[at..]).map(|files| SfxExtracted {
@@ -946,5 +1031,25 @@ mod tests {
         let res_i = extract_sfx(&inno, 0).unwrap().unwrap();
         assert!(res_i.summary.contains("Inno Setup"));
         assert_eq!(res_i.files[0].1, b"InnoAppName=DemoInstaller\0");
+    }
+
+    #[test]
+    fn malformed_7z_huge_counts_return_err_not_oom() {
+        // Header claiming K_FILES_INFO with 0xffff_ffff files (8-byte VLQ)
+        let hdr = [
+            K_HEADER,
+            K_FILES_INFO,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+            K_END,
+        ];
+        let mut sz = Vec::new();
+        sz.extend_from_slice(SEVENZ_MAGIC);
+        sz.extend_from_slice(&[0x00, 0x04]);
+        sz.extend_from_slice(&0u32.to_le_bytes());
+        sz.extend_from_slice(&0u64.to_le_bytes());
+        sz.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        sz.extend_from_slice(&0u32.to_le_bytes());
+        sz.extend_from_slice(&hdr);
+        assert!(extract_7z(&sz).is_err());
     }
 }

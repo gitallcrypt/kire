@@ -48,6 +48,8 @@ impl Func {
             escaped: Default::default(),
             slot_webs: Default::default(),
             values_apart: false,
+        gives_nothing: false,
+        sparse: Default::default(),
         debug_names: Default::default(),
             shared_objects: Default::default(),
             vcall_pops: Default::default(),
@@ -57,6 +59,7 @@ impl Func {
             entry_notes: Default::default(),
             tries: Vec::new(),
             try_regions: Vec::new(),
+            filters: Default::default(),
             held_pads: Vec::new(),
             eh32_sp_slot: None,
             fp_offset: None,
@@ -1475,4 +1478,81 @@ fn a_case_that_only_jumps_to_another_is_that_case() {
     let Node::Switch(_, arms, _) = &nodes[0] else { panic!() };
     assert_eq!(arms.len(), 1);
     assert!(arms[0].0.is_empty());
+}
+
+/// `p = &var - n` (an `alloca`), then a store through `&var + -n`: through
+/// `p` (change 1025: BusyBox's `echo_dg` wrote `lsa->len` below its own
+/// variables).
+#[test]
+fn memory_from_alloca_is_reached_through_its_pointer() {
+    const RCX: u8 = 1;
+    let sp = || Box::new(Expr::StackAddr(-0x28));
+    let size = || Box::new(reg(RCX));
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![
+            StmtKind::Assign(Loc::Reg(RDI), Expr::Bin(BinOp::Sub, sp(), size(), 8)),
+            StmtKind::Store(
+                Expr::Bin(BinOp::Add, sp(), Box::new(Expr::Neg(size(), 8)), 8),
+                Expr::c(1, 4),
+                4,
+            ),
+            StmtKind::Assign(Loc::Reg(RCX), Expr::c(3, 8)),
+            StmtKind::Store(
+                Expr::Bin(BinOp::Add, sp(), Box::new(Expr::Neg(size(), 8)), 8),
+                Expr::c(2, 4),
+                4,
+            ),
+        ],
+    )]);
+    f.full = 8;
+    super::passes::alloca_addresses(&mut f);
+    let s = &f.blocks[0].stmts;
+    assert!(matches!(&s[1].kind, StmtKind::Store(Expr::Loc(Loc::Reg(RDI)), ..)), "{:?}", s[1].kind);
+    // (Another size by then.)
+    assert!(matches!(&s[3].kind, StmtKind::Store(Expr::Bin(..), ..)), "{:?}", s[3].kind);
+}
+
+/// A floating-point register given memory by a choice reads a `double`
+/// there (change 1025: 32-bit ARM SQLite's `avgFinalize`).
+#[test]
+fn a_double_chosen_from_memory_is_its_bits() {
+    let d7 = super::simplify::VEC_BASE.with(|v| v.get()) + 7;
+    let load = Expr::Load(Box::new(reg(RDI)), 8, false);
+    let pick = |r: u8| {
+        Expr::Select(Box::new(Expr::c(1, 1)), Box::new(load.clone()), Box::new(reg(r)))
+    };
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![StmtKind::Assign(Loc::Reg(d7), pick(d7)), StmtKind::Assign(Loc::Reg(RDI), pick(RDI))],
+    )]);
+    super::passes::floats_chosen(&mut f);
+    let float = |i: usize| {
+        matches!(&f.blocks[0].stmts[i].kind, StmtKind::Assign(_, Expr::Select(_, a, _))
+            if matches!(**a, Expr::Load(_, 8, true)))
+    };
+    assert!(float(0) && !float(1));
+}
+
+/// What `alloca` gives on Windows x64 is past the room calls' arguments
+/// get at the stack pointer: `(rsp - n) + 32` is `alloca(n)` (change 1026).
+#[test]
+fn room_for_arguments_below_an_alloca_is_left_out() {
+    let mut f = Func::from_stmts(&[(
+        0x1000,
+        vec![StmtKind::Assign(
+            Loc::Reg(RDI),
+            Expr::Bin(
+                BinOp::Add,
+                Box::new(Expr::Bin(BinOp::Sub, Box::new(Expr::StackAddr(-0x58)), Box::new(reg(1)), 8)),
+                Box::new(Expr::c(32, 8)),
+                8,
+            ),
+        )],
+    )]);
+    f.full = 8;
+    f.conv = Conv::Win64;
+    super::passes::alloca_addresses(&mut f);
+    let kind = &f.blocks[0].stmts[0].kind;
+    assert!(matches!(kind, StmtKind::Assign(_, Expr::Bin(BinOp::Sub, ..))), "{kind:?}");
 }

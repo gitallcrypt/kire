@@ -505,7 +505,6 @@ pub fn keep_decoded(conn: &Connection, function: i64, body: &str) {
 /// `db PROJECT cache`: how much kept code is current; with `fill`, work
 /// out what isn't (the binaries selected, all without), with `clear`,
 /// drop it all.
-#[allow(clippy::too_many_arguments)]
 pub fn cache(
     project: &Path,
     conn: &mut Connection,

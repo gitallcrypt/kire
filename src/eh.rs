@@ -645,6 +645,11 @@ pub fn frame_pointer_offset(obj: &Obj, start: u64) -> Option<i64> {
 
 /// (establisher frame, frame pointer) from the stack pointer at entry.
 fn frame_offsets(obj: &Obj, start: u64) -> Option<(i64, Option<i64>)> {
+    // (ARM64: the stack pointer as it came. Decompiled, what the cookie's
+    // helper takes off the stack isn't counted.)
+    if obj.arch == Arch::Aarch64 && !crate::switches::on("KIRE_ARM64_FUNCLET_FRAMES_OFF") {
+        return arm64_frame(obj, start).map(|f| (f.pushed, None));
+    }
     if obj.arch != Arch::X86_64 {
         return None;
     }
@@ -710,7 +715,8 @@ fn frame_offsets(obj: &Obj, start: u64) -> Option<(i64, Option<i64>)> {
 /// frame, the function keeps the slot its prologue sets to -2 for the
 /// runtime (`dispUnwindHelp`), when it has one.
 pub fn unwind_help(obj: &Obj, fe: &FuncEh) -> Option<i64> {
-    if obj.arch != Arch::X86_64 || fe.scheme != Scheme::Cxx3 {
+    let arm64 = obj.arch == Arch::Aarch64 && !crate::switches::on("KIRE_ARM64_FUNCLET_FRAMES_OFF");
+    if !(obj.arch == Arch::X86_64 || arm64) || fe.scheme != Scheme::Cxx3 {
         return None;
     }
     let mem = Mem { obj };
@@ -721,6 +727,96 @@ pub fn unwind_help(obj: &Obj, fe: &FuncEh) -> Option<i64> {
     }
     let d = mem.u32(fi + 28)? as i32;
     (d != 0).then_some(d as i64)
+}
+
+/// An ARM64 Windows function's frame, from its prologue.
+#[derive(Debug, Default, PartialEq)]
+pub struct Arm64Frame {
+    /// The registers it keeps an address of its frame in (`mov x29, sp`,
+    /// and `mov x26, sp` for a large or changing frame), from the stack
+    /// pointer as it came: its funclets, called with them as they were,
+    /// find its variables through them.
+    pub regs: Vec<(u8, i64)>,
+    /// What `__security_push_cookie`, called by the prologue, took off the
+    /// stack pointer (16).
+    pub pushed: i64,
+}
+
+/// `Arm64Frame` of the function at `start`. Change 1063,
+/// `KIRE_ARM64_FUNCLET_FRAMES_OFF`.
+pub fn arm64_frame(obj: &Obj, start: u64) -> Option<Arm64Frame> {
+    let mem = Mem { obj };
+    // (Windows: only there do funclets come with it.)
+    if !matches!(obj.file.as_ref(), Some(object::File::Pe64(_))) {
+        return None;
+    }
+    arm64_prologue(&|a| mem.u32(a), start)
+}
+
+fn arm64_prologue(word: &dyn Fn(u64) -> Option<u32>, start: u64) -> Option<Arm64Frame> {
+    let mut f = Arm64Frame::default();
+    let mut sp = 0i64;
+    let mut x15 = 0i64;
+    for k in 0..48u64 {
+        let at = start + 4 * k;
+        let w = word(at)?;
+        let signed = |v: u32, bits: u32| i64::from(((v << (32 - bits)) as i32) >> (32 - bits));
+        let on_sp = (w >> 5) & 31 == 31;
+        let (imm7, imm9, imm12) = (signed((w >> 15) & 0x7f, 7), signed((w >> 12) & 0x1ff, 9), i64::from((w >> 10) & 0xfff));
+        let imm12 = if w & (1 << 22) != 0 { imm12 << 12 } else { imm12 };
+        if on_sp && matches!(w & 0xffc0_0000, 0xa980_0000 | 0x6d80_0000) {
+            sp += 8 * imm7;
+        } else if on_sp && w & 0xffc0_0000 == 0xad80_0000 {
+            sp += 16 * imm7;
+        } else if on_sp && matches!(w & 0xffe0_0c00, 0xf800_0c00 | 0xfc00_0c00) {
+            sp += imm9;
+        } else if w & 0xff80_03ff == 0xd100_03ff {
+            sp -= imm12;
+        } else if w == 0xcb2f_73ff {
+            // sub sp, sp, x15, lsl #4 (after `__chkstk`)
+            sp -= 16 * x15;
+        } else if matches!(w & 0xffe0_001f, 0xd280_000f | 0x5280_000f) {
+            x15 = i64::from((w >> 5) & 0xffff);
+        } else if matches!(w & 0xffe0_001f, 0xf2a0_000f | 0x72a0_000f) {
+            x15 = x15 & 0xffff | i64::from((w >> 5) & 0xffff) << 16;
+        } else if w & 0xff80_03e0 == 0x9100_03e0 && w & 31 != 31 {
+            // add xN, sp, #n (`mov xN, sp`)
+            let r = (w & 31) as u8;
+            if r == 29 || (imm12 == 0 && (19..29).contains(&r)) {
+                f.regs.push((r, sp + imm12));
+            }
+        } else if w >> 26 == 0x25 {
+            // A helper of the prologue's: one that looks at the stack for
+            // x15's worth, or that leaves the stack pointer lower.
+            let to = at.wrapping_add_signed(4 * signed(w & 0x3ff_ffff, 26));
+            let (mut net, mut probes) = (0, false);
+            for j in 0..12u64 {
+                let Some(w) = word(to + 4 * j) else { break };
+                if w == 0xd65f_03c0 {
+                    break;
+                }
+                let n = i64::from((w >> 10) & 0xfff);
+                match w & 0xffc0_03ff {
+                    0xd100_03ff => net -= n,
+                    0x9100_03ff => net += n,
+                    _ => {}
+                }
+                probes |= w == 0xeb2f_73f0;
+            }
+            if net != -16 && !probes {
+                break;
+            }
+            sp += net;
+            f.pushed -= net;
+        } else if w >> 26 == 5
+            || w & 0xff00_0000 == 0x5400_0000
+            || matches!(w & 0x7e00_0000, 0x3400_0000 | 0x3600_0000)
+            || w & 0xfe00_0000 == 0xd600_0000
+        {
+            break;
+        }
+    }
+    Some(f)
 }
 
 /// `.pdata`'s x64 entries: (function start, unwind information address).
@@ -2878,6 +2974,35 @@ fn seh32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm64_prologues() {
+        // MSVC tinyxml2's `main`: `mov x29, sp`, the cookie's helper, then
+        // a large frame, `mov x26, sp`.
+        let main = [
+            0xa9b9_7bfdu32, // stp x29, x30, [sp, #-0x70]!
+            0xa901_53f3,    // stp x19, x20, [sp, #0x10]
+            0x9100_03fd,    // mov x29, sp
+            0x9400_000a,    // bl push_cookie (0x1034)
+            0xd283_322f,    // mov x15, #0x1991
+            0x9400_000b,    // bl __chkstk (0x1040)
+            0xcb2f_73ff,    // sub sp, sp, x15, lsl #4
+            0x9100_03fa,    // mov x26, sp
+            0xd65f_03c0,
+            0,
+            0,
+            0,
+            0,
+            0xd100_43ff,    // 0x1034: sub sp, sp, #0x10
+            0xd65f_03c0,
+            0,
+            0xeb2f_73f0,    // 0x1040: subs x16, sp, x15, lsl #4
+            0xd65f_03c0,
+        ];
+        let word = |a: u64| main.get(((a - 0x1000) / 4) as usize).copied();
+        let f = arm64_prologue(&word, 0x1000).unwrap();
+        assert_eq!(f, Arm64Frame { regs: vec![(29, -0x70), (26, -0x70 - 0x10 - 0x19910)], pushed: 16 });
+    }
 
     #[test]
     fn msvc_names() {

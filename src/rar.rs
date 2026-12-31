@@ -150,8 +150,8 @@ pub fn extract(data: &[u8]) -> Result<Vec<Taken>, String> {
             Err("encrypted".to_string())
         } else if e.split() {
             Err("split across volumes".to_string())
-        } else if e.unpacked > 1 << 30 {
-            Err(format!("{} bytes unpacked: too big", e.unpacked))
+        } else if e.unpacked > crate::util::limits::RAR_FILE.bytes() as u64 {
+            Err(format!("{} bytes unpacked, {}", e.unpacked, crate::util::limits::RAR_FILE.over()))
         } else if e.method == 0x30 {
             Ok(packed.to_vec())
         } else if e.version != 20 && e.version != 26 {

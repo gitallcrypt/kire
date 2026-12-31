@@ -135,7 +135,7 @@ pub fn locate(obj: &Obj, path: &Path, search: &Search) -> Lookup {
     match file.format() {
         object::BinaryFormat::Pe => locate_pdb(obj, path, search, &mut l),
         object::BinaryFormat::Elf if !obj.relocatable && !has_own_dwarf(obj) => {
-            locate_elf(obj, path, search, &mut l)
+            locate_elf(file, path, search, &mut l)
         }
         object::BinaryFormat::MachO if !obj.relocatable => locate_dsym(obj, path, search, &mut l),
         _ => {}
@@ -438,8 +438,7 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn locate_elf(obj: &Obj, path: &Path, search: &Search, l: &mut Lookup) {
-    let file = obj.file.as_ref().unwrap();
+fn locate_elf(file: &object::File<'_>, path: &Path, search: &Search, l: &mut Lookup) {
     let build_id = file.build_id().ok().flatten().map(|b| b.to_vec());
     let link = file
         .gnu_debuglink()

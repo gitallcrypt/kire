@@ -221,8 +221,7 @@ struct Region {
     mapped_len: u64,
 }
 
-fn regions(obj: &Obj, data_len: u64) -> Vec<Region> {
-    let file = obj.file.as_ref().unwrap();
+fn regions(file: &object::File<'_>, data_len: u64) -> Vec<Region> {
     let image = file.format() == BinaryFormat::Pe;
     let mut out: Vec<Region> = Vec::new();
     for s in file.sections() {
@@ -324,9 +323,11 @@ pub fn collect(obj: &Obj, data: &[u8], opts: &Options, syms: &SymMap) -> Vec<Fou
         Some(f) => f,
         None => {
             // Raw binary input: one region.
+            let Some(sec) = obj.sections.first() else {
+                return found;
+            };
             let mut hits = Vec::new();
             opts.scan.scan(data, &mut hits);
-            let sec = &obj.sections[0];
             for h in hits {
                 found.push(Found {
                     file_off: Some(h.start as u64),
@@ -397,7 +398,7 @@ pub fn collect(obj: &Obj, data: &[u8], opts: &Options, syms: &SymMap) -> Vec<Fou
         }
     }
 
-    let regs = regions(obj, data.len() as u64);
+    let regs = regions(file, data.len() as u64);
     let region_of = |off: u64| regs.iter().find(|r| off >= r.start && off < r.end);
 
     // Label structured strings with their region.

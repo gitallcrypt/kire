@@ -510,8 +510,15 @@ pub fn made_up_name(n: &str) -> bool {
             || digits_after("v")
             || digits_after("arg")
             || digits_after("param")
+            // (A struct a call gives, `ret1`.)
+            || digits_after("ret")
             || x.strip_prefix("var_").is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_hexdigit()))
             || register_names().contains(x)
+            // (One renamed beside a type of its name, Redis's `rax`:
+            // `rax_r`, `rax_r2`.)
+            || x.rsplit_once("_r").is_some_and(|(r, k)| {
+                k.bytes().all(|c| c.is_ascii_digit()) && register_names().contains(r)
+            })
     };
     // (Or with the `_2` the splitting of a variable adds: `ecx_3`,
     // `var_18_2`.)
@@ -2045,7 +2052,7 @@ mod tests {
     #[test]
     fn made_up_names_told_from_names_of_their_own() {
         // (Change 931: what "named at all" doesn't count.)
-        for n in ["a2", "a12", "var_18", "var_468_2", "rax", "ecx_3", "x19", "w0", "d8", "r4", "v5", "lr", ""] {
+        for n in ["a2", "a12", "var_18", "var_468_2", "rax", "ecx_3", "x19", "w0", "d8", "r4", "v5", "lr", "ret1", ""] {
             assert!(super::made_up_name(n), "{n}");
         }
         for n in ["path", "buf", "src_2", "argc", "fmt", "count", "L", "var", "avail", "fp"] {

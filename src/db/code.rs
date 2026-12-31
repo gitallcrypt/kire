@@ -260,15 +260,17 @@ fn refresh(conn: &mut Connection, binary_id: i64) -> Result<usize, String> {
             obj,
             &path,
             &name,
-            None,
-            false,
-            false,
-            true,
-            true,
-            Some(&declarations),
-            &lookup,
-            &hints,
-            &const_sets,
+            &super::extract::ExtractOpts {
+                strings: None,
+                scan_strings: false,
+                code_strings: false,
+                functions: true,
+                types: true,
+                analysis: Some(&declarations),
+                debug: &lookup,
+                hints: &hints,
+                consts: &const_sets,
+            },
         ))
     })?;
     let n = facts.functions.as_ref().map_or(0, |f| f.list.len());
@@ -371,13 +373,11 @@ fn shapes(conn: &Connection, binary_id: i64) -> Result<Vec<(i64, Shape)>, String
     .map_err(e)
 }
 
+type KeptCodeRow = (Shape, String, String, String);
+
 /// A binary's kept code by its functions' shape: (shape, kind, stamp,
 /// body).
-#[allow(clippy::type_complexity)]
-fn kept_by_address(
-    conn: &Connection,
-    binary_id: i64,
-) -> Result<Vec<(Shape, String, String, String)>, String> {
+fn kept_by_address(conn: &Connection, binary_id: i64) -> Result<Vec<KeptCodeRow>, String> {
     let mut st = conn
         .prepare(
             "SELECT f.address, f.size, f.analysis, c.kind, c.stamp, c.body FROM code_cache c

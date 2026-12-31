@@ -1037,41 +1037,43 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
                 add(
                     &mut conn,
                     files,
-                    !no_deps,
                     &searcher,
-                    scan.as_ref(),
-                    *code_strings,
-                    !no_functions,
-                    !no_types,
-                    !no_analysis,
-                    &crate::debuginfo::Search {
-                        disabled: *no_debug_files,
-                        file: None,
-                        dirs: debug_dirs
-                            .iter()
-                            .map(|d| std::path::absolute(d).unwrap_or_else(|_| d.clone()))
-                            .collect(),
-                        sysroot: sysroot.clone(),
-                        symbol_path: symbol_path.clone(),
-                        offline: *offline,
+                    &AddOpts {
+                        follow: !no_deps,
+                        strings: scan.as_ref(),
+                        code_strings: *code_strings,
+                        functions: !no_functions,
+                        types: !no_types,
+                        analysis: !no_analysis,
+                        debug: &crate::debuginfo::Search {
+                            disabled: *no_debug_files,
+                            file: None,
+                            dirs: debug_dirs
+                                .iter()
+                                .map(|d| std::path::absolute(d).unwrap_or_else(|_| d.clone()))
+                                .collect(),
+                            sysroot: sysroot.clone(),
+                            symbol_path: symbol_path.clone(),
+                            offline: *offline,
+                        },
+                        again: *again,
+                        system_libraries: if *system_libraries {
+                            SystemLibs::Full
+                        } else if *system_functions {
+                            SystemLibs::Functions
+                        } else {
+                            SystemLibs::Exports
+                        },
+                        embed: if *no_embed {
+                            Embed::No
+                        } else if *embed {
+                            Embed::All
+                        } else {
+                            Embed::Added
+                        },
+                        run_time_libraries: !no_run_time_libraries,
+                        run_time_max: run_time_max_mb.map(|m| m.saturating_mul(1 << 20)),
                     },
-                    *again,
-                    if *system_libraries {
-                        SystemLibs::Full
-                    } else if *system_functions {
-                        SystemLibs::Functions
-                    } else {
-                        SystemLibs::Exports
-                    },
-                    if *no_embed {
-                        Embed::No
-                    } else if *embed {
-                        Embed::All
-                    } else {
-                        Embed::Added
-                    },
-                    !no_run_time_libraries,
-                    run_time_max_mb.map(|m| m.saturating_mul(1 << 20)),
                     &mut out,
                 )
             })?;
@@ -1674,11 +1676,13 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
                 &conn,
                 a,
                 b,
-                *ignore_names,
-                *all,
-                *carry,
-                *carry_possible,
-                *json,
+                &diff::CliOpts {
+                    ignore_names: *ignore_names,
+                    all: *all,
+                    carry: *carry,
+                    carry_possible: *carry_possible,
+                    as_json: *json,
+                },
             )?);
         }
         DbAction::Recompile {
@@ -1696,13 +1700,15 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
             recompile::cli(
                 &conn,
                 binary,
-                function.as_deref(),
-                server.as_deref(),
-                object.as_deref(),
-                source.as_deref(),
-                objects.as_deref(),
-                external.as_deref().map(|d| (d, preamble.as_deref())),
-                *json,
+                &recompile::CliOpts {
+                    function: function.as_deref(),
+                    server: server.as_deref(),
+                    object: object.as_deref(),
+                    source_out: source.as_deref(),
+                    keep: objects.as_deref(),
+                    external: external.as_deref().map(|d| (d, preamble.as_deref())),
+                    as_json: *json,
+                },
                 &mut out,
             )?;
         }
@@ -3217,10 +3223,10 @@ fn analyse(job: &Pending, ctx: &Ctx) -> Analysed {
     }
     let mut res = Vec::new();
     for item in items {
-        // (An AROS program laid out as its loader does: `link`; a C++ `.o` with
-        // COMDAT / multiple `.text.*` sections laid out so functions don't collide at 0.)
+        // (An AROS program laid out as its loader does: `link`; an object
+        // file as a program: `objlink::laid_out`.)
         let bytes = crate::link::linked(item.data);
-        let bytes = crate::objlink::linked_comdat(&bytes);
+        let bytes = crate::objlink::laid_out(&bytes);
         let obj = match Obj::parse(&item.name, &bytes) {
             Ok(o) => o,
             Err(err) => {
@@ -3264,15 +3270,17 @@ fn analyse(job: &Pending, ctx: &Ctx) -> Analysed {
             &obj,
             &item.path,
             &item.name,
-            strings,
-            !unchanged,
-            ctx.code_strings,
-            functions,
-            functions && ctx.types,
-            (functions && ctx.analysis).then_some(ctx.declarations),
-            &debug,
-            hints,
-            ctx.consts,
+            &extract::ExtractOpts {
+                strings,
+                scan_strings: !unchanged,
+                code_strings: ctx.code_strings,
+                functions,
+                types: functions && ctx.types,
+                analysis: (functions && ctx.analysis).then_some(ctx.declarations),
+                debug: &debug,
+                hints,
+                consts: ctx.consts,
+            },
         );
         // (The file's own bytes, laid out or not: what is checked when the
         // project opens it again.)
@@ -3385,6 +3393,17 @@ pub(crate) fn added_ids(conn: &Connection, files: &[PathBuf]) -> Result<Vec<i64>
     Ok(ids)
 }
 
+pub(crate) struct AddPathsOpts<'a> {
+    pub deps: bool,
+    pub again: bool,
+    pub system_libraries: SystemLibs,
+    pub embed: Embed,
+    pub run_time_libraries: bool,
+    pub lib_paths: &'a [PathBuf],
+    pub sysroot: Option<&'a Path>,
+    pub skip_decompile: bool,
+}
+
 pub(crate) fn add_paths(
     conn: &mut Connection,
     files: &[PathBuf],
@@ -3397,32 +3416,36 @@ pub(crate) fn add_paths(
     add_paths_with(
         conn,
         files,
-        deps,
-        again,
-        system_libraries.into(),
-        embed,
-        run_time_libraries,
-        &[],
-        None,
-        false,
+        &AddPathsOpts {
+            deps,
+            again,
+            system_libraries: system_libraries.into(),
+            embed,
+            run_time_libraries,
+            lib_paths: &[],
+            sysroot: None,
+            skip_decompile: false,
+        },
     )
 }
 
 /// `add_paths`, with library folders and a sysroot given (kept in the
 /// project, as those kept before are used).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_paths_with(
     conn: &mut Connection,
     files: &[PathBuf],
-    deps: bool,
-    again: bool,
-    system_libraries: SystemLibs,
-    embed: Embed,
-    run_time_libraries: bool,
-    lib_paths: &[PathBuf],
-    sysroot: Option<&Path>,
-    skip_decompile: bool,
+    opts: &AddPathsOpts,
 ) -> Result<String, String> {
+    let AddPathsOpts {
+        deps,
+        again,
+        system_libraries,
+        embed,
+        run_time_libraries,
+        lib_paths,
+        sysroot,
+        skip_decompile,
+    } = *opts;
     let searcher = libpaths::searcher(conn, lib_paths, sysroot)?;
     let scan = crate::strings::Options {
         scan: crate::strings::ScanConfig::parse("default", 4, false).unwrap(),
@@ -3438,29 +3461,32 @@ pub(crate) fn add_paths_with(
         files.to_vec()
     };
     let files = &expanded;
+    let debug = crate::debuginfo::Search {
+        disabled: false,
+        file: None,
+        dirs: Vec::new(),
+        sysroot: None,
+        symbol_path: None,
+        offline: false,
+    };
     add(
         conn,
         files,
-        deps,
         &searcher,
-        Some(&scan),
-        false,
-        true,
-        true,
-        true,
-        &crate::debuginfo::Search {
-            disabled: false,
-            file: None,
-            dirs: Vec::new(),
-            sysroot: None,
-            symbol_path: None,
-            offline: false,
+        &AddOpts {
+            follow: deps,
+            strings: Some(&scan),
+            code_strings: false,
+            functions: true,
+            types: true,
+            analysis: true,
+            debug: &debug,
+            again,
+            system_libraries,
+            embed,
+            run_time_libraries,
+            run_time_max: None,
         },
-        again,
-        system_libraries,
-        embed,
-        run_time_libraries,
-        None,
         &mut out,
     )?;
     if !crate::switches::on("KIRE_GUESS_NAMES_OFF") {
@@ -3501,10 +3527,15 @@ pub(crate) fn expand_jar_inputs(
             .unwrap_or("")
             .to_ascii_lowercase();
         if fname_lower.ends_with(".ko.gz") && bytes.starts_with(&[0x1f, 0x8b]) {
-            let mut dec = flate2::read::GzDecoder::new(bytes.as_slice());
+            let most = crate::util::limits::KERNEL_MODULE.bytes();
+            let dec = flate2::read::GzDecoder::new(bytes.as_slice());
             let mut raw = Vec::new();
-            dec.read_to_end(&mut raw)
+            dec.take(most as u64 + 1)
+                .read_to_end(&mut raw)
                 .map_err(|e| format!("{}: gzip decompress failed: {e}", f.display()))?;
+            if raw.len() > most {
+                return Err(format!("{}: {}", f.display(), crate::util::limits::KERNEL_MODULE.over()));
+            }
             let stem = f
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -3522,8 +3553,11 @@ pub(crate) fn expand_jar_inputs(
             ));
             expanded.push(dst);
         } else if fname_lower.ends_with(".ko.xz") && bytes.starts_with(b"\xfd7zXZ\0") {
-            let raw = crate::firmware::lzma::decompress_xz(&bytes, 128 * 1024 * 1024)
-                .map_err(|e| format!("{}: xz decompress failed: {e}", f.display()))?;
+            let raw = crate::firmware::lzma::decompress_xz(&bytes, crate::util::limits::KERNEL_MODULE.bytes())
+                .map_err(|e| {
+                    let e = crate::util::limits::KERNEL_MODULE.named(e);
+                    format!("{}: xz decompress failed: {e}", f.display())
+                })?;
             let stem = f
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -3540,7 +3574,13 @@ pub(crate) fn expand_jar_inputs(
                 f.display()
             ));
             expanded.push(dst);
-        } else if let Some(jar) = crate::jvm::jar::extract_jar(&bytes) {
+        } else if let (Some(jar), left) = {
+            let (jar, left) = crate::util::left_out::during(|| crate::jvm::jar::extract_jar(&bytes));
+            if let (None, Some(left)) = (&jar, &left) {
+                out.push_str(&format!("{}: {left}\n", f.display()));
+            }
+            (jar, left)
+        } {
             let stem = f
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -3562,10 +3602,11 @@ pub(crate) fn expand_jar_inputs(
                 expanded.push(dst);
             }
             out.push_str(&format!(
-                "extracted {} class{} from {}\n",
+                "extracted {} class{} from {}{}\n",
                 jar.classes.len(),
                 if jar.classes.len() == 1 { "" } else { "es" },
-                f.display()
+                f.display(),
+                left.map(|l| format!("; {l}")).unwrap_or_default()
             ));
         } else {
             expanded.push(f.clone());
@@ -3587,25 +3628,42 @@ pub(crate) enum Embed {
 /// A file this large analysed in full is said when it starts (`add`).
 const BIG_FILE: u64 = 32 << 20;
 
-#[allow(clippy::too_many_arguments)]
-fn add(
-    conn: &mut Connection,
-    files: &[PathBuf],
+struct AddOpts<'a> {
     follow: bool,
-    searcher: &Searcher,
-    strings: Option<&crate::strings::Options>,
+    strings: Option<&'a crate::strings::Options>,
     code_strings: bool,
     functions: bool,
     types: bool,
     analysis: bool,
-    debug: &crate::debuginfo::Search,
+    debug: &'a crate::debuginfo::Search,
     again: bool,
     system_libraries: SystemLibs,
     embed: Embed,
     run_time_libraries: bool,
     run_time_max: Option<u64>,
+}
+
+fn add(
+    conn: &mut Connection,
+    files: &[PathBuf],
+    searcher: &Searcher,
+    opts: &AddOpts,
     out: &mut String,
 ) -> Result<(), String> {
+    let AddOpts {
+        follow,
+        strings,
+        code_strings,
+        functions,
+        types,
+        analysis,
+        debug,
+        again,
+        system_libraries,
+        embed,
+        run_time_libraries,
+        run_time_max,
+    } = *opts;
     // The binaries in the project by path (a file given that is gone, or
     // seen from the other system, is read from where the project finds
     // it: its kept copy).

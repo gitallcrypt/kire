@@ -518,6 +518,83 @@ VISITS = [
          ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "yaml-cpp-parse"],
          ["cp", f"{s}/build/util/parse", f"{out}/yaml-cpp"],
      ], "bins": ["yaml-cpp"]},
+    # C++14 as written lately: smart pointers, maps and vectors of strings,
+    # streams, lambdas, exceptions, many small virtual classes. The library
+    # in one of its example programs.
+    {"name": "catch2", "arm64": True, "git": "https://github.com/catchorg/Catch2.git", "tag": "v3.7.1", "lang": "c++",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_CXX_COMPILER={cxx}", "-DCMAKE_BUILD_TYPE=None",
+          f"-DCMAKE_CXX_FLAGS={' '.join(fl)}", "-DCATCH_DEVELOPMENT_BUILD=ON", "-DCATCH_BUILD_EXAMPLES=ON",
+          "-DCATCH_BUILD_TESTING=OFF", "-DCATCH_ENABLE_WERROR=OFF"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "302-Gen-Table"],
+         ["cp", f"{s}/build/examples/302-Gen-Table", f"{out}/catch2"],
+     ], "bins": ["catch2"]},
+    # Tables of function pointers (its modules, drivers and services),
+    # fixed-point arithmetic, readers of many file formats and two
+    # interpreters: a shared library, the first here, without the
+    # libraries it can do without.
+    {"name": "freetype", "arm64": True, "git": "https://github.com/freetype/freetype.git", "tag": "VER-2-14-3", "lang": "c",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_C_COMPILER={cc}", "-DCMAKE_BUILD_TYPE=None",
+          f"-DCMAKE_C_FLAGS={' '.join(fl)}", "-DBUILD_SHARED_LIBS=ON", "-DFT_DISABLE_ZLIB=ON", "-DFT_DISABLE_BZIP2=ON",
+          "-DFT_DISABLE_PNG=ON", "-DFT_DISABLE_HARFBUZZ=ON", "-DFT_DISABLE_BROTLI=ON"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}"],
+         ["cp", f"{s}/build/libfreetype.so.6", f"{out}/freetype"],
+     ], "bins": ["freetype"]},
+    # A server: an event loop, a table of commands and one of types, its own
+    # strings, dictionaries, lists and packed encodings; Lua, hdr_histogram
+    # and hiredis built into it. With the C library's malloc.
+    {"name": "redis", "arm64": True, "git": "https://github.com/redis/redis.git", "tag": "7.2.4", "lang": "c",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         {"argv": ["make", f"-j{JOBS}", "redis-server", "MALLOC=libc", f"CC={cc}", "OPTIMIZATION=-O2", "USE_SYSTEMD=no",
+                   f"REDIS_CFLAGS={' '.join(fl)}"]
+          + (["uname_M=aarch64", "AR=aarch64-linux-gnu-ar", "RANLIB=aarch64-linux-gnu-ranlib"] if is_arm64(cfg) else []),
+          "cwd": f"{s}/src"},
+         ["cp", f"{s}/src/redis-server", f"{out}/redis"],
+     ], "bins": ["redis"]},
+    # C++ by people who use little of it: abstract classes and their
+    # factories, slices, an arena, a skip list, iterators of iterators,
+    # threads; the standard library's strings, vectors, maps and mutexes. A
+    # shared library.
+    {"name": "leveldb", "arm64": True, "git": "https://github.com/google/leveldb.git", "tag": "1.23", "lang": "c++",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_CXX_COMPILER={cxx}", f"-DCMAKE_C_COMPILER={cc}",
+          "-DCMAKE_BUILD_TYPE=None", f"-DCMAKE_CXX_FLAGS={' '.join(fl)}", "-DLEVELDB_BUILD_TESTS=OFF",
+          "-DLEVELDB_BUILD_BENCHMARKS=OFF", "-DLEVELDB_INSTALL=OFF", "-DBUILD_SHARED_LIBS=ON"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "leveldb"],
+         ["cp", f"{s}/build/libleveldb.so.1", f"{out}/leveldb"],
+     ], "bins": ["leveldb"]},
+    # A compiler of patterns to its own bytecode and two interpreters of
+    # it: tables of characters, big `switch`es, macros, `goto`s, a
+    # backtracking stack of its own. Without the JIT; a shared library.
+    {"name": "pcre2", "arm64": True, "git": "https://github.com/PCRE2Project/pcre2.git", "tag": "pcre2-10.50", "lang": "c",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_C_COMPILER={cc}", "-DCMAKE_BUILD_TYPE=None",
+          f"-DCMAKE_C_FLAGS={' '.join(fl)}", "-DBUILD_SHARED_LIBS=ON", "-DBUILD_STATIC_LIBS=OFF",
+          "-DPCRE2_BUILD_TESTS=OFF", "-DPCRE2_BUILD_PCRE2GREP=OFF", "-DPCRE2_SUPPORT_JIT=OFF"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "pcre2-8-shared"],
+         ["cp", f"{s}/build/libpcre2-8.so.0", f"{out}/pcre2"],
+     ], "bins": ["pcre2"]},
+    # C++ with hardly any of the standard library: large structs, its own
+    # vectors and strings, floating point (positions, colours) nearly
+    # everywhere, functions of a thousand lines. In its example without
+    # a window.
+    {"name": "imgui", "arm64": True, "git": "https://github.com/ocornut/imgui.git", "tag": "v1.93.1", "lang": "c++",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         [cxx, *fl, f"-I{s}", f"-I{s}/backends", f"{s}/examples/example_null/main.cpp"]
+         + [f"{s}/imgui{p}.cpp" for p in ("", "_demo", "_draw", "_tables", "_widgets")]
+         + ["-o", f"{out}/imgui"],
+     ], "bins": ["imgui"]},
 ]
 
 
@@ -578,6 +655,20 @@ def step(what):
     step, to see where a run's time goes. Change 558.)"""
     STEPS.append((time.time(), what))
     print(f"  {time.strftime('%H:%M:%S')} {what}", flush=True)
+
+
+def save_part(out, name, res):
+    """What a run has measured so far, as `part-NAME.json`: a run cut off
+    (the program that started it restarted, 2026-12-30, in the last of an MSVC run's 60
+    difftests) keeps the programs it was done with. `headline.py` reads
+    `part-full.json`, and the copies' beside it, as a result."""
+    path = os.path.join(out, f"part-{name}.json")
+    try:
+        with open(path + ".new", "w") as f:
+            json.dump(res, f)
+        os.replace(path + ".new", path)
+    except (OSError, TypeError, ValueError) as e:
+        print(f"  (part-{name}.json not written: {e})", flush=True)
 
 
 def step_seconds(end):
@@ -1183,6 +1274,7 @@ def error_kind(line):
 
 
 DIFFTEST = os.path.join(ROOT, "tools", "difftest", "difftest.py")
+SEED = 1
 
 
 def has_unicorn():
@@ -1192,6 +1284,23 @@ def has_unicorn():
         return True
     except ImportError:
         return False
+
+
+def missing_modules():
+    """Which are missing, and where this Python looks for a user's own
+    packages: installed for another Python, or another user, they aren't
+    seen."""
+    import site
+    said = []
+    for m in ("unicorn", "elftools"):
+        try:
+            __import__(m)
+        except ImportError as e:
+            said.append(str(e))
+    user = site.getusersitepackages()
+    said.append(f"user packages {'' if site.ENABLE_USER_SITE else 'not '}looked for in {user}, "
+                f"{'there' if os.path.isdir(user) else 'no such folder'}")
+    return "; ".join(said)
 
 
 def mechanisms(res):
@@ -1522,7 +1631,7 @@ def measure(built, out, recompile=True, server=None, difftest=True, stripped=Fal
                     and (not is_cross32(c) or c.split("-")[0] in ("arm32", "arm32a")) and r.returncode == 0:
                 dj = os.path.join(objs, "difftest.json")
                 step(f"running {c}/{p} side by side (difftest)")
-                dr = run([sys.executable, DIFFTEST, objs, "--json", dj, "--quiet", "--jobs", str(JOBS), "--trials", "8",
+                dr = run([sys.executable, DIFFTEST, objs, "--seed", str(SEED), "--json", dj, "--quiet", "--jobs", str(JOBS), "--trials", "8",
                           "--sample", "1500"])
                 if dr.returncode == 0 and os.path.exists(dj):
                     d = json.load(open(dj))
@@ -1550,6 +1659,7 @@ def measure(built, out, recompile=True, server=None, difftest=True, stripped=Fal
     # funclets). headline.py counts each apart.
     res["origins"] = origins(db, built)
     if stripped:
+        save_part(out, "full", res)
         res["stripped"] = measure_stripped(built, out, difftest, server=server)
     if symbols_only:
         res["symbols_only"] = measure_stripped(built, out, difftest, debug_only=True, server=server)
@@ -1711,7 +1821,7 @@ def measure_stripped(built, out, difftest, debug_only=False, server=None):
         if difftest and runs:
             dj = os.path.join(objs, "difftest.json")
             step(f"running the copy of {c}/{p} side by side (difftest)")
-            dr = run([sys.executable, DIFFTEST, objs, "--json", dj, "--quiet", "--jobs", str(JOBS),
+            dr = run([sys.executable, DIFFTEST, objs, "--seed", str(SEED), "--json", dj, "--quiet", "--jobs", str(JOBS),
                       "--trials", "8", "--sample", "1500"])
             if dr.returncode == 0 and os.path.exists(dj):
                 dt = json.load(open(dj))
@@ -1735,6 +1845,7 @@ def measure_stripped(built, out, difftest, debug_only=False, server=None):
         if tt:
             entry["types"] = tt
         out_res[f"{c}/{p}"] = entry
+        save_part(out, "stripped", out_res)
     out_res["seconds"] = round(time.time() - t, 1)
     return out_res
 
@@ -1877,7 +1988,7 @@ def readable_check(db, d, c, objs, compiled, server):
         return {"error": r.stderr[-500:]}
     dj = os.path.join(ro, "difftest.json")
     step(f"running the readable view of {c}/{os.path.basename(objs)} side by side (difftest)")
-    dr = run([sys.executable, DIFFTEST, ro, "--json", dj, "--quiet", "--jobs", str(JOBS),
+    dr = run([sys.executable, DIFFTEST, ro, "--seed", str(SEED), "--json", dj, "--quiet", "--jobs", str(JOBS),
               "--trials", "8", "--sample", "1500"])
     if dr.returncode != 0 or not os.path.exists(dj):
         return {"error": (dr.stderr or dr.stdout)[-500:]}
@@ -2143,6 +2254,9 @@ def main():
                          "solver (`kire db same --recompiled`; gcc and clang x86-64)")
     ap.add_argument("--no-difftest", action="store_true",
                     help="don't run the functions and their recompiled code side by side (tools/difftest)")
+    ap.add_argument("--seed", type=int, default=1, metavar="N",
+                    help="other random inputs for the functions run side by side: what agrees only on "
+                         "the usual ones shows; compare with a run of the same N (default 1)")
     ap.add_argument("--spare-cores", type=int, default=2,
                     help="cores left to the rest of the computer (default 2): fewer jobs at once")
     ap.add_argument("--compile-config", help="(--msvc) tools/compile-mcp's settings file, to find MSVC as it does")
@@ -2163,7 +2277,8 @@ def main():
     a = ap.parse_args()
     if a.bytecode:
         sys.exit(run_bytecode(a))
-    global READABLE_CHECK, SOLVER
+    global READABLE_CHECK, SOLVER, SEED
+    SEED = a.seed
     READABLE_CHECK = a.readable_check
     SOLVER = a.solver
     try:
@@ -2183,6 +2298,11 @@ def main():
         sys.exit("--msvc is for Windows (MSVC runs there)")
     if not os.path.exists(RSO):
         sys.exit(f"no {RSO}: build it first (cargo build --release)")
+    # (Said before hours of work, not left out without a word.)
+    if not a.no_recompile and not a.no_difftest and not has_unicorn():
+        sys.exit(f"{sys.executable} has no unicorn or pyelftools, which run the functions side by side "
+                 f"({missing_modules()}). For this Python: \"{sys.executable}\" -m pip install unicorn "
+                 "pyelftools; --no-difftest to measure without")
     progs = [p for p in ([v for v in VISITS if v["name"] == a.visit] if a.visit else HOLDOUT if a.holdout else PROGRAMS) if not a.only or p["name"] in a.only.split(",")]
     # (Absolute: compilers run elsewhere, MSVC's from the compile
     # server's own folder, are given the sources by this path.)
@@ -2487,7 +2607,8 @@ def main():
     result = f"visit-{a.visit}.json" if a.visit else "holdout-result.json" if a.holdout else "result.json"
     with open(os.path.join(a.out, result), "w") as f:
         json.dump({"summary": summary, **res}, f, indent=1, sort_keys=True)
-    if a.visit and not os.path.exists(base_path):
+    # (Not a run whose builds all failed: nothing was measured.)
+    if a.visit and res["functions"] and not (os.path.exists(base_path) and json.load(open(base_path)).get("functions")):
         shutil.copyfile(os.path.join(a.out, result), base_path)
     # (The hold-out's too where the repository is, beside the corpus's,
     # which the compile server's task copies: its measures, never its code.)

@@ -1564,6 +1564,24 @@ impl<'o, 'a> Finder<'o, 'a> {
         for h in handlers {
             self.add(None, h, 0, None, FROM_UNWIND, false, None);
         }
+        // The clean-up pieces the exception tables name (`dtor$2`): one that
+        // only jumps on to the destructor (`lea rcx, [rdx+0xb8]; jmp`) needs
+        // no unwind data of its own, and nothing else refers to it. Change
+        // 1054, `KIRE_CLEANUPS_NOT_FOUND`.
+        if self.obj.arch == Arch::X86_64 && !crate::switches::on("KIRE_CLEANUPS_NOT_FOUND") {
+            let targets: BTreeSet<u64> = crate::eh::find(self.obj, &|_| None)
+                .iter()
+                .flat_map(|f| &f.regions)
+                .flat_map(|r| &r.actions)
+                .filter(|a| matches!(a, crate::eh::Action::Cleanup { .. }))
+                .map(crate::eh::Action::target)
+                .collect();
+            for t in targets {
+                if !self.map.contains_key(&(0, t)) && !self.inside_known(0, t) && self.starts_function(t, false) {
+                    self.add(None, t, 0, None, FROM_UNWIND, false, None);
+                }
+            }
+        }
     }
 
     /// `len` bytes at virtual address `addr`, from the section holding them.
@@ -2106,7 +2124,22 @@ impl<'o, 'a> Finder<'o, 'a> {
                                     .get((next - sec.vma) as usize..(t - sec.vma) as usize)
                                     .is_some_and(|b| b.iter().all(|&x| matches!(x, 0xcc | 0x90))))
                             && !crate::switches::on("KIRE_X86_PADDED_TAIL_OFF");
-                        if t >= k.1 && t < end && !padded {
+                        // (MSVC: a jump forward by a few bytes in its long
+                        // form, `e9 04 00 00 00`, was the linker's to fill
+                        // in: to another function, which happens to be the
+                        // next. In a function it is `eb 04`. 7-Zip's
+                        // `new CCrcHasher`, a jump on to the constructor
+                        // right after it. Change 1054,
+                        // `KIRE_LONG_JUMP_NEAR_OFF`.)
+                        let near = matches!(self.obj.arch, Arch::X86 | Arch::X86_64)
+                            && matches!(self.obj.file, Some(object::File::Pe32(_) | object::File::Pe64(_)))
+                            && next - site == 5
+                            && (next..next + 100).contains(&t)
+                            && sec.data.get((site - sec.vma) as usize) == Some(&0xe9)
+                            && (t == next && !sec.data[(t - sec.vma) as usize..].starts_with(&[0xcc])
+                                || self.starts_function(t, true))
+                            && !crate::switches::on("KIRE_LONG_JUMP_NEAR_OFF");
+                        if t >= k.1 && t < end && !padded && !near {
                             continue; // a jump within the function
                         }
                         // (Thumb: a jump to a stub that only jumps on, `b.w`
@@ -2443,9 +2476,32 @@ impl<'o, 'a> Finder<'o, 'a> {
         } else {
             HashSet::new()
         };
-        let labels = self.label_tables(stored);
+        let mut labels = self.label_tables(stored);
+        labels.extend(self.computed_goto_tables(stored));
+        let methods = self.method_tables(stored, found);
+        // (32-bit Windows: `catch` blocks and the like, which are in their
+        // functions, most after a jump.)
+        let handlers: HashSet<u64> = if x86
+            && found == Found::Relocations
+            && matches!(self.obj.file, Some(object::File::Pe32(_)))
+            && !crate::switches::on("KIRE_METHOD_TABLES_OFF")
+        {
+            crate::eh::find(self.obj, &|_| None)
+                .iter()
+                .flat_map(|f| &f.regions)
+                .flat_map(|r| &r.actions)
+                .flat_map(|a| [Some(a.target()), a.filter_code()])
+                .flatten()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for s in stored {
             if labels.contains(&s.at) {
+                continue;
+            }
+            if methods.contains(&s.at) && !table_entries.contains(&s.at) {
+                cands.push((s.value, FROM_POINTER, false));
                 continue;
             }
             // Pointers in code are jump tables (32-bit MSVC) or operands of
@@ -2458,7 +2514,7 @@ impl<'o, 'a> Finder<'o, 'a> {
             if table_entries.contains(&s.at) || is_code(obj, s.at) {
                 continue;
             }
-            cands.push((s.value, FROM_POINTER, found == Found::Scan || x86));
+            cands.push((s.value, FROM_POINTER, found == Found::Scan || x86 && (handlers.contains(&s.value) || !self.after_jump(s.value))));
         }
         for &(_, _, t, rel) in taken {
             // rel: a sure address (a rip-relative lea, or a pointer confirmed
@@ -2496,6 +2552,221 @@ impl<'o, 'a> Finder<'o, 'a> {
             }
         }
         n
+    }
+
+    /// `label_tables` for x86 and 64-bit ARM: at least 8 pointers in a row
+    /// to code with no known function among them, fewer than a quarter
+    /// where registers are saved or the stack is moved, half going on through
+    /// a register or to another of them and few to a return: the labels of a
+    /// computed goto
+    /// (`goto *disptab[op]`, Lua's `luaV_execute` by gcc). With unwind
+    /// data the function's size says so; in a stripped program built
+    /// without it, `-fno-asynchronous-unwind-tables`, each had been a
+    /// function. Change 1054, `KIRE_LABEL_TABLES_OFF`.
+    fn computed_goto_tables(&self, stored: &[crate::pointers::Stored]) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        let (x86, a64) = (
+            matches!(self.obj.arch, Arch::X86 | Arch::X86_64),
+            self.obj.arch == Arch::Aarch64,
+        );
+        if !(x86 || a64) || crate::switches::on("KIRE_LABEL_TABLES_OFF") {
+            return out;
+        }
+        let ptr = if self.obj.bits64 { 8 } else { 4 };
+        let mut v: Vec<&crate::pointers::Stored> = stored
+            .iter()
+            .filter(|s| crate::pointers::is_code(self.obj, s.value) && !crate::pointers::is_code(self.obj, s.at))
+            .collect();
+        v.sort_by_key(|s| s.at);
+        let saves = |t: u64| -> bool {
+            let Some(sec) = self.code_section(None, t) else {
+                return false;
+            };
+            let b = &sec.data[(t - sec.vma) as usize..];
+            if a64 {
+                let Some(w) = b.first_chunk::<4>() else { return false };
+                let w = u32::from_le_bytes(*w);
+                // `paciasp`, `stp .., [sp, #-n]!`, `sub sp, sp, #n`.
+                return w == 0xd503_233f
+                    || w & 0xffc0_03e0 == 0xa980_03e0
+                    || w & 0xff00_03ff == 0xd100_03ff;
+            }
+            // (`endbr64` is at a label too, where the compiler marks what
+            // jumps may go to.)
+            let b = match b {
+                [0xf3, 0x0f, 0x1e, 0xfa | 0xfb, rest @ ..] => rest,
+                b => b,
+            };
+            matches!(
+                b,
+                [0x50..=0x57, ..]
+                    | [0x41, 0x50..=0x57, ..]
+                    | [0x48, 0x83 | 0x81, 0xec, ..]
+                    | [0x83 | 0x81, 0xec, ..]
+            )
+        };
+        // How the straight run of code at `t` ends: (a jump through a
+        // register?, where a jump goes); none for a return.
+        let ends = |t: u64| -> Option<(bool, u64)> {
+            let sec = self.code_section(None, t)?;
+            let b = &sec.data[(t - sec.vma) as usize..];
+            if a64 {
+                for (k, w) in b.as_chunks::<4>().0.iter().take(100).enumerate() {
+                    let w = u32::from_le_bytes(*w);
+                    if w & 0xffff_fc1f == 0xd61f_0000 {
+                        return Some((true, 0));
+                    }
+                    if w & 0xfc00_0000 == 0x1400_0000 {
+                        let d = (((w << 6) as i32) >> 4) as i64;
+                        return Some((false, (t + 4 * k as u64).wrapping_add(d as u64)));
+                    }
+                    if w == 0xd65f_03c0 {
+                        return None;
+                    }
+                }
+                return Some((false, 0));
+            }
+            use iced_x86::{FlowControl, OpKind, Register};
+            let bits = if self.obj.bits64 { 64 } else { 32 };
+            for i in iced_x86::Decoder::with_ip(bits, b, t, iced_x86::DecoderOptions::NONE).iter().take(100) {
+                match i.flow_control() {
+                    FlowControl::IndirectBranch
+                        if i.op0_kind() == OpKind::Register || i.memory_index() != Register::None =>
+                    {
+                        return Some((true, 0));
+                    }
+                    FlowControl::UnconditionalBranch => return Some((false, i.near_branch_target())),
+                    FlowControl::Return => return None,
+                    FlowControl::IndirectBranch | FlowControl::Exception => break,
+                    _ => {}
+                }
+            }
+            Some((false, 0))
+        };
+        for run in v.chunk_by(|a, b| b.at == a.at + ptr) {
+            if run.len() < 8 {
+                continue;
+            }
+            // (Another table may stand right before or after it, one of
+            // functions: from the first that goes on to the last.)
+            let last: Vec<Option<(bool, u64)>> = run.iter().map(|s| ends(s.value)).collect();
+            let bounds = |r: &[&crate::pointers::Stored]| {
+                (r.iter().map(|s| s.value).min().unwrap_or(0), r.iter().map(|s| s.value).max().unwrap_or(0))
+            };
+            let (all_lo, all_hi) = bounds(run);
+            let goes_on = |k: usize| match last[k] {
+                Some((true, _)) => true,
+                Some((false, t)) => (all_lo..=all_hi).contains(&t),
+                None => false,
+            };
+            let (Some(from), Some(to)) = ((0..run.len()).find(|&k| goes_on(k)), (0..run.len()).rfind(|&k| goes_on(k)))
+            else {
+                continue;
+            };
+            let part = &run[from..=to];
+            let (lo, hi) = bounds(part);
+            let (on, returns) = (
+                (from..=to).filter(|&k| goes_on(k)).count(),
+                (from..=to).filter(|&k| last[k].is_none()).count(),
+            );
+            if part.len() >= 8
+                && self.map.range((0, lo)..=(0, hi)).next().is_none()
+                && hi - lo <= 0x1_0000
+                && part.iter().filter(|s| saves(s.value)).count() * 4 < part.len()
+                && on * 2 >= part.len()
+                && returns * 8 < part.len()
+            {
+                // (And the ones beside those that return, `case OP_END:
+                // return`, between the same known functions.)
+                let next = self.map.range((0, hi)..).next().map_or(u64::MAX, |(k, _)| k.1);
+                let first = self.map.range((0, 0)..(0, lo)).next_back().map_or(0, |(k, _)| k.1);
+                let within = |s: &&&crate::pointers::Stored| s.value > first && s.value < next && !saves(s.value);
+                out.extend(part.iter().map(|s| s.at));
+                out.extend(run[to + 1..].iter().take_while(within).map(|s| s.at));
+                out.extend(run[..from].iter().rev().take_while(within).map(|s| s.at));
+            }
+        }
+        out
+    }
+
+    /// 32-bit x86, a PE file with relocations: tables of functions in the
+    /// data, vtables above all: at least three addresses in code in a row,
+    /// half of them known functions, or where a function plainly starts,
+    /// or `this` moved and a jump (`sub dword [esp+4], 8; jmp AddRef`, what
+    /// a second base's table holds). The others are functions too, with
+    /// no return or padding before them: MSVC puts functions one after
+    /// another without padding when it builds for size, and one that ends in
+    /// a call that never returns, or in a jump, had hidden the next. (An
+    /// exception table's functions stand beside numbers, or two in a row.)
+    /// Their places. Change 1054, `KIRE_METHOD_TABLES_OFF`.
+    fn method_tables(&self, stored: &[crate::pointers::Stored], found: crate::pointers::Found) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        if self.obj.arch != Arch::X86
+            || found != crate::pointers::Found::Relocations
+            || !matches!(self.obj.file, Some(object::File::Pe32(_)))
+            || crate::switches::on("KIRE_METHOD_TABLES_OFF")
+        {
+            return out;
+        }
+        let v: Vec<&crate::pointers::Stored> = stored
+            .iter()
+            .filter(|s| crate::pointers::is_code(self.obj, s.value) && !crate::pointers::is_code(self.obj, s.at))
+            .collect();
+        for run in v.chunk_by(|a, b| b.at == a.at + 4) {
+            let sure = |t: u64| self.map.contains_key(&(0, t)) || self.moves_this(t) || self.starts_function(t, true);
+            if run.len() >= 3 && run.iter().filter(|s| sure(s.value)).count() * 2 >= run.len() {
+                out.extend(run.iter().map(|s| s.at));
+            }
+        }
+        out
+    }
+
+    /// 32-bit Windows, an address the file's relocations say is one: does
+    /// the code before it end in a jump on to elsewhere (a thunk, a tail
+    /// call: `sub dword [esp+4], 8; jmp Release`), or is it a jump through
+    /// an import's slot (one after another: SQLite's table of system
+    /// calls)?
+    fn after_jump(&self, t: u64) -> bool {
+        if !matches!(self.obj.file, Some(object::File::Pe32(_))) || crate::switches::on("KIRE_METHOD_TABLES_OFF") {
+            return false;
+        }
+        let Some(sec) = self.code_section(None, t) else {
+            return false;
+        };
+        let (before, body) = sec.data.split_at((t - sec.vma) as usize);
+        let elsewhere = |a: u64| crate::pointers::is_code(self.obj, a & 0xffff_ffff);
+        match (before, body) {
+            ([.., 0xe9, a, b, c, d], _) => elsewhere(t.wrapping_add(i32::from_le_bytes([*a, *b, *c, *d]) as i64 as u64)),
+            (_, [0xff, 0x25, a, b, c, d, ..]) => {
+                let slot = u64::from(u32::from_le_bytes([*a, *b, *c, *d]));
+                !elsewhere(slot) && self.obj.sections.iter().any(|x| x.contains(slot))
+            }
+            _ => false,
+        }
+    }
+
+    /// Is the code at `t` a thunk that moves `this` and jumps on to a
+    /// function's code: `sub dword [esp+4], n` (COM's methods, `this` on
+    /// the stack) or `sub ecx, n`, then `jmp`?
+    fn moves_this(&self, t: u64) -> bool {
+        let Some(sec) = self.code_section(None, t) else {
+            return false;
+        };
+        let b = &sec.data[(t - sec.vma) as usize..];
+        let n = match b {
+            [0x83, 0x6c | 0x44, 0x24, 0x04, _, ..] => 5,
+            [0x81, 0x6c | 0x44, 0x24, 0x04, ..] => 8,
+            [0x83, 0xe9 | 0xc1, _, ..] => 3,
+            [0x81, 0xe9 | 0xc1, ..] => 6,
+            _ => return false,
+        };
+        match b.get(n..n + 5) {
+            Some(&[0xe9, a, b, c, d]) => {
+                let to = (t + n as u64 + 5).wrapping_add(i32::from_le_bytes([a, b, c, d]) as i64 as u64) & 0xffff_ffff;
+                crate::pointers::is_code(self.obj, to)
+            }
+            _ => false,
+        }
     }
 
     /// 32-bit ARM: tables of a computed goto's labels kept in data (GCC's
@@ -2829,6 +3100,18 @@ impl<'o, 'a> Finder<'o, 'a> {
             while a < next && matches!(sec.data[(a - sec.vma) as usize], 0xcc | 0x90) {
                 a += 1;
             }
+            // (MSVC x64's clean-up pieces the tables don't name, as they
+            // give the destructor and the object's place themselves: left
+            // one after another without padding, `lea rcx, [rdx+0xb8]; jmp
+            // ~UString`. Change 1054.)
+            if !pe32 && !crate::switches::on("KIRE_CLEANUPS_NOT_FOUND") {
+                while a < next
+                    && let Some(n) = self.cleanup_piece(&sec.data[(a - sec.vma) as usize..(next - sec.vma) as usize], a)
+                {
+                    cands.push((sec.index, a));
+                    a += n;
+                }
+            }
             if a < next && a.is_multiple_of(16) && (!pe32 || pointed.contains(&a)) && self.gap_code(a, next) {
                 cands.push((sec.index, a));
             }
@@ -2840,6 +3123,21 @@ impl<'o, 'a> Finder<'o, 'a> {
             }
         }
         n
+    }
+
+    /// The length of an MSVC x64 clean-up piece at `at`: a local of the
+    /// function around it (its frame in rdx) handed on to a known function.
+    fn cleanup_piece(&self, b: &[u8], at: u64) -> Option<u64> {
+        let [0x48, 0x8d | 0x8b, 0x8a, _, _, _, _, rest @ ..] = b else { return None };
+        let (n, rest) = match rest {
+            [0x48, 0x83, 0xc1, _, rest @ ..] => (11, rest),
+            [0x48, 0x81, 0xc1, _, _, _, _, rest @ ..] => (14, rest),
+            rest => (7, rest),
+        };
+        let &[0xe9, a, b, c, d, ..] = rest else { return None };
+        let end = at + n + 5;
+        let to = end.wrapping_add(i32::from_le_bytes([a, b, c, d]) as i64 as u64);
+        self.map.contains_key(&(0, to)).then_some(n + 5)
     }
 
     /// `sweep_gaps` for 32-bit ARM (a stripped program's functions nothing
@@ -3288,7 +3586,7 @@ impl<'o, 'a> Finder<'o, 'a> {
             Arch::X86 | Arch::X86_64 => {
                 use iced_x86::{
                     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
-                    Mnemonic, OpAccess, Register,
+                    Mnemonic, OpAccess, OpKind, Register,
                 };
                 if body.len() < 2 || body[..2] == [0, 0] {
                     return false;
@@ -3365,6 +3663,9 @@ impl<'o, 'a> Finder<'o, 'a> {
                 let mut dec = Decoder::with_ip(bitness, body, t, DecoderOptions::NONE);
                 let mut ins = Instruction::default();
                 let mut info = InstructionInfoFactory::new();
+                let eh_prolog = !crate::switches::on("KIRE_EH_PROLOG_START_OFF");
+                let mut frame_set = false;
+                let mut handler: Option<u64> = None;
                 for i in 0..6 {
                     if !dec.can_decode() {
                         break;
@@ -3379,9 +3680,30 @@ impl<'o, 'a> Finder<'o, 'a> {
                     // Code that works on another function's frame (an
                     // `__except` filter, a `__finally` block) reads through
                     // the frame pointer before setting it.
+                    // (Not after a helper that sets it: MSVC's `mov eax,
+                    // offset handler; call __EH_prolog`, 32-bit x86 built for
+                    // size, or one after `push ebp`. Change 1054,
+                    // `KIRE_EH_PROLOG_START_OFF`.)
                     if matches!(ins.memory_base(), Register::EBP | Register::RBP) {
+                        if frame_set {
+                            break;
+                        }
                         return false;
                     }
+                    frame_set |= eh_prolog
+                        && bitness == 32
+                        && match ins.mnemonic() {
+                            Mnemonic::Push => ins.op0_kind() == OpKind::Register && ins.op0_register() == Register::EBP,
+                            Mnemonic::Call => {
+                                handler.is_some_and(|h| crate::pointers::is_code(self.obj, h))
+                            }
+                            _ => false,
+                        };
+                    handler = (ins.mnemonic() == Mnemonic::Mov
+                        && ins.op0_kind() == OpKind::Register
+                        && ins.op0_register() == Register::EAX
+                        && ins.op1_kind() == OpKind::Immediate32)
+                        .then(|| u64::from(ins.immediate32()));
                     if info.info(&ins).used_registers().iter().any(|u| {
                         matches!(u.register(), Register::EBP | Register::RBP)
                             && matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite)
@@ -4600,6 +4922,12 @@ pub(crate) fn takes_callback(name: &str, ptr: u32) -> bool {
     })
 }
 
+/// Is `t` right after a `ret` or a `ret n`?
+fn after_ret(sec: &Section, t: u64) -> bool {
+    let at = t.wrapping_sub(sec.vma) as usize;
+    sec.data.get(..at).is_some_and(|b| b.ends_with(&[0xc3]) || matches!(b, [.., 0xc2, _, 0]))
+}
+
 /// At `t` in `sec`: a frame set up (`push ebp; mov ebp, esp`) right after
 /// a `ret` or padding (`int3`, `nop`), as a function placed after another
 /// starts.
@@ -4727,6 +5055,18 @@ fn decode_calls(
                 Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
             };
             let bitness = if obj.arch == Arch::X86_64 { 64 } else { 32 };
+            // (A 64-bit ELF file loaded anywhere holds no address in 32 bits
+            // of its code: `mov esi, 0x8008`, a flag, had made a function of
+            // the padding there, in Dear ImGui by clang. Change 1050,
+            // `KIRE_PIE_IMMEDIATES`.)
+            // (Nor a 32-bit one, but one whose code is relocated as it is
+            // loaded, `DT_TEXTREL`. Change 1053.)
+            let numbers_only = (bitness == 64 || !text_relocated(obj))
+                && obj.file.as_ref().is_some_and(|f| {
+                    use object::Object;
+                    matches!(f.format(), object::BinaryFormat::Elf) && f.kind() == object::ObjectKind::Dynamic
+                })
+                && !crate::switches::on("KIRE_PIE_IMMEDIATES");
             let mut dec = Decoder::with_ip(bitness, bytes, start, DecoderOptions::NONE);
             let mut ins = Instruction::default();
             // Registers loaded from a fixed address (`mov esi,
@@ -4876,6 +5216,7 @@ fn decode_calls(
                             OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
                         )
                         .then(|| (ins.immediate(i), false))
+                        .filter(|_| !numbers_only || ins.op_kind(i) == OpKind::Immediate64)
                     }),
                     _ => None,
                 };
@@ -4900,11 +5241,27 @@ fn decode_calls(
                 // return or padding: a function of its own placed after it
                 // (a window procedure moved into edx by the code before
                 // it), not a label of this one.
-                if let Some((t, _)) = taken
+                if let Some((t, rel)) = taken
                     && t > ins.ip()
                     && (start..end).contains(&t)
                     && !crate::switches::on("KIRE_INNER_REF_OFF")
-                    && (frame_after_end(sec, t) || (bitness == 64 && padded_after_ret(sec, t)))
+                    && (frame_after_end(sec, t)
+                        || (bitness == 64 && padded_after_ret(sec, t))
+                        // (64-bit: `lea rdi, [rip+laction]` right after a
+                        // return, without padding, built for size.)
+                        || (rel && after_ret(sec, t) && !crate::switches::on("KIRE_REF_AFTER_RET_OFF"))
+                        // (32-bit Windows: right after a return, with no
+                        // padding, `push offset FreqThreadFunction`. Not
+                        // where a catch block says the function goes on,
+                        // `mov eax, offset L; ret; L:`. Change 1054,
+                        // `KIRE_REF_AFTER_RET_OFF`.)
+                        || (bitness == 32
+                            && matches!(obj.file, Some(object::File::Pe32(_)))
+                            && after_ret(sec, t)
+                            && !(ins.mnemonic() == Mnemonic::Mov
+                                && ins.op0_kind() == OpKind::Register
+                                && sec.data.get((ins.next_ip() - sec.vma) as usize) == Some(&0xc3))
+                            && !crate::switches::on("KIRE_REF_AFTER_RET_OFF")))
                 {
                     out.push((ins.ip(), ins.next_ip(), CallKind::Ref(t, false)));
                     continue;
@@ -5651,6 +6008,17 @@ fn thumb_end_follows(bytes: &[u8], start: u64, p: u64) -> bool {
         return false;
     };
     !rest.is_empty()
+}
+
+/// Is an ELF file's code itself relocated as it is loaded (`DT_TEXTREL`, or
+/// `DF_TEXTREL` in `DT_FLAGS`): addresses as numbers in its instructions?
+pub(crate) fn text_relocated(obj: &Obj) -> bool {
+    let Some(d) = obj.sections.iter().find(|s| s.name == ".dynamic") else { return false };
+    d.data.as_chunks::<8>().0.iter().any(|&[a, b, c, d, v, ..]| match u32::from_le_bytes([a, b, c, d]) {
+        22 => true,
+        30 => v & 4 != 0,
+        _ => false,
+    })
 }
 
 /// 32-bit ARM: where the function at `start` ends (its code, and with

@@ -7,7 +7,11 @@ impl Printer<'_> {
     /// The type of a function pointer as C writes it (`int (*)(void*,
     /// int)`), through typedefs (`in_func`).
     pub(super) fn fn_ptr_text(&self, e: &Expr) -> Option<String> {
-        let mut t = crate::decompile::typing::expr_type(self, e)?.text;
+        self.fn_ptr_text_of(crate::decompile::typing::expr_type(self, e)?.text)
+    }
+
+    /// The same of a type's name.
+    pub(super) fn fn_ptr_text_of(&self, mut t: String) -> Option<String> {
         for _ in 0..8 {
             if t.contains("(*)") {
                 return Some(t);
@@ -59,7 +63,42 @@ impl Printer<'_> {
     /// hidden pointer): its type, by the callee's prototype or as the
     /// analysis found.
     pub(super) fn ret_mem_type(&self, c: &Callee) -> Option<crate::decompile::proto::CType> {
-        self.ctx.ret_mem_of(c, self.f.conv)
+        self.ctx
+            .ret_mem_of(c, self.f.conv)
+            .or_else(|| self.ctx.ret_mem_of(&Callee::Addr(self.compared_with(c)?), self.f.conv))
+    }
+
+    /// The function a pointer that is called is compared with somewhere in
+    /// the function (`CallHints::compared`, change 1043): one of its type.
+    fn compared_with(&self, c: &Callee) -> Option<u64> {
+        // (The call being written, as the pass before found.)
+        if let Some((x, g)) = &*self.compared.borrow()
+            && x == c
+        {
+            return Some(*g);
+        }
+        let Callee::Ptr(e @ Expr::Loc(_)) = c else { return None };
+        if crate::switches::on("KIRE_COMPARED_CALLEE_OFF") {
+            return None;
+        }
+        let mut found = None;
+        for s in self.f.blocks.iter().flat_map(|b| &b.stmts) {
+            for x in s.exprs() {
+                x.walk(&mut |x| {
+                    if let Expr::Cmp(CmpOp::Eq | CmpOp::Ne, a, b, _) = x
+                        && let Some(g) = match (&**a, &**b) {
+                            (a, Expr::Global(g)) if a == e => Some(*g),
+                            (Expr::Global(g), b) if b == e => Some(*g),
+                            _ => None,
+                        }
+                        && (self.ctx.is_code)(g)
+                    {
+                        found = found.or(Some(g));
+                    }
+                });
+            }
+        }
+        found
     }
 
     pub(super) fn call_text(&self, c: &Callee, args: &[Expr]) -> String {
@@ -98,7 +137,108 @@ impl Printer<'_> {
         self.call_text_plain(c, args)
     }
 
+    /// The object an address says, as C++ names it (`s` for `&s`, for a
+    /// reference and what refers to one; `*p`), and how its members are
+    /// reached. None for one that takes more than a name.
+    fn object(&self, e: &Expr) -> Option<(String, &'static str)> {
+        let t = self.expr(e, 15);
+        let name = |t: &str| {
+            !t.is_empty()
+                && !t.starts_with(|c: char| c.is_ascii_digit())
+                && t.replace("->", ".").chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '[' | ']'))
+        };
+        if let Some(x) = t.strip_prefix('&').filter(|x| name(x)) {
+            return Some((x.to_string(), "."));
+        }
+        if !name(&t) {
+            return None;
+        }
+        let referred = self.c_type(e).is_some_and(|t| t.text.trim_end().ends_with('&'));
+        Some(if referred { (t, ".") } else { (format!("*{t}"), "->") })
+    }
+
+    /// A call of an operator, and of what the library's inlined code does
+    /// to a string, as C++ writes it, readable view: `os << name << '\n'`,
+    /// `s = "text"`, `s.clear()`. Change 1020, `KIRE_OPERATORS_AS_CALLS`.
+    pub(super) fn operator_text(&self, c: &Callee, args: &[Expr]) -> Option<String> {
+        use crate::decompile::inlined::{CLEAR, DROP, MAKE, PUT, shift_name};
+        if self.ctx.compilable.get() || args.is_empty() || crate::switches::on("KIRE_OPERATORS_AS_CALLS") {
+            return None;
+        }
+        // A string or text given where the callee takes an object.
+        let given = |e: &Expr| match e {
+            Expr::StackAddr(_) | Expr::Param(..) | Expr::Loc(_) | Expr::Load(..) | Expr::Bin(..) => self.object(e).map(|t| t.0),
+            e => Some(self.expr(e, 12)),
+        };
+        if let Callee::Named(n) = c
+            && let n = n.as_str()
+            && [MAKE, DROP, CLEAR].contains(&n)
+        {
+            let (s, dot) = self.object(&args[0])?;
+            let p = if dot == "->" { &s[1..] } else { &s[..] };
+            return Some(match (n, &args[1..]) {
+                (DROP, _) => format!("{p}{dot}~string()"),
+                (CLEAR, _) => format!("{p}{dot}clear()"),
+                (_, []) => format!("{s} = \"\""),
+                (_, [from]) => format!("{s} = {}", given(from)?),
+                (_, more) => {
+                    let more: Vec<String> = more.iter().map(|a| self.expr(a, 2)).collect();
+                    format!("{s} = std::string({})", more.join(", "))
+                }
+            });
+        }
+        let name = match c {
+            Callee::Named(n) => n.clone(),
+            Callee::Addr(a) => (self.ctx.name_at)(*a)?,
+            Callee::Ptr(_) => return None,
+        };
+        // (By its symbol where names are kept as they are.)
+        if name.starts_with("_Z") && !self.ctx.demangled {
+            return None;
+        }
+        if let [to] = args
+            && (name.starts_with("_ZNSo5flushEv") || name == "std::ostream::flush")
+        {
+            let (t, _) = self.object(to)?;
+            return Some(format!("{}.flush()", t.trim_start_matches('*')));
+        }
+        let [to, what] = args else { return None };
+        // (A number widened to be passed.)
+        let mut what = what;
+        while let Expr::Zext(x, ..) | Expr::Sext(x, ..) = what {
+            what = x;
+        }
+        let op = shift_name(&name)?;
+        let to = match to {
+            Expr::Call(c, a) => match self.operator_text(c, a) {
+                Some(t) => t,
+                None => self.expr(to, 15),
+            },
+            // (A stream is nearly always referred to: `m_stream`.)
+            to => {
+                let (t, _) = self.object(to)?;
+                t.strip_prefix('*').map(str::to_string).unwrap_or(t)
+            }
+        };
+        let by_reference = name == PUT
+            || self
+                .ctx
+                .callee_proto(c)
+                .and_then(|p| p.params.last().map(|q| q.ty.text.trim_end().ends_with('&')))
+                .unwrap_or(false)
+            || matches!(what, Expr::StackAddr(_));
+        let what = if by_reference { given(what)? } else { self.expr(what, 12) };
+        Some(format!("{to} {op} {what}"))
+    }
+
     fn call_text_plain(&self, c: &Callee, args: &[Expr]) -> String {
+        // (The `va_list` itself, not its address. Change 1052.)
+        if let Callee::Named(n) = c
+            && n == crate::decompile::varargs::VA_START
+            && let [Expr::StackAddr(o), last] = args
+        {
+            return format!("va_start({}, {})", self.slot_name(*o), self.expr(last, 2));
+        }
         // (C that compiles: a compare's mask, `x > y ? -1 : 0`, given to a
         // vector operation: eight bytes of it, not the four of the `int`
         // it is in C, which left the upper half 0: `_mm_and_pd(..., 1.0)`
@@ -127,6 +267,27 @@ impl Printer<'_> {
             return self.call_text(c, &v);
         }
         if let Some(t) = self.virtual_call(c, args) {
+            return t;
+        }
+        // (An object's first member made or freed, its address the object's
+        // own: `std::string::~string(&log->head)`, not `(log)`. Change
+        // 1019.)
+        if !self.ctx.compilable.get()
+            && let Callee::Named(n) = c
+            && {
+                use crate::decompile::inlined::{CLEAR, DROP, MAKE};
+                [MAKE, DROP, CLEAR].contains(&n.as_str())
+            }
+            && let Some(first @ (Expr::Param(..) | Expr::Loc(_) | Expr::StackAddr(_))) = args.first()
+            && let Some(m) = crate::decompile::typing::whole_access(self, first, 32)
+            && !m.segs.is_empty()
+            && m.ty.text.contains("string")
+        {
+            let mut v = args.to_vec();
+            v[0] = Expr::Literal(format!("&{}", self.path(&m)));
+            return self.call_text_plain(c, &v);
+        }
+        if let Some(t) = self.operator_text(c, args) {
             return t;
         }
         // A parameter passed where a library function takes a double
@@ -254,10 +415,10 @@ impl Printer<'_> {
         // fused multiply-add's (change 490).
         if self.ctx.compilable.get()
             && let Callee::Named(n) = c
-            && (n.starts_with("__rnd_") || n.starts_with("__fused_madd"))
+            && (n.starts_with("__rnd_") || n.starts_with("__fused_madd") || matches!(n.as_str(), "__rsqrtss" | "__rcpss"))
             && !args.is_empty()
         {
-            let w = if n.ends_with('f') { 4 } else { 8 };
+            let w = if n.ends_with('f') || n.ends_with("ss") { 4 } else { 8 };
             let all = n.starts_with("__fused_madd");
             // (A constant there is the float's bits, from the constant
             // pool: the number, as in float arithmetic; it had been the
@@ -281,41 +442,6 @@ impl Printer<'_> {
                     .map(|(a, l)| l.unwrap_or_else(|| self.expr(a, 16)))
                     .collect();
                 return format!("{n}({})", text.join(", "));
-            }
-        }
-        // C that compiles: a 16-byte stack variable, `__m128`, given
-        // where the prototype takes a `double` or `float`: its low lane
-        // (clang Lua's `math_modf`, `ceil(var_18)`, "passing '__m128' to
-        // parameter of incompatible type 'double'"). Change 964,
-        // `KIRE_VEC_SLOT_SCALAR_OFF`.
-        if self.ctx.compilable.get()
-            && !crate::switches::on("KIRE_VEC_SLOT_SCALAR_OFF")
-            && let Some(p) = self.ctx.callee_proto(c)
-        {
-            let lane = |i: usize, a: &Expr| -> Option<String> {
-                let t = &p.params.get(i)?.ty;
-                if t.kind != crate::decompile::proto::TKind::Float || !matches!(t.size, 4 | 8) {
-                    return None;
-                }
-                if self.vector_slot(a) {
-                    let f = if t.size == 8 { "__lo_f64" } else { "__lo_f32" };
-                    return Some(format!("{f}({})", self.expr(a, 0)));
-                }
-                let Expr::Loc(l @ Loc::Stack(_, 16)) = a else { return None };
-                self.c_type(&Expr::Loc(*l))
-                    .is_none_or(|t| t.text.trim() == "__m128")
-                    .then(|| format!("{}({})", if t.size == 8 { "__lo_f64" } else { "__lo_f32" }, self.expr(a, 0)))
-            };
-            let lanes: Vec<Option<String>> = args.iter().enumerate().map(|(i, a)| lane(i, a)).collect();
-            if lanes.iter().any(|l| l.is_some())
-                && let Some(name) = self.call_text(c, &[]).strip_suffix("()").map(str::to_string)
-            {
-                let text: Vec<String> = args
-                    .iter()
-                    .zip(lanes)
-                    .map(|(a, l)| l.unwrap_or_else(|| self.expr(a, 16)))
-                    .collect();
-                return format!("{name}({})", text.join(", "));
             }
         }
         // C that compiles: a `double` given where the callee takes a
@@ -503,7 +629,9 @@ impl Printer<'_> {
             && let Some(t) = self.fn_ptr_text(e)
             && let Some(i) = crate::decompile::proto::outside_parens(&t, "(*)")
             && let Some(n) = fn_ptr_params(&t[i + 3..])
-            && (n > args.len() || (self.result_used.get() && t[..i].trim() == "void"))
+            && (n > args.len()
+                || (self.result_used.get() && t[..i].trim() == "void")
+                || self.structs_as_numbers(c, args))
         {
             let text = self.go_strings(args);
             // (Returning what the function the slot first holds returns,
@@ -546,7 +674,13 @@ impl Printer<'_> {
             && self.ctx.via(c).is_none()
         {
             let text = self.go_strings(args);
-            return format!("((int64_t (*)()){})({})", self.ptr_operand(e), text.join(", "));
+            // (A virtual method whose object's type isn't known here:
+            // returning what it does.)
+            // (Or the function its pointer is compared with.)
+            let known = || self.ctx.callee_proto(&Callee::Addr(self.compared_with(c)?)).filter(|p| !p.ret.is_void());
+            let ret = self.ctx.vcall_proto(c).or_else(known).map(|p| self.method_result(&p)).unwrap_or_default();
+            let ret = if ret.is_empty() { "int64_t" } else { &ret };
+            return format!("(({ret} (*)()){})({})", self.ptr_operand(e), text.join(", "));
         }
         // Through a typed function pointer: the arguments it takes (the
         // registers it doesn't read hold nothing for it).
@@ -555,7 +689,9 @@ impl Printer<'_> {
                 if let Some(t) = self.fn_ptr_text(e)
                     && let Some(i) = crate::decompile::proto::outside_parens(&t, "(*)")
                     && let Some(n) = fn_ptr_params(&t[i + 3..])
-                    && n < args.len() =>
+                    && n < args.len()
+                    // (A struct among them takes more than one register.)
+                    && !self.structs_as_numbers(c, args) =>
             {
                 &args[..n]
             }
@@ -660,6 +796,18 @@ impl Printer<'_> {
                         Expr::Const(v, _) => v,
                         _ => continue,
                     },
+                    // (Read from the constants as a number, and written as
+                    // one: `SameLine(0.0f, -1.0f)`, not `0xbf800000`.
+                    // Change 1050, `KIRE_FLOAT_ARG_LOADED_AS_INT`.)
+                    Expr::Load(p, lw, false)
+                        if *lw == w
+                            && text[i].starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                            && !crate::switches::on("KIRE_FLOAT_ARG_LOADED_AS_INT") =>
+                    {
+                        let (Expr::Global(g) | Expr::Const(g, _)) = **p else { continue };
+                        let Some(b) = (self.ctx.rodata)(g, usize::from(w)).filter(|b| b.len() == usize::from(w)) else { continue };
+                        crate::decompile::read_ptr_endian(&b, u64::from(w), self.ctx.is_big_endian())
+                    }
                     _ => continue,
                 };
                 let f = if w == 4 {
@@ -675,6 +823,18 @@ impl Printer<'_> {
         if self.ctx.compilable.get()
             && let Some(p) = self.ctx.callee_proto(c)
         {
+            // (A 16-byte stack variable, `__m128`, too: clang Lua's
+            // `math_modf`, `ceil(var_18)`, "passing '__m128' to parameter
+            // of incompatible type 'double'". Change 964,
+            // `KIRE_VEC_SLOT_SCALAR_OFF`. Only that argument, since 1050:
+            // the others beside it had lost what is done for theirs.)
+            let slot = |a: &Expr, t: &crate::decompile::proto::CType| -> Option<String> {
+                let Expr::Loc(l @ Loc::Stack(_, 16)) = a else { return None };
+                (t.kind == crate::decompile::proto::TKind::Float
+                    && !crate::switches::on("KIRE_VEC_SLOT_SCALAR_OFF")
+                    && self.c_type(&Expr::Loc(*l)).is_none_or(|t| t.text.trim() == "__m128"))
+                .then(|| format!("{}({})", if t.size == 8 { "__lo_f64" } else { "__lo_f32" }, self.expr(a, 0)))
+            };
             for (i, a) in args.iter().enumerate() {
                 let Some(q) = p.params.get(i) else { break };
                 if matches!(q.ty.size, 4 | 8)
@@ -683,8 +843,28 @@ impl Printer<'_> {
                         a,
                         q.ty.size as u8,
                         q.ty.kind == crate::decompile::proto::TKind::Float,
-                    )
+                    ).or_else(|| slot(a, &q.ty)).or_else(|| {
+                        (q.ty.size == 4 && q.ty.kind == crate::decompile::proto::TKind::Float)
+                            .then(|| self.first_of_pair(a))
+                            .flatten()
+                    })
                 {
+                    text[i] = v;
+                }
+            }
+        }
+        // (The same by its own code, without a prototype.)
+        if self.ctx.compilable.get()
+            && let Callee::Addr(t) = c
+            && self.ctx.callee_proto(c).is_none()
+            && let Some(known) = self.ctx.known_ref().get(t)
+            && known.fargs > 0
+            && args.len() == known.args + known.fargs
+            && args.len() == text.len()
+        {
+            for k in &known.floats4 {
+                let i = known.args + usize::from(*k);
+                if let Some(v) = args.get(i).and_then(|a| self.first_of_pair(a)) {
                     text[i] = v;
                 }
             }
@@ -706,6 +886,32 @@ impl Printer<'_> {
                     && i < text.len()
                 {
                     text[i] = format!("*(va_list*)&(void*){{{}}}", text[i]);
+                }
+            }
+        }
+        // AArch64 (not Windows or macOS): a `va_list` is a struct of 32
+        // bytes, passed as the address of a copy: the struct there,
+        // `vsnprintf(msg, 1024, fmt, *(va_list*)ap_2)` (Redis's
+        // `serverLog`). Change 1039, `KIRE_A64_VA_LIST_OFF`.
+        if self.ctx.compilable.get()
+            && self.f.conv == crate::decompile::Conv::Aapcs64
+            && !crate::switches::on("KIRE_A64_VA_LIST_OFF")
+            && let Some(p) = self.ctx.callee_proto(c)
+        {
+            for (i, a) in args.iter().enumerate() {
+                let Some(q) = p.params.get(i) else { break };
+                if q.ty.text.trim_end().ends_with("va_list")
+                    && !self.ctx.pe
+                    && !matches!(a, Expr::Load(..) | Expr::Call(..))
+                    && !self.c_type(a).is_some_and(|t| t.text.trim_end().ends_with("va_list"))
+                    && i < text.len()
+                {
+                    text[i] = match text[i].strip_prefix('&') {
+                        Some(v) if matches!(a, Expr::StackAddr(o) if self.slot_type(*o).is_some_and(|t| t.text.trim_end().ends_with("va_list"))) => {
+                            v.to_string()
+                        }
+                        _ => format!("*(va_list*){}", self.expr(a, 15)),
+                    };
                 }
             }
         }
@@ -790,11 +996,16 @@ impl Printer<'_> {
                         && tail.len() > 1
                         && tail[1..].chars().all(|ch| ch.is_ascii_hexdigit())
                 };
-                let t = match self.declared_slot_type(o) {
+                // (And all of one, `var_28.v`, eight bytes. Change 1053.)
+                let all = i < text.len()
+                    && self.main_width(o) == 8
+                    && text[i].strip_suffix(".v").is_some_and(|h| h == self.slot_name(o))
+                    && !crate::switches::on("KIRE_DOUBLE_HALF_AS_FLOAT");
+                let t = match self.declared_slot_type(o).filter(|_| !all) {
                     Some(t) => t,
-                    None if member => {
+                    None if member || all => {
                         let w = self.main_width(o);
-                        let float = self.f.float_slots.contains(&o);
+                        let float = self.slot_is_float(o, w);
                         name = text[i].clone();
                         crate::decompile::proto::CType {
                             text: String::new(),
@@ -1056,6 +1267,59 @@ impl Printer<'_> {
             return stem.to_string();
         }
         format!("string({p}, {l})")
+    }
+
+    /// Is a register variable declared a `double` only ever given eight bytes
+    /// as they are (loaded, or a struct's), not a `float` C makes one of?
+    fn given_bytes(&self, l: &Loc) -> bool {
+        let mut any = false;
+        for s in self.f.blocks.iter().flat_map(|b| &b.stmts) {
+            if !s.defs().contains(l) {
+                continue;
+            }
+            let bytes = |e: &Expr| {
+                let e = match e {
+                    Expr::Bits(x, 8 | 16, _) => &**x,
+                    e => e,
+                };
+                matches!(e, Expr::Load(_, 8, _) | Expr::Loc(Loc::Stack(_, 8)))
+            };
+            match &s.kind {
+                crate::decompile::ir::StmtKind::Assign(_, e) if bytes(e) => any = true,
+                // (What a call leaves there, nothing reads.)
+                crate::decompile::ir::StmtKind::Call { ret, ret2, .. } if *ret != Some(*l) && *ret2 != Some(*l) => {}
+                _ => return false,
+            }
+        }
+        any
+    }
+
+    /// Two `float`s held together, given where the first is taken: it, not
+    /// the `double` their bytes make converted. Change 1050,
+    /// `KIRE_PAIR_AS_FLOAT_ARG`.
+    pub(super) fn first_of_pair(&self, a: &Expr) -> Option<String> {
+        use crate::decompile::proto::TKind;
+        if crate::switches::on("KIRE_PAIR_AS_FLOAT_ARG") {
+            return None;
+        }
+        match a {
+            Expr::Load(p, 8, true) => Some(self.expr(&Expr::Load(p.clone(), 4, true), 0)),
+            Expr::Bits(x, 8 | 16, true) if matches!(**x, Expr::Loc(Loc::Stack(_, 8))) => self.first_of_pair(x),
+            // (A struct a call gave: its first member.)
+            Expr::Loc(Loc::Stack(o, 8)) if *o >= crate::decompile::passes::STRUCT_LOCALS => {
+                Some(self.expr(&Expr::Load(Box::new(Expr::StackAddr(*o)), 4, true), 0))
+            }
+            Expr::Loc(l @ (Loc::Reg(r) | Loc::Web(r, _)))
+                if self.ctx.compilable.get()
+                    && self.vector(*r)
+                    && self.vector_width(*r, if let Loc::Web(_, n) = l { *n } else { 0 }) == 8
+                    && self.c_type(a).is_none_or(|t| t.kind == TKind::Float && t.size == 8)
+                    && self.given_bytes(l) =>
+            {
+                Some(format!("__lo_f32(__vec_f64({}))", self.expr(a, 0)))
+            }
+            _ => None,
+        }
     }
 
     /// Collapse redundant Go ABI argument tuples in readability mode:
@@ -1556,6 +1820,34 @@ impl Printer<'_> {
             .map(|x| x.1)
     }
 
+    /// A call through a function pointer whose type takes or gives a struct
+    /// by value, where the code has the registers it is passed in as
+    /// numbers (`el->callback(&ctx, event.id, event.dataver, data)`, Redis's
+    /// `moduleFireServerEvent`). Change 1040, `KIRE_STRUCTS_BY_POINTER_OFF`.
+    fn structs_as_numbers(&self, c: &Callee, args: &[Expr]) -> bool {
+        use crate::decompile::proto::TKind;
+        if crate::switches::on("KIRE_STRUCTS_BY_POINTER_OFF") {
+            return false;
+        }
+        let Some(p) = self.fn_ptr_proto(c) else { return false };
+        // (A result of up to 8 bytes is made a number where it is used.)
+        // (Not one kept as the struct, `st1 = (*jump_table.SDL_StringToGUID)(a)`.
+        // Change 1047.)
+        (p.ret.kind == TKind::Aggregate
+            && p.ret.size > 8
+            && self.result_used.get()
+            && !self.result_a_struct.get()
+            && !p.returns_in_memory(self.f.conv))
+            || p.params.iter().enumerate().any(|(i, q)| {
+                q.ty.kind == TKind::Aggregate
+                    && !q.ty.text.contains("va_list")
+                    && !args
+                        .get(i)
+                        .and_then(|a| self.c_type(a))
+                        .is_some_and(|t| t.kind == TKind::Aggregate)
+            })
+    }
+
     /// Is every scalar a type is made of floating point (AAPCS64's
     /// homogeneous aggregates, passed in vector registers)? None: a part
     /// not known.
@@ -1825,7 +2117,7 @@ impl Printer<'_> {
         let mark = if no_stack { String::new() } else { format!("{POPS_MARK}{at:#x} {n}*/") };
         // (Through the member of its class's vtable struct, when the
         // object's type says the class: change 850.)
-        if let Some(t) = self.vtbl_call(&obj, k, conv, &params, &text, &mark) {
+        if let Some(t) = self.vtbl_call(&obj, k, ("", conv, &params), &text, &mark) {
             return Some(t);
         }
         Some(format!("(({ret} ({conv}{mark} *)({})){ptr})({}){name}", params.join(", "), text.join(", ")))
@@ -1841,18 +2133,18 @@ impl Printer<'_> {
     /// carries a mark (`print::VSLOT_MARK`) from which `emit` declares its
     /// members, each named by its method (`slot_2` where none is known),
     /// and gives the class's `vptr` a second name, `vtbl`, of that type
-    /// (`((struct X__vtbl*)p->vptr)->...` where it can't). Change 850,
+    /// (`((struct X__vtbl*)p->vptr)->...` where it can't). `ret`: the
+    /// member's result type (none: `int64_t`). Change 850,
     /// `KIRE_VTABLE_STRUCTS_OFF`.
     pub(super) fn vtbl_call(
         &self,
         obj: &Expr,
         k: i64,
-        conv: &str,
-        params: &[&str],
+        (ret, conv, params): (&str, &str, &[&str]),
         args: &[String],
         mark: &str,
     ) -> Option<String> {
-        if !self.ctx.compilable.get() || crate::switches::on("KIRE_VTABLE_STRUCTS_OFF") {
+        if ret.contains(['|', '*', '/']) || !self.ctx.compilable.get() || crate::switches::on("KIRE_VTABLE_STRUCTS_OFF") {
             return None;
         }
         let full = self.f.full;
@@ -1898,7 +2190,7 @@ impl Printer<'_> {
             None => (format!("slot_{slot}"), String::new()),
         };
         Some(format!(
-            "{mark}{VSLOT_MARK}{}|{slot}|{conv}|{}|{alt}|{}*/{vp}->{method}({})",
+            "{mark}{VSLOT_MARK}{}|{slot}|{ret}|{conv}|{}|{alt}|{}*/{vp}->{method}({})",
             r.name,
             params.join(", "),
             vp.len(),
@@ -1917,6 +2209,28 @@ impl Printer<'_> {
         match self.env.virtual_method(r, (k / full as i64) as u32) {
             Some(m) => Some(m),
             None => Some((self.slot_function(&r.name, k)?, String::new())),
+        }
+    }
+
+    /// The result type a virtual method is called through a pointer with,
+    /// in C that compiles (empty: `int64_t`): a struct, a `double`, a number
+    /// of less than eight bytes. Change 1017.
+    fn method_result(&self, p: &crate::decompile::proto::Proto) -> String {
+        use crate::decompile::proto::TKind;
+        match (p.ret.kind, p.ret.size) {
+            // (Its struct, not a typedef, which may come after.)
+            (TKind::Aggregate, _) => match self.env.record_of(&p.ret) {
+                Some(r) if !r.name.contains(' ') || r.name.contains('<') => {
+                    format!("{} {}", if r.union { "union" } else { "struct" }, r.name)
+                }
+                Some(r) => r.name.clone(),
+                None => p.ret.text.clone(),
+            },
+            (TKind::Float, 4) => "float".into(),
+            (TKind::Float, 8) => "double".into(),
+            (TKind::Int, n @ (1 | 2 | 4)) => format!("int{}_t", 8 * n),
+            (TKind::Uint, n @ (1 | 2 | 4)) => format!("uint{}_t", 8 * n),
+            _ => String::new(),
         }
     }
 
@@ -1959,29 +2273,62 @@ impl Printer<'_> {
             Some(m) => m,
             None => (self.slot_of_global(obj, k)?, String::new()),
         };
+        // (The method's prototype known: its arguments as they are, the
+        // pointer to its result before the object when it takes one.
+        // Change 1017.)
+        let known = self.ctx.vcall_proto(c);
+        // (Nor known: the object second says so by itself. The result's
+        // pointer had been left out, and what the method gave wasn't what
+        // the code read: `s = file->Sync();` in LevelDB's `BuildTable`.
+        // Change 1042, `KIRE_VIRTUAL_RESULT_POINTER_OFF`.)
+        let hidden = match args {
+            [r, a, ..]
+                if (known.is_some() || !crate::switches::on("KIRE_VIRTUAL_RESULT_POINTER_OFF"))
+                    && r != &**obj
+                    && a == &**obj =>
+            {
+                Some(self.arg(r))
+            }
+            _ => None,
+        };
         let mut rest = match args.first() {
             Some(a0) if a0 == &**obj => &args[1..],
+            _ if hidden.is_some() => &args[2..],
             _ => args,
         };
         // As many as the method takes (registers set for something else
         // look like arguments of a call through a pointer).
-        if let Some(n) = param_count(&sig) {
+        if known.is_none()
+            && let Some(n) = param_count(&sig)
+        {
             rest = &rest[..n.min(rest.len())];
         }
         let rest: Vec<String> = rest.iter().map(|a| self.arg(a)).collect();
         // C has no methods: through the vtable's slot.
         if self.ctx.compilable.get() {
             let o = self.expr(obj, 15);
-            let mut all = vec![o.clone()];
+            let mut all: Vec<String> = hidden.into_iter().collect();
+            all.push(o.clone());
             all.extend(rest);
-            if let Some(t) = self.vtbl_call(obj, k, "", &[], &all, "") {
+            // What it returns, where eight bytes in rax isn't all of it or
+            // more than it: a struct, a `double`, a `bool`.
+            // (Or as the function it is compared with gives.)
+            let ret = known
+                .or_else(|| self.ctx.callee_proto(&Callee::Addr(self.compared_with(c)?)).filter(|p| !p.ret.is_void()))
+                .map_or(String::new(), |p| self.method_result(&p));
+            if let Some(t) = self.vtbl_call(obj, k, (&ret, "", &[]), &all, "") {
                 return Some(t);
             }
+            let ret = if ret.is_empty() { "int64_t" } else { &ret };
             return Some(format!(
-                "((int64_t (*)())(*(void***){o})[{}])({}) /* {name} */",
+                "(({ret} (*)())(*(void***){o})[{}])({}) /* {name} */",
                 k / full as i64,
                 all.join(", ")
             ));
+        }
+        let rest: Vec<String> = hidden.into_iter().chain(rest).collect();
+        if sig.ends_with(" delete") {
+            return Some(format!("delete {}", self.expr(obj, 14)));
         }
         Some(format!(
             "{}->{name}({})",
@@ -2393,6 +2740,11 @@ impl Printer<'_> {
             {
                 rust_call_name(n)
             }
+            // (`std::ostream::operator<<`, as those called at an address.)
+            Callee::Named(n) if self.ctx.demangled && n.starts_with("_Z") => {
+                let d = crate::symbols::demangle_any(n.split('@').next().unwrap_or(n));
+                if d.contains('(') { crate::decompile::qualified_name(&d).to_string() } else { n.clone() }
+            }
             Callee::Named(n) => n.clone(),
             // C that compiles: through a pointer that stands for a function
             // (a slot set once, SDL's dynamic API table, MinGW's `fp_`
@@ -2415,6 +2767,15 @@ impl Printer<'_> {
                     .is_some_and(|t| t.kind == crate::decompile::proto::TKind::Pointer) =>
             {
                 let default_ret = if self.f.full <= 4 { "int32_t" } else { "int64_t" };
+                // (As the function it is compared with gives.)
+                if !self.rust_mode()
+                    && !self.go_mode()
+                    && let Some(p) = self.compared_with(c).and_then(|g| self.ctx.callee_proto(&Callee::Addr(g)))
+                    && let t = if p.ret.is_void() { String::new() } else { self.method_result(&p) }
+                    && !t.is_empty()
+                {
+                    return format!("(({t} (*)()){})", self.ptr_operand(e));
+                }
                 let ret = self
                     .ctx
                     .init_proto(e)

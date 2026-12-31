@@ -726,6 +726,15 @@ fn self_update(s: &Stmt, l: Loc) -> bool {
         {
             false
         }
+        // (The `double` there as a `float`, `cvtsd2ss xmm5, xmm5`: a value
+        // of another type, whose bits C that compiles took from the
+        // `double` it was kept in. Dear ImGui's `ScaleRatioFromValueT<double,
+        // double, double>`. Change 1050, `KIRE_CONVERTED_SAME_VARIABLE`.)
+        StmtKind::Assign(x, Expr::FloatToFloat(..))
+            if *x == l && matches!(l, Loc::Reg(_)) && !crate::switches::on("KIRE_CONVERTED_SAME_VARIABLE") =>
+        {
+            false
+        }
         // (Anything read through the old value, `r3 = r3->pLeft`: another
         // value, often of another type, `r3_2`, unless a loop goes round
         // with it, which joins the two (`p = p->next`). Change 990,

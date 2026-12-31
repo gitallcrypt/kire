@@ -16,8 +16,8 @@ pub fn dump_private_headers(obj: &Obj, out: &mut String) {
     match file {
         object::File::Elf32(f) => dump_elf(obj, f, out),
         object::File::Elf64(f) => dump_elf(obj, f, out),
-        object::File::Pe32(f) => dump_pe(obj, f, out),
-        object::File::Pe64(f) => dump_pe(obj, f, out),
+        object::File::Pe32(f) => dump_pe(obj, file, f, out),
+        object::File::Pe64(f) => dump_pe(obj, file, f, out),
         object::File::Coff(f) => dump_coff_object(obj, f, out),
         object::File::MachO32(_) | object::File::MachO64(_) => dump_macho(file, out),
         _ => {}
@@ -394,8 +394,12 @@ fn print_pe_headers(
     }
 }
 
-fn dump_pe<Pe: ImageNtHeaders>(obj: &Obj, f: &PeFile<'_, Pe>, out: &mut String) {
-    let file = obj.file.as_ref().unwrap();
+fn dump_pe<Pe: ImageNtHeaders>(
+    obj: &Obj,
+    file: &object::File<'_>,
+    f: &PeFile<'_, Pe>,
+    out: &mut String,
+) {
     let fh = f.nt_headers().file_header();
     let oh = f.nt_headers().optional_header();
     let w = obj.addr_digits();
@@ -707,18 +711,14 @@ fn print_pdata(secname: &str, entries: &[PdataEntry], image_base: u64, out: &mut
         );
     }
     // Unwind info, once per distinct record, in address order.
-    let mut order: Vec<&PdataEntry> = entries.iter().filter(|e| e.xdata.is_some()).collect();
-    order.sort_by(|a, b| {
-        let (xa, xb) = (a.xdata.as_ref().unwrap(), b.xdata.as_ref().unwrap());
-        (&xa.secname, xa.va).cmp(&(&xb.secname, xb.va))
-    });
-    order.dedup_by(|a, b| {
-        let (xa, xb) = (a.xdata.as_ref().unwrap(), b.xdata.as_ref().unwrap());
-        xa.secname == xb.secname && xa.va == xb.va
-    });
+    let mut order: Vec<(&PdataEntry, _)> = entries
+        .iter()
+        .filter_map(|e| e.xdata.as_ref().map(|x| (e, x)))
+        .collect();
+    order.sort_by(|(_, xa), (_, xb)| (&xa.secname, xa.va).cmp(&(&xb.secname, xb.va)));
+    order.dedup_by(|(_, xa), (_, xb)| xa.secname == xb.secname && xa.va == xb.va);
     let mut cur_sec = String::new();
-    for e in order {
-        let x = e.xdata.as_ref().unwrap();
+    for (e, x) in order {
         if x.secname != cur_sec {
             let _ = writeln!(out, "\nDump of {}", x.secname);
             cur_sec = x.secname.clone();
@@ -823,7 +823,7 @@ fn print_unwind_info(x: &[u8], image_base: u64, out: &mut String) {
             }
             7 => {
                 i += 2;
-                let _ = write!(out, "save mm{} at rsp + 0x{:x}", info, arg32 * 8);
+                let _ = write!(out, "save mm{} at rsp + 0x{:x}", info, u64::from(arg32) * 8);
                 unexpected = !save_allowed;
             }
             8 => {

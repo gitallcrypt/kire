@@ -521,7 +521,7 @@ pub(crate) fn view(
             v["address"] = json!(address_of(obj, off).map(|a| format!("{a:x}")));
             match how {
                 Some(h) => {
-                    let (out, used, kind) = inflate(&data[off as usize..], h, 256 << 20)?;
+                    let (out, used, kind) = inflate(&data[off as usize..], h, crate::util::limits::INFLATED.bytes())?;
                     let show = &out[..out.len().min(n as usize)];
                     v["inflated"] = json!({
                         "how": kind, "size": out.len(), "from": used, "looks_like": kind_of(&out),
@@ -661,7 +661,7 @@ pub(crate) fn carve(
         let end = length.map_or(len, |n| (offset + n).min(len));
         let part = &data[offset as usize..end as usize];
         Ok(match how {
-            Some(h) => inflate(part, h, 1 << 30)?.0,
+            Some(h) => inflate(part, h, crate::util::limits::INFLATED.bytes())?.0,
             None => part.to_vec(),
         })
     })?;

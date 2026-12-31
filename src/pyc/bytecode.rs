@@ -950,3 +950,76 @@ pub fn func_calls(pyc: &PycFile, code: &PyCode) -> Vec<String> {
     }
     calls
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyc::{CO_OPTIMIZED, PYC_BASE_VMA, PyObj};
+
+    fn make_code(code: Vec<u8>, consts: Vec<PyObj>, names: Vec<&str>, vars: Vec<&str>) -> PyCode {
+        PyCode {
+            argcount: vars.len() as u32,
+            posonlyargcount: 0,
+            kwonlyargcount: 0,
+            nlocals: vars.len() as u32,
+            stacksize: 4,
+            flags: CO_OPTIMIZED,
+            code,
+            consts,
+            names: names.into_iter().map(str::to_string).collect(),
+            varnames: vars.iter().map(|s| (*s).to_string()).collect(),
+            freevars: Vec::new(),
+            cellvars: Vec::new(),
+            localsplusnames: vars.into_iter().map(str::to_string).collect(),
+            filename: "t.py".into(),
+            name: "f".into(),
+            qualname: "f".into(),
+            firstlineno: 1,
+            exceptiontable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn decodes_extended_arg_cache_and_jump_targets_across_38_to_313() {
+        // Python 3.10: EXTENDED_ARG(1) + LOAD_CONST(2) => arg 0x102; JUMP_FORWARD(+4) -> offset 10
+        let c310 = make_code(vec![144, 1, 100, 2, 110, 2, 100, 0, 83, 0], vec![PyObj::None], vec![], vec![]);
+        let insns310 = decode_code(PyVersion { major: 3, minor: 10 }, &c310);
+        assert_eq!(insns310[0].op, PyOp::LoadConst);
+        assert_eq!(insns310[0].arg, 0x102);
+        assert_eq!(insns310[1].op, PyOp::JumpForward);
+        assert_eq!(insns310[1].target, Some(10));
+
+        // Python 3.11: inline CACHE entries skipped in next_offset + PRECALL(166) treated as Cache
+        let c311 = make_code(
+            vec![151, 0, 116, 1, 0, 0, 0, 0, 166, 0, 171, 0, 0, 0, 83, 0],
+            vec![PyObj::None],
+            vec!["foo"],
+            vec![],
+        );
+        let insns311 = decode_code(PyVersion { major: 3, minor: 11 }, &c311);
+        assert!(insns311.iter().any(|i| i.op == PyOp::LoadGlobal && i.arg == 1));
+        assert!(insns311.iter().any(|i| i.op == PyOp::Call));
+        let pyc311 = PycFile {
+            magic: 3495,
+            version: PyVersion { major: 3, minor: 11 },
+            flags: 0,
+            timestamp: 0,
+            source_size: 0,
+            source_hash: None,
+            root: c311.clone(),
+            funcs: vec![PyFuncEntry {
+                index: 0,
+                vma: PYC_BASE_VMA,
+                display_name: "f".into(),
+                code: c311.clone(),
+            }],
+        };
+        assert_eq!(func_calls(&pyc311, &c311), vec!["foo".to_string()]);
+
+        // Python 3.13: RETURN_CONST(121) + BINARY_OP(122)
+        let c313 = make_code(vec![124, 0, 124, 1, 122, 0, 0, 0, 121, 0], vec![PyObj::Int(42)], vec![], vec!["a", "b"]);
+        let insns313 = decode_code(PyVersion { major: 3, minor: 13 }, &c313);
+        assert!(insns313.iter().any(|i| i.op == PyOp::BinaryOp));
+        assert!(insns313.iter().any(|i| i.op == PyOp::ReturnConst && i.arg == 0));
+    }
+}

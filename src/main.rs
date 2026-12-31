@@ -690,6 +690,10 @@ fn dump_object(
         }
     }
     if let Some(pattern) = &opts.decompile {
+        if obj.sections.iter().any(|s| s.name == ".kire.stubs") {
+            let text = "an object file: its sections laid out by Kire, its relocations applied";
+            out.push_str(&if opts.compilable { format!("/* {text} */\n") } else { format!("({text})\n") });
+        }
         if let Some(cf) = obj.jvm()
             && pattern.is_empty()
         {
@@ -790,6 +794,19 @@ fn emit(out: &mut String) -> io::Result<()> {
     Ok(())
 }
 
+/// An ELF object file to be decompiled alone, laid out as a program with
+/// its relocations applied (`objlink::laid_out`); beside its disassembly or
+/// headers, as it is, so the addresses agree.
+fn object_laid_out(data: &'static [u8], opts: &Opts) -> &'static [u8] {
+    if opts.decompile.is_none() || opts.disassemble || opts.section_headers || opts.syms || opts.reloc || opts.functions {
+        return data;
+    }
+    match objlink::laid_out(data) {
+        std::borrow::Cow::Owned(d) => Box::leak(d.into_boxed_slice()),
+        std::borrow::Cow::Borrowed(d) => d,
+    }
+}
+
 fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(), String> {
     let data = std::fs::read(path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => format!("'{path}': No such file"),
@@ -870,9 +887,15 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
         return emit(&mut out).map_err(|e| e.to_string());
     }
 
-    if let Some(jar) = jvm::jar::extract_jar(data) {
+    let (jar, left) = util::left_out::during(|| jvm::jar::extract_jar(data));
+    // (All of them too large, or damaged.)
+    if let (None, Some(left)) = (&jar, &left) {
+        return Err(format!("{path}: {left}"));
+    }
+    if let Some(jar) = jar {
         if !opts.strings_only_machine() {
-            out.push_str(&format!("In JAR {path} ({} classes):\n", jar.classes.len()));
+            let left = left.map(|l| format!("; {l}")).unwrap_or_default();
+            out.push_str(&format!("In JAR {path} ({} classes{left}):\n", jar.classes.len()));
         }
         // When decompiling the whole JAR (`--decompile`), parse all classes up front so
         // cross-class static string decoders (e.g. `Decryptor.d(...)`) can be resolved.
@@ -924,7 +947,7 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
             let mdata = member
                 .data(data)
                 .map_err(|e| format!("{path}({name}): {e}"))?;
-            match Obj::parse(&name, mdata) {
+            match Obj::parse(&name, object_laid_out(mdata, opts)) {
                 Ok(obj) => dump_object(&obj, opts, Some(&member), &mut out, seen),
                 Err(e) => eprintln!("kire: {name}: {e}"),
             }
@@ -933,7 +956,7 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
         return Ok(());
     }
 
-    let obj = Obj::parse(path, data).map_err(|e| format!("{path}: {e}"))?;
+    let obj = Obj::parse(path, object_laid_out(data, opts)).map_err(|e| format!("{path}: {e}"))?;
     dump_object(&obj, opts, None, &mut out, seen);
     emit(&mut out).map_err(|e| e.to_string())
 }

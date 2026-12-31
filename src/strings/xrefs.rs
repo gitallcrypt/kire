@@ -38,15 +38,15 @@ pub struct Ref {
 
 pub fn collect(obj: &Obj) -> Vec<Ref> {
     let mut refs = Vec::new();
-    if obj.file.is_none() {
+    let Some(file) = obj.file.as_ref() else {
         return refs;
-    }
+    };
     if obj.relocatable {
-        relocation_refs(obj, &mut refs);
+        relocation_refs(obj, file, &mut refs);
     } else {
         code_refs(obj, &mut refs);
-        data_refs(obj, &mut refs);
-        dynamic_reloc_refs(obj, &mut refs);
+        data_refs(obj, file, &mut refs);
+        dynamic_reloc_refs(obj, file, &mut refs);
     }
     refs.sort_by_key(|a| (a.target, a.from, a.kind));
     refs.dedup_by(|a, b| a.target == b.target && a.from == b.from);
@@ -61,7 +61,7 @@ fn code_refs(obj: &Obj, refs: &mut Vec<Ref>) {
         .sections
         .iter()
         .filter(|s| s.alloc && s.size > 0)
-        .map(|s| (s.vma, s.vma + s.size))
+        .map(|s| (s.vma, s.vma.saturating_add(s.size)))
         .collect();
     let indexed = !crate::switches::on("KIRE_INDEXED_REFS_OFF");
     let in_memory = |a: u64| a >= 0x1000 && loaded.iter().any(|&(s, e)| a >= s && a < e);
@@ -916,8 +916,7 @@ fn mips_code_refs(
 }
 
 /// Pointer-sized values in allocated data sections.
-fn data_refs(obj: &Obj, refs: &mut Vec<Ref>) {
-    let file = obj.file.as_ref().unwrap();
+fn data_refs(obj: &Obj, file: &object::File<'_>, refs: &mut Vec<Ref>) {
     let size = if obj.bits64 { 8 } else { 4 };
     let big = file.endianness() == Endianness::Big;
     for sec in obj
@@ -972,8 +971,7 @@ fn data_refs(obj: &Obj, refs: &mut Vec<Ref>) {
 }
 
 /// Dynamic relocations: RELATIVE addends and symbol values are pointers.
-fn dynamic_reloc_refs(obj: &Obj, refs: &mut Vec<Ref>) {
-    let file = obj.file.as_ref().unwrap();
+fn dynamic_reloc_refs(obj: &Obj, file: &object::File<'_>, refs: &mut Vec<Ref>) {
     let Some(relocs) = file.dynamic_relocations() else {
         return;
     };
@@ -1004,8 +1002,7 @@ fn dynamic_reloc_refs(obj: &Obj, refs: &mut Vec<Ref>) {
 }
 
 /// Relocatable objects: relocations name the referenced section and offset.
-fn relocation_refs(obj: &Obj, refs: &mut Vec<Ref>) {
-    let file = obj.file.as_ref().unwrap();
+fn relocation_refs(obj: &Obj, file: &object::File<'_>, refs: &mut Vec<Ref>) {
     let x86 = matches!(
         file.architecture(),
         Architecture::X86_64 | Architecture::I386 | Architecture::X86_64_X32

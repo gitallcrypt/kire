@@ -125,6 +125,8 @@ pub struct TypeEnv {
     /// Of `several`, those a struct defined once holds by value, as that
     /// one's file has them (`held_defs`): for a file that has neither.
     pub held: std::sync::Arc<Vec<DebugType>>,
+    /// Which structs start with another (`print/derived.rs`).
+    pub(crate) extends: super::print::Extends,
 }
 
 /// A problem in a declaration: the line (1-based) and what is wrong.
@@ -134,7 +136,7 @@ pub struct DeclError {
     pub message: String,
 }
 
-fn strip_quals(t: &str) -> &str {
+pub(crate) fn strip_quals(t: &str) -> &str {
     let mut t = t.trim();
     loop {
         let before = t;
@@ -223,17 +225,26 @@ impl TypeEnv {
         };
         let exact = r.fields.iter().filter(contains).find(|f| {
             f.offset == off
-                && f.ty.size == w
+                && f.ty.holds(w)
                 && f.ty.is_float() == fl
                 && f.ty.kind != TKind::Aggregate
         });
+        // (Not an empty base sharing the place of what is wider: `_M_start`
+        // of a `std::vector`, `_M_p` of a `std::string`, each behind an
+        // allocator of one byte: `*(int64_t*)&this->m_names`. Change 1017,
+        // `KIRE_EMPTY_BASES_FIRST`.)
+        let holds = |f: &&Field| {
+            f.offset + f.ty.size >= off + w || f.ty.size > 1 || !f.name.starts_with("base_")
+        };
+        let holds = |f: &&Field| contains(f) && (holds(f) || crate::switches::on("KIRE_EMPTY_BASES_FIRST"));
         exact
             .or_else(|| {
                 r.fields
                     .iter()
                     .filter(contains)
-                    .find(|f| f.offset == off && f.ty.size == w)
+                    .find(|f| f.offset == off && f.ty.holds(w))
             })
+            .or_else(|| r.fields.iter().find(holds))
             .or_else(|| r.fields.iter().find(contains))
     }
 
@@ -539,6 +550,36 @@ impl TypeEnv {
                 return Some(ty);
             }
         }
+        // (A type without a name, a lambda's, `?*` as the DWARF reader
+        // writes it: `void*`. Change 1016, `KIRE_MEMBER_POINTERS_KEPT`.)
+        let bare = t.strip_prefix("const ").unwrap_or(t);
+        if let Some(marks) = bare.strip_prefix('?')
+            && marks.starts_with(['*', '&'])
+            && marks.bytes().all(|c| b"*& const".contains(&c))
+            && !crate::switches::on("KIRE_MEMBER_POINTERS_KEPT")
+        {
+            return self.parse_type(&format!("void{}", marks.replace("&&", "*").replace('&', "*")), abi);
+        }
+        // (A pointer to a member, `void (std::_Undefined_class*) ::*` as the
+        // DWARF reader writes it, which C has no type for: the Itanium
+        // ABI's words, a function's address (or vtable slot) and what is
+        // added to `this`; a data member's its offset. Change 1016,
+        // `KIRE_MEMBER_POINTERS_KEPT`.)
+        if let Some(of) = t.strip_suffix("::*")
+            && !crate::switches::on("KIRE_MEMBER_POINTERS_KEPT")
+        {
+            let word = base_type(&format!("int{}_t", 8 * abi.ptr), abi.ptr);
+            return Some(if of.trim_end().ends_with(')') {
+                CType {
+                    text: format!("{}[2]", word.text),
+                    size: 2 * abi.ptr,
+                    kind: TKind::Aggregate,
+                    pointee: Some(Box::new(word)),
+                }
+            } else {
+                word
+            });
+        }
         let toks = tokenize(text).ok()?;
         let mut p = Parser::new(toks, abi, self, true);
         let base = p.specifiers().ok()??;
@@ -546,7 +587,19 @@ impl TypeEnv {
         if p.i < p.toks.len() {
             return None;
         }
-        Some(p.build(base, &d).1)
+        let mut ty = p.build(base, &d).1;
+        // (A library class's name for a pointer to what it holds,
+        // `std::_Vector_base<X, std::allocator<X> >::pointer`: `X*`. Change
+        // 1017, `KIRE_POINTER_TYPEDEFS_KEPT`.)
+        if (t.ends_with(">::pointer") || t.ends_with(">::const_pointer"))
+            && ty.kind == TKind::Pointer
+            && let Some(to) = ty.pointee.as_deref().filter(|p| !p.text.is_empty() && !p.text.contains(['(', '[']))
+            && !crate::switches::on("KIRE_POINTER_TYPEDEFS_KEPT")
+        {
+            let c = if t.starts_with("const ") { " const" } else { "" };
+            ty.text = format!("{}*{c}", to.text);
+        }
+        Some(ty)
     }
 
     /// Alignment of a type.
@@ -910,10 +963,35 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
         {
             env.add_debug_record(&t.name, t.kind == "union", t.size, &t.members, abi);
             if !t.virtuals.is_empty() {
-                env.virtuals
-                    .entry(t.name.clone())
-                    .or_default()
-                    .extend(t.virtuals.iter().cloned());
+                let slots = env.virtuals.entry(t.name.clone()).or_default();
+                slots.extend(t.virtuals.iter().cloned());
+                // (The Itanium C++ ABI's two destructors, `iter->~Iterator()`
+                // and the one that frees too, `delete iter;`, in the slot
+                // after: only the first in clang's debug information and
+                // neither in GCC's, where a class with no base has just two
+                // slots without a method. Change 1042,
+                // `KIRE_DELETE_SLOT_OFF`.)
+                if abi.wchar == 4 && !crate::switches::on("KIRE_DELETE_SLOT_OFF") {
+                    let class = t.name.split('<').next().unwrap_or(&t.name);
+                    let class = class.rsplit("::").next().unwrap_or(class).to_string();
+                    let said = t.virtuals.iter().find(|v| v.1.0.starts_with('~')).map(|v| v.0);
+                    let own = env.records.get(&t.name).is_some_and(|r| {
+                        r.fields.iter().any(|f| f.offset == 0 && f.name == "vptr") && !r.fields.iter().any(|f| f.name.starts_with("base_"))
+                    });
+                    let slots = env.virtuals.entry(t.name.clone()).or_default();
+                    let last = slots.keys().next_back().copied().unwrap_or(0).min(1024);
+                    let free: Vec<u32> = (0..last).filter(|k| !slots.contains_key(k)).collect();
+                    let first = said.or(match free[..] {
+                        [a, b] if own && b == a + 1 => Some(a),
+                        _ => None,
+                    });
+                    if let Some(k) = first
+                        && !slots.contains_key(&(k + 1))
+                    {
+                        slots.entry(k).or_insert_with(|| (format!("~{class}"), "void ()".into()));
+                        slots.insert(k + 1, (format!("delete_{class}"), "void () delete".into()));
+                    }
+                }
             }
         }
     }
@@ -1499,6 +1577,31 @@ struct Tok {
     line: usize,
 }
 
+/// Parentheses that are a part of a C++ name: `Catch::(anonymous
+/// namespace)::Column`, and a function's own type, `Parser::parse(TokenStream)
+/// const::Info` (`before` is the name up to them). How long they are, to the
+/// `::` after them. Without them such a name's typedefs weren't known
+/// (`vector<Info>::pointer`). Change 1016, `KIRE_LOCAL_TYPE_NAMES_CUT`.
+fn within(before: &str, rest: &str) -> Option<usize> {
+    if crate::switches::on("KIRE_LOCAL_TYPE_NAMES_CUT") {
+        return None;
+    }
+    let mut depth = 0;
+    let end = rest.bytes().position(|c| {
+        match c {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })? + 1;
+    if before.ends_with("::") && &rest[..end] != "(anonymous namespace)" {
+        return None;
+    }
+    let after = rest[end..].strip_prefix(" const").unwrap_or(&rest[end..]);
+    (after.starts_with("::") && !after.starts_with("::*")).then(|| rest.len() - after.len())
+}
+
 fn tokenize(text: &str) -> Result<Vec<Tok>, DeclError> {
     let b = text.as_bytes();
     let mut out = Vec::new();
@@ -1569,6 +1672,8 @@ fn tokenize(text: &str) -> Result<Vec<Tok>, DeclError> {
                     i += 4;
                 } else if x == b':' && b.get(i + 1) == Some(&b':') {
                     i += 2;
+                } else if x == b'(' && let Some(n) = within(&text[s..i], &text[i..]) {
+                    i += n;
                 } else if x == b'<' {
                     // Template arguments (debug-information names).
                     let mut depth = 0;

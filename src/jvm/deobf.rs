@@ -24,7 +24,7 @@ enum JVal {
     StrBuilder(String),
     StackTrace(Vec<(String, String)>),
     StackFrame(String, String),
-    NewMarker(String),
+    NewMarker,
 }
 
 impl JVal {
@@ -520,8 +520,8 @@ fn run_jvm(
                 let Operand::Cp(idx) = insn.operand else {
                     return None;
                 };
-                let cls = cp_class(&cf.constant_pool, idx)?;
-                stack.push(JVal::NewMarker(cls));
+                let _ = cp_class(&cf.constant_pool, idx)?;
+                stack.push(JVal::NewMarker);
             }
             0xbc => {
                 let Operand::NewArray(atype) = insn.operand else {
@@ -667,8 +667,8 @@ fn eval_jdk_call(
             };
             let _marker = stack.pop()?;
             let s = String::from_utf16(&v).ok()?;
-            if matches!(stack.last(), Some(JVal::NewMarker(_))) {
-                *stack.last_mut().unwrap() = JVal::Str(s);
+            if let Some(top @ JVal::NewMarker) = stack.last_mut() {
+                *top = JVal::Str(s);
             }
         }
         ("java/lang/String", "<init>", "([B)V", false) => {
@@ -678,8 +678,8 @@ fn eval_jdk_call(
             let _marker = stack.pop()?;
             let bytes: Vec<u8> = v.iter().map(|&b| b as u8).collect();
             let s = String::from_utf8(bytes).ok()?;
-            if matches!(stack.last(), Some(JVal::NewMarker(_))) {
-                *stack.last_mut().unwrap() = JVal::Str(s);
+            if let Some(top @ JVal::NewMarker) = stack.last_mut() {
+                *top = JVal::Str(s);
             }
         }
         ("java/lang/String", "<init>", "([BLjava/lang/String;)V" | "([BLjava/nio/charset/Charset;)V", false) => {
@@ -690,21 +690,21 @@ fn eval_jdk_call(
             let _marker = stack.pop()?;
             let bytes: Vec<u8> = v.iter().map(|&b| b as u8).collect();
             let s = String::from_utf8(bytes).ok()?;
-            if matches!(stack.last(), Some(JVal::NewMarker(_))) {
-                *stack.last_mut().unwrap() = JVal::Str(s);
+            if let Some(top @ JVal::NewMarker) = stack.last_mut() {
+                *top = JVal::Str(s);
             }
         }
         ("java/lang/StringBuilder" | "java/lang/StringBuffer", "<init>", "()V", false) => {
             let _marker = stack.pop()?;
-            if matches!(stack.last(), Some(JVal::NewMarker(_))) {
-                *stack.last_mut().unwrap() = JVal::StrBuilder(String::new());
+            if let Some(top @ JVal::NewMarker) = stack.last_mut() {
+                *top = JVal::StrBuilder(String::new());
             }
         }
         ("java/lang/StringBuilder" | "java/lang/StringBuffer", "<init>", "(I)V", false) => {
             let _cap = stack.pop()?;
             let _marker = stack.pop()?;
-            if matches!(stack.last(), Some(JVal::NewMarker(_))) {
-                *stack.last_mut().unwrap() = JVal::StrBuilder(String::new());
+            if let Some(top @ JVal::NewMarker) = stack.last_mut() {
+                *top = JVal::StrBuilder(String::new());
             }
         }
         ("java/lang/StringBuilder" | "java/lang/StringBuffer", "<init>", "(Ljava/lang/String;)V", false) => {
@@ -712,8 +712,8 @@ fn eval_jdk_call(
                 return None;
             };
             let _marker = stack.pop()?;
-            if matches!(stack.last(), Some(JVal::NewMarker(_))) {
-                *stack.last_mut().unwrap() = JVal::StrBuilder(s);
+            if let Some(top @ JVal::NewMarker) = stack.last_mut() {
+                *top = JVal::StrBuilder(s);
             }
         }
         ("java/lang/StringBuilder" | "java/lang/StringBuffer", "append", "(C)Ljava/lang/StringBuilder;" | "(C)Ljava/lang/StringBuffer;", false) => {
@@ -1038,5 +1038,135 @@ fn capitalize(s: &str) -> String {
     match chars.next() {
         Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jvm::{ACC_PUBLIC, CodeAttr, MethodInfo};
+
+    fn make_class_with_method(
+        cp: Vec<CpEntry>,
+        name: &str,
+        desc: &str,
+        code: Vec<u8>,
+    ) -> ClassFile {
+        ClassFile {
+            minor_version: 0,
+            major_version: 61,
+            constant_pool: cp,
+            access_flags: ACC_PUBLIC,
+            this_class: "obf/StrDec".to_string(),
+            super_class: Some("java/lang/Object".to_string()),
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods: vec![MethodInfo {
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                name: name.to_string(),
+                descriptor: desc.to_string(),
+                signature: None,
+                code: Some(CodeAttr {
+                    max_stack: 8,
+                    max_locals: 8,
+                    code_offset: 0,
+                    code,
+                    exception_table: Vec::new(),
+                    line_numbers: Vec::new(),
+                    local_vars: Vec::new(),
+                    local_var_types: Vec::new(),
+                }),
+                exceptions: Vec::new(),
+                annotations: Vec::new(),
+            }],
+            source_file: None,
+            signature: None,
+            bootstrap_methods: Vec::new(),
+            inner_classes: Vec::new(),
+            record_components: Vec::new(),
+            annotations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn evaluates_static_xor_string_decoder_and_stops_on_infinite_loop() {
+        // Constant pool:
+        // 1: Utf8 "java/lang/String"
+        // 2: Class(1)
+        // 3: Utf8 "toCharArray"
+        // 4: Utf8 "()[C"
+        // 5: NameAndType(3, 4)
+        // 6: Methodref(2, 5)  -> String.toCharArray()
+        // 7: Utf8 "<init>"
+        // 8: Utf8 "([C)V"
+        // 9: NameAndType(7, 8)
+        // 10: Methodref(2, 9) -> new String(char[])
+        let cp = vec![
+            CpEntry::Empty,
+            CpEntry::Utf8("java/lang/String".into()),
+            CpEntry::Class(1),
+            CpEntry::Utf8("toCharArray".into()),
+            CpEntry::Utf8("()[C".into()),
+            CpEntry::NameAndType(3, 4),
+            CpEntry::Methodref(2, 5),
+            CpEntry::Utf8("<init>".into()),
+            CpEntry::Utf8("([C)V".into()),
+            CpEntry::NameAndType(7, 8),
+            CpEntry::Methodref(2, 9),
+        ];
+        // static String dec(String s, int key):
+        //   char[] a = s.toCharArray();
+        //   for (int i = 0; i < a.length; i++) a[i] = (char)(a[i] ^ key);
+        //   return new String(a);
+        // Exact offsets:
+        //  0: aload_0 (1)
+        //  1: invokevirtual #6 (3) -> 4
+        //  4: astore_2 (1) -> 5
+        //  5: iconst_0 (1) -> 6
+        //  6: istore_3 (1) -> 7
+        //  7: iload_3 (1) -> 8
+        //  8: aload_2 (1) -> 9
+        //  9: arraylength (1) -> 10
+        // 10: if_icmpge +18 (3) -> 28
+        // 13: aload_2 (1) -> 14
+        // 14: iload_3 (1) -> 15
+        // 15: aload_2 (1) -> 16
+        // 16: iload_3 (1) -> 17
+        // 17: caload (1) -> 18
+        // 18: iload_1 (1) -> 19
+        // 19: ixor (1) -> 20
+        // 20: i2c (1) -> 21
+        // 21: castore (1) -> 22
+        // 22: iinc 3, 1 (3) -> 25
+        // 25: goto -18 (3) -> 7
+        // 28: new #2 (3) -> 31
+        // 31: dup (1) -> 32
+        // 32: aload_2 (1) -> 33
+        // 33: invokespecial #10 (3) -> 36
+        // 36: areturn (1)
+        let xor_code: Vec<u8> = vec![
+            0x2a, 0xb6, 0x00, 0x06, 0x4d, 0x03, 0x3e, 0x1d, 0x2c, 0xbe, 0xa2, 0x00, 0x12, 0x2c,
+            0x1d, 0x2c, 0x1d, 0x34, 0x1b, 0x82, 0x92, 0x55, 0x84, 0x03, 0x01, 0xa7, 0xff, 0xee,
+            0xbb, 0x00, 0x02, 0x59, 0x2c, 0xb7, 0x00, 0x0a, 0xb0,
+        ];
+        let cf = make_class_with_method(cp.clone(), "dec", "(Ljava/lang/String;I)Ljava/lang/String;", xor_code);
+        // "idmmn" XOR 1 == "hello"
+        let got = try_eval_string_decoder(
+            &cf,
+            "dec",
+            "(Ljava/lang/String;I)Ljava/lang/String;",
+            &["\"idmmn\"".to_string(), "1".to_string()],
+            "obf/App",
+            "main",
+        );
+        assert_eq!(got.as_deref(), Some("\"hello\""));
+
+        // Infinite loop (`goto 0`) must hit MAX_STEPS and return None cleanly
+        let loop_cf = make_class_with_method(cp, "hang", "()Ljava/lang/String;", vec![0xa7, 0x00, 0x00]);
+        assert!(try_eval_string_decoder(&loop_cf, "hang", "()Ljava/lang/String;", &[], "obf/App", "main").is_none());
+
+        assert_eq!(extract_tostring_field_label("User{name="), Some("name".into()));
+        assert_eq!(extract_tostring_field_label(", count = "), Some("count".into()));
+        assert_eq!(capitalize("userId"), "UserId");
     }
 }

@@ -30,6 +30,11 @@ pub const SEG0: u8 = 64;
 /// The x87 registers, by their place from the bottom of the stack (`st0`
 /// is the first value pushed): see `simplify::FPU0`.
 pub const FPU0: u8 = super::simplify::FPU0;
+
+/// The bytes of an x87 register's value in memory (`fld tbyte`). In 64-bit
+/// code the x87 unit is there for `long double` alone, and its values are
+/// that; in 32-bit code they are taken for `double`s.
+pub const X87_W: u8 = super::simplify::X87_W;
 const SEG_NAMES: [&str; 6] = ["es", "cs", "ss", "ds", "fs", "gs"];
 
 const NAMES64: [&str; 16] = [
@@ -1381,13 +1386,40 @@ fn jump_table(
             _ => return None,
         })
     };
+    // The table's block after a way out, reached by branches only: the
+    // registers set before it are the ones before the branch. Change 1040,
+    // `KIRE_TABLE_BRANCHED_TO_OFF`.
+    let seeds: Option<u64> = path.first().and_then(|f| {
+        let falls = d.insns.range(..f.ip()).next_back().is_some_and(|(_, p)| {
+            p.next_ip() == f.ip()
+                && !matches!(
+                    p.flow_control(),
+                    FlowControl::UnconditionalBranch
+                        | FlowControl::IndirectBranch
+                        | FlowControl::Return
+                        | FlowControl::Interrupt
+                )
+        });
+        if falls || bits != 64 || crate::switches::on("KIRE_TABLE_BRANCHED_TO_OFF") {
+            return None;
+        }
+        d.insns
+            .range(start..end)
+            .find(|(_, i)| {
+                matches!(i.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch)
+                    && is_near(i)
+                    && i.near_branch_target() == f.ip()
+            })
+            .map(|(a, _)| *a)
+    });
     // From the jump back along the path, each start tried in turn: a
     // switch entered with a known value (`mov eax, 0x3f3f; sub eax,
     // 0x3f3f` before the table, zlib's `inflateBack`, other paths jumping
     // in after it) would otherwise index the table with a constant.
     let mut found = None;
-    for from in 0..path.len() {
-        let path = &path[from..];
+    let whole = &path;
+    for from in 0..whole.len() {
+        let path = &whole[from..];
         // Symbolic values of the registers along the path; a register
         // set to an address before it (MSVC keeps the image base in one
         // across a loop: `lea rdx, [__ImageBase]`).
@@ -1397,6 +1429,22 @@ fn jump_table(
             && let Some(first) = path.first()
         {
             let mut seen: HashSet<u8> = HashSet::default();
+            // (Nor the register a bound is checked on: the index, not an
+            // address another path left in it. `lea rdx, [format]; ...;
+            // jmp L; cmp edx, 4; ja M; mov edx, edx; ...; jmp rdx` in
+            // Redis's `setProtocolError` by clang lost its `switch`.
+            // Change 1040, `KIRE_TABLE_INDEX_SEEDED`.)
+            if !crate::switches::on("KIRE_TABLE_INDEX_SEEDED") {
+                for w in path.windows(2) {
+                    if w[0].mnemonic() == Mnemonic::Cmp
+                        && w[0].op0_kind() == OpKind::Register
+                        && !matches!(w[0].op1_kind(), OpKind::Register | OpKind::Memory)
+                        && matches!(w[1].condition_code(), ConditionCode::a | ConditionCode::ae)
+                    {
+                        seen.insert(reg_no(w[0].op0_register()));
+                    }
+                }
+            }
             // (Not the registers a way out restores, `pop rbp; ret` laid
             // out between: the table's address, kept in rbp across the
             // loop, is still there. gcc BusyBox's `print_ascii` and
@@ -1404,7 +1452,16 @@ fn jump_table(
             // `KIRE_TABLE_BASE_POPPED`.)
             let popped = crate::switches::on("KIRE_TABLE_BASE_POPPED");
             let mut way_out = false;
-            for (_, i) in d.insns.range(..first.ip()).rev().take(400) {
+            // (Of a later start the block's own first, `lea rdx,
+            // [__ImageBase]` before `cdqe`: skipped with 1040, and Lua's
+            // `luaV_equalobj` by MSVC lost its `switch`. Change 1047,
+            // `KIRE_TABLE_SEEDS_SKIP_BLOCK`.)
+            let own = match seeds {
+                Some(_) if !crate::switches::on("KIRE_TABLE_SEEDS_SKIP_BLOCK") => whole.first().map_or(0, |f| f.ip()),
+                _ => first.ip(),
+            };
+            let block = d.insns.range(own..first.ip()).rev();
+            for (_, i) in block.chain(d.insns.range(..seeds.unwrap_or(first.ip())).rev()).take(400) {
                 match i.flow_control() {
                     iced_x86::FlowControl::Return | iced_x86::FlowControl::UnconditionalBranch => way_out = true,
                     _ if i.mnemonic() == Mnemonic::Pop => {}
@@ -1439,7 +1496,37 @@ fn jump_table(
             let mut popped: Option<u64> = None;
             // (A path that starts in a piece laid out before the function,
             // a BBT chunk, has nothing of it before.)
-            for (_, i) in d.insns.range(start..first.ip().max(start)) {
+            // (Code after a `ret` or a jump is come to by a branch: with what
+            // was known there, not after a way out laid between, `mov edx,
+            // [esp+0x1c]; sub edx, gs:0x14; ...; ret`: Lua's
+            // `luaV_equalobj`, whose GOT is in edx. Change 1053,
+            // `KIRE_TABLE_AFTER_WAY_OUT_OFF`.)
+            let by_branch = !crate::switches::on("KIRE_TABLE_AFTER_WAY_OUT_OFF");
+            let mut at_target: HashMap<u64, HashMap<Register, u64>> = HashMap::default();
+            let mut ended = false;
+            for (&ip, i) in d.insns.range(start..=first.ip().max(start)) {
+                if by_branch {
+                    if let Some(k) = at_target.get(&ip) {
+                        if ended {
+                            known = k.clone();
+                        } else {
+                            known.retain(|r, v| k.get(r) == Some(v));
+                        }
+                    }
+                    ended = matches!(
+                        i.flow_control(),
+                        FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+                    );
+                    if matches!(i.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) && is_near(i) {
+                        at_target
+                            .entry(i.near_branch_target())
+                            .and_modify(|k| k.retain(|r, v| known.get(r) == Some(v)))
+                            .or_insert_with(|| known.clone());
+                    }
+                }
+                if ip >= first.ip() {
+                    break;
+                }
                 if i.flow_control() == iced_x86::FlowControl::Call && is_near(i) {
                     let t = i.near_branch_target();
                     if t == i.next_ip() {
@@ -1514,6 +1601,19 @@ fn jump_table(
             for s in stmts {
                 if let StmtKind::Assign(l, e) = s.kind {
                     let e = super::simplify::simplify(subst_env(e, &env));
+                    // (On memory: `cmp byte [aiClass + rax], 0x1e`, GCC's
+                    // `switch (aiClass[*z])`: the bound is on the class, and
+                    // its table was read as one of characters, all but four
+                    // of the cases lost. SQLite's `sqlite3GetToken`. Change
+                    // 1027, `KIRE_MEMORY_BOUND_OFF`.)
+                    if ins.mnemonic() == Mnemonic::Cmp
+                        && ins.op0_kind() == OpKind::Memory
+                        && l == Loc::Flags
+                        && let Expr::Flags(_, a, ..) = &e
+                        && !crate::switches::on("KIRE_MEMORY_BOUND_OFF")
+                    {
+                        bounded = Some((**a).clone());
+                    }
                     env.insert(l, e);
                 }
             }
@@ -1567,6 +1667,13 @@ fn jump_table(
                 super::simplify::simplify(Expr::load(subst_env(addr, &env), (bits / 8) as u8))
             }
             _ => continue,
+        };
+        // 32-bit position-independent code whose GOT register came from the
+        // frame or from where the path doesn't show it. (`.got.plt`, where
+        // there is one after `.got`.)
+        let target = match ctx.got.iter().max() {
+            Some(&g) if bits == 32 && !crate::switches::on("KIRE_TABLE_GOT_UNKNOWN_OFF") => table_from_got(target, g),
+            _ => target,
         };
         // (table, entry size, entry -> target); a second table of byte
         // indexes into the first (MSVC: `movzx eax, byte [rdx+rcx+idx]`,
@@ -1823,6 +1930,60 @@ fn table_index(a: &Expr) -> Option<(u64, u64)> {
     }
 }
 
+/// `base + [base + idx*4 + c]`, `base` a register or a word of the frame
+/// with no known value: every table of 32-bit position-independent code
+/// is reached from the GOT (`mov ecx, [esp+0x10]; add ecx,
+/// [ebx+eax*4-0x17f60]`), so that is where it starts. Change 1053,
+/// `KIRE_TABLE_GOT_UNKNOWN_OFF`.
+fn table_from_got(target: Expr, got: u64) -> Expr {
+    fn terms(e: &Expr, out: &mut Vec<Expr>) {
+        match e {
+            Expr::Bin(BinOp::Add, a, b, 4) => {
+                terms(a, out);
+                terms(b, out);
+            }
+            e => out.push(e.clone()),
+        }
+    }
+    let base = |e: &Expr| matches!(e, Expr::Loc(Loc::Reg(_)) | Expr::Load(_, 4, false));
+    // (GCC's labels as values, a table of addresses: `static const void
+    // *const disptab[]`, `jmp [ebx+eax*4-532]`.)
+    if let Expr::Load(a, 4, false) = &target {
+        let mut ts = Vec::new();
+        terms(a, &mut ts);
+        let at: Vec<usize> = (0..ts.len()).filter(|&i| base(&ts[i])).collect();
+        let scaled = ts.iter().any(|t| matches!(t, Expr::Bin(BinOp::Mul | BinOp::Shl, ..)));
+        let far = ts.iter().any(|t| matches!(t, Expr::Const(c, _) if *c != 0));
+        if let [i] = at[..]
+            && scaled
+            && far
+            && ts.len() == 3
+        {
+            ts[i] = Expr::Const(got, 4);
+            let sum = ts.into_iter().reduce(|a, b| Expr::bin(BinOp::Add, a, b, 4)).unwrap_or(Expr::Const(0, 4));
+            return Expr::Load(Box::new(super::simplify::simplify(sum)), 4, false);
+        }
+        return target;
+    }
+    let Expr::Bin(BinOp::Add, x, y, 4) = &target else { return target };
+    for (x, y) in [(x, y), (y, x)] {
+        let Expr::Load(a, 4, false) = &**y else { continue };
+        let mut ts = Vec::new();
+        terms(a, &mut ts);
+        let known = |e: &Expr| matches!(e, Expr::Const(c, _) | Expr::Global(c) if *c == got);
+        if !(base(x) || known(x)) {
+            continue;
+        }
+        let at: Vec<usize> = (0..ts.len()).filter(|&i| base(&ts[i])).collect();
+        let [i] = at[..] else { continue };
+        ts[i] = Expr::Const(got, 4);
+        let sum = ts.into_iter().reduce(|a, b| Expr::bin(BinOp::Add, a, b, 4)).unwrap_or(Expr::Const(0, 4));
+        let load = Expr::Load(Box::new(super::simplify::simplify(sum)), 4, false);
+        return Expr::Bin(BinOp::Add, Box::new(Expr::Const(got, 4)), Box::new(load), 4);
+    }
+    target
+}
+
 fn subst_env(e: Expr, env: &HashMap<Loc, Expr>) -> Expr {
     e.map(&mut |x| match x {
         Expr::Loc(l) => env.get(&l).cloned().unwrap_or(Expr::Loc(l)),
@@ -1851,6 +2012,8 @@ pub struct Lifter<'a> {
     pub(crate) rdx_extends: Option<bool>,
     /// Values on the x87 stack before the instruction.
     pub fpu_depth: i32,
+    /// They are `long double`s: `lift` says.
+    pub long_double: bool,
     /// The last x87 compare's operands (`fucom`, `fcomp`, `ftst`, ...).
     fcmp: Option<(Expr, Expr)>,
     /// An SSE compare's operands and the address right after it (`lahf`
@@ -1894,6 +2057,7 @@ impl<'a> Lifter<'a> {
             fmt,
             rdx_extends: None,
             fpu_depth: 0,
+            long_double: false,
             sse_cmp: None,
             fcmp: None,
             sw: None,
@@ -2074,6 +2238,11 @@ impl<'a> Lifter<'a> {
         (0..8).contains(&slot).then(|| Loc::Reg(FPU0 + slot as u8))
     }
 
+    /// The x87 unit's values are `long double`s.
+    fn long_double(&self) -> bool {
+        self.long_double && !self.exact_carry
+    }
+
     /// The register a push puts its value in.
     fn st_push(&self) -> Option<Loc> {
         (0..8)
@@ -2095,12 +2264,18 @@ impl<'a> Lifter<'a> {
                 .then(|| (r as u32 - Register::ST0 as u32) as i32)
         };
         let fl = |l: Loc| Expr::Loc(l);
-        // A float in memory, as a double.
+        // (`long double`s: change 1045. Not for the emulator, whose
+        // registers hold `double`s.)
+        let long = self.long_double();
+        let fw: u8 = if long { X87_W } else { 8 };
+        // A float in memory, as the unit has it.
         let load_f = |this: &Self, w: u8| -> Option<Expr> {
             let e = Expr::Load(Box::new(this.addr(ins)), w, true);
             match w {
-                4 => Some(Expr::FloatToFloat(Box::new(e), 4, 8)),
+                4 => Some(Expr::FloatToFloat(Box::new(e), 4, fw)),
+                8 if long => Some(Expr::FloatToFloat(Box::new(e), 8, fw)),
                 8 => Some(e),
+                X87_W if long => Some(e),
                 _ => None,
             }
         };
@@ -2117,21 +2292,28 @@ impl<'a> Lifter<'a> {
             M::Fild => {
                 let to = self.st_push()?;
                 let w = mw();
-                let v = Expr::IntToFloat(Box::new(Expr::load(self.addr(ins), w)), w, 8);
+                let v = Expr::IntToFloat(Box::new(Expr::load(self.addr(ins), w)), w, fw);
                 out.push(StmtKind::Assign(to, v));
             }
             M::Fldz | M::Fld1 => {
                 let to = self.st_push()?;
                 let v = if ins.mnemonic() == M::Fldz { 0.0 } else { 1.0 };
-                out.push(StmtKind::Assign(to, Expr::FConst(v, 8)));
+                out.push(StmtKind::Assign(to, Expr::FConst(v, fw)));
             }
+            // (A value taken off that wasn't seen put there, before a call
+            // that never returns, clang's `fstp st(1); fstp st(0); call
+            // luaG_forerror`: nothing in C, and no assembler takes it as
+            // written out.)
+            M::Fstp if !mem && (self.st(0).is_none() || self.st(st_i(0)?).is_none()) => {}
             M::Fst | M::Fstp => {
                 let top = fl(self.st(0)?);
                 if mem {
                     let w = mw();
                     let v = match w {
-                        4 => Expr::FloatToFloat(Box::new(top), 8, 4),
+                        4 => Expr::FloatToFloat(Box::new(top), fw, 4),
+                        8 if long => Expr::FloatToFloat(Box::new(top), fw, 8),
                         8 => top,
+                        X87_W if long => top,
                         _ => return None,
                     };
                     out.push(StmtKind::Store(self.addr(ins), v, w));
@@ -2141,7 +2323,7 @@ impl<'a> Lifter<'a> {
             }
             M::Fist | M::Fistp | M::Fisttp if mem => {
                 let w = mw();
-                let v = Expr::FloatToInt(Box::new(fl(self.st(0)?)), 8, w);
+                let v = Expr::FloatToInt(Box::new(fl(self.st(0)?)), fw, w);
                 out.push(StmtKind::Store(self.addr(ins), v, w));
             }
             M::Fadd
@@ -2178,7 +2360,7 @@ impl<'a> Lifter<'a> {
                         m,
                         M::Fiadd | M::Fisub | M::Fisubr | M::Fimul | M::Fidiv | M::Fidivr
                     ) {
-                        Expr::IntToFloat(Box::new(Expr::load(self.addr(ins), w)), w, 8)
+                        Expr::IntToFloat(Box::new(Expr::load(self.addr(ins), w)), w, fw)
                     } else {
                         load_f(self, w)?
                     };
@@ -2191,15 +2373,15 @@ impl<'a> Lifter<'a> {
                 };
                 let a = fl(dst);
                 let v = if rev {
-                    Expr::bin(op, other, a, 8)
+                    Expr::bin(op, other, a, fw)
                 } else {
-                    Expr::bin(op, a, other, 8)
+                    Expr::bin(op, a, other, fw)
                 };
                 out.push(StmtKind::Assign(dst, v));
             }
             M::Fchs => {
                 let t = self.st(0)?;
-                out.push(StmtKind::Assign(t, Expr::Neg(Box::new(fl(t)), 8)));
+                out.push(StmtKind::Assign(t, Expr::Neg(Box::new(fl(t)), fw)));
             }
             M::Fabs | M::Fsqrt | M::Frndint
                 if ins.mnemonic() != M::Frndint || !crate::switches::on("KIRE_ROUNDING_AS_ASM") =>
@@ -2208,6 +2390,8 @@ impl<'a> Lifter<'a> {
                 // change 489.)
                 let t = self.st(0)?;
                 let f = match ins.mnemonic() {
+                    M::Fabs if long => "fabsl",
+                    M::Fsqrt if long => "sqrtl",
                     M::Fabs => "fabs",
                     // (By the x87 control word's mode, as `frndint`: the C
                     // library sets it around one.)
@@ -2218,6 +2402,23 @@ impl<'a> Lifter<'a> {
                     t,
                     Expr::Call(Box::new(Callee::Named(f.into())), vec![fl(t)]),
                 ));
+            }
+            // (`fcmove st, st(1)`: another register's value where the flags
+            // say; the larger of two, `if (v[i] > most) most = v[i];`. A
+            // `double` one too: only `long double`'s was, until change 1053.)
+            M::Fcmovb | M::Fcmovbe | M::Fcmove | M::Fcmovne | M::Fcmovnb | M::Fcmovnbe | M::Fcmovu | M::Fcmovnu => {
+                let (a, b) = (self.st(0)?, self.st(st_i(1)?)?);
+                let c = match ins.mnemonic() {
+                    M::Fcmovb => Cc::B,
+                    M::Fcmovbe => Cc::Be,
+                    M::Fcmove => Cc::E,
+                    M::Fcmovne => Cc::Ne,
+                    M::Fcmovnb => Cc::Ae,
+                    M::Fcmovnbe => Cc::A,
+                    M::Fcmovu => Cc::P,
+                    _ => Cc::Np,
+                };
+                out.push(StmtKind::Assign(a, Expr::Select(Box::new(Expr::Cond(c, Box::new(Expr::Loc(Loc::Flags)))), Box::new(fl(b)), Box::new(fl(a)))));
             }
             M::Fxch => {
                 // (Decoded as `fxch st(0), st(i)`: the second; with one
@@ -2245,7 +2446,7 @@ impl<'a> Lifter<'a> {
                 if !crate::switches::on("KIRE_X87_LAHF_OFF") {
                     self.sse_cmp = Some((a.clone(), b.clone(), ins.next_ip()));
                 }
-                out.push(Self::flags(FlagOp::FCmp, a, b, 8));
+                out.push(Self::flags(FlagOp::FCmp, a, b, fw));
             }
             // Compares that set the status word (read through `fnstsw ax`):
             // st(0) with st(i), st(1), memory, an integer, or 0.
@@ -2260,10 +2461,10 @@ impl<'a> Lifter<'a> {
             | M::Ftst => {
                 let a = fl(self.st(0)?);
                 let b = match ins.mnemonic() {
-                    M::Ftst => Expr::FConst(0.0, 8),
+                    M::Ftst => Expr::FConst(0.0, fw),
                     M::Ficom | M::Ficomp => {
                         let w = mw();
-                        Expr::IntToFloat(Box::new(Expr::load(self.addr(ins), w)), w, 8)
+                        Expr::IntToFloat(Box::new(Expr::load(self.addr(ins), w)), w, fw)
                     }
                     _ if mem => load_f(self, mw())?,
                     _ => {
@@ -2278,7 +2479,7 @@ impl<'a> Lifter<'a> {
                     }
                 };
                 self.fcmp = Some((a.clone(), b.clone()));
-                out.push(Self::flags(FlagOp::FCmp, a, b, 8));
+                out.push(Self::flags(FlagOp::FCmp, a, b, fw));
             }
             // (The status word into ax with no compare before it, `fprem;
             // fnstsw ax; sahf; jp again`: the word itself; change 489,
@@ -2520,7 +2721,7 @@ impl<'a> Lifter<'a> {
                         && (self.ctx.name_at)(v).is_some()
                         && !crate::switches::on("KIRE_IMM64_ADDR_OFF"));
                 if wide
-                    && !(self.ctx.pic && self.full() == 8)
+                    && !self.ctx.pic
                     && (w == self.full() || (w == 4 && (self.full() == 4 || moved)))
                     && v >= 0x10000
                     && v <= u32::MAX as u64
@@ -2983,6 +3184,7 @@ impl<'a> Lifter<'a> {
             | M::Endbr32
             | M::Pause
             | M::Prefetchnta
+            | M::Prefetchw
             | M::Prefetcht0
             | M::Prefetcht1
             | M::Prefetcht2 => {
@@ -3684,7 +3886,11 @@ impl<'a> Lifter<'a> {
                 let w = w0;
                 let signed = m == M::Idiv;
                 if w == 1 {
-                    if !self.exact_carry {
+                    // (`div bl`: ax by it, the quotient in al, the remainder
+                    // in ah; clang's `12 / arc_step` of numbers it knows to be
+                    // small. Before change 1050 only the emulator's,
+                    // `KIRE_DIV8_ASM`.)
+                    if !self.exact_carry && crate::switches::on("KIRE_DIV8_ASM") {
                         return None;
                     }
                     let x = self.read(ins, 0, 1);
@@ -3737,7 +3943,16 @@ impl<'a> Lifter<'a> {
                 // Only when rdx is the extension of rax, or for a 32-bit
                 // division of edx:eax (as a 64-bit value) — plus 16-bit and
                 // 64-bit divisions in the emulator (`exact_carry`).
-                if rdx_extends != Some(signed) {
+                // (`xor edx, edx; idiv r15`: Clang, having found the dividend
+                // is no negative number: a signed division like any other,
+                // which had been inline asm where 64 bits wide. FreeType's
+                // `af_latin_hints_link_segments`, curl, SQLite. Change 1027,
+                // `KIRE_IDIV_ZERO_ASM`.)
+                let positive = signed
+                    && rdx_extends == Some(false)
+                    && !self.exact_carry
+                    && !crate::switches::on("KIRE_IDIV_ZERO_ASM");
+                if rdx_extends != Some(signed) && !positive {
                     if self.exact_carry && w == 2 {
                         let x = self.read(ins, 0, 2);
                         let lo = Expr::zext(self.read_reg(Register::AX), 2, 4);
@@ -4131,6 +4346,30 @@ impl<'a> Lifter<'a> {
                     Loc::Reg(RSP),
                     Expr::bin(BinOp::Add, sp, Expr::c(full as u64, full), full),
                 ));
+            }
+            // Position-independent code's own address in a register: gcc's
+            // `call __x86.get_pc_thunk.bx`, the address after the call, from
+            // which everything else is counted; and clang's `call next;
+            // next: pop ebx`. (As calls, every global was `*(int32_t*)(ebx +
+            // 0x2fca)`, and the thunk a function that takes and returns what
+            // it may.) Change 1053, `KIRE_PC_THUNK_CALLED`.
+            M::Call
+                if self.bits == 32
+                    && ins.op0_kind() == OpKind::NearBranch32
+                    && let Some(r) = pc_thunk(self.ctx, ins.near_branch_target())
+                    && !crate::switches::on("KIRE_PC_THUNK_CALLED") =>
+            {
+                out.push(StmtKind::Assign(Loc::Reg(reg_no(r)), Expr::Global(ins.next_ip())));
+            }
+            M::Call
+                if self.bits == 32
+                    && ins.op0_kind() == OpKind::NearBranch32
+                    && ins.near_branch_target() == ins.next_ip()
+                    && !crate::switches::on("KIRE_PC_THUNK_CALLED") =>
+            {
+                let sp = Expr::reg(RSP);
+                out.push(StmtKind::Assign(Loc::Reg(RSP), Expr::bin(BinOp::Sub, sp.clone(), Expr::c(4, 4), 4)));
+                out.push(StmtKind::Store(sp, Expr::Global(ins.next_ip()), 4));
             }
             // An x87 math helper: the function of what it takes off the
             // stack, left where its result goes (`x87_helper`).
@@ -4554,6 +4793,21 @@ impl<'a> Lifter<'a> {
                 );
                 self.write(ins, 0, v, &mut out).then_some(())?;
             }
+            // AVX's, of two registers: the low part of the second, the rest
+            // of the first (`vmovss xmm1, xmm0, xmm1`, Microsoft's `expf`).
+            // Change 1060, `KIRE_AVX_LOW_AS_ASM`.
+            M::Vmovss | M::Vmovsd
+                if ins.op_count() == 3
+                    && (0..3).all(|k| ins.op_kind(k) == OpKind::Register && ins.op_register(k).is_xmm())
+                    && !crate::switches::on("KIRE_AVX_LOW_AS_ASM") =>
+            {
+                let f = if m == M::Vmovss { "_mm_move_ss" } else { "_mm_move_sd" };
+                let v = Expr::Call(
+                    Box::new(Callee::Named(f.into())),
+                    vec![self.read(ins, 1, 16), self.read(ins, 2, 16)],
+                );
+                self.write(ins, 0, v, &mut out).then_some(())?;
+            }
             // (The low part of a register put into another whose rest the
             // code goes on to use: `merging_moves`.)
             M::Movss | M::Movsd if self.low_moves.contains(&ins.ip()) => {
@@ -4719,23 +4973,28 @@ impl<'a> Lifter<'a> {
             // and `vcmpltsd` as it): all ones in the low lane where true,
             // zeros where not (MSVC's branchless choices). Change 491,
             // `KIRE_CMPSD_AS_ASM`.
-            M::Cmpsd | M::Cmpss
-                if ins.op_count() == 3
+            M::Cmpsd | M::Cmpss | M::Vcmpsd | M::Vcmpss
+                if (ins.op_count() == 3 && matches!(m, M::Cmpsd | M::Cmpss)
+                    || ins.op_count() == 4
+                        && matches!(m, M::Vcmpsd | M::Vcmpss)
+                        && !crate::switches::on("KIRE_AVX_LOW_AS_ASM"))
                     && ins.op_kind(0) == OpKind::Register
                     && ins.op_register(0).is_xmm()
-                    && ins.immediate(2) < 32
+                    && ins.immediate(ins.op_count() - 1) < 32
                     && !crate::switches::on("KIRE_CMPSD_AS_ASM") =>
             {
-                let w = if m == M::Cmpss { 4 } else { 8 };
-                let a = Expr::Bits(Box::new(self.read(ins, 0, w)), w, true);
-                let b = match ins.op_kind(1) {
+                let w = if matches!(m, M::Cmpss | M::Vcmpss) { 4 } else { 8 };
+                // (AVX's two operands come after the result.)
+                let k = ins.op_count() - 3;
+                let a = Expr::Bits(Box::new(self.read(ins, k, w)), w, true);
+                let b = match ins.op_kind(k + 1) {
                     OpKind::Memory => Expr::Load(Box::new(self.addr(ins)), w, true),
-                    _ => Expr::Bits(Box::new(self.read(ins, 1, w)), w, true),
+                    _ => Expr::Bits(Box::new(self.read(ins, k + 1, w)), w, true),
                 };
                 // (The outcomes each predicate holds: 1 less, 2 equal, 4
                 // greater, 8 unordered; 16-31 as 0-15.)
                 const SETS: [u8; 16] = [2, 1, 3, 8, 13, 14, 12, 7, 10, 9, 11, 0, 5, 6, 4, 15];
-                let c = Self::fcmp_cond(&a, &b, SETS[(ins.immediate(2) & 15) as usize]);
+                let c = Self::fcmp_cond(&a, &b, SETS[(ins.immediate(k + 2) & 15) as usize]);
                 let ones = if w == 4 { 0xffff_ffff } else { u64::MAX };
                 let v = Expr::Select(Box::new(c), Box::new(Expr::c(ones, w)), Box::new(Expr::c(0, w)));
                 self.write(ins, 0, v, &mut out);
@@ -4832,6 +5091,16 @@ impl<'a> Lifter<'a> {
                 };
                 let f = if w == 4 { "__fused_maddf" } else { "__fused_madd" };
                 self.write(ins, 0, Expr::Call(Box::new(Callee::Named(f.into())), vec![a, b, c]), &mut out);
+            }
+            // The quick estimates, by helpers that give the instruction's own
+            // numbers (Dear ImGui's `ImRsqrt`). Change 1050, `KIRE_RSQRTSS_ASM`.
+            M::Rsqrtss | M::Rcpss if !crate::switches::on("KIRE_RSQRTSS_ASM") => {
+                let b = match ins.op_kind(1) {
+                    OpKind::Memory => Expr::Load(Box::new(self.addr(ins)), 4, true),
+                    _ => Expr::Bits(Box::new(self.read(ins, 1, 4)), 4, true),
+                };
+                let f = if m == M::Rsqrtss { "__rsqrtss" } else { "__rcpss" };
+                self.write(ins, 0, Expr::Call(Box::new(Callee::Named(f.into())), vec![b]), &mut out);
             }
             M::Sqrtss | M::Sqrtsd => {
                 let w = if m == M::Sqrtss { 4 } else { 8 };
@@ -5878,6 +6147,8 @@ fn sse_intrinsic(m: Mnemonic) -> Option<(&'static str, VecForm)> {
         M::Cvtdq2pd | M::Vcvtdq2pd => ("_mm_cvtepi32_pd", Un),
         M::Cvttps2dq | M::Vcvttps2dq => ("_mm_cvttps_epi32", Un),
         M::Cvttpd2dq | M::Vcvttpd2dq => ("_mm_cvttpd_epi32", Un),
+        // (Change 1060.)
+        M::Cvtpd2dq | M::Vcvtpd2dq if !crate::switches::on("KIRE_AVX_LOW_AS_ASM") => ("_mm_cvtpd_epi32", Un),
         // AES-NI and the carry-less multiply (change 494).
         M::Aesenc | M::Vaesenc => ("_mm_aesenc_si128", Bin),
         M::Aesenclast | M::Vaesenclast => ("_mm_aesenclast_si128", Bin),
@@ -5938,6 +6209,11 @@ fn guard_dispatch_slot(ctx: &Ctx, slot: u64) -> bool {
 
 pub(crate) fn follow_thunks(ctx: &Ctx, mut t: u64, bits: u32) -> Callee {
     for _ in 0..4 {
+        // (A shared library's own function through its import table.)
+        if let Some(to) = ctx.own_stubs.get(&t) {
+            t = *to;
+            break;
+        }
         let Some(code) = (ctx.code_from)(t, 6) else {
             break;
         };
@@ -7049,7 +7325,10 @@ fn merging_moves(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
             }
     };
     let writes = |i: &Instruction, r: Register| {
-        i.op_count() >= 1 && i.op_kind(0) == OpKind::Register && i.op_register(0) == r
+        i.op_count() >= 1
+            && i.op_kind(0) == OpKind::Register
+            && i.op_register(0) == r
+            && !matches!(i.mnemonic(), M::Ucomiss | M::Comiss | M::Ucomisd | M::Comisd | M::Ptest)
     };
     for k in 0..addrs.len() {
         let ins = &d.insns[&addrs[k]];
@@ -7062,7 +7341,7 @@ fn merging_moves(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
         }
         let r = ins.op_register(0);
         let mut before = false;
-        for j in (k.saturating_sub(12)..k).rev() {
+        for j in (k.saturating_sub(24)..k).rev() {
             if next(j).is_none() {
                 break;
             }
@@ -7072,10 +7351,22 @@ fn merging_moves(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
                 break;
             }
         }
-        if !before {
+        // (The last write before it by address, over the jumps between: two
+        // floats loaded, `movsd xmm0, [rsi]; je ...; movss xmm0, xmm1`,
+        // too. Change 1050, `KIRE_MERGE_IN_BLOCK`.)
+        let far = !before
+            && ins.mnemonic() == M::Movss
+            && !crate::switches::on("KIRE_MERGE_IN_BLOCK")
+            && (k.saturating_sub(24)..k)
+                .rev()
+                .map(|j| &d.insns[&addrs[j]])
+                .take_while(|p| matches!(p.flow_control(), FlowControl::Next | FlowControl::ConditionalBranch))
+                .find(|p| writes(p, r))
+                .is_some_and(|p| packed(p) || matches!(p.mnemonic(), M::Movsd | M::Movq) && p.op_kind(1) == OpKind::Memory);
+        if !before && !far {
             continue;
         }
-        for j in k..k + 12 {
+        for j in (k..k + 12).take_while(|_| before) {
             let Some(p) = next(j) else { break };
             let reads = (0..p.op_count()).any(|o| p.op_kind(o) == OpKind::Register && p.op_register(o) == r && (o > 0 || p.op_count() > 1));
             if reads {
@@ -7083,6 +7374,44 @@ fn merging_moves(d: &Decoded, addrs: &[u64]) -> crate::hmap::HashSet<u64> {
                     out.insert(addrs[k]);
                 }
                 break;
+            }
+        }
+        // (Or read past a jump: on some path from here, the first that
+        // reads it. `ImVec2(x + 2 * t, y - 2 * t)` put into a vector there
+        // may be no room in, Dear ImGui's `RenderCheckMark`, whose `y` was
+        // whatever came with `x`. Change 1050, `KIRE_MERGE_IN_BLOCK`.)
+        if !out.contains(&addrs[k]) && !crate::switches::on("KIRE_MERGE_IN_BLOCK") {
+            let mut work = vec![ins.next_ip()];
+            let mut seen = crate::hmap::HashSet::default();
+            while let Some(a) = work.pop() {
+                if seen.len() >= 48 || !seen.insert(a) {
+                    continue;
+                }
+                let Some(p) = d.insns.get(&a) else { continue };
+                let src = (1..p.op_count()).any(|o| p.op_kind(o) == OpKind::Register && p.op_register(o) == r);
+                let dst = p.op_count() > 1 && p.op_kind(0) == OpKind::Register && p.op_register(0) == r;
+                if src || dst {
+                    // (`xorps xmm0, xmm0`, `movaps xmm0, ...`: written, not
+                    // read.)
+                    let whole = match p.mnemonic() {
+                        M::Pxor | M::Xorps | M::Xorpd => dst && src,
+                        M::Movaps | M::Movapd | M::Movups | M::Movupd | M::Movdqa | M::Movdqu | M::Movq | M::Movd => !src,
+                        _ => false,
+                    };
+                    // (`unpcklps` puts together the first of each.)
+                    let first = p.mnemonic() == M::Unpcklps;
+                    if !whole && !first && (packed(p) || src && p.mnemonic() == M::Movq && ins.mnemonic() == M::Movss) {
+                        out.insert(addrs[k]);
+                        break;
+                    }
+                    continue;
+                }
+                match p.flow_control() {
+                    FlowControl::Next => work.push(p.next_ip()),
+                    FlowControl::ConditionalBranch => work.extend([p.next_ip(), p.near_branch_target()]),
+                    FlowControl::UnconditionalBranch => work.push(p.near_branch_target()),
+                    _ => {}
+                }
             }
         }
     }
@@ -7215,6 +7544,18 @@ enum FpRem {
 
 pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(u64, String)>) {
     let mut lifter = Lifter::new(bits, conv, ctx);
+    // `long double`s, where one is read or written, or a callee gives one.
+    // (Else `double`s: `fprem` for `fmod(m, n)`, GCC's way in 64-bit code
+    // too.) Change 1045.
+    lifter.long_double = conv == Conv::SysV
+        && bits == 64
+        && !crate::switches::on("KIRE_LONG_DOUBLE_OFF")
+        && d.insns.values().any(is_x87)
+        && d.insns.values().any(|ins| {
+            is_x87(ins) && ins.memory_size() == iced_x86::MemorySize::Float80
+                || ins.flow_control() == FlowControl::Call
+                    && ctx.callee_proto(&lifter.callee(ins)).is_some_and(|p| p.ret.is_x87(conv))
+        });
     // (A prototype saying the call returns a float; one saying it
     // doesn't may be a guess of the analysis, and is left to the code.)
     let fpu = if bits == 32 && !crate::switches::on("KIRE_X87_PROTO_RESULT_OFF") {
@@ -7236,6 +7577,14 @@ pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(
                 })
         };
         fpu_depths_with(d, d.start, &[], &returns_float, &helper)
+    } else if lifter.long_double() {
+        let returns_long = |a: u64| {
+            d.insns.get(&a).is_some_and(|ins| {
+                let c = lifter.callee(ins);
+                ctx.callee_proto(&c).is_some_and(|p| p.ret.is_x87(conv))
+            })
+        };
+        fpu_depths_with(d, d.start, &[], &returns_long, &|_| None)
     } else {
         fpu_depths(d, d.start, &[])
     };
@@ -7336,7 +7685,7 @@ pub fn lift(d: &Decoded, bits: u32, conv: Conv, ctx: &Ctx) -> (Vec<Block>, Vec<(
         // the new top, whatever a summary says, which can't see results
         // there; Lua's `luaL_optnumber`. Change 488,
         // `KIRE_X87_RESULT_DEPTH_OFF`.)
-        if bits == 32
+        if (bits == 32 || lifter.long_double())
             && ins.flow_control() == FlowControl::Call
             && !crate::switches::on("KIRE_X87_RESULT_DEPTH_OFF")
             && let Some(next) = addrs.get(k + 1)

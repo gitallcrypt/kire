@@ -90,7 +90,8 @@ impl DlinkSeama {
         let image_size = be32(data, 8)? as usize;
         // Standard SEAMA entity header: 12 bytes + 16-byte MD5 = 28 bytes, then meta_size bytes
         let payload_offset = 28usize.checked_add(meta_size)?;
-        if payload_offset > data.len() || image_size == 0 || payload_offset + image_size > data.len() {
+        let payload_end = payload_offset.checked_add(image_size)?;
+        if image_size == 0 || payload_end > data.len() {
             return None;
         }
         let meta_bytes = &data[28..payload_offset];
@@ -108,7 +109,10 @@ impl DlinkSeama {
     }
 
     pub fn extract(&self, data: &[u8]) -> Vec<(String, Vec<u8>)> {
-        let end = (self.payload_offset + self.image_size).min(data.len());
+        let end = self.payload_offset.saturating_add(self.image_size).min(data.len());
+        if self.payload_offset >= end {
+            return Vec::new();
+        }
         vec![("seama_payload.bin".to_string(), data[self.payload_offset..end].to_vec())]
     }
 }
@@ -152,12 +156,18 @@ impl BroadcomCfeTag {
     pub fn extract(&self, data: &[u8]) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
         let mut pos = 256usize;
-        if self.rootfs_len > 0 && pos + self.rootfs_len <= data.len() {
-            out.push(("rootfs.bin".to_string(), data[pos..pos + self.rootfs_len].to_vec()));
-            pos += self.rootfs_len;
+        if self.rootfs_len > 0
+            && let Some(end) = pos.checked_add(self.rootfs_len)
+            && end <= data.len()
+        {
+            out.push(("rootfs.bin".to_string(), data[pos..end].to_vec()));
+            pos = end;
         }
-        if self.kernel_len > 0 && pos + self.kernel_len <= data.len() {
-            out.push(("kernel.bin".to_string(), data[pos..pos + self.kernel_len].to_vec()));
+        if self.kernel_len > 0
+            && let Some(end) = pos.checked_add(self.kernel_len)
+            && end <= data.len()
+        {
+            out.push(("kernel.bin".to_string(), data[pos..end].to_vec()));
         }
         out
     }
@@ -212,16 +222,22 @@ impl TpLinkHeader {
 
     pub fn extract(&self, data: &[u8]) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
-        if self.kernel_len > 0 && self.kernel_offset + self.kernel_len <= data.len() {
+        if self.kernel_len > 0
+            && let Some(end) = self.kernel_offset.checked_add(self.kernel_len)
+            && end <= data.len()
+        {
             out.push((
                 "kernel.bin".to_string(),
-                data[self.kernel_offset..self.kernel_offset + self.kernel_len].to_vec(),
+                data[self.kernel_offset..end].to_vec(),
             ));
         }
-        if self.rootfs_len > 0 && self.rootfs_offset + self.rootfs_len <= data.len() {
+        if self.rootfs_len > 0
+            && let Some(end) = self.rootfs_offset.checked_add(self.rootfs_len)
+            && end <= data.len()
+        {
             out.push((
                 "rootfs.bin".to_string(),
-                data[self.rootfs_offset..self.rootfs_offset + self.rootfs_len].to_vec(),
+                data[self.rootfs_offset..end].to_vec(),
             ));
         }
         out

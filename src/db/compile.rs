@@ -589,7 +589,18 @@ pub fn compile(body: &Value) -> ApiResult {
                 .find(|(n, _)| n.to_ascii_lowercase().ends_with(".pdb") && n != "vc.pdb")
                 .map(|(n, _)| (n.clone(), c.file(&build, n)))
                 .and_then(|(n, r)| r.ok().map(|d| (n, d)));
-            let shown = show_binary(file, &data, pdb, src_name, source, mode, intel, &mut out)
+            let shown = show_binary(
+                &ShowBinary {
+                    file,
+                    data: &data,
+                    pdb,
+                    src_name,
+                    source,
+                },
+                mode,
+                intel,
+                &mut out,
+            )
                 .map_err(|m| (500, m))?;
             reply["functions"] = shown;
         }
@@ -805,20 +816,34 @@ fn filter_msvc(text: &str, out: &mut Out) {
     }
 }
 
+struct ShowBinary<'a> {
+    file: &'a str,
+    data: &'a [u8],
+    pdb: Option<(String, Vec<u8>)>,
+    src_name: &'a str,
+    source: &'a str,
+}
+
 /// Disassemble or decompile the functions of the program (or object file)
 /// whose code comes from the source file; returns them for the page's
 /// list, with scores against the source for decompiled ones.
-#[allow(clippy::too_many_arguments)]
 fn show_binary(
-    file: &str,
-    data: &[u8],
-    pdb: Option<(String, Vec<u8>)>,
-    src_name: &str,
-    source: &str,
+    input: &ShowBinary,
     mode: &str,
     intel: bool,
     out: &mut Out,
 ) -> Result<Value, String> {
+    let ShowBinary {
+        file,
+        data,
+        pdb,
+        src_name,
+        source,
+    } = input;
+    let file = *file;
+    let data = *data;
+    let src_name = *src_name;
+    let source = *source;
     // On disk, for the debug information (a PDB is found next to it).
     let dir = std::env::temp_dir().join(format!(
         "kire-compile-{}-{}",
@@ -832,8 +857,8 @@ fn show_binary(
     let cleanup = Cleanup(dir.clone());
     let path = dir.join(file.rsplit('/').next().unwrap_or(file));
     std::fs::write(&path, data).map_err(|e| e.to_string())?;
-    let pdb_path = pdb.map(|(n, d)| {
-        let p = dir.join(n.rsplit('/').next().unwrap_or(&n));
+    let pdb_path = pdb.as_ref().map(|(n, d)| {
+        let p = dir.join(n.rsplit('/').next().unwrap_or(n));
         let _ = std::fs::write(&p, d);
         p
     });

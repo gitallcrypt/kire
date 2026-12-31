@@ -744,3 +744,71 @@ rm "$out/v.def" "$out/v.lib" "$out/ehprolog.obj"
 # stream member, vectors of values and of pointers, a deque, a unique_ptr,
 # a stringstream, a function's static object, an operator).
 g++ -O2 -g -fdebug-prefix-map="$PWD"=. cppstd.cpp -o "$out/cppstd"
+
+# cppparts: from cppparts.cpp (change 1016: a function with its unlikely
+# code in a part of its own, `app::code.cold`, small structs passed in
+# registers, pointers to members, an anonymous namespace, a class's static
+# member).
+g++ -O2 -g -fdebug-prefix-map="$PWD"=. cppparts.cpp -o "$out/cppparts"
+
+# leftguard, leftguard-arm64: from leftguard.c (change 1016: a stack check
+# that leaves its value where a result goes).
+gcc -O2 -fstack-protector-strong -s leftguard.c -o "$out/leftguard"
+/usr/bin/aarch64-linux-gnu-gcc -O2 -fstack-protector-strong -s leftguard.c -o "$out/leftguard-arm64"
+
+# cppvirtual: from cppvirtual.cpp (change 1017: what a virtual call takes
+# and gives), with debug information.
+g++ -O2 -g -fdebug-prefix-map="$PWD"=. cppvirtual.cpp -o "$out/cppvirtual"
+/usr/bin/aarch64-linux-gnu-g++ -O2 -g -fdebug-prefix-map="$PWD"=. cppvirtual.cpp -o "$out/cppvirtual-arm64"
+
+# tagged-gcc, tagged-clang: from tagged.cpp (change 1018: a class one build
+# describes and the other only declares, in one project).
+g++ -O2 -g -fdebug-prefix-map="$PWD"=. tagged.cpp -o "$out/tagged-gcc"
+clang++ -O2 -g -fdebug-prefix-map="$PWD"=. tagged.cpp -o "$out/tagged-clang"
+
+# cppstrings: from cppstrings.cpp (change 1019: the standard library's code
+# put inline), with debug information, gcc's and clang's.
+g++ -O2 -g -fdebug-prefix-map="$PWD"=. cppstrings.cpp -o "$out/cppstrings"
+clang++ -O2 -g -fdebug-prefix-map="$PWD"=. cppstrings.cpp -o "$out/cppstrings-clang"
+/usr/bin/aarch64-linux-gnu-g++ -O2 -g -fdebug-prefix-map="$PWD"=. cppstrings.cpp -o "$out/cppstrings-arm64"
+
+# entryloop: from entryloop.c (change 1021), clang's for x86-64, stripped.
+clang -O2 -s entryloop.c -o "$out/entryloop"
+
+# catchgoto: from catchgoto.cpp (change 1022), clang's for x86-64, with
+# debug information.
+clang++ -O2 -g -fdebug-prefix-map="$PWD"=. catchgoto.cpp -o "$out/catchgoto"
+
+# facelike: from facelike.c (changes 1028 to 1034), with debug
+# information, for x86-64 and AArch64.
+gcc -O2 -g -fdebug-prefix-map="$PWD"=. facelike.c -o "$out/facelike"
+/usr/bin/aarch64-linux-gnu-gcc -O2 -g -fdebug-prefix-map="$PWD"=. facelike.c -o "$out/facelike-arm64"
+
+# classret-arm64: from classret.cpp (changes 1031, 1035), with debug information.
+/usr/bin/aarch64-linux-gnu-g++ -O2 -g -std=gnu++17 -fdebug-prefix-map="$PWD"=. classret.cpp -o "$out/classret-arm64"
+
+# fixedgot-arm64: from fixedgot.c (change 1036), at a fixed address, its
+# GOT kept.
+clang --target=aarch64-linux-gnu -O2 -fPIC -c fixedgot.c -o /tmp/fixedgot.o
+aarch64-linux-gnu-ld --no-relax /tmp/fixedgot.o -o "$out/fixedgot-arm64"
+
+# flagsfrom.o, flagsfrom-a32.o: from flagsfrom.s and flagsfrom-a32.s
+# (change 1037).
+aarch64-linux-gnu-as flagsfrom.s -o "$out/flagsfrom.o"
+clang --target=arm-linux-gnueabihf -c flagsfrom-a32.s -o "$out/flagsfrom-a32.o"
+
+# rounds: from rounds.c (change 1038), stripped.
+gcc -O2 -fstack-protector-strong -s rounds.c -o "$out/rounds"
+
+# servekit, servekit-arm64: from servekit.c (changes 1039 and 1040), with
+# debug information.
+clang -O2 -g -fdebug-prefix-map="$PWD"=. servekit.c -lm -o "$out/servekit"
+/usr/bin/aarch64-linux-gnu-gcc -O2 -g -fdebug-prefix-map="$PWD"=. servekit.c -lm -o "$out/servekit-arm64"
+
+# tablesapart: from tablesapart.s and tablesapart-a64.s (change 1040).
+gcc -shared -nostdlib tablesapart.s -o "$out/tablesapart.so"
+aarch64-linux-gnu-as tablesapart-a64.s -o /tmp/tablesapart.o
+aarch64-linux-gnu-ld -shared /tmp/tablesapart.o -o "$out/tablesapart-arm64.so"
+
+# flagwords: from flagwords.c (change 1041), with debug information.
+gcc -O2 -g -fdebug-prefix-map="$PWD"=. flagwords.c -o "$out/flagwords"

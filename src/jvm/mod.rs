@@ -3,8 +3,6 @@
 //! Parses standard JVMS class files (`0xCAFEBABE`, major version 45+ / Java 1.1+)
 //! directly without requiring a JVM.
 
-#![allow(dead_code)]
-
 pub mod bytecode;
 pub mod decompile;
 pub mod deobf;

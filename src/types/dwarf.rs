@@ -43,6 +43,8 @@ struct Node {
     spec: Option<usize>,
     /// Declared inside a function's body.
     inside: bool,
+    /// ... and the function, for the outermost: its entry.
+    function: Option<usize>,
 }
 
 impl Node {
@@ -91,6 +93,7 @@ impl Default for Node {
             addr: None,
             spec: None,
             inside: false,
+            function: None,
         }
     }
 }
@@ -173,7 +176,7 @@ pub fn types_and_globals(file: &object::File<'_>) -> (Vec<TypeDef>, Vec<super::G
         unit_types(&dwarf, &unit, &mut out, &mut inside, &mut globals);
     }
     several_types_across(&mut out, &begin);
-    out.extend(of_one_meaning(inside, &out));
+    out.extend(of_one_meaning(by_function(inside, &out), &out));
     globals.sort_by_key(|g: &super::GlobalVar| g.address);
     globals.dedup_by_key(|g| g.address);
     (out, globals)
@@ -207,17 +210,86 @@ fn of_one_meaning(inside: Vec<TypeDef>, all: &[TypeDef]) -> Vec<TypeDef> {
     found.into_values().filter(|f| f.1).map(|f| f.0).collect()
 }
 
+/// A type of a function's own, as `Cx::qualified` writes it while it isn't
+/// known whether its name needs the function's: `\u{1}FUNCTION\u{2}NAME\u{3}`.
+const OF_FUNCTION: [char; 3] = ['\u{1}', '\u{2}', '\u{3}'];
+
+/// The functions' own classes named by their function where the name alone
+/// says too little: another function has a different one of that name, or
+/// the program does. LevelDB's `struct LogReporter : log::Reader::Reporter`
+/// in three functions and `struct State` in two were left out, and C had a
+/// variable of no size, read by offsets: now `leveldb::Version::Get::State`,
+/// with its members. `PCx::own_types` says the same for the variables.
+/// `inside`: with each class's shape. Change 1044,
+/// `KIRE_FUNCTION_TYPES_BARE`.
+fn by_function(inside: Vec<(TypeDef, Option<String>)>, all: &[TypeDef]) -> Vec<TypeDef> {
+    let [open, mid, close] = OF_FUNCTION;
+    let all: std::collections::HashSet<&str> = all.iter().map(|t| t.name.as_str()).collect();
+    let mut shapes: HashMap<String, Option<String>> = HashMap::default();
+    for (t, shape) in &inside {
+        // (Its own name, not one inside it.)
+        let Some(name) = t.name.strip_suffix(close).and_then(|n| n.split_once(mid)) else { continue };
+        let Some(shape) = shape else { continue };
+        let e = shapes
+            .entry(name.1.to_string())
+            .or_insert_with(|| (!all.contains(name.1)).then(|| shape.clone()));
+        if e.as_ref() != Some(shape) {
+            *e = None;
+        }
+    }
+    let said = |text: &mut String| {
+        while let Some(i) = text.find(open) {
+            let (Some(j), Some(k)) = (text[i..].find(mid), text[i..].find(close)) else { break };
+            let (function, name) = (&text[i + 1..i + j], &text[i + j + 1..i + k]);
+            let new = match shapes.get(name) {
+                Some(None) if !function.is_empty() => format!("{function}::{name}"),
+                _ => name.to_string(),
+            };
+            text.replace_range(i..i + k + 1, &new);
+        }
+    };
+    inside
+        .into_iter()
+        .map(|(mut t, _)| {
+            said(&mut t.name);
+            if let Some(u) = &mut t.underlying {
+                said(u);
+            }
+            for m in &mut t.members {
+                said(&mut m.name);
+                said(&mut m.type_name);
+            }
+            t
+        })
+        .collect()
+}
+
+/// What two classes of one name are told apart by: the size, and each
+/// member's name and place.
+fn shape_of<'a>(size: Option<u64>, members: impl Iterator<Item = (Option<&'a str>, Option<u64>)>) -> String {
+    use std::fmt::Write;
+    let mut out = format!("{size:?}");
+    for (name, at) in members {
+        let _ = write!(out, " {}@{at:?}", name.unwrap_or(""));
+    }
+    out
+}
+
 fn unit_types(
     dwarf: &gimli::Dwarf<Reader>,
     unit: &gimli::Unit<Reader>,
     out: &mut Vec<TypeDef>,
-    inside: &mut Vec<TypeDef>,
+    inside: &mut Vec<(TypeDef, Option<String>)>,
     globals: &mut Vec<super::GlobalVar>,
 ) {
     let mut nodes: Vec<Node> = Vec::new();
     let mut index: HashMap<usize, usize> = HashMap::new();
     // (depth, node index or None when the DIE is skipped)
     let mut stack: Vec<(isize, Option<usize>)> = Vec::new();
+    // And the functions the walk is in.
+    let mut functions = Functions::default();
+    let mut within: Vec<(isize, usize)> = Vec::new();
+    let by_name = !crate::switches::on("KIRE_FUNCTION_TYPES_BARE");
     let mut cursor = unit.entries();
     let string = |v: AttributeValue<Reader>| -> Option<String> {
         let r = dwarf.attr_string(unit, v).ok()?;
@@ -303,18 +375,46 @@ fn unit_types(
         // is given.)
         let mut in_function = parent_idx.is_some_and(|p| nodes[p].inside);
         if !keep
-            && matches!(
+            && (matches!(
                 tag,
                 dw::DW_TAG_structure_type
                     | dw::DW_TAG_union_type
                     | dw::DW_TAG_enumeration_type
                     | dw::DW_TAG_typedef
-            )
+            ) || tag == dw::DW_TAG_class_type && !crate::switches::on("KIRE_FUNCTION_CLASSES_OFF"))
             && matches!(parent, Some(None))
             && !crate::switches::on("KIRE_FUNCTION_TYPES_OFF")
         {
             keep = true;
             in_function = true;
+        }
+        if by_name {
+            while within.last().is_some_and(|w| w.0 >= depth) {
+                within.pop();
+            }
+            if tag == dw::DW_TAG_subprogram {
+                within.push((depth, e.offset().0));
+            }
+        }
+        if by_name && !keep && tag == dw::DW_TAG_subprogram {
+            let mut f = (None, None, parent_idx);
+            for a in e.attrs() {
+                match (a.name(), a.value()) {
+                    (dw::DW_AT_name, v) => f.0 = string(v).map(template_numbers),
+                    (dw::DW_AT_specification | dw::DW_AT_abstract_origin, AttributeValue::UnitRef(o)) => {
+                        f.1 = Some(o.0)
+                    }
+                    _ => {}
+                }
+            }
+            functions.insert(e.offset().0, f);
+        }
+        // (A parameter pack's parameters: the function's. Change 1035.)
+        if tag == dw::DW_TAG_GNU_formal_parameter_pack
+            && matches!(parent, Some(Some(_)))
+            && !crate::switches::on("KIRE_PARAMETER_PACKS_OFF")
+        {
+            continue;
         }
         if !keep {
             stack.push((depth, None));
@@ -324,6 +424,7 @@ fn unit_types(
             tag,
             parent: parent_idx,
             inside: in_function,
+            function: within.last().filter(|_| in_function && parent_idx.is_none()).map(|w| w.1),
             ..Default::default()
         };
         for a in e.attrs() {
@@ -419,7 +520,7 @@ fn unit_types(
             for i in 0..(h.file_names().len() as u64 + 1) {
                 v.push(h.file(i).and_then(|f| {
                     let name = string(f.path_name())?;
-                    let dir = f.directory(h).and_then(&string).unwrap_or_default();
+                    let dir = f.directory(h).and_then(string).unwrap_or_default();
                     Some(if name.starts_with('/') || dir.is_empty() {
                         name
                     } else {
@@ -563,6 +664,7 @@ fn unit_types(
         index: &own,
         anon_named: named_by_typedef(&own),
         aliases: Default::default(),
+        functions: &functions,
     };
     let aliases = several_types(&cx);
     let cx = Cx { aliases: aliases.clone(), ..cx };
@@ -590,6 +692,7 @@ fn unit_types(
         index: &index,
         anon_named: named_by_typedef(&index),
         aliases,
+        functions: &functions,
     };
     for (i, n) in nodes.iter().enumerate() {
         let kind = match n.tag {
@@ -603,8 +706,11 @@ fn unit_types(
         if n.declaration || n.name.is_none() {
             continue;
         }
-        // (One inside a function only when it is plain data.)
+        // (One inside a function only when it is plain data; since change
+        // 1042 a class too, `class H : public WriteBatch::Handler { ... } h;`,
+        // whose variable had no size in C: LevelDB. `KIRE_FUNCTION_CLASSES_OFF`.)
         if n.inside
+            && crate::switches::on("KIRE_FUNCTION_CLASSES_OFF")
             && n.children
                 .iter()
                 .any(|&c| matches!(nodes[c].tag, dw::DW_TAG_subprogram | dw::DW_TAG_inheritance))
@@ -612,7 +718,18 @@ fn unit_types(
             continue;
         }
         let cx = if n.inside { &with_inside } else { &cx };
-        let out = if n.inside { &mut *inside } else { &mut *out };
+        // (A class's shape: `by_function`.)
+        let shape = (n.inside && is_aggregate(n.tag)).then(|| {
+            let fields = n.children.iter().map(|&c| &nodes[c]).filter(|m| m.tag == dw::DW_TAG_member);
+            shape_of(n.byte_size, fields.map(|m| (m.name.as_deref(), m.location)))
+        });
+        let mut give = |t: TypeDef| {
+            if n.inside {
+                inside.push((t, shape.clone()));
+            } else {
+                out.push(t);
+            }
+        };
         // Only types visible by name: at namespace or class scope.
         if n.parent.is_some_and(|p| {
             !matches!(nodes[p].tag, dw::DW_TAG_namespace) && !is_aggregate(nodes[p].tag)
@@ -652,7 +769,7 @@ fn unit_types(
                     .unwrap_or_else(|| "void".into()),
             );
             t.size = n.ty.and_then(|o| cx.size_of(o, 0));
-            out.push(t);
+            give(t);
             continue;
         }
         if kind == Kind::Enum {
@@ -768,7 +885,7 @@ fn unit_types(
             t.members.push(member);
         }
         let _ = slots_seen;
-        out.push(t);
+        give(t);
     }
 }
 
@@ -832,6 +949,10 @@ fn flatten_anonymous(
     }
 }
 
+/// Functions, for the names of the types inside them, by entry: the name,
+/// the entry it is another part of, and the namespace.
+type Functions = HashMap<usize, (Option<String>, Option<usize>, Option<usize>)>;
+
 struct Cx<'a> {
     nodes: &'a [Node],
     index: &'a HashMap<usize, usize>,
@@ -840,6 +961,8 @@ struct Cx<'a> {
     anon_named: HashMap<usize, usize>,
     /// Typedefs of one name and several types (`several_types`).
     aliases: std::collections::HashSet<usize>,
+    /// The functions not among the nodes: `unit_types`.
+    functions: &'a Functions,
 }
 
 /// The typedefs in namespaces and classes whose name another of the unit
@@ -946,10 +1069,34 @@ impl Cx<'_> {
                 (None, _) if c != i => parts.push("(anonymous)".into()),
                 _ => {}
             }
+            if let Some(f) = n.function.filter(|_| is_aggregate(n.tag))
+                && let Some(last) = parts.last_mut()
+            {
+                let [open, mid, close] = OF_FUNCTION;
+                *last = format!("{open}{}{mid}{last}{close}", self.function_name(f).unwrap_or_default());
+            }
             cur = n.parent;
         }
         parts.reverse();
         parts.join("::")
+    }
+
+    /// The name of the function whose entry is at `off`, qualified.
+    fn function_name(&self, off: usize) -> Option<String> {
+        let mut at = off;
+        for _ in 0..4 {
+            if let Some((i, n)) = self.node(at) {
+                return n.name.is_some().then(|| self.qualified(i));
+            }
+            let (name, spec, parent) = self.functions.get(&at)?;
+            match (name, spec, parent) {
+                (Some(n), _, Some(p)) => return Some(format!("{}::{n}", self.qualified(*p))),
+                (Some(n), _, None) => return Some(n.clone()),
+                (None, Some(s), _) => at = *s,
+                (None, None, _) => return None,
+            }
+        }
+        None
     }
 
     fn size_of(&self, off: usize, depth: u32) -> Option<u64> {
@@ -1356,11 +1503,20 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
     // `KIRE_DECLARED_CLASS_SIZE_OFF`.
     let mut sizes: HashMap<String, Option<u32>> = HashMap::default();
     let mut whole: HashMap<String, usize> = HashMap::default();
+    let own = PCx {
+        dies: &dies,
+        ptr,
+        int_regs,
+        whole: &HashMap::default(),
+        sizes: &HashMap::default(),
+        own: &HashMap::default(),
+    }
+    .own_types();
     if !crate::switches::on("KIRE_DECLARED_CLASS_SIZE_OFF") {
         let class = |d: &PDie| {
             matches!(gimli::DwTag(d.tag), dw::DW_TAG_class_type | dw::DW_TAG_structure_type) && d.name.is_some()
         };
-        let named = PCx { dies: &dies, ptr, int_regs, whole: &HashMap::default(), sizes: &HashMap::default() };
+        let named = PCx { dies: &dies, ptr, int_regs, whole: &HashMap::default(), sizes: &HashMap::default(), own: &own };
         for (&o, d) in dies.iter().filter(|(_, d)| class(d) && d.byte_size.is_none()) {
             sizes.insert(named.qualified(o, d.name.as_deref().unwrap_or("")), None);
         }
@@ -1384,7 +1540,7 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
             }
         }
     }
-    let cx = PCx { dies: &dies, ptr, int_regs, whole: &whole, sizes: &sizes };
+    let cx = PCx { dies: &dies, ptr, int_regs, whole: &whole, sizes: &sizes, own: &own };
     let mut out = Vec::new();
     for (i, (f, rust)) in funcs.into_iter().enumerate() {
         if let Some(mut p) = cx.proto(f) {
@@ -1481,6 +1637,7 @@ fn unit_dies(
     let mut inlined: Option<isize> = None;
     let inner = !crate::switches::on("KIRE_INNER_LOCALS_OFF");
     let in_regs = !crate::switches::on("KIRE_REGISTER_LOCALS_OFF");
+    let packs = !crate::switches::on("KIRE_PARAMETER_PACKS_OFF");
     while let Ok(Some(e)) = cursor.next_dfs() {
         let depth = e.depth();
         if let Some(d) = skip_below {
@@ -1534,6 +1691,13 @@ fn unit_dies(
         while inlined.is_none() && stack.last().is_some_and(|s| s.0 >= depth) {
             stack.pop();
         }
+        // (A C++ parameter pack, `Args&&... args`, GCC's entry around the
+        // parameters it stands for: they are the function's. Without them
+        // `emplace_back`, `make_unique` and what they call read registers
+        // nothing had set. Change 1035, `KIRE_PARAMETER_PACKS_OFF`.)
+        if tag == dw::DW_TAG_GNU_formal_parameter_pack && packs {
+            continue;
+        }
         let off = base + e.offset().0;
         if let Some(&(_, p)) = stack.last()
             && let Some(parent) = dies.get_mut(&p)
@@ -1570,6 +1734,23 @@ fn unit_dies(
                     }
                 }
                 dw::DW_AT_low_pc => d.low_pc = dwarf.attr_address(unit, v).ok().flatten(),
+                // (A function in two places, GCC's with its unlikely code in
+                // a part of its own (`f.cold`): the first is where it
+                // starts. Without it none of them had its prototype, nor
+                // its variables: a fourth of a C++ program's functions.
+                // Change 1016, `KIRE_SPLIT_FUNCTIONS_UNREAD`.)
+                dw::DW_AT_ranges
+                    if d.low_pc.is_none()
+                        && d.tag == dw::DW_TAG_subprogram.0
+                        && !crate::switches::on("KIRE_SPLIT_FUNCTIONS_UNREAD") =>
+                {
+                    d.low_pc = dwarf
+                        .attr_ranges(unit, v)
+                        .ok()
+                        .flatten()
+                        .and_then(|mut r| r.next().ok().flatten())
+                        .map(|r| r.begin)
+                }
                 dw::DW_AT_location => {
                     d.located = true;
                     d.fbreg = expr_bytes(&v).and_then(|b| fbreg_of(&b));
@@ -1756,6 +1937,9 @@ struct PCx<'a> {
     whole: &'a HashMap<String, usize>,
     /// The sizes of classes declared in some unit, by qualified name.
     sizes: &'a HashMap<String, Option<u32>>,
+    /// Functions' own classes named by their function (`own_types`): that
+    /// one's name, by the class's entry.
+    own: &'a HashMap<usize, String>,
 }
 
 impl PCx<'_> {
@@ -1848,7 +2032,7 @@ impl PCx<'_> {
         let ret = chain
             .iter()
             .find_map(|d| d.ty)
-            .map(|t| self.ctype(t, 0))
+            .map(|t| self.passed_type(t))
             .unwrap_or_else(CType::void);
         // The parameters: of the first DIE in the chain that lists them.
         let params_of = |d: &PDie| -> Vec<usize> {
@@ -1947,7 +2131,7 @@ impl PCx<'_> {
             let ty = pchain
                 .iter()
                 .find_map(|x| x.ty)
-                .map(|t| self.ctype(t, 0))
+                .map(|t| self.passed_type(t))
                 .unwrap_or_default();
             p.params.push(ProtoParam {
                 name,
@@ -1957,7 +2141,16 @@ impl PCx<'_> {
         }
         // (A parameter pack's, each `__args`: one name each, as C takes
         // them. Change 1012, `KIRE_PACK_NAMES_KEPT`.)
+        // (Or numbered by GCC, `__args#0`, which no C name holds. Change
+        // 1016, the same switch.)
         if !crate::switches::on("KIRE_PACK_NAMES_KEPT") {
+            for q in &mut p.params {
+                if let Some(n) = &mut q.name
+                    && let Some(i) = n.find('#')
+                {
+                    n.truncate(i);
+                }
+            }
             for i in 1..p.params.len() {
                 let Some(n) = p.params[i].name.clone() else { continue };
                 let taken = |p: &Proto, n: &str| p.params.iter().enumerate().any(|(j, q)| j != i && q.name.as_deref() == Some(n));
@@ -2024,6 +2217,9 @@ impl PCx<'_> {
                 }
                 let name = d.name.as_deref().unwrap_or("");
                 if d.byte_size.is_none() {
+                    if self.library_string(t, 0) && !crate::switches::on("KIRE_DECLARED_CLASS_PASSED_OFF") {
+                        return true;
+                    }
                     return self
                         .whole
                         .get(&self.qualified(t, name))
@@ -2312,6 +2508,14 @@ impl PCx<'_> {
         let Some(d) = self.dies.get(&t) else {
             return false;
         };
+        // (Only declared here: where it is whole.)
+        if d.byte_size.is_none()
+            && matches!(gimli::DwTag(d.tag), dw::DW_TAG_structure_type | dw::DW_TAG_class_type)
+            && let Some(&w) = d.name.as_deref().and_then(|n| self.whole.get(&self.qualified(t, n)))
+            && w != t
+        {
+            return self.c_scalars(w, base, depth + 1, most, out);
+        }
         match gimli::DwTag(d.tag) {
             dw::DW_TAG_typedef
             | dw::DW_TAG_const_type
@@ -2849,13 +3053,47 @@ impl PCx<'_> {
         ty
     }
 
+    /// A parameter's or result's type: a class this unit only declares with
+    /// its size too, which says how it is passed (clang's
+    /// `Options SanitizeOptions(...)` in LevelDB: through a hidden pointer).
+    /// Change 1042, `KIRE_DECLARED_CLASS_PASSED_OFF`.
+    fn passed_type(&self, t: usize) -> CType {
+        if crate::switches::on("KIRE_DECLARED_CLASS_PASSED_OFF") {
+            return self.ctype(t, 0);
+        }
+        let mut ty = self.local_type(t);
+        if ty.kind == TKind::Aggregate && ty.size == 0 && self.library_string(t, 0) {
+            ty.size = if self.ptr == 8 { 32 } else { 24 };
+        }
+        ty
+    }
+
+    /// `std::string` (or one of other characters) that no unit has whole:
+    /// clang leaves it to the C++ library's own debug information. As
+    /// libstdc++ has it: four pointers' worth (24 bytes in 32 bits), passed
+    /// by reference.
+    fn library_string(&self, t: usize, depth: u32) -> bool {
+        let Some(d) = self.dies.get(&t).filter(|_| depth < 8) else { return false };
+        match gimli::DwTag(d.tag) {
+            dw::DW_TAG_typedef | dw::DW_TAG_const_type | dw::DW_TAG_volatile_type => {
+                d.ty.is_some_and(|x| self.library_string(x, depth + 1))
+            }
+            dw::DW_TAG_class_type | dw::DW_TAG_structure_type => {
+                d.byte_size.is_none()
+                    && d.name.as_deref().is_some_and(|n| self.qualified(t, n).starts_with("std::__cxx11::basic_string<"))
+            }
+            _ => false,
+        }
+    }
+
     /// `name` with the namespaces and classes around the entry at `off`
     /// (`shapes::Shape`), as the types are named.
     fn qualified(&self, off: usize, name: &str) -> String {
         let mut parts = vec![name.to_string()];
+        let mut outermost = off;
         let mut cur = self.dies.get(&off).and_then(|d| d.parent);
         for _ in 0..16 {
-            let Some(d) = cur.and_then(|c| self.dies.get(&c)) else {
+            let Some((at, d)) = cur.and_then(|c| Some((c, self.dies.get(&c)?))) else {
                 break;
             };
             let tag = gimli::DwTag(d.tag);
@@ -2873,10 +3111,111 @@ impl PCx<'_> {
                     .clone()
                     .unwrap_or_else(|| "(anonymous namespace)".into()),
             );
+            outermost = at;
             cur = d.parent;
         }
+        parts.extend(self.own.get(&outermost).cloned());
         parts.reverse();
         parts.join("::")
+    }
+
+    /// The functions' own classes that need their function's name, and that
+    /// name, as `by_function` has it of the types.
+    fn own_types(&self) -> HashMap<usize, String> {
+        let mut out = HashMap::default();
+        if crate::switches::on("KIRE_FUNCTION_TYPES_BARE") {
+            return out;
+        }
+        // Whether an entry is inside a function, and in which.
+        let function = |off: usize| {
+            let mut cur = self.dies.get(&off)?.parent;
+            while let Some(d) = cur.and_then(|c| self.dies.get(&c)) {
+                if d.tag == dw::DW_TAG_subprogram.0 {
+                    return cur;
+                }
+                cur = d.parent;
+            }
+            None
+        };
+        let in_code = |d: &PDie| {
+            d.parent
+                .and_then(|p| self.dies.get(&p))
+                .is_some_and(|p| matches!(gimli::DwTag(p.tag), dw::DW_TAG_subprogram | dw::DW_TAG_lexical_block))
+        };
+        let mut found: HashMap<&str, Vec<(usize, usize)>> = HashMap::default();
+        for (&o, d) in self.dies {
+            if let Some(name) = d.name.as_deref()
+                && is_aggregate(gimli::DwTag(d.tag))
+                && d.byte_size.is_some()
+                && in_code(d)
+                && let Some(f) = function(o)
+            {
+                found.entry(name).or_default().push((o, f));
+            }
+        }
+        if found.is_empty() {
+            return out;
+        }
+        // The program's own of such a name.
+        let taken: std::collections::HashSet<&str> = self
+            .dies
+            .iter()
+            .filter(|(_, d)| match gimli::DwTag(d.tag) {
+                dw::DW_TAG_typedef | dw::DW_TAG_enumeration_type => true,
+                t => is_aggregate(t) && d.byte_size.is_some(),
+            })
+            .filter_map(|(&o, d)| Some((o, d, *found.get_key_value(d.name.as_deref()?)?.0)))
+            .filter(|&(o, d, name)| !in_code(d) && self.qualified(o, name) == name)
+            .map(|x| x.2)
+            .collect();
+        for (name, list) in found {
+            let shape = |o: usize| {
+                let d = &self.dies[&o];
+                let fields = d.children.iter().filter_map(|c| self.dies.get(c)).filter(|c| c.tag == dw::DW_TAG_member.0);
+                shape_of(d.byte_size, fields.map(|m| (m.name.as_deref(), m.member_offset)))
+            };
+            let first = shape(list[0].0);
+            if !taken.contains(name) && list[1..].iter().all(|x| shape(x.0) == first) {
+                continue;
+            }
+            for (o, f) in list {
+                let mut at = f;
+                for _ in 0..4 {
+                    let Some(d) = self.dies.get(&at) else { break };
+                    if let Some(n) = &d.name {
+                        out.insert(o, self.qualified(at, n));
+                        break;
+                    }
+                    let Some(next) = d.origin else { break };
+                    at = next;
+                }
+            }
+        }
+        out
+    }
+
+    /// A typedef in a class beside another of its name for another type
+    /// (`template<bool, bool> using _BracketMatcher`), or in a template's
+    /// function.
+    fn of_several(&self, off: usize, name: &str) -> bool {
+        if crate::switches::on("KIRE_ALIAS_TEMPLATES_BY_NAME") {
+            return false;
+        }
+        let Some(d) = self.dies.get(&off) else { return false };
+        let Some(p) = d.parent.and_then(|p| self.dies.get(&p)) else { return false };
+        match gimli::DwTag(p.tag) {
+            dw::DW_TAG_class_type | dw::DW_TAG_structure_type => p.children.iter().any(|&c| {
+                c != off
+                    && self.dies.get(&c).is_some_and(|x| {
+                        x.tag == dw::DW_TAG_typedef.0 && x.name.as_deref() == Some(name) && x.ty != d.ty
+                    })
+            }),
+            dw::DW_TAG_subprogram | dw::DW_TAG_lexical_block => {
+                p.name.as_deref().is_some_and(|n| n.contains('<'))
+                    || p.origin.and_then(|o| self.dies.get(&o)).and_then(|o| o.name.as_deref()).is_some_and(|n| n.contains('<'))
+            }
+            _ => false,
+        }
     }
 
     /// The type at `off`.
@@ -2923,7 +3262,13 @@ impl PCx<'_> {
             },
             dw::DW_TAG_typedef => {
                 let mut t = inner(self);
-                if let Some(n) = &d.name {
+                // (One of several of its name, an alias template's or a
+                // function's own (`_ValueType`), which the types don't
+                // have: what it stands for. Change 1016,
+                // `KIRE_ALIAS_TEMPLATES_BY_NAME`.)
+                if let Some(n) = &d.name
+                    && !self.of_several(off, n)
+                {
                     // (With its namespace or class, as the types have it:
                     // `NArchive::N7z::CNum`, else a type nothing defines.
                     // Change 1010, `KIRE_TYPEDEF_NAMES_BARE`.)
@@ -3015,6 +3360,21 @@ impl PCx<'_> {
                         }
                         _ => format!("{ret} (*)()"),
                     }
+                } else if mark == "&"
+                    && let Some(i) = target.text.find('[')
+                    && target.text.ends_with(']')
+                    && !crate::switches::on("KIRE_ARRAY_REFERENCES_KEPT")
+                {
+                    // (To an array, `const char (&)[2]`, which had been
+                    // `char[2]&`: to its first element. Change 1016.)
+                    let elem = &target.text[..i];
+                    let rows = target.pointee.as_deref().filter(|e| e.text == elem).cloned();
+                    return CType {
+                        text: if rows.is_some() { format!("{elem}*") } else { "void*".into() },
+                        size: self.ptr,
+                        kind: TKind::Pointer,
+                        pointee: Some(Box::new(rows.unwrap_or_else(CType::void))),
+                    };
                 } else {
                     format!("{}{mark}", target.text)
                 };
@@ -3107,6 +3467,10 @@ impl PCx<'_> {
 /// another, and one's members were asked of the other. Change 1012,
 /// `KIRE_TEMPLATE_NUMBERS_AS_WRITTEN`.
 fn template_numbers(name: String) -> String {
+    // (GCC's C++ name of the struct a `va_list` is made of. Change 1042.)
+    if name == "typedef __va_list_tag __va_list_tag" {
+        return "__va_list_tag".into();
+    }
     if !name.contains('<') || !name.contains(['L', 'U', 'l', 'u']) || crate::switches::on("KIRE_TEMPLATE_NUMBERS_AS_WRITTEN") {
         return name;
     }

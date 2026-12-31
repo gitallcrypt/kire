@@ -763,11 +763,14 @@ fn decompile_body(
                 if let Some(cond) = a_cond
                     && (b_ok && c_ok || kotlin_ok)
                 {
-                    let mut c_blk = blocks.pop().unwrap();
-                    let mut b_blk = blocks.pop().unwrap();
+                    let (Some(mut c_blk), Some(mut b_blk)) = (blocks.pop(), blocks.pop()) else {
+                        unreachable!();
+                    };
                     let b_start = b_blk.start;
                     let c_start = c_blk.start;
-                    let a_blk = blocks.last_mut().unwrap();
+                    let Some(a_blk) = blocks.last_mut() else {
+                        unreachable!();
+                    };
                     a_blk.stmts.pop(); // remove IfBranch
                     let mut st = std::mem::take(&mut a_blk.out_stack);
                     if kotlin_ok {
@@ -782,8 +785,11 @@ fn decompile_body(
                     // (and 2-block `&&` clauses `if (!c1) goto cur; if (c2) goto b_start`)
                     // into the same boolean condition (`A || B || C`, `(A && B) || (C && D)`, etc.).
                     if !kotlin_ok {
-                        while blocks.len() >= 2 && blocks.last().unwrap().stmts.is_empty() {
-                            let cur_start = blocks.last().unwrap().start;
+                        while blocks.len() >= 2
+                            && let Some(cur_last) = blocks.last()
+                            && cur_last.stmts.is_empty()
+                        {
+                            let cur_start = cur_last.start;
                             let prev_idx = blocks.len() - 2;
                             // Case 1: 2-block `&&` clause `(c1 && c2) || expr_cond` where
                             // `blocks[prev_idx - 1]` jumps to `cur_start` and `blocks[prev_idx]`
@@ -808,7 +814,9 @@ fn decompile_body(
                                 let c2_s = simplify_bool_cond(c2);
                                 blocks.pop(); // drop empty intermediate block
                                 blocks.pop(); // drop `c2` block
-                                blocks.last_mut().unwrap().stmts.pop(); // remove `c1` IfBranch
+                                if let Some(b) = blocks.last_mut() {
+                                    b.stmts.pop(); // remove `c1` IfBranch
+                                }
                                 let rhs = if expr_cond.contains(" || ") || expr_cond.contains(" && ") {
                                     format!("({expr_cond})")
                                 } else {
@@ -834,8 +842,9 @@ fn decompile_body(
                                 break;
                             };
                             blocks.pop(); // drop empty intermediate block
-                            let prev = blocks.last_mut().unwrap();
-                            prev.stmts.pop(); // remove absorbed IfBranch
+                            if let Some(prev) = blocks.last_mut() {
+                                prev.stmts.pop(); // remove absorbed IfBranch
+                            }
                             let rhs = if expr_cond.contains(" || ") || expr_cond.contains(" && ") {
                                 format!("({expr_cond})")
                             } else {
@@ -848,11 +857,14 @@ fn decompile_body(
                             };
                         }
                     }
-                    let a_blk = blocks.last_mut().unwrap();
-                    let res_ty = then_ty.or(else_ty);
-                    st.push((format!("({expr_cond} ? {then_v} : {else_v})"), res_ty));
-                    a_blk.fallthrough = Some(start);
-                    Some(st)
+                    if let Some(a_blk) = blocks.last_mut() {
+                        let res_ty = then_ty.or(else_ty);
+                        st.push((format!("({expr_cond} ? {then_v} : {else_v})"), res_ty));
+                        a_blk.fallthrough = Some(start);
+                        Some(st)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1110,22 +1122,24 @@ fn decompile_body(
                 }
                 0x5a => {
                     // dup_x1: [..., a, b] -> [..., b, a, b]
-                    if stack.len() >= 2 {
-                        let b = stack.last().unwrap().clone();
-                        let pos = stack.len() - 2;
-                        stack.insert(pos, b);
-                    } else if let Some(top) = stack.last().cloned() {
-                        stack.push(top);
+                    if let Some(b) = stack.last().cloned() {
+                        if stack.len() >= 2 {
+                            let pos = stack.len() - 2;
+                            stack.insert(pos, b);
+                        } else {
+                            stack.push(b);
+                        }
                     }
                 }
                 0x5b => {
                     // dup_x2: [..., a, b, c] -> [..., c, a, b, c]
-                    if stack.len() >= 3 {
-                        let c = stack.last().unwrap().clone();
-                        let pos = stack.len() - 3;
-                        stack.insert(pos, c);
-                    } else if let Some(top) = stack.last().cloned() {
-                        stack.push(top);
+                    if let Some(c) = stack.last().cloned() {
+                        if stack.len() >= 3 {
+                            let pos = stack.len() - 3;
+                            stack.insert(pos, c);
+                        } else {
+                            stack.push(c);
+                        }
                     }
                 }
                 0x5c => {
@@ -3472,15 +3486,6 @@ fn local_name_at(
     local_name(slot, names)
 }
 
-fn has_valid_lvt_at(slot: u16, pc: u32, lvt: &[LocalVarEntry]) -> bool {
-    lvt.iter().any(|e| {
-        e.index == slot
-            && pc + 2 >= e.start_pc as u32
-            && pc < (e.start_pc as u32) + (e.length as u32)
-            && is_valid_java_ident(&e.name)
-    })
-}
-
 fn is_java_keyword(s: &str) -> bool {
     matches!(
         s,
@@ -4053,7 +4058,7 @@ fn lift_java_imports(
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i += 2;
+                    i = (i + 2).min(bytes.len());
                     continue;
                 }
                 if bytes[i] == q {
@@ -4128,7 +4133,9 @@ fn lift_java_imports(
         if fqns.len() != 1 {
             continue;
         }
-        let fqn = fqns.iter().next().unwrap();
+        let Some(fqn) = fqns.iter().next() else {
+            continue;
+        };
         let pkg = fqn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
         if (simp == this_simple && this_pkg != Some(pkg))
             || (JAVA_LANG_RESERVED.contains(&simp.as_str()) && pkg != "java.lang")
@@ -4163,7 +4170,7 @@ fn lift_java_imports(
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i += 2;
+                    i = (i + 2).min(bytes.len());
                     continue;
                 }
                 if bytes[i] == q {
@@ -4221,7 +4228,9 @@ fn lift_java_imports(
                 }
             }
         }
-        let ch_char = body[i..].chars().next().unwrap();
+        let Some(ch_char) = body[i..].chars().next() else {
+            break;
+        };
         out.push(ch_char);
         i += ch_char.len_utf8();
     }
@@ -4642,5 +4651,128 @@ fn negate_cond(cond: &str) -> String {
         format!("!{c}")
     } else {
         format!("!({c})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jvm::{ACC_PUBLIC, ACC_STATIC, CodeAttr, ExceptionEntry, MethodInfo};
+
+    fn synthetic_class(cp: Vec<CpEntry>, methods: Vec<MethodInfo>) -> ClassFile {
+        ClassFile {
+            minor_version: 0,
+            major_version: 61,
+            constant_pool: cp,
+            access_flags: ACC_PUBLIC,
+            this_class: "demo/Flow".to_string(),
+            super_class: Some("java/lang/Object".to_string()),
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            methods,
+            source_file: None,
+            signature: None,
+            bootstrap_methods: Vec::new(),
+            inner_classes: Vec::new(),
+            record_components: Vec::new(),
+            annotations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn structures_try_catch_and_tableswitch_methods() {
+        // Constant pool: 1 = "java/lang/ArithmeticException", 2 = Class(1)
+        let cp = vec![
+            CpEntry::Empty,
+            CpEntry::Utf8("java/lang/ArithmeticException".into()),
+            CpEntry::Class(1),
+        ];
+
+        // Method 1: static int safeDiv(int a, int b) { try { return a / b; } catch (ArithmeticException e) { return -1; } }
+        // 0: iload_0 (1)
+        // 1: iload_1 (1)
+        // 2: idiv    (1)
+        // 3: ireturn (1)
+        // 4: astore_2 (1)
+        // 5: iconst_m1 (1)
+        // 6: ireturn (1)
+        let try_method = MethodInfo {
+            access_flags: ACC_PUBLIC | ACC_STATIC,
+            name: "safeDiv".into(),
+            descriptor: "(II)I".into(),
+            signature: None,
+            code: Some(CodeAttr {
+                max_stack: 2,
+                max_locals: 3,
+                code_offset: 0,
+                code: vec![0x1a, 0x1b, 0x6c, 0xac, 0x4d, 0x02, 0xac],
+                exception_table: vec![ExceptionEntry {
+                    start_pc: 0,
+                    end_pc: 4,
+                    handler_pc: 4,
+                    catch_type: Some("java/lang/ArithmeticException".into()),
+                }],
+                line_numbers: Vec::new(),
+                local_vars: Vec::new(),
+                local_var_types: Vec::new(),
+            }),
+            exceptions: Vec::new(),
+            annotations: Vec::new(),
+        };
+
+        // Method 2: static int pick(int x) with tableswitch (0..1)
+        // 0: iload_0 (1)
+        // 1: tableswitch (1) + 2 pad bytes -> offset 4
+        //    4..8:   default = +27 (1 + 27 = 28)
+        //    8..12:  low = 0
+        //    12..16: high = 1
+        //    16..20: case 0 = +23 (1 + 23 = 24)
+        //    20..24: case 1 = +25 (1 + 25 = 26)
+        // 24: bipush 10 -> iconst_1 (0x04), ireturn (0xac)
+        // 26: iconst_2 (0x05), ireturn (0xac)
+        // 28: iconst_0 (0x03), ireturn (0xac)
+        let mut sw_code = vec![0x1a, 0xaa, 0x00, 0x00];
+        sw_code.extend_from_slice(&27i32.to_be_bytes());
+        sw_code.extend_from_slice(&0i32.to_be_bytes());
+        sw_code.extend_from_slice(&1i32.to_be_bytes());
+        sw_code.extend_from_slice(&23i32.to_be_bytes());
+        sw_code.extend_from_slice(&25i32.to_be_bytes());
+        sw_code.extend_from_slice(&[0x04, 0xac, 0x05, 0xac, 0x03, 0xac]);
+
+        let sw_method = MethodInfo {
+            access_flags: ACC_PUBLIC | ACC_STATIC,
+            name: "pick".into(),
+            descriptor: "(I)I".into(),
+            signature: None,
+            code: Some(CodeAttr {
+                max_stack: 2,
+                max_locals: 1,
+                code_offset: 0,
+                code: sw_code,
+                exception_table: Vec::new(),
+                line_numbers: Vec::new(),
+                local_vars: Vec::new(),
+                local_var_types: Vec::new(),
+            }),
+            exceptions: Vec::new(),
+            annotations: Vec::new(),
+        };
+
+        let cf = synthetic_class(cp, vec![try_method, sw_method]);
+        let java = decompile_class(&cf);
+        assert!(java.contains("try {"), "{java}");
+        assert!(java.contains("catch (ArithmeticException"), "{java}");
+        assert!(java.contains("return -1;"), "{java}");
+        assert!(java.contains("switch ("), "{java}");
+        assert!(java.contains("case 0:"), "{java}");
+        assert!(java.contains("case 1:"), "{java}");
+    }
+
+    #[test]
+    fn negate_cond_inverts_relational_and_boolean_expressions() {
+        assert_eq!(negate_cond("a == b"), "a != b");
+        assert_eq!(negate_cond("x < 10"), "x >= 10");
+        assert_eq!(negate_cond("!flag"), "flag");
+        assert_eq!(negate_cond("flag"), "!flag");
     }
 }

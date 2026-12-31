@@ -878,11 +878,14 @@ pub fn unpack(obj: &Obj, max_steps: Option<u64>) -> Result<Outcome, String> {
     // .NET Single-File apphost bundle: extract embedded assemblies directly without emulation.
     if let Some(bundle) = crate::dotnet::bundle::parse_bundle(obj.data) {
         let mut files = Vec::new();
-        for entry in &bundle.entries {
-            if let Some(bytes) = crate::dotnet::bundle::extract_entry(obj.data, entry) {
-                files.push((entry.relative_path.clone(), bytes));
+        let ((), left) = crate::util::left_out::during(|| {
+            for entry in &bundle.entries {
+                if let Some(bytes) = crate::dotnet::bundle::extract_entry(obj.data, entry) {
+                    files.push((entry.relative_path.clone(), bytes));
+                }
             }
-        }
+        });
+        let left = left.map(|l| format!("; {l}")).unwrap_or_default();
         if !files.is_empty() {
             let n = files.len();
             return Ok(Outcome::Files(Extracted {
@@ -891,7 +894,7 @@ pub fn unpack(obj: &Obj, max_steps: Option<u64>) -> Result<Outcome, String> {
                 files,
                 launched: Vec::new(),
                 ended: format!(
-                    ".NET Single-File bundle v{}.{} ({n} files extracted)",
+                    ".NET Single-File bundle v{}.{} ({n} files extracted{left})",
                     bundle.major_version, bundle.minor_version
                 ),
             }));

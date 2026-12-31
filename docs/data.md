@@ -14,7 +14,7 @@ One file, parsed (`model.rs`):
 | `file` | The `object` crate's parsed file (`None` for raw bytes) |
 | `sections` | `Section`s: name, address (`vma`), size, file offset, BFD flags, `code`, `contents`, the bytes |
 | `format_name`, `arch_name`, `arch`, `bits64` | `elf64-x86-64`, `i386:x86-64`, ... as objdump names them |
-| `relocatable` | An object file: addresses are section-relative |
+| `relocatable` | An object file read as it is: addresses are section-relative (not an ELF one, laid out as a program from 0x10000) |
 
 Everything reads files through it; nothing below keeps a reference to
 the file beyond one call (a project reads the file again when it needs

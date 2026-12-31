@@ -562,6 +562,19 @@ class Stdio(unittest.TestCase):
 
 
 class Cleanup(unittest.TestCase):
+    def test_a_number_given_to_another_process(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            now = time.time()
+            self.assertTrue(cm.pid_alive(p.pid))
+            self.assertTrue(cm.pid_alive(p.pid, now))
+            # Started an hour ago, before this process was there: not it.
+            self.assertFalse(cm.pid_alive(p.pid, now - 3600))
+        finally:
+            p.kill()
+            p.wait()
+        self.assertFalse(cm.pid_alive(None, now))
+
     def test_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
             prog = "import sys, time; print('task', *sys.argv[1:], flush=True); time.sleep(float(sys.argv[1]) if sys.argv[1:] else 0); sys.exit(4)"

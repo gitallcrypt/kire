@@ -19,6 +19,13 @@
 #            /MD /GS- /DUSE_MAIN, /Brepro): handlers registered by the
 #            prologues (FuncInfo, _except_handler3's scope tables)
 #            sha256 feb22addc185575d44f1ef84787fe1733c54054d1d689aa04f1497a3c3388882
+#   filters.exe, filters-x86.exe, filters-arm64.exe: filters.c, `__except`
+#            blocks whose filters are code, by MSVC (19.37 for x64 and x86,
+#            19.31 for ARM64) through the compile server: /O2 /MD /GS- /Brepro,
+#            no debug information
+#            sha256 54f1f9bea6d051c66c06961697934f30eb3a1aa4f34a61d9c4132eddd66cabf5,
+#            24ba7d1be0ef9839feab0caad147f1a4fa12a832896b98a6a7da7b110a242197,
+#            aea1645ab393cefd6fbf393af99892c63ae4b161fa5c74dfab994b2e2c036ee9
 set -e
 cd "$(dirname "$0")"
 out=../../eh

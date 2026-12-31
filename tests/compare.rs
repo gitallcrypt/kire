@@ -731,3 +731,490 @@ fn stack_arguments_stored_away_from_the_call() {
     let off = run("--decompile=0x1210", "decompile/stackargs-stripped", &[("KIRE_STACK_ARGS_MEMORY_OFF", "1")]);
     assert!(off.contains("\"seed\", 2048, 0x1002, a2, var_8);"), "{off}");
 }
+
+#[test]
+fn a_struct_that_starts_a_larger_one_and_calls_through_members() {
+    // facelike.c (changes 1028 to 1034): as FreeType's sources do.
+    let readable = |f: &str, func: &str, off: &[&str]| {
+        let env: Vec<(&str, &str)> = off.iter().map(|k| (*k, "1")).collect();
+        let out = kire_cmd()
+            .args([format!("--decompile={func}"), format!("decompile/{f}")])
+            .envs(env)
+            .current_dir(fixtures())
+            .output()
+            .expect("failed to run kire");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let assert_has = |c: &str, want: &str| assert!(c.contains(want), "expected {want:?} in:\n{c}");
+    // The larger struct as the variable the source has, though its register
+    // is used again.
+    for f in ["facelike", "facelike-arm64"] {
+        let c = readable(f, "face_done", &[]);
+        for want in ["BigFace big;", "big = face;", "font = big->font;", "big->encoding = 0;", "big->root.family_name = 0;"] {
+            assert_has(&c, want);
+        }
+        // Function pointers with their types and the members' names.
+        let c = readable(f, "face_info", &[]);
+        for want in [
+            "Requester get_interface;",
+            "Service service;",
+            "get_interface = module->clazz->get_interface;",
+            "service = (*get_interface)(module, \"info\");",
+            "get_info = service->get_info;",
+            "return (*get_info)(face, out);",
+        ] {
+            assert_has(&c, want);
+        }
+    }
+    let c = readable("facelike", "face_info", &["KIRE_FUNCTION_POINTER_VARS_OFF", "KIRE_VOID_BESIDE_A_TYPE", "KIRE_MEMBER_NAMES_OFF"]);
+    assert_has(&c, "int64_t (*)())");
+    assert_has(&c, "int64_t* service;");
+    // Only cast where it is one.
+    let c = readable("facelike", "face_encoding", &[]);
+    assert_has(&c, "return ((BigFace)face)->encoding;");
+    let c = readable("facelike", "face_encoding", &["KIRE_DERIVED_STRUCTS_OFF"]);
+    assert_has(&c, "face[1].");
+    // Two pointers of one type compared.
+    let c = readable("facelike", "face_has", &[]);
+    assert_has(&c, "for (; cur < limit; cur++) {");
+    let c = readable("facelike", "face_has", &["KIRE_POINTER_CMP_CASTS"]);
+    assert_has(&c, "(uint64_t)cur < (uint64_t)limit");
+    // Two members set at once, from a vector.
+    let c = readable("facelike", "unpack", &[]);
+    assert_has(&c, "s.next_in = in;");
+    assert_has(&c, "s.zalloc = z_alloc;");
+    assert_has(&c, "s.zfree = z_free;");
+    let c = readable("facelike", "unpack", &["KIRE_BUILT_VECTOR_STORES_OFF"]);
+    assert_has(&c, "_mm_");
+}
+
+/// fixedgot.c (change 1036): the GOT of a program at a fixed address, whose
+/// entries have no relocation.
+#[test]
+fn a_fixed_programs_got_entries_are_what_they_hold() {
+    let decompile = |env: &[(&str, &str)]| {
+        let out = kire_cmd()
+            .args(["--decompile=unpack", "decompile/fixedgot-arm64"])
+            .envs(env.iter().copied())
+            .current_dir(fixtures())
+            .output()
+            .expect("failed to run kire");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let c = decompile(&[]);
+    assert!(c.contains("[0] = z_alloc;"), "{c}");
+    let old = decompile(&[("KIRE_FIXED_GOT_OFF", "1")]);
+    assert!(old.contains("*(int64_t*)0x41ffe0"), "{old}");
+}
+
+/// flagsfrom.s (change 1037): `b.lo` where only a branch leads, after an
+/// `adds` that never runs before it, read the wrong way round.
+#[test]
+fn arm_flags_are_the_branchs_that_led_there() {
+    for f in ["decompile/flagsfrom.o", "decompile/flagsfrom-a32.o"] {
+        let decompile = |env: &[(&str, &str)]| {
+            let out = kire_cmd()
+                .args(["--decompile=order", f])
+                .envs(env.iter().copied())
+                .current_dir(fixtures())
+                .output()
+                .expect("failed to run kire");
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+        };
+        let c = decompile(&[]);
+        assert!(c.contains("if ((uint32_t)a1 < (uint32_t)a2) {\n            return 2;"), "{c}");
+        let old = decompile(&[("KIRE_FLAGS_BY_THE_CODE_BEFORE", "1")]);
+        assert!(old.contains("if ((uint32_t)a1 >= (uint32_t)a2) {\n            return 2;"), "{old}");
+    }
+}
+
+/// rounds.c (change 1038): sixty rounds of a hash in one block under a stack
+/// protector, each value made of those before: it took all memory.
+#[test]
+fn a_hashs_rounds_under_a_stack_protector_decompile_in_time() {
+    let start = std::time::Instant::now();
+    let c = run("decompile/rounds", &["--decompile"]);
+    assert!(c.contains("0x5a827999"), "{c}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// servekit.c and tablesapart (changes 1039 and 1040): what Redis's
+/// sources do.
+#[test]
+fn what_a_server_does_with_names_bits_and_tables() {
+    let readable = |f: &str, func: &str, off: &[&str]| {
+        let env: Vec<(&str, &str)> = off.iter().map(|k| (*k, "1")).collect();
+        let out = kire_cmd()
+            .args([format!("--decompile={func}"), format!("decompile/{f}")])
+            .envs(env)
+            .current_dir(fixtures())
+            .output()
+            .expect("failed to run kire");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let has = |c: &str, want: &str| assert!(c.contains(want), "expected {want:?} in:\n{c}");
+    // Infinity as C writes it.
+    let c = readable("servekit", "set_limits", &[]);
+    has(&c, "pos_inf = INFINITY;");
+    has(&c, "neg_inf = -INFINITY;");
+    has(&c, "not_a_number = NAN;");
+    // A struct by value keeps all of its registers, and what follows it.
+    has(&readable("servekit", "fire", &[]), "(&var_28, var_28, var_20, data);");
+    // `while (count--)`: the step undone once.
+    has(&readable("servekit", "free_all", &[]), "(int32_t)r14 != -1; r14--)");
+    has(&readable("servekit", "free_all", &["KIRE_STEP_UNDONE_TWICE"]), "!= -2");
+    // The months' lengths, the first four too.
+    has(&readable("servekit", "months", &[]), "mdays[0] = 31;\n    mdays[1] = 28;");
+    has(&readable("servekit", "months", &["KIRE_MEMBERS_SET_TOGETHER"]), "*(__m128*)&mdays = ");
+    let c = readable("servekit", "months", &["KIRE_SLOT_REACHES_ESCAPE_OFF"]);
+    assert!(!c.contains("mdays[0] = 31;"), "{c}");
+    // A `double` parameter in its own register.
+    has(&readable("servekit", "tau", &[]), "x = sqrt(x);");
+    // Jump tables: their address set in two instructions apart, before the
+    // branch to them, and an index that held an address.
+    let cases = |c: &str| c.matches("case ").count();
+    assert_eq!(cases(&readable("servekit", "show", &[])), 10);
+    assert_eq!(cases(&readable("servekit-arm64", "execute", &[])), 11);
+    assert_eq!(cases(&readable("servekit-arm64", "execute", &["KIRE_TABLE_ADRP_APART_OFF"])), 0);
+    for f in ["tablesapart.so", "tablesapart-arm64.so"] {
+        assert_eq!(cases(&readable(f, "pick", &[])), 4, "{f}");
+        let c = readable(f, "pick", &["KIRE_TABLE_BRANCHED_TO_OFF", "KIRE_TABLE_INDEX_SEEDED"]);
+        assert_eq!(cases(&c), 0, "{f}");
+    }
+    // A number stored through a float register: its bits.
+    let c = readable("tablesapart-arm64.so", "put_length", &[]);
+    assert!(!c.contains("= __builtin_bswap64"), "{c}");
+}
+
+/// flagwords.c (change 1041): flags, a `bool` in a register's low byte,
+/// and floats compared equal, as the source has them.
+#[test]
+fn flags_bools_and_equal_floats_read_as_written() {
+    let readable = |f: &str, func: &str, off: &[&str]| {
+        let env: Vec<(&str, &str)> = off.iter().map(|k| (*k, "1")).collect();
+        let out = kire_cmd()
+            .args([format!("--decompile={func}"), format!("decompile/{f}")])
+            .envs(env)
+            .current_dir(fixtures())
+            .output()
+            .expect("failed to run kire");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let has = |c: &str, want: &str| assert!(c.contains(want), "expected {want:?} in:\n{c}");
+    let c = readable("flagwords", "walk", &[]);
+    has(&c, "r9b = *p == '*' & n == 1;");
+    has(&c, "if ((flags_2 & 1024) != 0) {");
+    has(&readable("flagwords", "walk", &["KIRE_LOW_BYTES_INSERTED"]), "& -256 | ");
+    has(&readable("flagwords", "walk", &["KIRE_SECOND_BYTE_TESTS"]), " >> 8) & 4) != 0");
+    has(&readable("flagwords", "cmp3", &[]), "result = -(xmm1 != xmm0);");
+    has(&readable("flagwords", "cmp3", &["KIRE_UNORDERED_SAID"]), "__isunordered(");
+    has(&readable("flagwords", "shut", &[]), "if ((c->flags & 1024) != 0) {");
+    has(&readable("flagwords", "shut", &["KIRE_FLAG_BYTES_KEPT"]), "*(int8_t*)((char*)c + 9) & 4");
+    has(&readable("flagwords", "clear", &[]), "c->flags &= ~0x400000000000;");
+    // The compare of a loop whose values are copied before its branch.
+    has(&readable("servekit", "tau", &[]), "while (flags);");
+    has(&readable("servekit", "tau", &["KIRE_FLAGS_JOINED_KEPT"]), "__cc_ne(flags)");
+}
+
+/// ownlib.cpp (change 1042): a virtual method giving a class through a
+/// hidden pointer, and `delete` of an object with a virtual destructor.
+#[test]
+fn virtual_calls_read_as_cpp_writes_them() {
+    let readable = |func: &str, off: &[&str]| {
+        let env: Vec<(&str, &str)> = off.iter().map(|k| (*k, "1")).collect();
+        let out = kire_cmd()
+            .args([format!("--decompile={func}").as_str(), "decompile/ownlib.so"])
+            .envs(env)
+            .current_dir(fixtures())
+            .output()
+            .expect("failed to run kire");
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+    };
+    let c = readable("_ZN5store6finishEPNS_4FileEi", &[]);
+    assert!(c.contains("s = file->sync();"), "{c}");
+    let c = readable("_ZN5store7discardEPNS_4FileEi", &[]);
+    assert!(c.contains("    delete file;"), "{c}");
+    let c = readable("_ZN5store7discardEPNS_4FileEi", &["KIRE_DELETE_SLOT_OFF"]);
+    assert!(c.contains("*(int64_t*)(file->vptr + 8))(file);"), "{c}");
+}
+
+/// readbe.c (change 1046): a byte shifted into the sign bit of the `int` C
+/// makes of it, then made 64 bits wide with zeros.
+#[test]
+fn a_byte_shifted_into_the_sign_is_unsigned_when_widened() {
+    let run = |off: bool| {
+        let mut c = kire_cmd();
+        c.args(["--decompile=decode", "decompile/readbe.o"]).current_dir(fixtures());
+        if off {
+            c.env("KIRE_PROMOTED_SHIFTS_UNSIGNED", "1");
+        }
+        String::from_utf8_lossy(&c.output().expect("failed to run kire").stdout).into_owned()
+    };
+    let c = run(false);
+    assert!(c.contains("(uint64_t)(uint32_t)((uint8_t)a1[4] << 24)"), "{c}");
+    let c = run(true);
+    assert!(c.contains("(uint64_t)((uint8_t)a1[4] << 24)"), "{c}");
+}
+
+/// readbe.c (change 1046): a shift's count computed as something less a
+/// value, by the bits the machine takes of it.
+#[test]
+fn a_shift_by_less_than_nothing_as_the_machine_does_it() {
+    let run = |f: &str, off: bool| {
+        let mut c = kire_cmd();
+        c.args([&format!("--decompile={f}"), "decompile/readbe.o"]).current_dir(fixtures());
+        if off {
+            c.env("KIRE_NEGATIVE_SHIFT_COUNTS", "1");
+        }
+        String::from_utf8_lossy(&c.output().expect("failed to run kire").stdout).into_owned()
+    };
+    let c = run("strhash", false);
+    assert!(c.contains(" >> 32 - ") && !c.contains(">> -("), "{c}");
+    let c = run("strhash", true);
+    assert!(c.contains(" >> -(") && c.contains(" + 32)"), "{c}");
+    let c = run("rest", false);
+    assert!(c.contains("(uint32_t)a1 >> (-a2 & 31)"), "{c}");
+}
+
+/// Dear ImGui's visit (change 1050): two `float`s in one register, a clone
+/// that takes what a pointer points to, structs copied whole; and each
+/// `float` of a pair or four on its own (change 1051). vec2.cpp, lanes.cpp.
+#[test]
+fn what_imgui_showed() {
+    let dir = std::env::temp_dir().join(format!("kire-imgui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("p.db");
+    let db = db.to_str().unwrap();
+    let unit = |file: &str, off: &str| {
+        let _ = std::fs::remove_file(db);
+        for args in [&["db", db, "add", "--no-deps", file][..], &["db", db, "export-c", file.rsplit('/').next().unwrap()][..]] {
+            let mut c = kire_cmd();
+            c.args(args).current_dir(fixtures());
+            for o in off.split_whitespace() {
+                c.env(o, "1");
+            }
+            let o = c.output().expect("failed to run kire");
+            if args[2] == "export-c" {
+                return String::from_utf8_lossy(&o.stdout).into_owned();
+            }
+        }
+        unreachable!()
+    };
+    let gcc = unit("decompile/vec2.so", "");
+    let clang = unit("decompile/vec2_clang.so", "");
+    let lanes = unit("decompile/lanes.so", "");
+    let arm64 = unit("decompile/lanes_a64.so", "");
+    for (c, file, wants) in [
+        (
+            &gcc,
+            "decompile/vec2.so",
+            &[
+                ("return a / b;", "KIRE_BYTES_DIVIDED_CAST"),
+                ("return a / b;", "KIRE_RETURN_CUT_TWICE"),
+                ("return a / b;", "KIRE_DIV8_ASM"),
+                ("return __rsqrtss(d2);", "KIRE_RSQRTSS_ASM"),
+                ("return *(struct Vec2*)&(double){ constrain(w, a, 1.0f + a) };", "KIRE_FLOAT_TAIL_AS_STRUCT"),
+                // (With change 1051 each `float` on its own: these without.)
+                ("constrain(w, __lo_f32(__vec_f64(xmm0)), ", "KIRE_FLOAT_LANES_OFF KIRE_PAIR_AS_FLOAT_ARG"),
+                ("xmm0 = _mm_move_ss(_mm_sub_ps(xmm0, xmm1), _mm_add_ps(xmm1, xmm0));", "KIRE_FLOAT_LANES_OFF KIRE_MERGE_IN_BLOCK"),
+                ("    l->data[size].x = xmm0_2;\n    l->data[size].y = xmm0_3;", "KIRE_FLOAT_LANES_OFF"),
+                ("out[1].x = (123.0f + xmm0_2) * xmm1_2;", "KIRE_FLOAT_LANES_OFF"),
+                ("return (struct Vec2){0.5f * w->max_w, w->max_h};", "KIRE_FLOAT_LANES_OFF"),
+            ][..],
+        ),
+        (
+            &clang,
+            "decompile/vec2_clang.so",
+            &[
+                ("_mm_move_ss(xmm2, (__lo_f32(xmm1) + 123.0f) * __lo_f32(xmm0))", "KIRE_FLOAT_LANES_OFF KIRE_MERGING_MOVES_OFF"),
+                ("if (min_w > __lo_f32(xmm0)) {\n            xmm0 = _mm_move_ss(xmm0, min_w);", "KIRE_FLOAT_LANES_OFF KIRE_MERGE_IN_BLOCK"),
+                ("if (min_h > xmm0_3) {\n            xmm0_3 = min_h;", "KIRE_FLOAT_LANES_OFF"),
+                ("    want = ret1;\n", "KIRE_SMALL_STRUCT_COPIED_AS_BYTES"),
+                ("s->main_scale = 1.0f;\n    s->tolerance = 0.0f;", "KIRE_FLOAT_BITS_AS_DOUBLE"),
+                ("((uint16_t*)&ranges__full + n * 2 + 9) = rcx;", "KIRE_RENAMED_ARRAY_BYTES"),
+                ("show__demo_data.count += 1;", "KIRE_GLOBAL_NAMED_AS_PARAM"),
+            ][..],
+        ),
+        (
+            &lanes,
+            "decompile/lanes.so",
+            &[
+                ("s->spacing.x = 8.0f;\n    s->spacing.y = 4.0f;", "KIRE_MEMBERS_SET_TOGETHER"),
+                ("put(s, s->area.min, s->area.max);", "KIRE_MEMBER_PASSED_AS_BYTES"),
+                ("out->x = xmm0_3;\n    out->y = xmm0_2;", "KIRE_FLOAT_LANES_OFF"),
+                ("xmm0_2 = xmm1_2 < xmm2_2 ? xmm1_2 : xmm2_2;", "KIRE_FLOAT_LANES_OFF"),
+            ][..],
+        ),
+        (
+            &arm64,
+            "decompile/lanes_a64.so",
+            &[
+                // (Where the two pointers are one, read before.)
+                ("s0_2 = at->x;\n    out->x = at->y;\n    out->y = s0_2;", "KIRE_FLOAT_LANES_OFF"),
+                (" * 0.003921569f;", "KIRE_FLOAT_LANES_OFF"),
+            ][..],
+        ),
+    ] {
+        for (want, off) in wants {
+            // (Those of the pairs together, without change 1051.)
+            let (with, off) = match off.split_once(' ') {
+                Some((lanes, _)) => (&unit(file, lanes), off),
+                None => (c, off),
+            };
+            assert!(with.contains(want), "{want}\n{with}");
+            let c = unit(file, off);
+            assert!(!c.contains(want), "with {off}: {want}\n{c}");
+        }
+    }
+    assert!(gcc.contains("constrain(struct Window* w, float a2, float a3)"), "{gcc}");
+    // (`sincosf` takes the angle in a vector register first.)
+    assert!(gcc.contains("sincosf(a, &var_"), "{gcc}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Change 1052: `va_start(list, fmt)` where the code saves the argument
+/// registers and fills a `va_list` in, or, where that is a pointer, has the
+/// address of the first argument not named. va.c.
+#[test]
+fn a_variable_number_of_arguments() {
+    let run = |file: &str, off: &str| {
+        let mut c = kire_cmd();
+        c.args(["--decompile=say", &format!("decompile/{file}")]).current_dir(fixtures());
+        if !off.is_empty() {
+            c.env(off, "1");
+        }
+        String::from_utf8_lossy(&c.output().expect("failed to run kire").stdout).into_owned()
+    };
+    for (file, start, written) in [
+        ("va.so", "    va_start(list, fmt);\n", "list[0].gp_offset = 8;"),
+        ("va_a64.so", "    va_start(list, fmt);\n", "list.__gr_offs = -56;"),
+        ("va_64.dll", "    va_start(ap, fmt);\n", "&arg_10"),
+        ("va_32", "    va_start(ap, fmt);\n", "&arg_8"),
+    ] {
+        let c = run(file, "");
+        // (Both functions.)
+        assert_eq!(c.matches("va_start(").count(), 2, "{c}");
+        assert!(c.contains(start) && !c.contains(written), "{c}");
+        let c = run(file, "KIRE_VA_START_WRITTEN_OUT");
+        assert!(!c.contains("va_start(") && c.contains(written), "{c}");
+    }
+    // The registers' places and the test of `al` around them gone with it.
+    let c = run("va.so", "");
+    assert!(!c.contains("reg_save_area") && !c.contains("xmm7") && !c.contains("left out)\n}"), "{c}");
+}
+
+/// Change 1053: 32-bit x86's position-independent code. Its data is found
+/// from the code's own address, its arguments are what was pushed for them
+/// and not the stack's padding, and a function of the file's own takes its
+/// first ones in registers. pic.c.
+#[test]
+fn position_independent_32_bit_x86() {
+    let run = |file: &str, f: &str, off: &str| {
+        let mut c = kire_cmd();
+        c.args([&format!("--decompile={f}"), &format!("decompile/{file}")]).current_dir(fixtures());
+        if !off.is_empty() {
+            c.env(off, "1");
+        }
+        String::from_utf8_lossy(&c.output().expect("failed to run kire").stdout).into_owned()
+    };
+    for file in ["pic_gcc.so", "pic_clang.so"] {
+        for (f, want) in [
+            ("say", "return put(level, f) + 1;"),
+            ("named", "names[k]"),
+            ("pick", ": twice;"),
+            ("kind", "    case 2:\n        return calls;"),
+            ("total", "i += step;"),
+            ("both", "total(v, n, 0x200000000, 1)"),
+            ("fail", ", line, what);\n    stop(l, 3);"),
+        ] {
+            let c = run(file, f, "");
+            assert!(c.contains(want) && !c.contains("_GLOBAL_OFFSET_TABLE_") && !c.contains("get_pc_thunk"), "{file} {f}: {c}");
+        }
+    }
+    for (file, f, want, off) in [
+        ("pic_gcc.so", "say", "put(level, f)", "KIRE_PC_THUNK_CALLED"),
+        ("pic_gcc.so", "named", "names[k]", "KIRE_FROM_GOT_KEPT"),
+        ("pic_clang.so", "named", "put(var_1c, var_18)", "KIRE_PUSHED_BEFORE_JOIN_LOST"),
+        ("pic_gcc.so", "both", "total(v, n, 0x200000000, 1)", "KIRE_REG_PARAMS_BESIDE_PAIR"),
+    ] {
+        assert!(run(file, f, "").contains(want));
+        let c = run(file, f, off);
+        assert!(!c.contains(want), "{off}: {c}");
+    }
+}
+
+/// Change 1049, PCRE2's visit: a sparse `switch` compiled as a tree of
+/// comparisons is one again, its loop's first test and all; constants
+/// round in hex, elements and names unsigned already without a cast; an
+/// index below zero, a wrapping count, strings by offsets, slots walked to
+/// a mark. codes.c.
+#[test]
+fn what_pcre2_showed() {
+    let run = |file: &str, f: &str, off: &str| {
+        let mut c = kire_cmd();
+        c.args([&format!("--decompile={f}"), &format!("decompile/{file}")]).current_dir(fixtures());
+        for o in off.split_whitespace() {
+            c.env(o, "1");
+        }
+        String::from_utf8_lossy(&c.output().expect("failed to run kire").stdout).into_owned()
+    };
+    for (f, want, off) in [
+        ("skip", "case 0x80080000: case 0x800e0000: case 0x800f0000: case 0x80160000:", "KIRE_TREE_SWITCH_OFF"),
+        ("skip", "case 0x80010000: case 0x80140000:", "KIRE_TREE_SWITCH_OFF"),
+        ("skip", " & 0xffff0000;", "KIRE_MASK_ABOVE_VALUE"),
+        ("skip", " += lengths[code];", "KIRE_ELEMENT_CAST_TWICE"),
+        ("state", "case '$':", "KIRE_TREE_SWITCH_OFF"),
+        ("below", "return p[(int32_t)(c + c * 2 - k)];", "KIRE_SIGNED_INDEX_ARITH_OFF"),
+    ] {
+        let c = run("codes.so", f, "");
+        assert!(c.contains(want), "{f}: {want}\n{c}");
+        let c = run("codes.so", f, off);
+        assert!(!c.contains(want), "{f} with {off}: {want}\n{c}");
+    }
+    let all = |off: &str| {
+        let mut c = kire_cmd();
+        c.args(["--decompile", "decompile/codes_clang.so"]).current_dir(fixtures()).env(off, "1");
+        String::from_utf8_lossy(&c.output().expect("failed to run kire").stdout).into_owned()
+    };
+    let c = all("KIRE_NOTHING");
+    assert!(c.contains("int32_t var_24[3];") && c.contains("case '}':"), "{c}");
+    assert!(!all("KIRE_WALKED_TO_MARK_OFF").contains("int32_t var_24[3];"));
+    // (Every value the source names, no test left but the `default`'s.)
+    let c = run("codes.so", "skip", "");
+    assert_eq!(c.matches("0x80080000").count(), 1, "{c}");
+    assert!(c.contains("default:") && !c.contains("goto"), "{c}");
+}
+
+/// What MSVC's builds showed at change 1045 (change 1047): winpuns.s,
+/// winarm.s, twosizes.c, epoch.c.
+#[test]
+fn what_msvcs_builds_showed_at_1045() {
+    let run = |file: &str, f: &str, off: &str| {
+        let mut c = kire_cmd();
+        c.args([&format!("--decompile={f}"), &format!("decompile/{file}")]).current_dir(fixtures());
+        for o in off.split_whitespace() {
+            c.env(o, "1");
+        }
+        String::from_utf8_lossy(&c.output().expect("failed to run kire").stdout).into_owned()
+    };
+    for (file, f, want, off) in [
+        ("winpuns.exe", "setexp", "arg_18.f6 = ", "KIRE_HOME_SLOT_PARTS_OFF"),
+        ("winpuns.exe", "special", "arg_8 = __bits_double(0xfff8000000000000);", "KIRE_NAN_BITS_A_NUMBER KIRE_SLOT_PUNS_OFF"),
+        ("winpuns.exe", "special", "= __bits_int64_t(arg_8);", "KIRE_SLOT_PUNS_OFF"),
+        ("winpuns.exe", "kind", "case 0: case 3:", "KIRE_TABLE_SEEDS_SKIP_BLOCK"),
+        ("winarm.exe", "invalid", "if (!__isunordered(a2, a2)) {", "KIRE_A64_FCMP_NAN_OFF"),
+        ("winarm.exe", "less", "return a2 > a1;", "KIRE_A64_FCMP_NAN_OFF"),
+        ("winarm.exe", "loud", "vcvtq_n_f32_s32(vld1q_u32(a2), 31)", "KIRE_VECTOR_FIXED_POINT_OFF"),
+        ("winarm.exe", "owner", "return __readx18qword(8);", "KIRE_X18_A_VARIABLE"),
+        ("winarm.exe", "entry", "while (Beep(440, 100) == 0) {", "KIRE_IMPORT_PAGE_OFF"),
+        ("twosizes.exe", "lock", "s->internal_flags", "KIRE_PDB_LAST_SIZE"),
+        ("twosizes.exe", "lowest", "return *(double*)&real_ninf;", "KIRE_GLOBAL_FLOAT_CONVERTED"),
+        ("epoch.o", "unix_time", "return (a1 - 0x19db1ded53e8000) / ", "KIRE_NEGATIVE_HEX64"),
+    ] {
+        let c = run(file, f, "");
+        assert!(c.contains(want), "{file} {f}: {want}\n{c}");
+        let c = run(file, f, off);
+        assert!(!c.contains(want), "{file} {f} with {off}: {want}\n{c}");
+    }
+    assert!(run("epoch.o", "mix", "").contains("+ 0x9e3779b97f4a7c15"));
+}

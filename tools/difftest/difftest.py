@@ -98,13 +98,22 @@ TLS_BASE = 0x7f00_0000_0000     # fs: the stack protector's canary at fs:0x28
 STACK_TOP = 0x7ff0_0000_0000
 STACK_SIZE = 0x10_0000
 ARG_BASE = 0x6000_0000_0000     # the buffers pointer arguments point to
-ARG_BUF = 0x1000
+# (Their distance a multiple of the usual struct sizes, 24, 40, 48, 56,
+# 72: a compiler divides the difference of two pointers to such by a
+# multiplication that is only right for a multiple, and the decompiled code
+# says what the source does, `(b - a) / 48`. It was 4096. Change 1021.)
+ARG_BUF = 5040
 ARG_BUFS = 16
+# (Whole pages, all of it set before each run: what is past the last buffer
+# was left as the run before had written it, 20 functions of 22,802 differed
+# for it. Change 1024.)
+ARG_SIZE = 0x14000
 HEAP_BASE = 0x6100_0000_0000    # malloc's
 HEAP_SIZE = 0x40_0000
 ZERO_STACK = bytes(0x10_0000)
 CANARY = 0x2f8b_31a4_09c6_d500
 WORD = 8                        # a pointer's size (32-bit ARM: 4)
+LONG_DOUBLE = 8                 # a `long double`'s value (x86-64 System V: 10, on the stack and in st(0))
 MASK = 2 ** 64 - 1
 OBJ_SIZE = 0x100_0000           # room for the recompiled function and its data
 STUBS_SIZE = 0x1000_0000
@@ -231,6 +240,7 @@ class Unit:
         self.records = set()
         self.enums = set()
         self.protos = {}
+        self.named = {}
         for m in re.finditer(r"^typedef\s+(.+?)\s+(\w+)\s*;", text, re.M):
             self.typedefs[m.group(2)] = m.group(1)
         for m in re.finditer(r"^(?:struct|union)\s+(\w+)\s*\{", text, re.M):
@@ -274,10 +284,15 @@ class Unit:
                     params = re.sub(r",\s*int __edx_\s*", "", params, count=1)
                 self.conv.setdefault(name, conv)
             self.protos.setdefault(name, (self.ctype(ret), self.params(params)))
+            # (A variadic one's named parameters.)
+            if re.search(r",\s*\.\.\.\s*$", params):
+                self.named.setdefault(name, self.params(re.sub(r",\s*\.\.\.\s*$", "", params)))
         # A struct returned through memory the caller gives (kire says
         # which, `/* returned in memory: f */`): the hidden pointer before
         # the arguments, and given back, as the calling convention has it.
         self.in_memory = {}
+        # (Those whose C returns the struct itself: `Machine.by_x8`.)
+        self.said_in_memory = set()
         for m in re.finditer(r"^/\* returned in memory: (\w+) (\d+) \*/$", text, re.M):
             p = self.protos.get(m.group(1))
             # (One whose members are known: `flatten`'s.)
@@ -285,6 +300,8 @@ class Unit:
                 # (Declared without its parameters, `T f();`: any after it.)
                 self.protos[m.group(1)] = (CType("p"), None if p[1] is None else [CType("p")] + p[1])
                 self.in_memory[m.group(1)] = int(m.group(2))
+            elif p is not None:
+                self.said_in_memory.add(m.group(1))
 
     def ctype(self, t, depth=0):
         t = t.strip()
@@ -296,8 +313,12 @@ class Unit:
             return CType("v", 0)
         if base == "float":
             return CType("f", 4)
-        if base in ("double", "long double"):
+        if base == "double":
             return CType("f", 8)
+        if base == "long double":
+            c = CType("f", LONG_DOUBLE)
+            c.stack = c.size == 10
+            return c
         # (A list of arguments: the address of one, on the stack.)
         if base in ("va_list", "__gnuc_va_list", "__builtin_va_list"):
             return CType("p")
@@ -307,6 +328,12 @@ class Unit:
             return CType("i", INT_SIZES[base])
         if base == "__m128":
             return CType("a", 16)
+        # (Two results without a type of their own, in rax and rdx, x0 and
+        # x1: as a struct of two. Change 1021.)
+        if base in ("unsigned __int128", "__int128"):
+            c = CType("a", 16)
+            c.fields, c.align = [(0, CType("i")), (8, CType("i"))], 16
+            return c
         if t.startswith("enum") or base in self.enums:
             c = CType("i", 4)
             c.unsigned_enum = base.split()[-1] in self.unsigned_enums
@@ -428,8 +455,12 @@ class Image:
         self.path = path
         f = open(path, "rb")
         self.elf = ELFFile(f)
-        if self.elf["e_machine"] not in ("EM_X86_64", "EM_AARCH64", "EM_ARM"):
-            raise SystemExit(f"{path}: only x86-64, AArch64 and 32-bit ARM ELF for now")
+        if self.elf["e_machine"] not in ("EM_X86_64", "EM_386", "EM_AARCH64", "EM_ARM"):
+            raise SystemExit(f"{path}: only x86-64, 32-bit x86, AArch64 and 32-bit ARM ELF for now")
+        # 32-bit x86 (change 1053), as a PE's: what each function takes off
+        # the stack.
+        self.x32 = self.elf["e_machine"] == "EM_386"
+        self.pops, self.call_pops, self.x8_calls, self.iat, self.dll = {}, {}, {}, {}, {}
         self.arm = self.elf["e_machine"] == "EM_AARCH64"
         self.a32 = self.elf["e_machine"] == "EM_ARM"
         # 32-bit ARM: the functions that are Thumb code (set by setup()).
@@ -475,12 +506,16 @@ class Image:
             struct.pack_into("<I", s[1], a - s[0], v & 0xFFFF_FFFF)
 
     def relocate32(self, dynsym):
-        """32-bit ARM's dynamic relocations (REL: the addend in place)."""
+        """32-bit ARM's and x86's dynamic relocations (REL: the addend in
+        place)."""
+        x86 = {8: 23, 1: 2, 6: 21, 7: 22, 42: 160, 2: 3}
         for sec in self.elf.iter_sections():
             if not isinstance(sec, RelocationSection) or sec.name not in (".rel.dyn", ".rel.plt"):
                 continue
             for r in sec.iter_relocations():
                 t, off = r["r_info_type"], self.base + r["r_offset"]
+                if self.x32:
+                    t = x86.get(t, -t)
                 if t == 23:     # RELATIVE
                     self.put32(off, self.get32(off) + self.base)
                 elif t in (2, 21, 22) and dynsym is not None:   # ABS32, GLOB_DAT, JUMP_SLOT
@@ -499,7 +534,7 @@ class Image:
 
     def relocate(self):
         dynsym = self.elf.get_section_by_name(".dynsym")
-        if self.a32:
+        if self.a32 or self.x32:
             return self.relocate32(dynsym)
         for sec in self.elf.iter_sections():
             if not isinstance(sec, RelocationSection) or sec.name not in (".rela.dyn", ".rela.plt"):
@@ -591,6 +626,7 @@ class PEImage:
         self.iat = {}        # import name -> its slot in the import address table
         self.dll = {}        # import name -> its DLL (lower case)
         self.pops = {}       # 32-bit x86: function address -> what its `ret N` takes (setup())
+        self.x8_calls = {}  # AArch64: a call's return address -> the size of the class it gives through x8 (1043)
         self.call_pops = {}  # 32-bit x86: a call's return address -> what its callee takes (847)
         self._d = d
         if len(dirs) > 1 and dirs[1][0]:
@@ -704,7 +740,8 @@ class Placed:
         layout += bytes(got_at - len(layout))
         got_org = base + got_at
         a32 = elf["e_machine"] == "EM_ARM"
-        if a32:
+        x32 = elf["e_machine"] == "EM_386"
+        if a32 or x32:
             # (Its first word: what GOT-relative offsets start from.)
             layout += bytes(4)
         symtab = elf.get_section_by_name(".symtab")
@@ -725,7 +762,7 @@ class Placed:
             # value in the binary, the stub).
             if n in image.imports:
                 return image.imports[n]
-            if a32 and n == "_GLOBAL_OFFSET_TABLE_":
+            if (a32 or x32) and n == "_GLOBAL_OFFSET_TABLE_":
                 # (Its own GOT's, not the binary's: what the code finds
                 # through it is what this places there.)
                 return got_org
@@ -795,6 +832,9 @@ class Placed:
                     t = 275 if t == 311 else 286
                 arm_reloc(layout, at, t, S, A, P)
                 continue
+            if x32:
+                i386_reloc(layout, at, t, S, P, got_org, got, base)
+                continue
             if t == 1:                                  # 64
                 struct.pack_into("<Q", layout, at, (S + A) & (2 ** 64 - 1))
             elif t in (2, 4):                           # PC32, PLT32
@@ -817,6 +857,30 @@ class Placed:
 
     def readonly(self, a):
         return any(s <= a < e for s, e in self.ro)
+
+
+def i386_reloc(layout, at, t, S, P, got_org, got, base):
+    """One 32-bit x86 ELF relocation (REL: the addend in place)."""
+    if t == 0:                                          # NONE
+        return
+    A = struct.unpack_from("<I", layout, at)[0]
+    if t in (3, 43):                                    # GOT32, GOT32X
+        if S not in got:
+            got[S] = base + len(layout)
+            layout += struct.pack("<I", S & 0xFFFF_FFFF)
+        # (Without a base register the slot's address: `mov eax, [slot]`.)
+        v = got[S] + A - (0 if t == 43 and layout[at - 1] & 0xC7 == 5 else got_org)
+    elif t == 1:                                        # 32
+        v = S + A
+    elif t in (2, 4):                                   # PC32, PLT32
+        v = S + A - P
+    elif t == 9:                                        # GOTOFF
+        v = S + A - got_org
+    elif t == 10:                                       # GOTPC
+        v = got_org + A - P
+    else:
+        raise ValueError(f"32-bit x86 relocation type {t}")
+    struct.pack_into("<I", layout, at, v & 0xFFFF_FFFF)
 
 
 def arm32_reloc(layout, at, t, S, P, got_org):
@@ -1333,6 +1397,13 @@ class Machine:
                     continue
             if a in getattr(image, "guard_helpers", ()):
                 continue
+            # (Position-independent code's `mov ebx, [esp]; ret`, its own
+            # address: run as it is. Change 1053.)
+            if self.x32 and not image.win and image.seg_of(a):
+                seg = image.seg_of(a)
+                b = bytes(seg[1][a - seg[0]:a - seg[0] + 4])
+                if len(b) == 4 and b[0] == 0x8B and b[1] & 0xC7 == 4 and b[2:] == b"\x24\xc3":
+                    continue
             if image.seg_of(a) and image.seg_of(a)[3]:
                 seg = image.seg_of(a)
                 n = max(2, min(len(self.trap), nxt.get(a, a + 16) - a)) if self.a32 else len(self.trap)
@@ -1363,7 +1434,7 @@ class Machine:
         self.uc.mem_map(STACK_TOP - STACK_SIZE, STACK_SIZE, UC_PROT_ALL)
         # (Data, not code: a function pointer read from random bytes is
         # called as a stand-in, not run; see on_fetch.)
-        self.uc.mem_map(ARG_BASE, ARG_BUF * ARG_BUFS, UC_PROT_READ | UC_PROT_WRITE)
+        self.uc.mem_map(ARG_BASE, ARG_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         self.uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         if self.a32:
             self.uc.reg_write(A32.UC_ARM_REG_C13_C0_3, TLS_BASE + 0x8000)
@@ -1378,6 +1449,9 @@ class Machine:
             self.uc.mem_write(TLS_BASE, gdt)
             self.uc.reg_write(X86.UC_X86_REG_GDTR, (0, TLS_BASE, len(gdt) - 1, 0))
             self.uc.reg_write(X86.UC_X86_REG_FS, 1 << 3)
+            if not image.win:
+                # (Linux has it in gs: `gs:0x14`, the stack protector's.)
+                self.uc.reg_write(X86.UC_X86_REG_GS, 1 << 3)
             self.uc.reg_write(X86.UC_X86_REG_SS, 2 << 3)
         else:
             self.uc.reg_write(UC_X86_REG_FS_BASE, TLS_BASE + 0x8000)
@@ -1419,11 +1493,13 @@ class Machine:
         for a, b in spans:
             self.uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write, begin=a, end=b - 1)
         self.protos = {}
+        self.named = {}
         self.conv = {}              # name -> 32-bit x86 calling convention the C declares
         self.decorated = {}         # import -> stdcall's bytes, from its import library's name
         self.api_pops = {}          # import -> stdcall's bytes, from Kire's table (manifest)
         self.noreturn = set()
         self.in_memory = {}         # name -> the size of the struct it returns through memory
+        self.by_x8, self.own_x8, self.own_size = set(), False, 0
         self.places = {}            # name -> where the struct it returns comes back
         self.structs = []           # the structs passed by address in this run: (address, bytes)
         self.placed = None
@@ -1476,6 +1552,24 @@ class Machine:
         except UcError:
             return None
         return b.split(b"\0")[0]
+
+    def whole_cstr(self, a, unit=1, most=0x10000):
+        """The string at `a`, of `unit` bytes a character: read page by
+        page, since the memory there is may end before `most` bytes (a
+        `strlen` of what starts in the last 64 KB of the test's memory had
+        been 0, where the loop a compiler writes in its place counts;
+        change 1026). None when the memory ends before the string does."""
+        out = b""
+        while len(out) < most:
+            n = min(0x1000 - ((a + len(out)) & 0xFFF), most - len(out))
+            try:
+                out += bytes(self.uc.mem_read(a + len(out), n))
+            except UcError:
+                return None
+            for i in range(max(0, len(out) - n - unit) // unit * unit, len(out) - unit + 1, unit):
+                if out[i:i + unit] == bytes(unit):
+                    return out[:i]
+        return out
 
     def norm(self, v, kind="p"):
         """A value as it compares: pointers to the stack or to constant
@@ -1576,6 +1670,15 @@ class Machine:
                 # (On the stack: a struct's words compared, others as
                 # before: not read.)
                 raw = None
+                if p.size == 10:
+                    words += words & 1
+                    try:
+                        raw = int.from_bytes(bytes(self.uc.mem_read(sp + 8 + 8 * words, 10)), "little")
+                    except UcError:
+                        pass
+                    words += 2
+                    out.append(raw)
+                    continue
                 if p.of is not None:
                     try:
                         raw = int.from_bytes(bytes(self.uc.mem_read(sp + (0 if self.arm else 8) + 8 * words, 8)), "little")
@@ -1586,12 +1689,14 @@ class Machine:
                 continue
             if p.kind == "f":
                 raw = self.arg_raw(k, p, ints, floats)
+                words += not self.win and floats >= 8
                 if raw is not None:
                     raw = int.from_bytes((raw & ((1 << 128) - 1)).to_bytes(16, "little")[:p.size], "little")
                 floats += 1
                 out.append(self.arg_value(p, raw) if p.of is not None and raw is not None else raw)
             else:
                 v = self.arg_raw(k, p, ints, floats)
+                words += not self.win and ints >= (8 if self.arm else 6)
                 ints += 1
                 if v is None:
                     out.append(None)
@@ -1609,6 +1714,10 @@ class Machine:
                     return field_values(self, p.of, bytes(self.uc.mem_read(v, p.of.size)))
                 except UcError:
                     return "struct"
+            # (A struct of nothing, `std::forward_iterator_tag`: AArch64
+            # passes one in a register nobody sets. Change 1031.)
+            if p.of.fields == []:
+                return ()
             # (A register never set: 0, as below.)
             if v & 0xFFFF_FFFF == FILL & 0xFFFF_FFFF:
                 return 0
@@ -1948,8 +2057,15 @@ class Machine:
                 if a[2] < 0x10_0000:
                     uc.mem_write(a[0], bytes(uc.mem_read(a[1], a[2])))
                 return (a[0] + a[2]) & MASK
+            # (`strncpy(d, s, n)` gives `d`, which GCC goes on with: Dear
+            # ImGui's `ImGuiTextFilter::ImGuiTextFilter`. Change 1050.)
+            if name in ("strncpy", "__strncpy_chk"):
+                if a[2] < 0x10_0000:
+                    t = self.whole_cstr(a[1], 1, a[2]) or b""
+                    uc.mem_write(a[0], t[:a[2]].ljust(a[2], b"\0"))
+                return a[0]
             if name in ("strcpy", "__strcpy_chk", "stpcpy", "__stpcpy_chk"):
-                t = self.read_cstr(a[1], 0x10000)
+                t = self.whole_cstr(a[1])
                 n = 0 if t is None else len(t)
                 if t is not None:
                     uc.mem_write(a[0], bytes(uc.mem_read(a[1], n + 1)))
@@ -1958,15 +2074,32 @@ class Machine:
                 if a[2] < 0x10_0000:
                     uc.mem_write(a[0], bytes([a[1] & 0xFF]) * a[2])
                 return a[0]
-            if name == "strlen":
-                s = self.read_cstr(a[0], 0x10000)
-                return len(s) if s is not None else 0
-            if name in ("strcmp", "strncmp", "memcmp"):
-                n = a[2] if name != "strcmp" else 0x10000
-                x = bytes(uc.mem_read(a[0], min(n, 0x10000)))
-                y = bytes(uc.mem_read(a[1], min(n, 0x10000)))
-                if name != "memcmp":
-                    x, y = x.split(b"\0")[0], y.split(b"\0")[0]
+            if name in ("strlen", "wcslen"):
+                unit = 1 if name == "strlen" else 2 if self.win else 4
+                t = self.whole_cstr(a[0], unit)
+                if t is None:
+                    # (The real one runs off the memory there is.)
+                    self.result = ("fault", self.norm(a[0]))
+                    return 0
+                return len(t) // unit
+            if name in ("strcmp", "strncmp"):
+                n = a[2] if name == "strncmp" else 0x10000
+                x, y = (self.whole_cstr(p, 1, min(n, 0x10000)) for p in a[:2])
+                if x is None or y is None:
+                    self.result = ("fault", self.norm(a[0]))
+                    return 0
+                return ((x > y) - (x < y)) & 0xFFFF_FFFF
+            # (`strchr("rwa", c)` is `memchr("rwa", c, 4)` to GCC.)
+            if name in ("strchr", "memchr"):
+                t = self.whole_cstr(a[0]) if name == "strchr" else bytes(uc.mem_read(a[0], min(a[2], 0x10000)))
+                if t is None:
+                    self.result = ("fault", self.norm(a[0]))
+                    return 0
+                at = (t + b"\0" if name == "strchr" else t).find(bytes([a[1] & 0xFF]))
+                return 0 if at < 0 else a[0] + at
+            if name in ("memcmp", "bcmp"):
+                x = bytes(uc.mem_read(a[0], min(a[2], 0x10000)))
+                y = bytes(uc.mem_read(a[1], min(a[2], 0x10000)))
                 # (An `int`: the 32 bits, the rest 0 as the C library's
                 # `sub eax, ecx` leaves them, not -1 in all 64.)
                 return ((x > y) - (x < y)) & 0xFFFF_FFFF
@@ -2014,6 +2147,17 @@ class Machine:
                     self.uc.mem_write(self.uc.reg_read(self.int_regs[0]), p.to_bytes(WORD, "little"))
             except UcError:
                 pass
+            return
+        # (`sincosf(x, &s, &c)`: both.)
+        if n in ("sincos", "sincosf") and not self.x32 and not self.win:
+            size, f = (4, "f") if n == "sincosf" else (8, "d")
+            e = ">" if getattr(self, "big", False) else "<"
+            for k in (0, 1):
+                seed = zlib.crc32(repr((name, self.order(), k)).encode())
+                try:
+                    self.uc.mem_write(self.uc.reg_read(self.int_regs[k]), struct.pack(e + f, (seed % 2000) / 1000 - 1))
+                except UcError:
+                    pass
             return
         if kind is None:
             return
@@ -2073,7 +2217,7 @@ class Machine:
         def writable(a):
             # (The stack, the arguments' buffers or the heap: not a global,
             # a `FILE` or an object of the program's, given to `fprintf`.)
-            return (STACK_TOP - STACK_SIZE <= a < STACK_TOP or ARG_BASE <= a < ARG_BASE + ARG_BUF * ARG_BUFS
+            return (STACK_TOP - STACK_SIZE <= a < STACK_TOP or ARG_BASE <= a < ARG_BASE + ARG_SIZE
                     or HEAP_BASE <= a < HEAP_BASE + HEAP_SIZE)
         if not writable(words[0]):
             return
@@ -2353,7 +2497,27 @@ class Machine:
             # (Windows on ARM64: the stack protector's check, Control
             # Flow Guard's, and the stack probe, x15 sixteenths, every
             # register kept: back to x30.)
+            # (The cookie is kept in 16 bytes the first takes below the
+            # frame and the second gives back: without them the frame's
+            # last slot was x30's. Change 1026.)
+            move = {"__security_push_cookie": -16, "__security_pop_cookie": 16}.get(name, 0)
+            if move:
+                uc.reg_write(self.REG_SP, uc.reg_read(self.REG_SP) + move)
             uc.reg_write(self.REG_PC, uc.reg_read(A64.UC_ARM64_REG_X30))
+            return
+        if self.arm and self.win and name in ("_InterlockedIncrement", "_InterlockedDecrement"):
+            # (Functions in MSVC's ARM64 library, which the compiler makes
+            # itself where the C calls them: what they do, and no call.
+            # Change 1047.)
+            at = uc.reg_read(A64.UC_ARM64_REG_X0)
+            try:
+                v = struct.unpack("<I", uc.mem_read(at, 4))[0] + (1 if name.endswith("Increment") else -1)
+                uc.mem_write(at, struct.pack("<I", v & 0xFFFF_FFFF))
+            except UcError:
+                self.result = ("fault", self.norm(at))
+                uc.emu_stop()
+                return
+            self.ret_to_caller(v & 0xFFFF_FFFF)
             return
         if name in ("__security_check_cookie", "_guard_check_icall", "_guard_check_icall_nop") and self.x86:
             sp = uc.reg_read(UC_X86_REG_RSP)
@@ -2478,6 +2642,8 @@ class Machine:
                 # A struct whose members are known: made member by member,
                 # in its registers or where the hidden pointer points.
                 c, places = proto[0], self.places[name]
+                if self.running_binary and name in self.by_x8:
+                    places = "memory"
                 data = made_struct(c, (name, self.order(), args), self.trial)
                 if places == "memory":
                     if self.x32:
@@ -2529,7 +2695,7 @@ class Machine:
                 f = float(v % 1000) / 8
                 bits = struct.unpack("<Q", struct.pack("<d", f))[0] if proto[0].size == 8 else \
                     struct.unpack("<I", struct.pack("<f", f))[0]
-                if self.x32:
+                if self.x32 or proto[0].size == 10:
                     fret = f
                 else:
                     self.uc.reg_write(self.REG_FRET, bits)
@@ -2554,6 +2720,8 @@ class Machine:
                 self.uc.reg_write(X86.UC_X86_REG_EDX, zlib.crc32(repr((name, self.order(), "high")).encode()))
         else:
             self.ret_to_caller(v, at in self.image.stub_names)
+            if fret is not None:
+                self.push_st0(fret)
         for r, x in (self.extra or {}).items():
             self.uc.reg_write(r, x)
         self.extra = {}
@@ -2609,6 +2777,14 @@ class Machine:
         manifest's `pops`), whatever the C declares; an import from a
         DLL that isn't the C runtime's stdcall's arguments (the number
         its import library's name says, or the prototype's)."""
+        # (An ELF file's own function that takes arguments in ecx and edx and
+        # leaves the stack to its caller, clang's for static ones: C has no
+        # such convention, and `fastcall`'s takes them off. The C's own calls
+        # as the C declares. Change 1053.)
+        if not self.image.win and conv in ("fastcall", "thiscall") and params is not None \
+                and at not in self.image.stub_names and not getattr(self, "running_binary", False):
+            n = sum(8 if p.size == 8 else 4 for p in params)
+            return max(0, n - (8 if conv == "fastcall" else 4))
         if at in self.image.pops:
             return self.image.pops[at]
         if at not in self.image.stub_names:
@@ -2749,7 +2925,7 @@ class Machine:
 
     def struct_result(self, c, binary):
         """The struct a function returned: its members."""
-        places = result_places(c, self)
+        places = "memory" if binary and self.own_x8 else result_places(c, self)
         if places == "memory":
             at = STACK_TOP - STRUCTS_AT
             data = bytes(self.uc.mem_read(at, c.size))
@@ -2833,11 +3009,21 @@ class Machine:
         stack_args = []
         for a, data in self.structs:
             uc.mem_write(a, data)
+        if binary and self.own_x8:
+            # (0, as the stack where the C keeps its own: read before it
+            # is set where a constructor is a stand-in.)
+            uc.mem_write(STACK_TOP - STRUCTS_AT, bytes(self.own_size))
+            uc.reg_write(A64.UC_ARM64_REG_X8, STACK_TOP - STRUCTS_AT)
         for k, (p, v) in enumerate(zip(params, inputs) if not self.a32 and not self.x32 else []):
             if p.x8:
                 uc.reg_write(A64.UC_ARM64_REG_X8, v)
                 continue
             if p.stack and not (self.win and not self.arm):
+                if p.size == 10:
+                    # (A `long double`: sixteen bytes, at a multiple of
+                    # sixteen.)
+                    stack_args += [0] * (len(stack_args) & 1) + [v & MASK, v >> 64]
+                    continue
                 stack_args.append(v)
                 continue
             if self.arm:
@@ -2865,13 +3051,19 @@ class Machine:
                 ints += 1
             else:
                 stack_args.append(v)
+        if binary and self.arm:
+            for r, v in getattr(self, "frame", None) or []:
+                uc.reg_write(getattr(A64, f"UC_ARM64_REG_X{r}"), v & MASK)
         # (Windows: after the 32 bytes the callee may keep its register
         # arguments in.)
         first = rsp + (0 if self.arm else 0x28 if self.win else 8)
         for i, v in enumerate(stack_args):
             uc.mem_write(first + 8 * i, struct.pack("<Q", v & 0xFFFF_FFFF_FFFF_FFFF))
-        if not self.a32 and not self.x32:
-            uc.reg_write(self.REG_RET, 0)
+        # (x86-64: `al`, the count of a variadic call's vector registers.
+        # Not AArch64, whose x0 is the first argument too: every function
+        # had run with a null one until change 1026.)
+        if not self.a32 and not self.x32 and not self.arm:
+            uc.reg_write(self.REG_RET, getattr(self, "vectors", 0))
         start = entry
         while True:
             self.fetched = None
@@ -2929,10 +3121,32 @@ class Machine:
                         self.pops_unknown = True
                 except UcError:
                     pass
-            self.ret_to_caller(zlib.crc32(repr((name, self.order())).encode()), pops=pops)
+            # (Its low byte 0 or 1, as a `bool` is: a method giving one,
+            # whose result a C++ program stores as the byte it is and C as
+            # whether it is anything; and the second register of a pair of
+            # results as made up as the first. Change 1042.)
+            v = zlib.crc32(repr((name, self.order())).encode())
+            # (AArch64: a small class the binary's callee puts where x8
+            # says, and C's gives in x0 and x1: the same bytes there.
+            # Change 1043.)
+            if binary and self.arm and self.image.x8_calls:
+                n = self.image.x8_calls.get(uc.reg_read(A64.UC_ARM64_REG_X30))
+                if n:
+                    w = zlib.crc32(repr((name, self.order(), "second")).encode())
+                    try:
+                        uc.mem_write(uc.reg_read(A64.UC_ARM64_REG_X8), struct.pack("<QQ", v & ~0xFE, w)[:n])
+                    except UcError:
+                        pass
+            self.ret_to_caller(v & ~0xFE, pops=pops)
+            if not self.a32 and not self.x32 and not self.win:
+                uc.reg_write(A64.UC_ARM64_REG_X1 if self.arm else UC_X86_REG_RDX,
+                             zlib.crc32(repr((name, self.order(), "second")).encode()))
             start = self.at_pc()
         if self.done:
-            if ret.kind == "f" and self.x32:
+            if ret.kind == "f" and ret.size == 10:
+                f = self.st0()
+                self.result = ("return", "unset" if f is None else repr(f))
+            elif ret.kind == "f" and self.x32:
                 # (st(0), as the declared type's bits.)
                 f = self.st0()
                 if f is None:
@@ -2979,7 +3193,7 @@ class Machine:
         mem = []
         for a, data in self.writable:
             mem.append((a, bytes(uc.mem_read(a, len(data)))))
-        mem.append((ARG_BASE, bytes(uc.mem_read(ARG_BASE, ARG_BUF * ARG_BUFS))))
+        mem.append((ARG_BASE, bytes(uc.mem_read(ARG_BASE, ARG_SIZE))))
         mem.append((HEAP_BASE, bytes(uc.mem_read(HEAP_BASE, 0x10000))))
         return self.result, list(self.calls), mem, set(self.freed)
 
@@ -2990,8 +3204,8 @@ MEM_FUNCS = {"memset", "memcpy", "memmove", "__memset_chk", "__memcpy_chk", "__m
              # (And what only reads memory, done for real here: a compiler
              # moves `strlen(p)` after another call, the result being the
              # same, AArch64 Lua's `luaL_addgsub`.)
-             "strlen", "strcmp", "strncmp", "memcmp",
-             "mempcpy", "__mempcpy_chk", "strcpy", "__strcpy_chk", "stpcpy", "__stpcpy_chk"}
+             "strlen", "wcslen", "strcmp", "strncmp", "memcmp", "bcmp", "strchr", "memchr",
+             "mempcpy", "__mempcpy_chk", "strcpy", "__strcpy_chk", "stpcpy", "__stpcpy_chk", "strncpy", "__strncpy_chk"}
 
 
 # 32-bit ARM's run-time helpers (`Machine.aeabi`): what a compiler calls
@@ -3158,7 +3372,7 @@ def ctype_tables():
     return bytes(b), bytes(lo), bytes(up)
 
 
-LIBC_NAMES = {"memcpy", "memmove", "memset", "strcpy", "strlen", "strcmp", "strncmp", "memcmp", "malloc", "calloc",
+LIBC_NAMES = {"memcpy", "memmove", "memset", "strcpy", "strlen", "wcslen", "strcmp", "strncmp", "memcmp", "bcmp", "strchr", "memchr", "malloc", "calloc",
               "realloc", "free"}
 
 
@@ -3430,6 +3644,9 @@ def flatten(ret, params, m):
             out += got[0]
             ints, floats = got[1], got[2]
             continue
+        if p.size == 10:
+            out.append(p)
+            continue
         q = copy.copy(p)
         if p.kind == "f":
             q.stack = floats < 1
@@ -3571,6 +3788,10 @@ FILL = 0x5a5a_5a5a_5a5a_5a5a
 SAME_CALLS = [{"printf", "puts", "putchar"}, {"fprintf", "fputs", "fwrite", "fputc", "putc"}]
 
 
+# The struct a function returns through memory: where, and its size.
+RETURNED = (0, 0)
+
+
 def same_call(x, y):
     """Two recorded calls the same: an argument the binary never set
     (still the value every register starts with: a parameter the callee's
@@ -3582,19 +3803,40 @@ def same_call(x, y):
         return True
     if x is None or y is None or x[0] != y[0] or not isinstance(x[1], list) or not isinstance(y[1], list):
         return False
+    # (The place of the struct the function returns through memory, which
+    # the binary has a callee fill or read: a variable's in the C, which
+    # returns a copy. Change 1016, `DIFFTEST_RETURNED_AS_MEMORY`.)
+    at, n = RETURNED
     return len(x[1]) == len(y[1]) and all(
-        u == v or (isinstance(u, int) and u in (FILL, FILL & 0xFFFF_FFFF)) for u, v in zip(x[1], y[1]))
+        u == v or (isinstance(u, int) and (u in (FILL, FILL & 0xFFFF_FFFF) or v == "stack" and at <= u < at + n))
+        for u, v in zip(x[1], y[1]))
 
 
 def same_calls(a, b):
     return len(a) == len(b) and all(same_call(x, y) for x, y in zip(a, b))
 
 
-def memory_diff(m, a, b, freed=()):
+def returned_alike(at, size, was, x, y, base):
+    """A word of a struct returned through memory (`x`
+    the binary's, `y` the C's, which returns a copy of a variable): the
+    bytes the binary left as they `was` aren't set, and what it points to
+    inside itself (a short `std::string`'s text) is inside the variable.
+    Change 1016, `DIFFTEST_RETURNED_AS_MEMORY`: compared as any memory."""
+    if all(p == q or p == w for p, q, w in zip(x, y, was)):
+        return True
+    vx, vy = (int.from_bytes(v, "little") for v in (x, y))
+    if not (at <= vx <= at + size and STACK_TOP - 0x100000 <= vy < STACK_TOP):
+        return False
+    base.add(vy - (vx - at))
+    return len(base) == 1
+
+
+def memory_diff(m, a, b, freed=(), returned=None, ended=False):
     """The first word that differs between two memories (after the same
     run), pointers to the same string counting as the same; not in what
     was freed (from the pointer to the end of its page)."""
     gone = [(p, (p | 0xFFF) + 1) for p in freed]
+    base = set()
     for (addr, x), (_, y) in zip(a, b):
         if x == y:
             continue
@@ -3602,6 +3844,14 @@ def memory_diff(m, a, b, freed=()):
             if any(lo <= addr + i < hi for lo, hi in gone):
                 continue
             if x[i:i + WORD] != y[i:i + WORD]:
+                if returned and returned[0] <= addr + i < returned[0] + returned[1]:
+                    # (Not come to the copy, after a call that doesn't
+                    # return: what it held so far.)
+                    if ended:
+                        continue
+                    o = addr + i - ARG_BASE
+                    if returned_alike(*returned, m.arg_mem[o:o + WORD], x[i:i + WORD], y[i:i + WORD], base):
+                        continue
                 vx, vy = struct.unpack("<QQ" if WORD == 8 else "<II", x[i:i + WORD] + y[i:i + WORD])
                 if m.norm(vx) == m.norm(vy) and not isinstance(m.norm(vx), int):
                     continue
@@ -3609,8 +3859,11 @@ def memory_diff(m, a, b, freed=()):
     return None
 
 
-def inputs_for(params, rng, trial, structs=None):
-    """One set of arguments: the first runs with simple values."""
+def inputs_for(params, rng, trial, structs=None, first=0):
+    """One set of arguments: the first runs with simple values. `first`:
+    the number of the first, by which a pointer has a buffer of its own (a
+    struct's members had the first arguments', the place of the result
+    among them: change 1016)."""
     out = []
     given = {}
     for k, p in enumerate(params):
@@ -3623,7 +3876,7 @@ def inputs_for(params, rng, trial, structs=None):
                 out.append(at)
                 continue
             if p.arg not in given:
-                values = inputs_for([f for _, f in p.of.fields], rng, trial)
+                values = inputs_for([f for _, f in p.of.fields], rng, trial, None, k)
                 given[p.arg] = struct_bytes(p.of, lambda i, _, v=values: v[i])
             if p.points:
                 structs.append((at, given[p.arg]))
@@ -3632,9 +3885,13 @@ def inputs_for(params, rng, trial, structs=None):
                 out.append(int.from_bytes(given[p.arg][p.at:p.at + p.size], "little"))
             continue
         if p.kind == "p":
-            out.append(ARG_BASE + ARG_BUF * (k % ARG_BUFS) + 0x100)
+            out.append(ARG_BASE + ARG_BUF * ((first + k) % ARG_BUFS) + 0x100)
         elif p.kind == "f":
             x = [0.0, 1.0, -2.5, 3.75e10][trial] if trial < 4 else rng.uniform(-1e6, 1e6)
+            if p.size == 10:
+                m, e = to_x87(x)
+                out.append(m | e << 64)
+                continue
             bits = struct.unpack("<Q", struct.pack("<d", x))[0] if p.size == 8 else \
                 struct.unpack("<I", struct.pack("<f", x))[0]
             out.append(bits)
@@ -3671,7 +3928,7 @@ def arg_memory(rng, density=0.3):
     """The buffers: random bytes, a share of the words (`density`)
     pointers to (the middle of) another buffer, some zeros and small
     numbers."""
-    b = bytearray(rng.randbytes(ARG_BUF * ARG_BUFS))
+    b = bytearray(rng.randbytes(ARG_SIZE))
     rest = 1.0 - density
     w = "<Q" if WORD == 8 else "<I"
     for i in range(0, len(b), WORD):
@@ -3697,7 +3954,7 @@ def fault_kind(x):
         return "at " + str(x)[:20]
     if x < 0x10000:
         return "near null"
-    if ARG_BASE <= x < ARG_BASE + ARG_BUF * ARG_BUFS + 0x10000:
+    if ARG_BASE <= x < ARG_BASE + ARG_SIZE + 0x10000:
         return "past the argument buffers"
     if HEAP_BASE <= x < HEAP_BASE + 0x20000:
         return "in the heap"
@@ -3773,6 +4030,7 @@ def runs_off_the_end(m, f, run_at, inputs, params, ret, conv):
 
 def test_function(m, man_dir, f, symbols, trials, seed):
     """Run one function both ways: (verdict, details)."""
+    global RETURNED
     # Kept as assembly (kire's `export-c --asm`: the C would hold an
     # instruction it doesn't translate): counted apart, not run (the
     # assembly is the binary's own code). DIFFTEST_ASM_RUN runs its C.
@@ -3797,12 +4055,29 @@ def test_function(m, man_dir, f, symbols, trials, seed):
     obj = os.path.join(man_dir, f["object"])
     src = open(os.path.join(man_dir, f["source"]), encoding="utf-8", errors="replace").read()
     unit = Unit(src)
+    # (AArch64: the hidden pointer is in x8, not the first argument's
+    # register, and doesn't come back: change 1016, the same switch.)
+    if m.arm and not os.environ.get("DIFFTEST_RETURNED_AS_MEMORY"):
+        for n in unit.in_memory:
+            r, ps = unit.protos[n]
+            if ps:
+                ps[0].x8 = True
+            if n == f["cname"]:
+                unit.protos[n] = (CType("v", 0), ps)
     proto = unit.protos.get(f["cname"])
     if proto is None:
         return "skipped", "no prototype in its C"
     ret, params = proto
+    m.vectors = 0
     if params is None:
-        return "skipped", "variadic"
+        # (Where the C says `va_start`: with three numbers and two doubles
+        # after the named ones; on Windows and 32-bit x86 four numbers.
+        # Change 1052.)
+        named = unit.named.get(f["cname"])
+        if named is None or not re.search(r"^\s+va_start\(", src, re.M) or m.a32 or os.environ.get("DIFFTEST_VARIADIC_SKIPPED"):
+            return "skipped", "variadic"
+        m.vectors = 2
+        params = named + [CType("i", 4 if m.x32 else 8) for _ in range(4)] if m.win or m.x32 else named + [CType("i", 8), CType("f", 8), CType("i", 8), CType("i", 8), CType("f", 8)]
     if any(p.kind == "a" for p in params) or ret.kind == "a":
         flat = None if os.environ.get("DIFFTEST_STRUCTS_SKIPPED") else flatten(ret, params, m)
         if flat is None:
@@ -3836,6 +4111,12 @@ def test_function(m, man_dir, f, symbols, trials, seed):
                     m.protos[n] = (r, None if ps is None else flat[0])
                     m.places[n] = flat[1]
     m.in_memory = dict(unit.in_memory)
+    # (A class of up to 16 bytes with a destructor, 7-Zip's `AString`:
+    # through x8 in the binary; the C, which has no way to say so, returns
+    # it in registers. Each side as it does. Change 1031.)
+    m.by_x8 = {n for n in unit.said_in_memory if m.arm and m.places.get(n) not in (None, "memory")}
+    m.own_x8 = f["cname"] in m.by_x8
+    m.own_size = ret.size
     m.conv = unit.conv
     m.noreturn = unit.noreturn
     conv = unit.conv.get(f["cname"])
@@ -3877,6 +4158,18 @@ def test_function(m, man_dir, f, symbols, trials, seed):
             m.arg_mem = arg_memory_for(seed, t)
             m.structs = []
             inputs = inputs_for(params, rng, t, m.structs)
+            # (ARM64 Windows: a funclet finds its function's variables
+            # through registers, `x26 + 0x1978`, which its C works out from
+            # its second argument: that one such that the first of them
+            # points into a buffer. Change 1063.)
+            m.frame = f.get("frame") or []
+            if m.frame:
+                at = ARG_BASE + ARG_BUF * (t % ARG_BUFS) + 0x100 - m.frame[0][1]
+                if len(inputs) > 1:
+                    inputs[1] = at
+                m.frame = [(r, at + off) for r, off in m.frame]
+            n = unit.in_memory.get(f["cname"])
+            RETURNED = (inputs[0], n) if n and not os.environ.get("DIFFTEST_RETURNED_AS_MEMORY") else (0, 0)
             a = m.run(run_at, inputs, params, ret, conv, binary=True)
             a_pops_unknown = m.pops_unknown
             b = m.run(placed.entry, inputs, params, ret, conv)
@@ -3943,7 +4236,7 @@ def test_function(m, man_dir, f, symbols, trials, seed):
                 # (Up to a fault, the memory written isn't compared: a store
                 # before the faulting load in one and after it in the other
                 # is the same code, the order free where they don't overlap.)
-                d = memory_diff(m, a[2], b[2], a[3] | b[3])
+                d = memory_diff(m, a[2], b[2], a[3] | b[3], RETURNED[1] and RETURNED, ends == ("noreturn", "noreturn"))
                 if d:
                     where = d[0] - m.image.base if d[0] < OBJ_BASE else d[0]
                     diff = f"memory at {where:#x}: binary {d[1]:#x}, recompiled {d[2]:#x}"
@@ -3991,15 +4284,17 @@ def setup(man):
     """The machine for the manifest's binary (and where the recompiled
     code and the stubs go): in the main process and in each worker."""
     global OBJ_BASE, STUB_BASE, SENTINEL, IMAGE_BASE, TLS_BASE, STACK_TOP, ARG_BASE, HEAP_BASE, WORD, MASK
-    global OBJ_SIZE, STUBS_SIZE
+    global OBJ_SIZE, STUBS_SIZE, LONG_DOUBLE
     arm = man["arch"] == "aarch64" and man["format"].startswith(("elf", "pei-aarch64"))
     a32 = man["arch"] == "arm" and man["format"].startswith("elf32-little")
-    x32 = man["arch"] == "x86" and man["format"] == "pei-i386"
+    x32 = man["arch"] == "x86" and man["format"] in ("pei-i386", "elf32-i386")
     if not arm and not a32 and not x32 and (man["arch"] != "x86_64"
                                             or not man["format"].startswith(("elf", "pei-x86-64"))):
-        sys.exit(f"{man['binary']}: {man['format']} {man['arch']}: only x86-64 ELF and PE, 32-bit x86 PE, "
+        sys.exit(f"{man['binary']}: {man['format']} {man['arch']}: only x86-64 and 32-bit x86 ELF and PE, "
                  "AArch64 ELF and PE, and 32-bit ARM ELF, for now")
-    if a32:
+    if man["arch"] == "x86_64" and man["format"].startswith("elf"):
+        LONG_DOUBLE = 10
+    if a32 or x32 and man["format"].startswith("elf"):
         # A 32-bit address space: everything below 4 GB, the recompiled
         # code and the stubs within a Thumb `bl`'s reach (16 MB) of the
         # binary.
@@ -4069,12 +4364,31 @@ def setup(man):
             image.call_pops = {int(a): n for a, n in man.get("call_pops", {}).items()}
     else:
         image = Image(man["binary"])
+        if image.x32:
+            image.pops = {int(a) + image.base: n for a, n in man.get("pops", {}).items()}
+            image.call_pops = {int(a) + image.base: n for a, n in man.get("call_pops", {}).items()}
         if image.a32:
             image.thumb = {image.base + a for a in man.get("thumb", [])}
+    image.x8_calls = {image.base + int(a): n for a, n in man.get("x8_calls", {}).items()}
     symbols = man["symbols"]
     names = {}
     for n, addr in symbols.items():
-        names.setdefault(addr, n)
+        # (The name the C declares it by, `join`, not `_Z4joinRK3StrPKc`,
+        # which no prototype is found under: its arguments weren't
+        # compared, nor a struct it returns made. Change 1031.)
+        if addr not in names or names[addr].startswith("_Z") and not n.startswith("_"):
+            names[addr] = n
+    # (A function's own name before another at its address: MSVC's ARM64
+    # library has a label `ReverseBytePos` where `__security_push_cookie`
+    # is, which wasn't known for it: every function whose recompiled code
+    # has a cookie, and whose binary's hasn't, differed. Change 1047.)
+    for f in man["functions"]:
+        n = f.get("cname")
+        if n and symbols.get(n) == f["address"] and not n.startswith("_Z"):
+            names[f["address"]] = n
+    for n in ("__security_push_cookie", "__security_pop_cookie", "__security_check_cookie"):
+        if n in symbols:
+            names[symbols[n]] = n
     m = Machine(image, man["starts"], names)
     if getattr(image, "x32", False):
         # (MinGW's import libraries name a stdcall function with its

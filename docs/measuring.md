@@ -73,7 +73,9 @@ arguments and the same memory, several times with different inputs, and
 compares what they do: the result, the memory they write, the calls they
 make and their arguments. A function agrees, differs, or gives no verdict
 (it couldn't be run the same way twice: a fault the binary also has
-after the same calls, an endless loop). Library functions are stand-ins
+after the same calls, an endless loop). The inputs are the same each time
+(`--seed 1`), so that two runs compare; now and then `corpus.py --seed 2`
+shows what agrees only on the usual ones. Library functions are stand-ins
 that behave alike for both; values the binary never set aren't compared.
 This is the strictest measure: the decompiled code does what the binary
 does, on the inputs tried. `--jobs N` runs N functions at a time, each

@@ -63,15 +63,7 @@ pub fn types(path: &Path) -> Vec<TypeDef> {
     let mut sizes: std::collections::HashMap<String, u64> = Default::default();
     for &idx in &indexes {
         if let Ok(item) = finder.find(idx) {
-            match item.parse() {
-                Ok(TypeData::Class(c)) if !c.properties.forward_reference() => {
-                    sizes.insert(c.name.to_string().into_owned(), c.size);
-                }
-                Ok(TypeData::Union(u)) if !u.properties.forward_reference() => {
-                    sizes.insert(u.name.to_string().into_owned(), u.size);
-                }
-                _ => {}
-            }
+            complete_size(&item, &mut sizes);
         }
     }
     let ptr = match pdb.debug_information().and_then(|d| d.machine_type()) {
@@ -604,13 +596,19 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
     let mut complete: std::collections::HashMap<String, TypeIndex> = Default::default();
     while let Ok(Some(t)) = it.next() {
         finder.update(&it);
-        complete_size(&t, &mut sizes);
+        // (The one whose size `complete_size` keeps.)
         match t.parse() {
             Ok(TypeData::Class(c)) if !c.properties.forward_reference() => {
-                complete.insert(c.name.to_string().into_owned(), t.index());
+                let n = c.name.to_string().into_owned();
+                if larger(&mut sizes, n.clone(), c.size) {
+                    complete.insert(n, t.index());
+                }
             }
             Ok(TypeData::Union(u)) if !u.properties.forward_reference() => {
-                complete.insert(u.name.to_string().into_owned(), t.index());
+                let n = u.name.to_string().into_owned();
+                if larger(&mut sizes, n.clone(), u.size) {
+                    complete.insert(n, t.index());
+                }
             }
             _ => {}
         }
@@ -862,7 +860,70 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
     }
     out.sort_by_key(|p| p.0);
     out.dedup_by_key(|p| p.0);
+    if !crate::switches::on("KIRE_FOLDED_LONGER_PROTO") {
+        folded(&mut pdb, &map, base, &mut out);
+    }
     out
+}
+
+/// Two functions the linker made one, `operator delete[](void*)` and the
+/// one given the size too, which it doesn't read (`__formal`: not named in
+/// the source): the prototype of the one that takes less, which every
+/// caller's call is right for. MSVC tinyxml2 on ARM64: `delete_array(p, v)`,
+/// the second whatever was in x1. Change 1050, `KIRE_FOLDED_LONGER_PROTO`.
+fn folded(pdb: &mut pdb2::PDB<std::fs::File>, map: &pdb2::AddressMap, base: u64, out: &mut [(u64, Proto)]) {
+    let more = |p: &Proto| p.params.last().is_some_and(|q| q.name.as_deref() == Some("__formal"));
+    if !out.iter().any(|(_, p)| more(p)) {
+        return;
+    }
+    let Ok(globals) = pdb.global_symbols() else { return };
+    let mut least: std::collections::HashMap<u64, usize> = Default::default();
+    let mut it = globals.iter();
+    while let Ok(Some(sym)) = it.next() {
+        if let Ok(pdb2::SymbolData::Public(ps)) = sym.parse()
+            && (ps.function || ps.code)
+            && let Some(rva) = ps.offset.to_rva(map)
+        {
+            // (A function of no class, `@@YA`: its arguments all it takes.)
+            let n = ps.name.to_string();
+            if n.contains("@YA")
+                && let Some(k) = free_arity(&crate::symbols::demangle_any(&n))
+            {
+                let e = least.entry(base + u64::from(rva.0)).or_insert(k);
+                *e = k.min(*e);
+            }
+        }
+    }
+    for (a, p) in out {
+        if let Some(&k) = least.get(a)
+            && k < p.params.len()
+            && p.params[k..].iter().all(|q| q.name.as_deref() == Some("__formal"))
+        {
+            p.params.truncate(k);
+            p.param_parts.truncate(k);
+        }
+    }
+}
+
+/// How many arguments a demangled free function's name says it takes
+/// (`void __cdecl operator delete[](void *)`: one).
+fn free_arity(d: &str) -> Option<usize> {
+    let args = d.strip_suffix(')')?;
+    let mut depth = 0i32;
+    let mut commas = 0;
+    for (i, c) in args.char_indices().rev() {
+        match c {
+            ')' | '>' | ']' => depth += 1,
+            '(' if depth == 0 => {
+                let inside = args[i + 1..].trim();
+                return Some(if inside.is_empty() || inside == "void" { 0 } else { commas + 1 });
+            }
+            '(' | '<' | '[' => depth -= 1,
+            ',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// What a PDB local's offset is from.
@@ -1428,12 +1489,26 @@ pub(crate) fn public_data_name(n: &str) -> Option<String> {
 fn complete_size(t: &pdb2::Type<'_>, sizes: &mut std::collections::HashMap<String, u64>) {
     match t.parse() {
         Ok(TypeData::Class(c)) if !c.properties.forward_reference() => {
-            sizes.insert(c.name.to_string().into_owned(), c.size);
+            larger(sizes, c.name.to_string().into_owned(), c.size);
         }
         Ok(TypeData::Union(u)) if !u.properties.forward_reference() => {
-            sizes.insert(u.name.to_string().into_owned(), u.size);
+            larger(sizes, u.name.to_string().into_owned(), u.size);
         }
         _ => {}
+    }
+}
+
+/// The size a name's forward declarations have, where two complete types
+/// share it: the larger's. (SDL3's `SDL_Surface`, 48 bytes in its public
+/// header and 280 in its own: the last was taken, and what is after the
+/// 48 was `surface[1].flags`. Change 1047, `KIRE_PDB_LAST_SIZE`.)
+fn larger(sizes: &mut std::collections::HashMap<String, u64>, name: String, size: u64) -> bool {
+    match sizes.get(&name) {
+        Some(&s) if s > size && !crate::switches::on("KIRE_PDB_LAST_SIZE") => false,
+        _ => {
+            sizes.insert(name, size);
+            true
+        }
     }
 }
 

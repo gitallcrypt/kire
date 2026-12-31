@@ -262,6 +262,8 @@ pub fn eval(name: &str, v: &[u128], n: &[u64]) -> Option<Result<Out, String>> {
         "cvtpd_ps" => return x(cvt(a, 2, |i| (f64s(a, i) as f32).to_bits() as u64, 32)),
         "cvttps_epi32" => return x(cvt(a, 4, |i| to_i32(f32s(a, i) as f64, true), 32)),
         "cvtps_epi32" => return x(cvt(a, 4, |i| to_i32(f32s(a, i) as f64, false), 32)),
+        "cvttpd_epi32" => return x(cvt(a, 2, |i| to_i32(f64s(a, i), true), 32)),
+        "cvtpd_epi32" => return x(cvt(a, 2, |i| to_i32(f64s(a, i), false), 32)),
         _ => {}
     }
     // Extract and insert: a lane to a general register, a number into one.

@@ -127,7 +127,7 @@ fn image_end(obj: &Obj) -> u64 {
     let mut end = 0u64;
     for s in file.sections() {
         if let Some((off, size)) = s.file_range() {
-            end = end.max(off + size);
+            end = end.max(off.saturating_add(size));
         }
     }
     // (And the segments: an ELF file without section headers, UPX's, is
@@ -135,7 +135,7 @@ fn image_end(obj: &Obj) -> u64 {
     use object::ObjectSegment;
     for s in file.segments() {
         let (off, size) = s.file_range();
-        end = end.max(off + size);
+        end = end.max(off.saturating_add(size));
     }
     // (ELF: the section header table, usually last.)
     if obj.is_elf()
@@ -149,10 +149,10 @@ fn image_end(obj: &Obj) -> u64 {
         if let Some((off, size)) = pe_certificates(obj.data)
             && off >= end
         {
-            end = end.max(off + size);
+            end = end.max(off.saturating_add(size));
         }
         if let Some(e) = coff_symbols_end(obj.data)
-            && e as usize <= obj.data.len()
+            && e <= obj.data.len() as u64
         {
             end = end.max(e);
         }

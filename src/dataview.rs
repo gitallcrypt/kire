@@ -252,7 +252,7 @@ impl Index {
                 for k in 0..(size as u64 / 28).min(64) {
                     let e = at + 28 * k;
                     let Some(b) = read(obj, e, 28) else { break };
-                    let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
+                    let w = |o: usize| crate::util::bytes::u32_le(b, o).unwrap_or(0) as u64;
                     let (ty, len, addr) = (w(12), w(16), w(20));
                     let what = match ty {
                         1 => "COFF",
@@ -293,9 +293,9 @@ impl Index {
                         let g = &cv[4..20];
                         let guid = format!(
                             "{:08X}-{:04X}-{:04X}-{}-{}",
-                            u32::from_le_bytes(g[0..4].try_into().unwrap()),
-                            u16::from_le_bytes(g[4..6].try_into().unwrap()),
-                            u16::from_le_bytes(g[6..8].try_into().unwrap()),
+                            crate::util::bytes::u32_le(g, 0).unwrap_or(0),
+                            crate::util::bytes::u16_le(g, 4).unwrap_or(0),
+                            crate::util::bytes::u16_le(g, 6).unwrap_or(0),
                             g[8..10]
                                 .iter()
                                 .map(|x| format!("{x:02X}"))
@@ -305,7 +305,7 @@ impl Index {
                                 .map(|x| format!("{x:02X}"))
                                 .collect::<String>()
                         );
-                        let age = u32::from_le_bytes(cv[20..24].try_into().unwrap());
+                        let age = crate::util::bytes::u32_le(cv, 20).unwrap_or(0);
                         let path = String::from_utf8_lossy(
                             cv[24..].split(|&c| c == 0).next().unwrap_or(&[]),
                         )
@@ -330,8 +330,7 @@ impl Index {
                 let Some(bytes) = read(obj, at, size as usize) else {
                     continue;
                 };
-                let w =
-                    |b: &[u8], k: usize| u32::from_le_bytes(b[k..k + 4].try_into().unwrap()) as u64;
+                let w = |b: &[u8], k: usize| crate::util::bytes::u32_le(b, k).unwrap_or(0) as u64;
                 let mut unwind_infos: Vec<u64> = Vec::new();
                 for (n, e) in bytes.chunks_exact(width).enumerate() {
                     let begin = base + w(e, 0);
@@ -402,15 +401,19 @@ impl Index {
                     let mut targets = Vec::new();
                     if flags & 4 != 0 {
                         // Chained: the entry it continues.
-                        if let Some(c) = read(obj, u + codes, 12) {
-                            let f = base + u32::from_le_bytes(c[0..4].try_into().unwrap()) as u64;
+                        if let Some(c) = read(obj, u + codes, 12)
+                            && let Some(rva) = crate::util::bytes::u32_le(c, 0)
+                        {
+                            let f = base + rva as u64;
                             text.push_str(&format!(", continues the unwind info of 0x{f:x}"));
                             targets.push(f);
                         }
                         size += 12;
                     } else if flags & 3 != 0 {
-                        if let Some(c) = read(obj, u + codes, 4) {
-                            let f = base + u32::from_le_bytes(c.try_into().unwrap()) as u64;
+                        if let Some(c) = read(obj, u + codes, 4)
+                            && let Some(rva) = crate::util::bytes::u32_le(c, 0)
+                        {
+                            let f = base + rva as u64;
                             let what = match flags & 3 {
                                 1 => "exception handler",
                                 2 => "termination handler",
@@ -435,8 +438,12 @@ impl Index {
                 let mut blocks = 0usize;
                 while off + 8 <= size as u64 && blocks < 512 {
                     let Some(b) = read(obj, at + off, 8) else { break };
-                    let page_rva = u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64;
-                    let block_sz = u32::from_le_bytes(b[4..8].try_into().unwrap()) as u64;
+                    let (Some(page_rva), Some(block_sz)) = (
+                        crate::util::bytes::u32_le(b, 0).map(u64::from),
+                        crate::util::bytes::u32_le(b, 4).map(u64::from),
+                    ) else {
+                        break;
+                    };
                     if block_sz < 8 || off + block_sz > size as u64 {
                         break;
                     }
@@ -458,13 +465,7 @@ impl Index {
                 let p = if obj.bits64 { 8usize } else { 4usize };
                 let dir_sz = 4 * p + 8;
                 if let Some(b) = read(obj, at, dir_sz) {
-                    let rd = |o: usize| -> u64 {
-                        if p == 8 {
-                            u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-                        } else {
-                            u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64
-                        }
-                    };
+                    let rd = |o: usize| crate::util::bytes::ptr_le(b, o, p).unwrap_or(0);
                     let raw_start = rd(0);
                     let raw_end = rd(p);
                     let idx_va = rd(2 * p);
@@ -489,11 +490,7 @@ impl Index {
                         for k in 0..64u64 {
                             let slot = cbs_va + k * p as u64;
                             let Some(cb_bytes) = read(obj, slot, p) else { break };
-                            let cb = if p == 8 {
-                                u64::from_le_bytes(cb_bytes[..8].try_into().unwrap())
-                            } else {
-                                u32::from_le_bytes(cb_bytes[..4].try_into().unwrap()) as u64
-                            };
+                            let Some(cb) = crate::util::bytes::ptr_le(cb_bytes, 0, p) else { break };
                             if cb == 0 {
                                 break;
                             }
@@ -515,17 +512,8 @@ impl Index {
                 if read_sz >= 72
                     && let Some(b) = read(obj, at, read_sz)
                 {
-                    let rd = |o: usize| -> Option<u64> {
-                        if o + p > b.len() {
-                            return None;
-                        }
-                        Some(if p == 8 {
-                            u64::from_le_bytes(b[o..o + 8].try_into().ok()?)
-                        } else {
-                            u32::from_le_bytes(b[o..o + 4].try_into().ok()?) as u64
-                        })
-                    };
-                    let struct_sz = u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64;
+                    let rd = |o: usize| crate::util::bytes::ptr_le(b, o, p);
+                    let struct_sz = crate::util::bytes::u32_le(b, 0).unwrap_or(0) as u64;
                     let cookie = rd(if p == 8 { 0x58 } else { 0x3c }).unwrap_or(0);
                     let cfg_check = rd(if p == 8 { 0x70 } else { 0x48 }).unwrap_or(0);
                     let cfg_dispatch = rd(if p == 8 { 0x78 } else { 0x4c }).unwrap_or(0);
@@ -564,7 +552,7 @@ impl Index {
                 for k in 0..(size as u64 / 32).min(256) {
                     let e = at + 32 * k;
                     let Some(b) = read(obj, e, 32) else { break };
-                    let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
+                    let w = |o: usize| crate::util::bytes::u32_le(b, o).unwrap_or(0) as u64;
                     let attrs = w(0);
                     let dll_rva = w(4);
                     let iat_rva = w(12);
@@ -777,10 +765,8 @@ impl Index {
         );
         let base = file.relative_address_base();
         let ptr = self.ptr;
-        let u32at =
-            |a: u64| read(obj, a, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64);
-        let u16at =
-            |a: u64| read(obj, a, 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()) as u64);
+        let u32at = |a: u64| read(obj, a, 4).and_then(|b| crate::util::bytes::u32_le(b, 0)).map(u64::from);
+        let u16at = |a: u64| read(obj, a, 2).and_then(|b| crate::util::bytes::u16_le(b, 0)).map(u64::from);
         let ptrat = |a: u64| {
             read(obj, a, ptr as usize).map(|b| {
                 let mut x = [0u8; 8];
@@ -956,13 +942,7 @@ impl Index {
             return;
         };
         let w = self.ptr as usize;
-        let rd = |b: &[u8]| -> u64 {
-            if w == 8 {
-                u64::from_le_bytes(b[..8].try_into().unwrap())
-            } else {
-                u32::from_le_bytes(b[..4].try_into().unwrap()) as u64
-            }
-        };
+        let rd = |b: &[u8]| crate::util::bytes::ptr_le(b, 0, w).unwrap_or(0);
         let strtab = obj
             .file
             .as_ref()
@@ -1009,10 +989,10 @@ impl Index {
             .iter()
             .find(|s| s.name == ".gnu.hash" && s.alloc && s.contents && s.data.len() >= 16)
         {
-            let nbuckets = u32::from_le_bytes(gh.data[0..4].try_into().unwrap());
-            let symoffset = u32::from_le_bytes(gh.data[4..8].try_into().unwrap());
-            let bloom_size = u32::from_le_bytes(gh.data[8..12].try_into().unwrap());
-            let bloom_shift = u32::from_le_bytes(gh.data[12..16].try_into().unwrap());
+            let nbuckets = crate::util::bytes::u32_le(&gh.data, 0).unwrap_or(0);
+            let symoffset = crate::util::bytes::u32_le(&gh.data, 4).unwrap_or(0);
+            let bloom_size = crate::util::bytes::u32_le(&gh.data, 8).unwrap_or(0);
+            let bloom_shift = crate::util::bytes::u32_le(&gh.data, 12).unwrap_or(0);
             self.entry(
                 gh.vma,
                 16,
@@ -1051,9 +1031,9 @@ impl Index {
                 if off + 16 > vr.data.len() {
                     break;
                 }
-                let cnt = u16::from_le_bytes(vr.data[off + 2..off + 4].try_into().unwrap());
-                let file_off = u32::from_le_bytes(vr.data[off + 4..off + 8].try_into().unwrap()) as u64;
-                let next = u32::from_le_bytes(vr.data[off + 12..off + 16].try_into().unwrap()) as usize;
+                let cnt = crate::util::bytes::u16_le(&vr.data, off + 2).unwrap_or(0);
+                let file_off = crate::util::bytes::u32_le(&vr.data, off + 4).unwrap_or(0) as u64;
+                let next = crate::util::bytes::u32_le(&vr.data, off + 12).unwrap_or(0) as usize;
                 let lib = name_at(file_off).unwrap_or_else(|| format!("str+0x{file_off:x}"));
                 self.entry(
                     vr.vma + off as u64,
@@ -1432,8 +1412,7 @@ pub fn rows(obj: &Obj, known: &Known, ix: &Index, a: u64, max: usize) -> (Vec<Ro
         // start of the object, before the type_info pointer.
         if obj.is_elf() && v.0 >= from + 16 && v.0 < window_end + 16 && has {
             let o = (v.0 - 16 - sec.vma) as usize;
-            if let Some(b) = sec.data.get(o..o + 8) {
-                let top = i64::from_le_bytes(b.try_into().unwrap());
+            if let Some(top) = crate::util::bytes::i64_le(&sec.data, o) {
                 things.entry(v.0 - 16).or_insert(thing(
                     8,
                     "vtable header",
@@ -1781,7 +1760,7 @@ pub fn float_text(v: f64, single: bool) -> String {
 /// with its integer bit, then sign and 15-bit exponent), as `float_text`
 /// writes the nearest double; `(not exact)` when the double isn't it.
 pub fn f80_text(b: &[u8; 10]) -> String {
-    let mant = u64::from_le_bytes(b[..8].try_into().unwrap());
+    let mant = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     let se = u16::from_le_bytes([b[8], b[9]]);
     let neg = se & 0x8000 != 0;
     let exp = (se & 0x7fff) as i32;

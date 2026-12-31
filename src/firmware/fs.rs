@@ -2,6 +2,8 @@
 //! - **CPIO `newc`** (`070701` / `070702`, Linux initramfs)
 //! - **JFFS2** (`0x1985` LE / `0x8519` BE, supporting `NONE`, `ZERO`, `ZLIB`, and `RTIME`)
 
+use crate::util::left_out;
+use crate::util::limits::JFFS2_FILE;
 use std::collections::HashMap;
 use std::io::Read;
 
@@ -33,17 +35,20 @@ pub fn extract_cpio_newc(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> 
         let mode = parse_hex8(&data[pos + 14..pos + 22]).ok_or("bad CPIO mode")?;
         let filesize = parse_hex8(&data[pos + 54..pos + 62]).ok_or("bad CPIO filesize")? as usize;
         let namesize = parse_hex8(&data[pos + 94..pos + 102]).ok_or("bad CPIO namesize")? as usize;
-        if namesize == 0 || pos + 110 + namesize > data.len() {
+        let Some(name_end) = pos.checked_add(110).and_then(|p| p.checked_add(namesize)) else {
+            break;
+        };
+        if namesize == 0 || name_end > data.len() {
             break;
         }
-        let name_bytes = &data[pos + 110..pos + 110 + namesize];
+        let name_bytes = &data[pos + 110..name_end];
         let name = String::from_utf8_lossy(
             name_bytes.strip_suffix(&[0]).unwrap_or(name_bytes),
         )
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string();
-        let data_start = align4(pos + 110 + namesize);
+        let data_start = align4(name_end);
         if name == "TRAILER!!!" {
             break;
         }
@@ -138,6 +143,7 @@ fn decompress_jffs2_rtime(src: &[u8], dst_len: usize) -> Vec<u8> {
 type Jffs2Files = Vec<(String, Vec<u8>)>;
 type Jffs2Chunk = (u32, usize, usize, Vec<u8>);
 
+
 /// Extract regular files from a JFFS2 filesystem image (little- or big-endian).
 pub fn extract_jffs2(data: &[u8]) -> Result<(bool, Jffs2Files), String> {
     let be = detect_jffs2(data).ok_or("not a JFFS2 filesystem")?;
@@ -146,6 +152,9 @@ pub fn extract_jffs2(data: &[u8]) -> Result<(bool, Jffs2Files), String> {
     let mut dirents: HashMap<(u32, String), (u32, u32, u8)> = HashMap::new();
     // ino -> Vec<(version, offset, dsize, payload)>
     let mut inodes: HashMap<u32, Vec<Jffs2Chunk>> = HashMap::new();
+    let most = JFFS2_FILE.bytes();
+    // Files a part of which is larger than any file may be.
+    let mut too_large = std::collections::HashSet::new();
 
     let mut pos = 0usize;
     while pos + 12 <= data.len() {
@@ -158,7 +167,7 @@ pub fn extract_jffs2(data: &[u8]) -> Result<(bool, Jffs2Files), String> {
         }
         let nodetype = r16(data, pos + 2, be).unwrap_or(0);
         let totlen = r32(data, pos + 4, be).unwrap_or(0) as usize;
-        if totlen < 12 || pos + totlen > data.len() {
+        if totlen < 12 || pos.checked_add(totlen).is_none_or(|e| e > data.len()) {
             pos = align4(pos + 4);
             continue;
         }
@@ -185,16 +194,24 @@ pub fn extract_jffs2(data: &[u8]) -> Result<(bool, Jffs2Files), String> {
                 let csize = r32(data, pos + 48, be).unwrap_or(0) as usize;
                 let dsize = r32(data, pos + 52, be).unwrap_or(0) as usize;
                 let compr = data[pos + 56];
-                if 68 + csize <= totlen && dsize <= 64 * 1024 * 1024 {
+                let whole = 68usize.checked_add(csize).is_some_and(|e| e <= totlen);
+                if whole && dsize > most {
+                    too_large.insert(ino);
+                } else if whole {
                     let raw = &data[pos + 68..pos + 68 + csize];
                     let decoded = match compr {
                         JFFS2_COMPR_NONE => Some(raw.to_vec()),
                         JFFS2_COMPR_ZERO => Some(vec![0u8; dsize]),
                         JFFS2_COMPR_RTIME => Some(decompress_jffs2_rtime(raw, dsize)),
                         JFFS2_COMPR_ZLIB => {
-                            let mut dec = flate2::read::ZlibDecoder::new(raw);
-                            let mut buf = Vec::with_capacity(dsize);
-                            dec.read_to_end(&mut buf).ok().map(|_| buf)
+                            let max_dec = dsize.max(64 * 1024);
+                            let dec = flate2::read::ZlibDecoder::new(raw);
+                            let mut buf = Vec::with_capacity(dsize.min(65536));
+                            dec.take(max_dec as u64 + 1)
+                                .read_to_end(&mut buf)
+                                .ok()
+                                .filter(|_| buf.len() <= max_dec)
+                                .map(|_| buf)
                         }
                         _ => None,
                     };
@@ -235,6 +252,8 @@ pub fn extract_jffs2(data: &[u8]) -> Result<(bool, Jffs2Files), String> {
             // DT_DIR == 4, DT_REG == 8 (or fallback when dtype == 0 and inode has data)
             if *dtype == 4 {
                 stack.push((*ino, full));
+            } else if (*dtype == 8 || *dtype == 0) && too_large.contains(ino) {
+                left_out::note(&full, &JFFS2_FILE.over());
             } else if (*dtype == 8 || *dtype == 0)
                 && let Some(chunks) = inodes.get_mut(ino)
             {
@@ -244,6 +263,10 @@ pub fn extract_jffs2(data: &[u8]) -> Result<(bool, Jffs2Files), String> {
                     .map(|(_, off, dsz, p)| off.saturating_add((*dsz).max(p.len())))
                     .max()
                     .unwrap_or(0);
+                if max_end > most {
+                    left_out::note(&full, &JFFS2_FILE.over());
+                    continue;
+                }
                 let mut file_buf = vec![0u8; max_end];
                 for (_, off, _, payload) in chunks.iter() {
                     let end = off.saturating_add(payload.len()).min(file_buf.len());
@@ -261,4 +284,49 @@ pub fn extract_jffs2(data: &[u8]) -> Result<(bool, Jffs2Files), String> {
         return Err("JFFS2 image contained no extractable regular files".into());
     }
     Ok((be, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jffs2_rejects_huge_chunk_offset_without_oom() {
+        let mut jffs2 = Vec::new();
+        let dname = b"big.bin";
+        let dtot = (40 + dname.len()) as u32;
+        jffs2.extend_from_slice(&0x1985u16.to_le_bytes());
+        jffs2.extend_from_slice(&0xe001u16.to_le_bytes());
+        jffs2.extend_from_slice(&dtot.to_le_bytes());
+        jffs2.extend_from_slice(&0u32.to_le_bytes());
+        jffs2.extend_from_slice(&1u32.to_le_bytes());
+        jffs2.extend_from_slice(&1u32.to_le_bytes());
+        jffs2.extend_from_slice(&2u32.to_le_bytes());
+        jffs2.extend_from_slice(&0u32.to_le_bytes());
+        jffs2.push(dname.len() as u8);
+        jffs2.push(8);
+        jffs2.extend_from_slice(&0u16.to_le_bytes());
+        jffs2.extend_from_slice(&0u32.to_le_bytes());
+        jffs2.extend_from_slice(&0u32.to_le_bytes());
+        jffs2.extend_from_slice(dname);
+        while !jffs2.len().is_multiple_of(4) {
+            jffs2.push(0xff);
+        }
+        // Inode chunk claiming offset 0xffff_ff00 (4 GiB)
+        let start = jffs2.len();
+        jffs2.resize(start + 72, 0);
+        jffs2[start..start + 2].copy_from_slice(&0x1985u16.to_le_bytes());
+        jffs2[start + 2..start + 4].copy_from_slice(&0xe002u16.to_le_bytes());
+        jffs2[start + 4..start + 8].copy_from_slice(&72u32.to_le_bytes());
+        jffs2[start + 12..start + 16].copy_from_slice(&2u32.to_le_bytes());
+        jffs2[start + 16..start + 20].copy_from_slice(&1u32.to_le_bytes());
+        jffs2[start + 44..start + 48].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
+        jffs2[start + 48..start + 52].copy_from_slice(&4u32.to_le_bytes());
+        jffs2[start + 52..start + 56].copy_from_slice(&4u32.to_le_bytes());
+        jffs2[start + 56] = JFFS2_COMPR_NONE;
+        assert!(extract_jffs2(&jffs2).is_err());
+        // Said, not only missing.
+        let e = crate::firmware::extract_firmware(&jffs2).and_then(|r| r.err()).unwrap_or_default();
+        assert!(e.ends_with("; left out: big.bin (over 64 MB; KIRE_MAX_JFFS2_FILE)"), "{e}");
+    }
 }

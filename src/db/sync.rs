@@ -441,7 +441,18 @@ pub fn import_annotations(conn: &Connection, text: &str) -> Result<ImportStats, 
                 let val = v["value"].as_str().unwrap_or("");
                 let src = v["source"].as_str().unwrap_or("import");
                 let note = v["note"].as_str().unwrap_or("");
-                super::debug_facts::record_fact(conn, sha, fkind, addr, tgt, val, src, note)?;
+                super::debug_facts::record_fact(
+                    conn,
+                    &super::debug_facts::FactInput {
+                        binary_sha256: sha,
+                        kind: fkind,
+                        address: addr,
+                        target_address: tgt,
+                        value: val,
+                        source: src,
+                        note,
+                    },
+                )?;
                 stats.debugger_facts += 1;
             }
             _ => stats.skipped += 1,
@@ -482,13 +493,15 @@ mod tests {
         .unwrap();
         super::super::debug_facts::record_fact(
             &db1,
-            sha,
-            "indirect_call",
-            Some(0x401020),
-            Some(0x402500),
-            "rax",
-            "gdb",
-            "resolved handler",
+            &super::super::debug_facts::FactInput {
+                binary_sha256: sha,
+                kind: "indirect_call",
+                address: Some(0x401020),
+                target_address: Some(0x402500),
+                value: "rax",
+                source: "gdb",
+                note: "resolved handler",
+            },
         )
         .unwrap();
 

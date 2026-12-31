@@ -971,7 +971,6 @@ enum Term {
     Throw(Option<Expr>, u32),
     EndFinally,
     EndFilter(Option<Expr>),
-    None,
 }
 
 #[derive(Clone, Debug)]
@@ -2603,9 +2602,9 @@ fn lift_call(
             "op_GreaterThanOrEqual" => Some(BinOp::Ge),
             _ => None,
         };
-        if let Some(op) = bin {
-            let b = args.pop().unwrap();
-            let a = args.pop().unwrap();
+        if let Some(op) = bin
+            && let (Some(b), Some(a)) = (args.pop(), args.pop())
+        {
             stack.push(Expr::Binary(op, Box::new(a), Box::new(b)));
             return;
         }
@@ -2619,9 +2618,10 @@ fn lift_call(
             stack.push(Expr::Index(recv.clone(), Box::new(args.remove(0))));
             return;
         }
-        if name == "set_Item" && args.len() == 2 {
-            let val = args.pop().unwrap();
-            let idx = args.pop().unwrap();
+        if name == "set_Item"
+            && args.len() == 2
+            && let (Some(val), Some(idx)) = (args.pop(), args.pop())
+        {
             stmts.push(Stmt::Assign {
                 lhs: Expr::Index(recv.clone(), Box::new(idx)),
                 rhs: val,
@@ -2670,8 +2670,11 @@ fn lift_call(
     }
 
     // Value-type constructor call (`ldloca v0; call Guid::.ctor(...)`) -> `v0 = new Guid(...)`.
-    if name == ".ctor" && target.as_deref().is_some_and(|t| !matches!(t, Expr::This)) {
-        let lhs = *target.unwrap();
+    if name == ".ctor"
+        && target.as_deref().is_some_and(|t| !matches!(t, Expr::This))
+        && let Some(lhs_box) = target
+    {
+        let lhs = *lhs_box;
         let ty = if gargs.is_empty() {
             owner
         } else {
@@ -3232,7 +3235,7 @@ impl<'a> Structurer<'a> {
                     });
                     break;
                 }
-                Term::EndFinally | Term::EndFilter(_) | Term::None => {
+                Term::EndFinally | Term::EndFilter(_) => {
                     break;
                 }
                 Term::Branch {
@@ -3566,7 +3569,7 @@ impl<'a> Structurer<'a> {
                 });
                 Some(v)
             }
-            Term::EndFinally | Term::EndFilter(_) | Term::None if bb.stmts.is_empty() => {
+            Term::EndFinally | Term::EndFilter(_) if bb.stmts.is_empty() => {
                 Some(Vec::new())
             }
             _ => None,

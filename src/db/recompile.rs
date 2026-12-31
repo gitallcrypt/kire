@@ -470,6 +470,10 @@ fn msvc_intrinsic(name: &str) -> Option<&'static str> {
         "__writegsword" => "void __writegsword(unsigned long, unsigned short);",
         "__writegsdword" => "void __writegsdword(unsigned long, unsigned long);",
         "__writegsqword" => "void __writegsqword(unsigned long, unsigned __int64);",
+        "__readx18byte" => "unsigned char __readx18byte(unsigned long);",
+        "__readx18word" => "unsigned short __readx18word(unsigned long);",
+        "__readx18dword" => "unsigned long __readx18dword(unsigned long);",
+        "__readx18qword" => "unsigned __int64 __readx18qword(unsigned long);",
         "__debugbreak" => "void __debugbreak(void);",
         "__fastfail" => "__declspec(noreturn) void __fastfail(unsigned int);",
         "__rdtsc" => "unsigned __int64 __rdtsc(void);",
@@ -1220,6 +1224,13 @@ fn compiler_identity(r: &Recipe, via: Option<&str>) -> String {
     id
 }
 
+/// Is it the code the compiler complains of? Not a compiler that failed
+/// itself, with no message or `fatal error C1121: call to CryptoAPI failed`:
+/// 32 of ARM64 SQLite's functions, in every run after the one time.
+fn of_the_code(errors: &str) -> bool {
+    errors.contains(": error")
+}
+
 /// A unit's compile result from the cache in `dir`, or made by `make` and
 /// kept there. (Files named by the SHA-256 of the compiler and the unit;
 /// `O` then the source's length, the source and the object, or `E` then
@@ -1252,7 +1263,12 @@ fn cached(
                     return Ok((obj.to_vec(), String::from_utf8_lossy(src).into_owned()));
                 }
             }
-            Some(b'E') => return Err(String::from_utf8_lossy(&data[1..]).into_owned()),
+            Some(b'E') => {
+                let e = String::from_utf8_lossy(&data[1..]);
+                if of_the_code(&e) {
+                    return Err(e.into_owned());
+                }
+            }
             _ => {}
         }
     }
@@ -1266,7 +1282,7 @@ fn cached(
             data.extend(obj);
         }
         // (Not one that may pass another time: a compiler not there.)
-        Err(e) if e.starts_with("no ") || e.contains("compile server") => return res,
+        Err(e) if e.starts_with("no ") || e.contains("compile server") || !of_the_code(e) => return res,
         Err(e) => {
             data.push(b'E');
             data.extend(e.as_bytes());
@@ -1283,6 +1299,13 @@ fn cached(
         }
     }
     res
+}
+
+/// ARM64: the C says which multiplies and adds the binary does as one
+/// (`__fused_madd`); the compiler's own choice of others rounds what the
+/// binary rounds twice once (Opus' `haar1`). Change 1064.
+fn no_fusing(r: &Recipe) -> Option<&'static str> {
+    (r.arch == "arm64" && !crate::switches::on("KIRE_ARM64_FMA_IN_TWO")).then_some("-ffp-contract=off")
 }
 
 fn compile_local(r: &Recipe, src: &str) -> Result<Made, String> {
@@ -1312,6 +1335,10 @@ fn compile_local(r: &Recipe, src: &str) -> Result<Made, String> {
         "__readfsdword",
         "__readfsword",
         "__readfsbyte",
+        "__readx18qword",
+        "__readx18dword",
+        "__readx18word",
+        "__readx18byte",
         "__rdtsc",
         "__cpuid",
         "__cpuidex",
@@ -1356,6 +1383,7 @@ fn compile_local(r: &Recipe, src: &str) -> Result<Made, String> {
     if r.family != "msvc" {
         opts.extend(r.flags.iter().cloned());
     }
+    opts.extend(no_fusing(r).map(str::to_string));
     if cc.contains("clang") {
         // All the errors at once (the functions with them are taken out).
         opts.push("-ferror-limit=0".into());
@@ -1494,6 +1522,7 @@ fn compile_server(
         flags.push("-w".into());
         flags.push("-fno-strict-aliasing".into());
         flags.push("-fwrapv".into());
+        flags.extend(no_fusing(r).map(str::to_string));
         if cpp {
             flags.push("-fexceptions".into());
             flags.push(if toolchain.contains("clang") { "-fcxx-exceptions" } else { "-fpermissive" }.into());
@@ -2033,17 +2062,29 @@ fn round3(x: f64) -> f64 {
 
 /// One function compared: its JSON (with the listings and the alignment
 /// when `full`), and the scores.
-#[allow(clippy::too_many_arguments)]
-fn compared(
+struct CompareTarget<'a> {
     a: u64,
-    name: &str,
-    orig: &[(u64, String)],
+    name: &'a str,
+    orig: &'a [(u64, String)],
     arch: Arch,
-    code: &ObjFunction,
-    cold: Option<&ObjFunction>,
+    code: &'a ObjFunction,
+    cold: Option<&'a ObjFunction>,
     full: bool,
+}
+
+fn compared(
+    target: &CompareTarget,
     diffs: &mut HashMap<(String, String), usize>,
 ) -> (Value, f64, f64, f64) {
+    let CompareTarget {
+        a,
+        name,
+        orig,
+        arch,
+        code,
+        cold,
+        full,
+    } = *target;
     let mut new = instructions(arch, &code.code, code.addr, &|_| None, &code.relocs, code.big, code.thumb);
     if let Some(c) = cold {
         new.extend(instructions(arch, &c.code, c.addr, &|_| None, &c.relocs, c.big, c.thumb));
@@ -2185,20 +2226,32 @@ fn c_names(n: &str) -> Vec<String> {
 /// function (address, size, name, the C name its object defines) and the
 /// binary's names as C identifiers (what the objects' undefined symbols
 /// are), for running the two side by side (`tools/difftest`).
-#[allow(clippy::too_many_arguments)]
-fn keep_objects(
-    dir: &std::path::Path,
-    path: &str,
+struct KeepObjectsCtx<'a> {
+    path: &'a str,
     arch: Arch,
-    kind: &str,
-    funcs: &HashMap<u64, (u64, String)>,
-    names: &[(u64, String)],
-    done: &[(u64, String, Compiled)],
-    thumbs: &[u64],
-    pops: &[(u64, u64)],
-    import_pops: &[(String, u32)],
-    cold: &std::collections::HashSet<u64>,
-) -> Result<(), String> {
+    kind: &'a str,
+    funcs: &'a HashMap<u64, (u64, String)>,
+    names: &'a [(u64, String)],
+    done: &'a [(u64, String, Compiled)],
+    thumbs: &'a [u64],
+    pops: &'a [(u64, u64)],
+    import_pops: &'a [(String, u32)],
+    cold: &'a std::collections::HashSet<u64>,
+}
+
+fn keep_objects(dir: &std::path::Path, ctx: &KeepObjectsCtx) -> Result<(), String> {
+    let KeepObjectsCtx {
+        path,
+        arch,
+        kind,
+        funcs,
+        names,
+        done,
+        thumbs,
+        pops,
+        import_pops,
+        cold,
+    } = *ctx;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let ext = if kind.starts_with("pe") { "obj" } else { "o" };
     let mut list = Vec::new();
@@ -2241,8 +2294,12 @@ fn keep_objects(
     }
     let mut symbols: BTreeMap<String, u64> = BTreeMap::new();
     let by_addr: HashMap<u64, &String> = names.iter().map(|(a, n)| (*a, n)).collect();
+    // (A function's own name first, before the import entry (PLT) a shared
+    // library has for it too: change 1042.)
     for (a, n) in names
         .iter()
+        .filter(|(a, _)| funcs.contains_key(a))
+        .chain(names.iter())
         .map(|(a, n)| (a, n))
         .chain(funcs.iter().map(|(a, (_, n))| (a, n)))
     {
@@ -2327,6 +2384,45 @@ fn keep_objects(
             m["call_pops"] = Value::Object(p);
         }
     }
+    // ... and AArch64: the calls through pointers whose callee puts a small
+    // class where x8 says, which C has in registers: by return address, its
+    // size (change 1043).
+    if arch == Arch::Aarch64 {
+        let mut p = serde_json::Map::new();
+        for (_, _, res) in done {
+            let Ok((_, src)) = res else { continue };
+            for s in src.split(crate::decompile::print::X8_NOTE).skip(1) {
+                let mut w = s.split_whitespace();
+                if let (Some(a), Some(n)) = (w.next(), w.next())
+                    && let Some(Ok(a)) = a.strip_prefix("0x").map(|a| u64::from_str_radix(a, 16))
+                    && let Ok(n) = n.parse::<u32>()
+                {
+                    p.insert((a + 4).to_string(), json!(n));
+                }
+            }
+        }
+        if !p.is_empty() {
+            m["x8_calls"] = Value::Object(p);
+        }
+    }
+    // ... and ARM64 Windows: the registers a funclet finds its function's
+    // variables through, each from its second argument, which the C reads
+    // them from (change 1063).
+    if arch == Arch::Aarch64
+        && kind.starts_with("pe")
+        && let Ok(data) = std::fs::read(path)
+        && let Ok(obj) = crate::model::Obj::parse(path, &data)
+    {
+        let by_addr: HashMap<u64, String> = names.iter().map(|(a, n)| (*a, n.clone())).collect();
+        let sized: Vec<(u64, u64, String)> = funcs.iter().map(|(a, (s, n))| (*a, *s, n.clone())).collect();
+        let ctx = crate::decompile::context_with(&obj, Box::new(move |a| by_addr.get(&a).cloned()), sized);
+        for f in m["functions"].as_array_mut().into_iter().flatten() {
+            let regs = f["address"].as_u64().map(|a| crate::decompile::funclet_registers(&obj, &ctx, a));
+            if let Some(r) = regs.filter(|r| !r.is_empty()) {
+                f["frame"] = json!(r);
+            }
+        }
+    }
     std::fs::write(
         dir.join("manifest.json"),
         serde_json::to_string_pretty(&m).unwrap_or_default(),
@@ -2338,17 +2434,28 @@ fn keep_objects(
 /// (each alone, as `Copy as C` gives it), and compare. `object`: an
 /// object file compiled elsewhere from what `--source` wrote (the whole
 /// binary as one file, or the one function), instead of compiling.
-#[allow(clippy::too_many_arguments)]
+pub struct RecompileOpts<'a> {
+    pub only: Option<u64>,
+    pub via: Option<&'a str>,
+    pub object: Option<Vec<u8>>,
+    pub want_source: bool,
+    pub keep: Option<&'a std::path::Path>,
+    pub external: Option<&'a super::external::External>,
+}
+
 pub fn recompile(
     conn: &Connection,
     binary_id: i64,
-    only: Option<u64>,
-    via: Option<&str>,
-    object: Option<Vec<u8>>,
-    want_source: bool,
-    keep: Option<&std::path::Path>,
-    external: Option<&super::external::External>,
+    opts: &RecompileOpts,
 ) -> Result<Value, (u16, String)> {
+    let RecompileOpts {
+        only,
+        via,
+        ref object,
+        want_source,
+        keep,
+        external,
+    } = *opts;
     let (path, sha, kind): (String, String, String) = conn
         .query_row(
             "SELECT path, sha256, format FROM binaries WHERE id = ?1",
@@ -2713,7 +2820,22 @@ pub fn recompile(
             all.extend(x.functions.iter().map(|(a, f)| (*a, f.name.clone())));
         }
         let cold = cold_pieces(conn, binary_id, &path);
-        keep_objects(dir, &path, arch, &kind, &funcs, &all, &done, &thumbs, &pops, &import_pops, &cold).map_err(|m| (500, m))?;
+        keep_objects(
+            dir,
+            &KeepObjectsCtx {
+                path: &path,
+                arch,
+                kind: &kind,
+                funcs: &funcs,
+                names: &all,
+                done: &done,
+                thumbs: &thumbs,
+                pops: &pops,
+                import_pops: &import_pops,
+                cold: &cold,
+            },
+        )
+        .map_err(|m| (500, m))?;
     }
     let mut addrs: Vec<u64> = originals.keys().copied().collect();
     addrs.sort_unstable();
@@ -2750,8 +2872,18 @@ pub fn recompile(
                     Some(code) => {
                         // (Its own `.cold` part, as the binary's.)
                         let cold = compiled.get(&format!("{cname}.cold"));
-                        let (v, sc, ex, un) =
-                            compared(*a, &name, orig, *oarch, code, cold, full, &mut diffs);
+                        let (v, sc, ex, un) = compared(
+                            &CompareTarget {
+                                a: *a,
+                                name: &name,
+                                orig,
+                                arch: *oarch,
+                                code,
+                                cold,
+                                full,
+                            },
+                            &mut diffs,
+                        );
                         sums.0 += sc;
                         sums.1 += ex;
                         sums.2 += 1;
@@ -2832,20 +2964,32 @@ pub fn recompile(
     Ok(out)
 }
 
+pub struct CliOpts<'a> {
+    pub function: Option<&'a str>,
+    pub server: Option<&'a str>,
+    pub object: Option<&'a std::path::Path>,
+    pub source_out: Option<&'a std::path::Path>,
+    pub keep: Option<&'a std::path::Path>,
+    pub external: Option<(&'a std::path::Path, Option<&'a std::path::Path>)>,
+    pub as_json: bool,
+}
+
 /// `db recompile`: the text.
-#[allow(clippy::too_many_arguments)]
 pub fn cli(
     conn: &Connection,
     binary: &str,
-    function: Option<&str>,
-    server: Option<&str>,
-    object: Option<&std::path::Path>,
-    source_out: Option<&std::path::Path>,
-    keep: Option<&std::path::Path>,
-    external: Option<(&std::path::Path, Option<&std::path::Path>)>,
-    as_json: bool,
+    opts: &CliOpts,
     out: &mut String,
 ) -> Result<(), String> {
+    let CliOpts {
+        function,
+        server,
+        object,
+        source_out,
+        keep,
+        external,
+        as_json,
+    } = *opts;
     let b = super::query::one(conn, binary)?;
     let x = match external {
         Some((d, p)) => Some(super::external::load_for(conn, b.id, d, p)?),
@@ -2900,12 +3044,14 @@ pub fn cli(
     let v = recompile(
         conn,
         b.id,
-        only,
-        server,
-        obj,
-        source_out.is_some(),
-        keep,
-        x.as_ref(),
+        &RecompileOpts {
+            only,
+            via: server,
+            object: obj,
+            want_source: source_out.is_some(),
+            keep,
+            external: x.as_ref(),
+        },
     )
     .map_err(|(_, m)| m)?;
     if let Some(p) = source_out {
@@ -3291,6 +3437,17 @@ int f(__m256 a, __m256 b)\n{\n\
         assert!(m.contains("__s_mm256_testz_si256"), "{m}");
         assert!(m.contains("__s_mm_broadcastb_epi8"), "{m}");
         assert!(!m.contains("({"), "GNU statement expression leaked:\n{m}");
+    }
+
+    #[test]
+    fn a_compiler_that_failed_itself_is_asked_again() {
+        let dir = std::env::temp_dir().join(format!("kire-compile-cache-{}", std::process::id()));
+        let ask = |e: &str| super::cached(&dir, "cl", "int f;", || Err(e.to_string())).unwrap_err();
+        assert_eq!(ask(""), "");
+        assert_eq!(ask("c1: fatal error C1121: call to CryptoAPI failed"), "c1: fatal error C1121: call to CryptoAPI failed");
+        assert_eq!(ask("unit.c(3): error C2065: 'x'"), "unit.c(3): error C2065: 'x'");
+        assert_eq!(ask("another"), "unit.c(3): error C2065: 'x'");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

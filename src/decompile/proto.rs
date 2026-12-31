@@ -292,6 +292,25 @@ pub struct Proto {
     pub ret_memory: bool,
 }
 
+impl CType {
+    /// Is an access of `w` bytes one of a whole value of this type? (An
+    /// 80-bit `long double` has 16 bytes, 10 of them its value's.)
+    pub fn holds(&self, w: u32) -> bool {
+        self.size == w || w == u32::from(super::simplify::X87_W) && self.size == 16 && self.is_float()
+    }
+
+    /// x86-64 System V's `long double`: 80 bits in 16 bytes, on the stack
+    /// as a parameter and in st(0) as a result. (Not `__float128`, in a
+    /// vector register.) Change 1045, `KIRE_LONG_DOUBLE_OFF`.
+    pub fn is_x87(&self, conv: Conv) -> bool {
+        conv == Conv::SysV
+            && self.is_float()
+            && self.size == 16
+            && !self.text.contains("128")
+            && !crate::switches::on("KIRE_LONG_DOUBLE_OFF")
+    }
+}
+
 impl Proto {
     pub fn to_json(&self) -> Value {
         let mut v = self.to_json_();
@@ -564,17 +583,31 @@ impl Proto {
             })
     }
 
+    /// What the hidden pointer to a returned class is called: `result`, or
+    /// another name where a parameter is (`Status NewLogger(const string&
+    /// name, Logger** result)`, LevelDB). Change 1042,
+    /// `KIRE_HIDDEN_RESULT_NAME_KEPT`.
+    pub fn hidden_result_name(&self) -> &'static str {
+        let has = |n: &str| self.params.iter().any(|p| p.name.as_deref() == Some(n)) || self.locals.iter().any(|l| l.name == n);
+        if has("result") && !crate::switches::on("KIRE_HIDDEN_RESULT_NAME_KEPT") {
+            if has("returned") { "returned_" } else { "returned" }
+        } else {
+            "result"
+        }
+    }
+
     /// For C that compiles: a C++ class returned through a hidden pointer
     /// where C returns a struct of its size in registers (7-Zip's 16-byte
     /// `UString` on x86-64), with the pointer said: `UString* f(UString*
     /// result, ...)`, the same registers. (Not on AArch64, whose x8 C has
     /// no parameter in.) Change 1010, `KIRE_HIDDEN_RESULT_UNSAID`.
     pub fn result_said(self, conv: Conv) -> Proto {
+        let name = self.hidden_result_name();
         if let Some(at) = self.result_place(conv) {
             let mut p = Proto { ret_memory: false, ..self };
             let to = pointer_to(p.ret.clone(), if conv == Conv::Cdecl32 { 4 } else { 8 });
             p.ret = to.clone();
-            p.params.insert(at, ProtoParam { name: Some("result".into()), ty: to, ..Default::default() });
+            p.params.insert(at, ProtoParam { name: Some(name.into()), ty: to, ..Default::default() });
             if !p.param_parts.is_empty() {
                 p.param_parts.insert(at, Vec::new());
             }
@@ -599,7 +632,7 @@ impl Proto {
         p.ret = to.clone();
         p.params.insert(
             0,
-            ProtoParam { name: Some("result".into()), ty: to, ..Default::default() },
+            ProtoParam { name: Some(name.into()), ty: to, ..Default::default() },
         );
         if !p.param_parts.is_empty() {
             p.param_parts.insert(0, Vec::new());
@@ -974,7 +1007,11 @@ impl Proto {
                         Conv::GoArm64 => 16,
                         _ => 8,
                     };
-                    if p.ty.is_float() {
+                    if p.ty.is_x87(conv) {
+                        stack = (stack + 7) / 16 * 16 + 8;
+                        stack += 16;
+                        Some(Loc::Stack(stack - 16, super::x86::X87_W))
+                    } else if p.ty.is_float() {
                         if nf < max_f.min(float_regs.len()) {
                             nf += 1;
                             Some(Loc::Reg(float_regs[nf - 1]))
@@ -1399,6 +1436,10 @@ fn parse_table(ptr: u32) -> HashMap<String, Proto> {
     for line in LIBRARY.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // (Twelve bytes on 32-bit Linux, eight on Windows: left out.)
+        if line.contains("long double") && ptr == 4 {
             continue;
         }
         if let Some((name, p)) = parse_decl(line, ptr) {

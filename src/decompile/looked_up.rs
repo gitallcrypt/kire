@@ -1016,13 +1016,13 @@ fn lookup_wrappers(
 /// The C name of a library's function by ordinal: the table's
 /// (`by_ordinal`), else one made from the library and the number
 /// (`ws2_32_ordinal_23`, `msjet35_ordinal_101`): real C, never taken for
-/// the export's own name. `KIRE_ORDINAL_NAMES_OFF` leaves an unknown one
+/// the export's own name. `KIRE_ORDINAL_MADE_NAMES_OFF` leaves an unknown one
 /// as None (printed `#23`).
 pub fn ordinal_name(lib: &str, ordinal: u64) -> Option<String> {
     if let Some(n) = by_ordinal(lib, ordinal) {
         return Some(n.to_string());
     }
-    if crate::switches::on("KIRE_ORDINAL_NAMES_OFF") {
+    if crate::switches::on("KIRE_ORDINAL_MADE_NAMES_OFF") {
         return None;
     }
     let base = lib.rsplit(['\\', '/']).next().unwrap_or(lib).to_ascii_lowercase();

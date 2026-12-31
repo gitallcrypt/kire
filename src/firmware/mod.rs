@@ -9,6 +9,8 @@ pub mod squashfs;
 pub mod ubi;
 pub mod vendor;
 
+use crate::util::left_out;
+use crate::util::limits::{TRX_PART, UIMAGE_PAYLOAD};
 use std::io::Read;
 
 /// U-Boot legacy `uImage` magic (big-endian `0x27051956`).
@@ -101,17 +103,22 @@ impl UImageHeader {
             return Err("uImage payload is empty".into());
         }
         let raw = &data[64..end];
+        let most = UIMAGE_PAYLOAD.bytes();
         match self.comp {
             0 => Ok(raw.to_vec()),
             1 => {
                 let dec = flate2::read::GzDecoder::new(raw);
                 let mut out = Vec::new();
-                dec.take(256 * 1024 * 1024)
+                dec.take(most as u64 + 1)
                     .read_to_end(&mut out)
                     .map_err(|e| format!("uImage gzip error: {e}"))?;
+                // (Not the first of it as if it were all.)
+                if out.len() > most {
+                    return Err(format!("uImage payload is {}", UIMAGE_PAYLOAD.over()));
+                }
                 Ok(out)
             }
-            3 => lzma::decompress_lzma_alone(raw, 256 * 1024 * 1024),
+            3 => lzma::decompress_lzma_alone(raw, most).map_err(|e| UIMAGE_PAYLOAD.named(e)),
             _ => Ok(raw.to_vec()),
         }
     }
@@ -247,8 +254,21 @@ pub struct FirmwareExtracted {
 }
 
 /// Attempt to extract files from a firmware container (`uImage`, `TRX`, or
-/// `SquashFS` v4) at offset 0 or embedded inside a raw firmware image.
+/// `SquashFS` v4) at offset 0 or embedded inside a raw firmware image. What
+/// is left out is said in the summary, or in the error.
 pub fn extract_firmware(data: &[u8]) -> Option<Result<FirmwareExtracted, String>> {
+    let (r, left) = crate::util::left_out::during(|| extract_container(data));
+    let Some(left) = left else { return r };
+    Some(match r? {
+        Ok(mut x) => {
+            x.summary.push_str(&format!("; {left}"));
+            Ok(x)
+        }
+        Err(e) => Err(format!("{e}; {left}")),
+    })
+}
+
+fn extract_container(data: &[u8]) -> Option<Result<FirmwareExtracted, String>> {
     // 1. Standalone U-Boot uImage
     if let Some(hdr) = UImageHeader::parse(data) {
         return Some(hdr.extract_payload(data).map(|payload| {
@@ -303,7 +323,13 @@ pub fn extract_firmware(data: &[u8]) -> Option<Result<FirmwareExtracted, String>
             // Try LZMA decompression if partition looks like LZMA alone
             if slice.len() >= 13
                 && slice[0] == 0x5d
-                && let Ok(dec) = lzma::decompress_lzma_alone(slice, 128 * 1024 * 1024)
+                && let Some(dec) = lzma::decompress_lzma_alone(slice, TRX_PART.bytes())
+                    .inspect_err(|e| {
+                        if e.contains(" cap ") {
+                            left_out::note(&format!("trx_part{i}, decompressed"), &TRX_PART.over());
+                        }
+                    })
+                    .ok()
             {
                 files.push((format!("trx_part{i}.unpacked.bin"), dec));
             } else {

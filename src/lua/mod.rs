@@ -351,8 +351,8 @@ pub fn parse(data: &[u8]) -> Result<LuaChunk, String> {
 
 fn detect_luac_int_endian(bytes: &[u8]) -> Result<bool, String> {
     if bytes.len() == 4 {
-        let le = i32::from_le_bytes(bytes.try_into().unwrap());
-        let be = i32::from_be_bytes(bytes.try_into().unwrap());
+        let le = crate::util::bytes::i32_le(bytes, 0).ok_or("invalid LUAC_INT")?;
+        let be = crate::util::bytes::i32_be(bytes, 0).ok_or("invalid LUAC_INT")?;
         if le == 0x5678 {
             return Ok(true);
         }
@@ -360,8 +360,8 @@ fn detect_luac_int_endian(bytes: &[u8]) -> Result<bool, String> {
             return Ok(false);
         }
     } else if bytes.len() == 8 {
-        let le = i64::from_le_bytes(bytes.try_into().unwrap());
-        let be = i64::from_be_bytes(bytes.try_into().unwrap());
+        let le = crate::util::bytes::i64_le(bytes, 0).ok_or("invalid LUAC_INT")?;
+        let be = crate::util::bytes::i64_be(bytes, 0).ok_or("invalid LUAC_INT")?;
         if le == 0x5678 {
             return Ok(true);
         }
@@ -403,33 +403,36 @@ impl<'a> Reader<'a> {
 
     fn u32_raw(&mut self) -> Result<u32, String> {
         let b = self.bytes(4)?;
-        Ok(if self.le {
-            u32::from_le_bytes(b.try_into().unwrap())
+        if self.le {
+            crate::util::bytes::u32_le(b, 0)
         } else {
-            u32::from_be_bytes(b.try_into().unwrap())
-        })
+            crate::util::bytes::u32_be(b, 0)
+        }
+        .ok_or_else(|| "unexpected EOF in Lua chunk".into())
     }
 
     fn read_sized_uint(&mut self, size: u8) -> Result<u64, String> {
         let b = self.bytes(size as usize)?;
-        Ok(match (size, self.le) {
-            (4, true) => u32::from_le_bytes(b.try_into().unwrap()) as u64,
-            (4, false) => u32::from_be_bytes(b.try_into().unwrap()) as u64,
-            (8, true) => u64::from_le_bytes(b.try_into().unwrap()),
-            (8, false) => u64::from_be_bytes(b.try_into().unwrap()),
+        match (size, self.le) {
+            (4, true) => crate::util::bytes::u32_le(b, 0).map(u64::from),
+            (4, false) => crate::util::bytes::u32_be(b, 0).map(u64::from),
+            (8, true) => crate::util::bytes::u64_le(b, 0),
+            (8, false) => crate::util::bytes::u64_be(b, 0),
             _ => return Err(format!("unsupported integer width {size}")),
-        })
+        }
+        .ok_or_else(|| "unexpected EOF in Lua chunk".into())
     }
 
     fn read_sized_int(&mut self, size: u8) -> Result<i64, String> {
         let b = self.bytes(size as usize)?;
-        Ok(match (size, self.le) {
-            (4, true) => i32::from_le_bytes(b.try_into().unwrap()) as i64,
-            (4, false) => i32::from_be_bytes(b.try_into().unwrap()) as i64,
-            (8, true) => i64::from_le_bytes(b.try_into().unwrap()),
-            (8, false) => i64::from_be_bytes(b.try_into().unwrap()),
+        match (size, self.le) {
+            (4, true) => crate::util::bytes::i32_le(b, 0).map(i64::from),
+            (4, false) => crate::util::bytes::i32_be(b, 0).map(i64::from),
+            (8, true) => crate::util::bytes::i64_le(b, 0),
+            (8, false) => crate::util::bytes::i64_be(b, 0),
             _ => return Err(format!("unsupported signed integer width {size}")),
-        })
+        }
+        .ok_or_else(|| "unexpected EOF in Lua chunk".into())
     }
 
     fn read_c_int(&mut self) -> Result<i32, String> {
@@ -449,13 +452,14 @@ impl<'a> Reader<'a> {
             return Ok(self.read_sized_int(self.lua_num_size)? as f64);
         }
         let b = self.bytes(self.lua_num_size as usize)?;
-        Ok(match (self.lua_num_size, self.le) {
-            (4, true) => f32::from_le_bytes(b.try_into().unwrap()) as f64,
-            (4, false) => f32::from_be_bytes(b.try_into().unwrap()) as f64,
-            (8, true) => f64::from_le_bytes(b.try_into().unwrap()),
-            (8, false) => f64::from_be_bytes(b.try_into().unwrap()),
+        match (self.lua_num_size, self.le) {
+            (4, true) => crate::util::bytes::f32_le(b, 0).map(f64::from),
+            (4, false) => crate::util::bytes::f32_be(b, 0).map(f64::from),
+            (8, true) => crate::util::bytes::f64_le(b, 0),
+            (8, false) => crate::util::bytes::f64_be(b, 0),
             _ => return Err(format!("unsupported lua_Number width {}", self.lua_num_size)),
-        })
+        }
+        .ok_or_else(|| "unexpected EOF in Lua chunk".into())
     }
 
     /// Lua 5.4 variable-length unsigned integer (`loadUnsigned`).
@@ -544,14 +548,14 @@ fn parse_proto(r: &mut Reader<'_>, version: LuaVersion, parent_src: &str) -> Res
     // Instructions
     let code_count = r.read_count(version)?;
     let code_offset = r.pos as u64;
-    let mut code = Vec::with_capacity(code_count);
+    let mut code = Vec::with_capacity(code_count.min(4096));
     for _ in 0..code_count {
         code.push(r.u32_raw()?);
     }
 
     // Constants
     let const_count = r.read_count(version)?;
-    let mut constants = Vec::with_capacity(const_count);
+    let mut constants = Vec::with_capacity(const_count.min(4096));
     for _ in 0..const_count {
         let tag = r.u8()?;
         let c = match (version, tag) {
@@ -674,7 +678,7 @@ fn parse_proto(r: &mut Reader<'_>, version: LuaVersion, parent_src: &str) -> Res
         }
         _ => {
             let n = r.read_count(version)?;
-            line_info.reserve(n);
+            line_info.reserve(n.min(4096));
             for _ in 0..n {
                 line_info.push(r.read_c_int()?);
             }
@@ -683,7 +687,7 @@ fn parse_proto(r: &mut Reader<'_>, version: LuaVersion, parent_src: &str) -> Res
 
     // Debug info: local variables
     let loc_count = r.read_count(version)?;
-    let mut local_vars = Vec::with_capacity(loc_count);
+    let mut local_vars = Vec::with_capacity(loc_count.min(4096));
     for _ in 0..loc_count {
         let name = r.read_string(version)?;
         let start_pc = r.read_count(version)? as u32;

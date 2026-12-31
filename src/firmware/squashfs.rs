@@ -3,12 +3,13 @@
 //! Supports uncompressed, gzip/zlib (`compression_id == 1`), and LZMA
 //! (`compression_id == 2`) router rootfs images with zero external tools.
 
+use crate::util::left_out;
+use crate::util::limits::SQUASHFS;
 use std::collections::HashMap;
 use std::io::Read;
 
 const SQUASHFS_MAGIC: &[u8; 4] = b"hsqs";
 const METADATA_BLOCK_SIZE: usize = 8192;
-const MAX_EXTRACTED_TOTAL: usize = 256 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -38,11 +39,11 @@ impl SquashSuper {
         let block_size = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
         let fragments = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
         let compression_id = u16::from_le_bytes([data[20], data[21]]);
-        let root_inode_ref = u64::from_le_bytes(data[32..40].try_into().unwrap());
-        let bytes_used = u64::from_le_bytes(data[40..48].try_into().unwrap());
-        let inode_table_start = u64::from_le_bytes(data[64..72].try_into().unwrap());
-        let directory_table_start = u64::from_le_bytes(data[72..80].try_into().unwrap());
-        let fragment_table_start = u64::from_le_bytes(data[80..88].try_into().unwrap());
+        let root_inode_ref = crate::util::bytes::u64_le(data, 32).ok_or("truncated SquashFS header")?;
+        let bytes_used = crate::util::bytes::u64_le(data, 40).ok_or("truncated SquashFS header")?;
+        let inode_table_start = crate::util::bytes::u64_le(data, 64).ok_or("truncated SquashFS header")?;
+        let directory_table_start = crate::util::bytes::u64_le(data, 72).ok_or("truncated SquashFS header")?;
+        let fragment_table_start = crate::util::bytes::u64_le(data, 80).ok_or("truncated SquashFS header")?;
 
         if block_size == 0 || !block_size.is_power_of_two() || block_size > 1024 * 1024 {
             return Err(format!("invalid SquashFS block_size {block_size}"));
@@ -137,23 +138,28 @@ impl<'a> Reader<'a> {
         if let Some(cached) = self.meta_cache.get(&disk_off) {
             return Ok(cached.clone());
         }
-        let off = disk_off as usize;
-        if off + 2 > self.data.len() {
-            return Err(format!("SquashFS metadata offset {disk_off:#x} out of bounds"));
-        }
+        let off = usize::try_from(disk_off)
+            .map_err(|_| format!("SquashFS metadata offset {disk_off:#x} out of bounds"))?;
+        let hdr_end = off
+            .checked_add(2)
+            .filter(|&e| e <= self.data.len())
+            .ok_or_else(|| format!("SquashFS metadata offset {disk_off:#x} out of bounds"))?;
         let hdr = u16::from_le_bytes([self.data[off], self.data[off + 1]]);
         let uncompressed = (hdr & 0x8000) != 0;
         let len = (hdr & 0x7fff) as usize;
-        if off + 2 + len > self.data.len() {
-            return Err(format!("SquashFS metadata block at {disk_off:#x} truncated"));
-        }
-        let raw = &self.data[off + 2..off + 2 + len];
+        let blk_end = hdr_end
+            .checked_add(len)
+            .filter(|&e| e <= self.data.len())
+            .ok_or_else(|| format!("SquashFS metadata block at {disk_off:#x} truncated"))?;
+        let raw = &self.data[hdr_end..blk_end];
         let bytes = if uncompressed {
             raw.to_vec()
         } else {
             self.decompress_block(raw, METADATA_BLOCK_SIZE)?
         };
-        let next_off = disk_off + 2 + len as u64;
+        let next_off = disk_off
+            .checked_add(2 + len as u64)
+            .ok_or_else(|| format!("SquashFS metadata offset overflow at {disk_off:#x}"))?;
         self.meta_cache.insert(disk_off, (bytes.clone(), next_off));
         Ok((bytes, next_off))
     }
@@ -165,8 +171,10 @@ impl<'a> Reader<'a> {
         inner_off: usize,
         len: usize,
     ) -> Result<(Vec<u8>, u64, usize), String> {
-        let mut out = Vec::with_capacity(len);
-        let mut cur_disk = table_base + block_rel;
+        let mut out = Vec::with_capacity(len.min(65536));
+        let mut cur_disk = table_base
+            .checked_add(block_rel)
+            .ok_or("SquashFS metadata offset overflow")?;
         let mut cur_off = inner_off;
 
         while out.len() < len {
@@ -182,7 +190,10 @@ impl<'a> Reader<'a> {
                 cur_off = 0;
             }
         }
-        Ok((out, cur_disk - table_base, cur_off))
+        let rel = cur_disk
+            .checked_sub(table_base)
+            .ok_or("SquashFS metadata relative offset underflow")?;
+        Ok((out, rel, cur_off))
     }
 
     fn load_fragment_table(&mut self) -> Result<(), String> {
@@ -192,21 +203,27 @@ impl<'a> Reader<'a> {
         }
         let entries_per_block = METADATA_BLOCK_SIZE / 16;
         let num_meta_blocks = count.div_ceil(entries_per_block);
-        let tbl_off = self.super_.fragment_table_start as usize;
-        if tbl_off + num_meta_blocks * 8 > self.data.len() {
+        let tbl_off = usize::try_from(self.super_.fragment_table_start)
+            .map_err(|_| "SquashFS fragment lookup table out of bounds".to_string())?;
+        let tbl_bytes = num_meta_blocks
+            .checked_mul(8)
+            .and_then(|n| tbl_off.checked_add(n))
+            .ok_or("SquashFS fragment lookup table out of bounds")?;
+        if tbl_bytes > self.data.len() {
             return Err("SquashFS fragment lookup table out of bounds".into());
         }
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count.min(4096));
         for i in 0..num_meta_blocks {
             let p_off = tbl_off + i * 8;
-            let meta_disk = u64::from_le_bytes(self.data[p_off..p_off + 8].try_into().unwrap());
+            let meta_disk = crate::util::bytes::u64_le(self.data, p_off)
+                .ok_or("SquashFS fragment lookup table out of bounds")?;
             let (blk, _) = self.read_meta_block(meta_disk)?;
             for chunk in blk.as_chunks::<16>().0 {
                 if entries.len() >= count {
                     break;
                 }
-                let start = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                let size = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+                let start = crate::util::bytes::u64_le(chunk, 0).unwrap_or(0);
+                let size = crate::util::bytes::u32_le(chunk, 8).unwrap_or(0);
                 entries.push(FragmentEntry { start, size });
             }
         }
@@ -220,11 +237,13 @@ impl<'a> Reader<'a> {
         if len == 0 {
             return Ok(vec![0u8; max_out]);
         }
-        let off = disk_off as usize;
-        if off + len > self.data.len() {
-            return Err(format!("SquashFS data block at {disk_off:#x} out of bounds"));
-        }
-        let raw = &self.data[off..off + len];
+        let off = usize::try_from(disk_off)
+            .map_err(|_| format!("SquashFS data block at {disk_off:#x} out of bounds"))?;
+        let end = off
+            .checked_add(len)
+            .filter(|&e| e <= self.data.len())
+            .ok_or_else(|| format!("SquashFS data block at {disk_off:#x} out of bounds"))?;
+        let raw = &self.data[off..end];
         if uncompressed {
             Ok(raw.to_vec())
         } else {
@@ -269,16 +288,16 @@ impl<'a> Reader<'a> {
                 let (dir_blk, dir_size, dir_off) = if inode_type == 1 {
                     let (b, _, _) = self.read_meta_bytes(itbl, next_blk, next_off, 16)?;
                     (
-                        u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64,
-                        u16::from_le_bytes(b[8..10].try_into().unwrap()) as usize,
-                        u16::from_le_bytes(b[10..12].try_into().unwrap()) as usize,
+                        crate::util::bytes::u32_le(&b, 0).unwrap_or(0) as u64,
+                        crate::util::bytes::u16_le(&b, 8).unwrap_or(0) as usize,
+                        crate::util::bytes::u16_le(&b, 10).unwrap_or(0) as usize,
                     )
                 } else {
                     let (b, _, _) = self.read_meta_bytes(itbl, next_blk, next_off, 24)?;
                     (
-                        u32::from_le_bytes(b[8..12].try_into().unwrap()) as u64,
-                        u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize,
-                        u16::from_le_bytes(b[14..16].try_into().unwrap()) as usize,
+                        crate::util::bytes::u32_le(&b, 8).unwrap_or(0) as u64,
+                        crate::util::bytes::u32_le(&b, 4).unwrap_or(0) as usize,
+                        crate::util::bytes::u16_le(&b, 14).unwrap_or(0) as usize,
                     )
                 };
                 // Directory size includes 3 bytes for `.` / `..` virtual entries
@@ -290,15 +309,15 @@ impl<'a> Reader<'a> {
                 let (dir_bytes, _, _) = self.read_meta_bytes(dtbl, dir_blk, dir_off, payload_len)?;
                 let mut cur = 0usize;
                 while cur + 12 <= dir_bytes.len() {
-                    let count = u32::from_le_bytes(dir_bytes[cur..cur + 4].try_into().unwrap()) as usize + 1;
-                    let start_blk = u32::from_le_bytes(dir_bytes[cur + 4..cur + 8].try_into().unwrap()) as u64;
+                    let count = crate::util::bytes::u32_le(&dir_bytes, cur).unwrap_or(0) as usize + 1;
+                    let start_blk = crate::util::bytes::u32_le(&dir_bytes, cur + 4).unwrap_or(0) as u64;
                     cur += 12;
                     for _ in 0..count {
                         if cur + 8 > dir_bytes.len() {
                             break;
                         }
-                        let ent_off = u16::from_le_bytes(dir_bytes[cur..cur + 2].try_into().unwrap()) as u64;
-                        let name_len = u16::from_le_bytes(dir_bytes[cur + 6..cur + 8].try_into().unwrap()) as usize + 1;
+                        let ent_off = crate::util::bytes::u16_le(&dir_bytes, cur).unwrap_or(0) as u64;
+                        let name_len = crate::util::bytes::u16_le(&dir_bytes, cur + 6).unwrap_or(0) as usize + 1;
                         cur += 8;
                         if cur + name_len > dir_bytes.len() {
                             break;
@@ -314,7 +333,10 @@ impl<'a> Reader<'a> {
                             format!("{path}/{name}")
                         };
                         let child_ref = (start_blk << 16) | ent_off;
-                        let _ = self.walk_inode(child_ref, &child_path, depth + 1, out);
+                        // (A folder's own are said by themselves.)
+                        if let Err(e) = self.walk_inode(child_ref, &child_path, depth + 1, out) {
+                            left_out::note(&child_path, &e);
+                        }
                     }
                 }
             }
@@ -323,25 +345,26 @@ impl<'a> Reader<'a> {
                 let (blocks_start, file_size, frag_idx, frag_off, after_blk, after_off) = if inode_type == 2 {
                     let (b, nb, no) = self.read_meta_bytes(itbl, next_blk, next_off, 16)?;
                     (
-                        u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64,
-                        u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize,
-                        u32::from_le_bytes(b[4..8].try_into().unwrap()),
-                        u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize,
+                        crate::util::bytes::u32_le(&b, 0).unwrap_or(0) as u64,
+                        crate::util::bytes::u32_le(&b, 12).unwrap_or(0) as usize,
+                        crate::util::bytes::u32_le(&b, 4).unwrap_or(0),
+                        crate::util::bytes::u32_le(&b, 8).unwrap_or(0) as usize,
                         nb,
                         no,
                     )
                 } else {
                     let (b, nb, no) = self.read_meta_bytes(itbl, next_blk, next_off, 40)?;
                     (
-                        u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                        u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize,
-                        u32::from_le_bytes(b[28..32].try_into().unwrap()),
-                        u32::from_le_bytes(b[32..36].try_into().unwrap()) as usize,
+                        crate::util::bytes::u64_le(&b, 0).unwrap_or(0),
+                        crate::util::bytes::u64_le(&b, 8).unwrap_or(0) as usize,
+                        crate::util::bytes::u32_le(&b, 28).unwrap_or(0),
+                        crate::util::bytes::u32_le(&b, 32).unwrap_or(0) as usize,
                         nb,
                         no,
                     )
                 };
-                if self.total_extracted + file_size > MAX_EXTRACTED_TOTAL {
+                if self.total_extracted.saturating_add(file_size) > SQUASHFS.bytes() {
+                    left_out::note(path, &format!("all together {}", SQUASHFS.over()));
                     return Ok(());
                 }
                 let bs = self.super_.block_size as usize;
@@ -351,29 +374,36 @@ impl<'a> Reader<'a> {
                 } else {
                     file_size.div_ceil(bs)
                 };
+                let sizes_len = num_blocks
+                    .checked_mul(4)
+                    .ok_or("SquashFS file block list overflow")?;
                 let (sizes_raw, _, _) =
-                    self.read_meta_bytes(itbl, after_blk, after_off, num_blocks * 4)?;
-                let mut file_bytes = Vec::with_capacity(file_size);
+                    self.read_meta_bytes(itbl, after_blk, after_off, sizes_len)?;
+                let mut file_bytes = Vec::with_capacity(file_size.min(1 << 20));
                 let mut cur_disk = blocks_start;
                 for i in 0..num_blocks {
-                    let sz_field = u32::from_le_bytes(sizes_raw[i * 4..i * 4 + 4].try_into().unwrap());
+                    let sz_field = crate::util::bytes::u32_le(&sizes_raw, i * 4).unwrap_or(0);
                     let disk_len = (sz_field & 0x00ff_ffff) as u64;
                     let remain = (file_size - file_bytes.len()).min(bs);
                     let blk = self.read_data_block(cur_disk, sz_field, remain)?;
                     let take = blk.len().min(remain);
                     file_bytes.extend_from_slice(&blk[..take]);
-                    cur_disk += disk_len;
+                    cur_disk = cur_disk
+                        .checked_add(disk_len)
+                        .ok_or("SquashFS data block offset overflow")?;
                 }
                 if has_frag {
                     let tail = file_size - file_bytes.len();
                     if tail > 0 {
                         let frag = self.read_fragment(frag_idx)?;
-                        if frag_off + tail <= frag.len() {
-                            file_bytes.extend_from_slice(&frag[frag_off..frag_off + tail]);
+                        if let Some(end) = frag_off.checked_add(tail)
+                            && end <= frag.len()
+                        {
+                            file_bytes.extend_from_slice(&frag[frag_off..end]);
                         }
                     }
                 }
-                self.total_extracted += file_bytes.len();
+                self.total_extracted = self.total_extracted.saturating_add(file_bytes.len());
                 out.push(SquashFile {
                     path: path.to_string(),
                     data: file_bytes,
@@ -382,5 +412,28 @@ impl<'a> Reader<'a> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_superblock_offsets_return_err_not_panic() {
+        let mut img = vec![0u8; 128];
+        img[0..4].copy_from_slice(SQUASHFS_MAGIC);
+        img[12..16].copy_from_slice(&4096u32.to_le_bytes()); // block_size
+        img[16..20].copy_from_slice(&100u32.to_le_bytes()); // fragments
+        img[20..22].copy_from_slice(&1u16.to_le_bytes()); // gzip
+        img[28..30].copy_from_slice(&4u16.to_le_bytes()); // major v4
+        // Near-u64::MAX fragment_table_start (not u64::MAX sentinel): previously overflowed usize
+        img[80..88].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        assert!(extract_all(&img).is_err());
+
+        // Valid fragment_table_start sentinel, huge inode_table_start
+        img[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
+        img[64..72].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        assert!(extract_all(&img).is_err());
     }
 }

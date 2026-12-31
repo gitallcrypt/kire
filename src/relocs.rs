@@ -133,67 +133,60 @@ fn section_name(obj: &Obj, idx: SectionIndex) -> String {
         .unwrap_or_else(|| "*UND*".into())
 }
 
-fn target_name(
-    obj: &Obj,
-    r: &Relocation,
+struct RelocCtx<'a> {
+    obj: &'a Obj<'a>,
+    file: &'a object::File<'a>,
     dynamic: bool,
     demangle: bool,
-    versions: Option<&[VerInfo]>,
-) -> String {
-    let file = obj.file.as_ref().unwrap();
+    versions: Option<&'a [VerInfo]>,
+}
+
+fn target_name(ctx: &RelocCtx<'_>, r: &Relocation) -> String {
     match r.target() {
         RelocationTarget::Symbol(idx) => {
-            let sym = if dynamic {
-                file.dynamic_symbol_table()
+            let sym = if ctx.dynamic {
+                ctx.file
+                    .dynamic_symbol_table()
                     .and_then(|t| t.symbol_by_index(idx).ok())
             } else {
-                file.symbol_by_index(idx).ok()
+                ctx.file.symbol_by_index(idx).ok()
             };
             let Some(sym) = sym else {
                 return "*ABS*".into();
             };
-            if idx.0 == 0 && obj.is_elf() {
+            if idx.0 == 0 && ctx.obj.is_elf() {
                 return "*ABS*".into();
             }
             if sym.kind() == SymbolKind::Section
                 && let Some(si) = sym.section_index()
             {
-                return section_name(obj, si);
+                return section_name(ctx.obj, si);
             }
             let name = sym.name().unwrap_or("");
             if name.is_empty() {
                 return match sym.section_index() {
-                    Some(si) => section_name(obj, si),
+                    Some(si) => section_name(ctx.obj, si),
                     None => "*ABS*".into(),
                 };
             }
-            let name = display_name(name, demangle);
-            if dynamic {
+            let name = display_name(name, ctx.demangle);
+            if ctx.dynamic {
                 versioned_name(
                     &name,
-                    versions.and_then(|v| v.get(idx.0)),
+                    ctx.versions.and_then(|v| v.get(idx.0)),
                     sym.is_undefined(),
                 )
             } else {
                 name
             }
         }
-        RelocationTarget::Section(idx) => section_name(obj, idx),
+        RelocationTarget::Section(idx) => section_name(ctx.obj, idx),
         RelocationTarget::Absolute => "*ABS*".into(),
         _ => "*unknown*".into(),
     }
 }
 
-fn make_reloc(
-    obj: &Obj,
-    offset: u64,
-    base: u64,
-    r: &Relocation,
-    dynamic: bool,
-    demangle: bool,
-    versions: Option<&[VerInfo]>,
-) -> Reloc {
-    let file = obj.file.as_ref().unwrap();
+fn make_reloc(ctx: &RelocCtx<'_>, offset: u64, base: u64, r: &Relocation) -> Reloc {
     let addend = if r.has_implicit_addend() {
         0
     } else {
@@ -202,8 +195,8 @@ fn make_reloc(
     Reloc {
         offset,
         addr: base + offset,
-        type_name: reloc_type_name(file, r.flags()),
-        symbol: target_name(obj, r, dynamic, demangle, versions),
+        type_name: reloc_type_name(ctx.file, r.flags()),
+        symbol: target_name(ctx, r),
         addend,
     }
 }
@@ -218,8 +211,15 @@ pub fn section_relocs(obj: &Obj, sec: &Section, demangle: bool) -> Vec<Reloc> {
         return vec![];
     };
     let base = if obj.relocatable { sec.vma } else { 0 };
+    let ctx = RelocCtx {
+        obj,
+        file,
+        dynamic: false,
+        demangle,
+        versions: None,
+    };
     osec.relocations()
-        .map(|(off, r)| make_reloc(obj, off, base, &r, false, demangle, None))
+        .map(|(off, r)| make_reloc(&ctx, off, base, &r))
         .collect()
 }
 
@@ -228,11 +228,14 @@ pub fn dynamic_relocs(obj: &Obj, demangle: bool) -> Option<Vec<Reloc>> {
     let file = obj.file.as_ref()?;
     let iter = file.dynamic_relocations()?;
     let versions = dyn_versions(obj);
-    let v = versions.as_deref();
-    Some(
-        iter.map(|(off, r)| make_reloc(obj, off, 0, &r, true, demangle, v))
-            .collect(),
-    )
+    let ctx = RelocCtx {
+        obj,
+        file,
+        dynamic: true,
+        demangle,
+        versions: versions.as_deref(),
+    };
+    Some(iter.map(|(off, r)| make_reloc(&ctx, off, 0, &r)).collect())
 }
 
 fn addend_long(obj: &Obj, a: i64) -> String {

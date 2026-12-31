@@ -24,6 +24,11 @@ pub trait Types {
     fn hint(&self) -> Option<CType> {
         None
     }
+    /// What a pointer read past its struct points at: a struct that starts
+    /// with it, as a pointer to it (`print/derived.rs`).
+    fn derived(&self, _e: &Expr) -> Option<CType> {
+        None
+    }
     /// What the function's code says of the unions it uses.
     fn unions(&self) -> Option<&Unions> {
         None
@@ -72,6 +77,9 @@ pub enum Base<'e> {
     /// A global variable of a type debug information gives: its address
     /// and name (`g.x`, `g[1]`).
     Global(u64, String),
+    /// Through a pointer taken for one to a struct that starts with what it
+    /// points at, by that type's name: `((BDF_Face)face)->`.
+    As(&'e Expr, String),
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +95,7 @@ fn is_array(t: &CType) -> bool {
 
 /// Does a value of type `t` fill a `w`-byte access (floating point or not)?
 fn fits(t: &CType, w: u8, fl: bool) -> bool {
-    t.size == w as u32
+    t.holds(w.into())
         && t.kind != TKind::Aggregate
         && (t.is_float() == fl || (t.kind == TKind::Pointer && !fl) || t.text == "__m128")
 }
@@ -747,6 +755,30 @@ fn access_first<'e>(t: &dyn Types, a: &'e Expr, want: Want) -> Option<Path<'e>> 
     let p = pointee(t, base)?;
     let s = p.size as i64;
     let mut segs = Vec::new();
+    // Past the struct, in one that starts with it.
+    if !(0..s).contains(&c)
+        && let Some(d) = t.derived(base)
+        && let Some(dp) = d.pointee.as_deref()
+        && c >= s
+        && c < i64::from(dp.size)
+    {
+        let ty = match idx {
+            None => descend(cx, dp, c, want, &mut segs)?,
+            Some((i, k)) => {
+                let r = env.record_of(dp)?;
+                let f = r.fields.iter().find(|f| {
+                    is_array(&f.ty)
+                        && f.ty.pointee.as_ref().is_some_and(|e| e.size as u64 == k)
+                        && c >= f.offset as i64
+                        && c < (f.offset + k as u32) as i64
+                })?;
+                segs.push(Seg::Field(f.name.clone()));
+                segs.push(Seg::Index(Index::Expr(i, 0)));
+                descend(cx, f.ty.pointee.as_deref()?, c - f.offset as i64, want, &mut segs)?
+            }
+        };
+        return Some(Path { base: Base::As(base, d.text.clone()), segs, ty });
+    }
     match idx {
         Some((i, k)) if k as i64 == s => {
             segs.push(Seg::Index(Index::Expr(i, c.div_euclid(s))));
@@ -852,6 +884,17 @@ fn global_find<'e>(t: &dyn Types, a: u64, want: Want) -> Option<Path<'e>> {
     })
 }
 
+/// Whether a struct has a member at offset `c`, `w` bytes read there as one
+/// (0: a member that starts there).
+pub fn has_member(env: &TypeEnv, ty: &CType, c: i64, w: u8, fl: bool) -> bool {
+    let mut segs = Vec::new();
+    if w == 0 {
+        return descend_start(env, ty, c, &mut segs).is_some() && !segs.is_empty();
+    }
+    let cx = In { env, hint: None, unions: None };
+    descend(cx, ty, c, Want::Value(w, fl), &mut segs).is_some() && !segs.iter().any(is_padding)
+}
+
 /// `&g.x`: the address `a` in a global variable of a known type.
 pub fn global_addr<'e>(t: &dyn Types, a: u64) -> Option<Path<'e>> {
     let (start, name, ty) = t.env().global_at(a)?;
@@ -913,6 +956,19 @@ fn addr_of_typed<'e>(t: &dyn Types, e: &'e Expr, base_ty: Option<&CType>) -> Opt
         return None;
     }
     let s = p.size as i64;
+    if s > 0
+        && c >= s
+        && let Some(d) = t.derived(base)
+        && let Some(dp) = d.pointee.as_deref()
+        && c < i64::from(dp.size)
+    {
+        let mut segs = Vec::new();
+        let ty = descend_start(env, dp, c, &mut segs)?;
+        if segs.is_empty() || segs.iter().any(is_padding) {
+            return None;
+        }
+        return Some(Path { base: Base::As(base, d.text.clone()), segs, ty });
+    }
     if s == 0 || c < 0 || c >= s {
         return None;
     }
@@ -966,12 +1022,18 @@ pub fn render(
         Expr::Zext(_, 4, 8) if !crate::switches::on("KIRE_INDEX_BACK_NARROW") => expr(e, WIDENED),
         Expr::Zext(_, 1 | 2, _) if unsigned_idx => expr(e, 12),
         Expr::Sext(_, 1 | 2, _) if signed_idx => expr(e, 12),
+        // (32 bits of arithmetic: the caller says whether C has it signed.
+        // Change 1049.)
+        Expr::Sext(x, 4, _) if matches!(**x, Expr::Bin(..)) => expr(e, 12),
         Expr::Sext(x, ..) | Expr::Zext(x, ..) => expr(x, 12),
         e => expr(e, 12),
     };
     let expr = |e: &Expr, p: u8| match e {
         Expr::Zext(_, 1 | 2, _) if unsigned_idx => expr(e, p),
         Expr::Sext(_, 1 | 2, _) if signed_idx => expr(e, p),
+        // (32 bits of arithmetic: the caller says whether C has it signed.
+        // Change 1049.)
+        Expr::Sext(x, 4, _) if matches!(**x, Expr::Bin(..)) => expr(e, p),
         Expr::Sext(x, ..) | Expr::Zext(x, ..) => expr(x, p),
         e => expr(e, p),
     };
@@ -997,6 +1059,13 @@ pub fn render(
                 Some(Seg::Index(i)) => s = format!("{b}[{}]", index(i)),
             }
             rest = &rest[1..];
+        }
+        Base::As(e, to) => {
+            s = format!("(({to}){})", expr(e, 15));
+            if let Some(Seg::Field(f)) = p.segs.first() {
+                s = format!("{s}->{f}");
+                rest = &rest[1..];
+            }
         }
         Base::Stack(o) => s = var(*o),
         Base::Global(_, n) => s = n.clone(),

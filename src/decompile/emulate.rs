@@ -6655,6 +6655,9 @@ impl<'a> Machine<'a> {
         let mut lifter = super::x86::Lifter::new(self.bits, self.conv, self.ctx);
         lifter.exact_carry = true;
         let mut a64 = self.arm.then(|| super::arm64::Lifter::new(self.ctx));
+        if let Some(l) = &mut a64 {
+            l.fused = !crate::switches::on("KIRE_ARM64_FMA_IN_TWO");
+        }
         let mut a32 = self.arm32.then(|| super::arm32::Lifter::new(self.ctx));
         let mips_info = self.mips.clone();
         let mut mips = mips_info.as_ref().map(|i| super::mips::Lifter::new(self.ctx, i));
@@ -8078,7 +8081,7 @@ impl<'a> Machine<'a> {
                 let Ok(x) = InstDecoder::default().decode(&mut U8Reader::new(&b)) else { break };
                 after.push(x);
             }
-            lifter.fccmp_ok = super::arm64::fccmp_safe(&ins, &after);
+            lifter.look_after_fccmp(&ins, &after);
         }
         // Linux's system calls, as on x86 (`syscall_as`).
         if ins.opcode == Opcode::SVC {
@@ -8239,8 +8242,13 @@ impl<'a> Machine<'a> {
             }));
         }
         // (`vcvtq_f32_s32`: to the type in the name's middle.)
+        // (`vcvtq_n_f32_s32(v, 31)`: fixed point.)
         if let Some(to) = head.strip_prefix("cvtq_").or_else(|| head.strip_prefix("cvt_")) {
             let q = head.starts_with("cvtq");
+            let (to, point) = match to.strip_prefix("n_") {
+                Some(t) => (t, 2f64.powi(val(1) as i32)),
+                None => (to, 1.0),
+            };
             let tc = to.chars().next()?;
             let n = (if q { 128 } else { 64 }) / bits;
             let a = val(0);
@@ -8249,15 +8257,15 @@ impl<'a> Machine<'a> {
                 let x = lane_of(a, i as u64);
                 let y = match (cls, tc) {
                     ('s', 'f') => {
-                        let v = sext(x, (bits / 8) as u8) as f64;
+                        let v = sext(x, (bits / 8) as u8) as f64 / point;
                         if bits == 32 { (v as f32).to_bits() as u64 } else { v.to_bits() }
                     }
                     ('u', 'f') => {
-                        let v = x as f64;
+                        let v = x as f64 / point;
                         if bits == 32 { (v as f32).to_bits() as u64 } else { v.to_bits() }
                     }
                     ('f', 's') | ('f', 'u') => {
-                        let v = if bits == 32 { f32::from_bits(x as u32) as f64 } else { f64::from_bits(x) };
+                        let v = if bits == 32 { f32::from_bits(x as u32) as f64 } else { f64::from_bits(x) } * point;
                         if tc == 's' {
                             if bits == 32 { v as i32 as u32 as u64 } else { v as i64 as u64 }
                         } else if bits == 32 {
@@ -11110,6 +11118,10 @@ impl<'a> Machine<'a> {
                     }
                     // (The preamble's fused multiply-add, change 490.)
                     "__fused_madd" if vals.len() == 3 => V::F(f(0).mul_add(f(1), f(2))),
+                    "__f2u32" if vals.len() == 1 => V::I(u64::from(as_f(vals[0], args[0].width()) as u32)),
+                    "__f2u64" if vals.len() == 1 => V::I(as_f(vals[0], args[0].width()) as u64),
+                    "__rsqrtss" if vals.len() == 1 => V::F((1.0 / as_f(vals[0], 4).sqrt()) as f32 as f64),
+                    "__rcpss" if vals.len() == 1 => V::F((1.0 / as_f(vals[0], 4)) as f32 as f64),
                     "__fused_maddf" if vals.len() == 3 => V::F(
                         (as_f(vals[0], 4) as f32).mul_add(as_f(vals[1], 4) as f32, as_f(vals[2], 4) as f32) as f64,
                     ),
@@ -11456,6 +11468,17 @@ impl<'a> Machine<'a> {
                         };
                         let off = as_u(vals.first().copied().unwrap_or(V::I(0)), 8);
                         V::I(self.read_uint(base.wrapping_add(off), w)?)
+                    }
+                    // (Windows on ARM64: the thread's block is in x18.)
+                    n if n.starts_with("__readx18") => {
+                        let w = match &n[9..] {
+                            "byte" => 1,
+                            "word" => 2,
+                            "dword" => 4,
+                            _ => 8,
+                        };
+                        let off = as_u(vals.first().copied().unwrap_or(V::I(0)), 8);
+                        V::I(self.read_uint(as_u(self.reg(18), 8).wrapping_add(off), w)?)
                     }
                     _ => return Err(format!("needs {name}, which this doesn't run")),
                 }

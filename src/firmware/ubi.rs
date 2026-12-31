@@ -6,6 +6,8 @@
 //! (LEB) order. If a reassembled volume contains SquashFS v4 (`hsqs`), callers
 //! can unpack it directly.
 
+use crate::util::left_out;
+use crate::util::limits::UBI_VOLUME;
 use std::collections::{BTreeMap, HashMap};
 
 pub const UBI_EC_MAGIC: [u8; 4] = *b"UBI#";
@@ -79,8 +81,8 @@ pub fn extract_volumes(data: &[u8]) -> Result<(UbiInfo, Vec<UbiVolume>), String>
         peb_count += 1;
         let vid = &data[pos + vid_off..pos + vid_off + 64];
         if vid[..4] == UBI_VID_MAGIC {
-            let vol_id = u32::from_be_bytes(vid[8..12].try_into().unwrap());
-            let lnum = u32::from_be_bytes(vid[12..16].try_into().unwrap());
+            let vol_id = u32::from_be_bytes([vid[8], vid[9], vid[10], vid[11]]);
+            let lnum = u32::from_be_bytes([vid[12], vid[13], vid[14], vid[15]]);
             if vol_id == UBI_LAYOUT_VOL_ID {
                 if lnum == 0 && vol_names.is_empty() {
                     parse_layout_table(&data[pos + data_off..pos + peb_size], &mut vol_names);
@@ -102,7 +104,8 @@ pub fn extract_volumes(data: &[u8]) -> Result<(UbiInfo, Vec<UbiVolume>), String>
         names_out.push(name.clone());
         let max_lnum = lebs.keys().next_back().copied().unwrap_or(0) as usize;
         let total = (max_lnum + 1).saturating_mul(leb_size);
-        if total > 256 * 1024 * 1024 {
+        if total > UBI_VOLUME.bytes() {
+            left_out::note(&name, &UBI_VOLUME.over());
             continue;
         }
         let mut buf = vec![0xffu8; total];
@@ -127,13 +130,13 @@ fn detect_geometry(data: &[u8]) -> Option<(usize, usize, usize)> {
     }
     let vid_off = u32::from_be_bytes(data[16..20].try_into().ok()?) as usize;
     let data_off = u32::from_be_bytes(data[20..24].try_into().ok()?) as usize;
-    if vid_off < 64 || data_off <= vid_off || data_off > 65536 {
+    if vid_off < 64 || vid_off.checked_add(64).is_none_or(|e| e > data_off) || data_off > 65536 {
         return None;
     }
     // Find second `UBI#` header at a power-of-two PEB stride (16 KiB .. 1 MiB)
     for shift in 14..=20 {
         let peb = 1usize << shift;
-        if peb + 64 <= data.len() && data[peb..peb + 4] == UBI_EC_MAGIC {
+        if data_off < peb && peb + 64 <= data.len() && data[peb..peb + 4] == UBI_EC_MAGIC {
             return Some((peb, vid_off, data_off));
         }
     }
@@ -145,8 +148,8 @@ fn detect_geometry(data: &[u8]) -> Option<(usize, usize, usize)> {
 fn parse_layout_table(leb0: &[u8], out: &mut HashMap<u32, String>) {
     const REC_SIZE: usize = 172;
     for (id, rec) in leb0.as_chunks::<REC_SIZE>().0.iter().take(128).enumerate() {
-        let reserved_pebs = u32::from_be_bytes(rec[0..4].try_into().unwrap());
-        let name_len = u16::from_be_bytes(rec[14..16].try_into().unwrap()) as usize;
+        let reserved_pebs = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]);
+        let name_len = u16::from_be_bytes([rec[14], rec[15]]) as usize;
         if reserved_pebs > 0 && name_len > 0 && name_len <= 127 {
             let name = String::from_utf8_lossy(&rec[16..16 + name_len])
                 .trim_end_matches('\0')
@@ -155,5 +158,25 @@ fn parse_layout_table(leb0: &[u8], out: &mut HashMap<u32, String>) {
                 out.insert(id as u32, name);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_vid_header_extending_past_data_off_or_peb() {
+        let peb = 16384usize;
+        let mut data = vec![0u8; peb * 2];
+        for off in [0, peb] {
+            data[off..off + 4].copy_from_slice(&UBI_EC_MAGIC);
+            data[off + 4] = 1;
+            // vid_off = 16380, data_off = 16384: vid header (64 bytes) would run past peb!
+            data[off + 16..off + 20].copy_from_slice(&16380u32.to_be_bytes());
+            data[off + 20..off + 24].copy_from_slice(&(peb as u32).to_be_bytes());
+        }
+        assert!(inspect(&data).is_none());
+        assert!(extract_volumes(&data).is_err());
     }
 }

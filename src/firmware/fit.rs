@@ -85,12 +85,14 @@ pub fn parse_fit(data: &[u8]) -> Option<FitArchive> {
     if totalsize < 40 || totalsize > data.len() {
         return None;
     }
-    if off_struct + size_struct > totalsize || off_strings + size_strings > totalsize {
+    let struct_end = off_struct.checked_add(size_struct)?;
+    let strings_end = off_strings.checked_add(size_strings)?;
+    if struct_end > totalsize || strings_end > totalsize {
         return None;
     }
 
-    let struct_blk = &data[off_struct..off_struct + size_struct];
-    let strings_blk = &data[off_strings..off_strings + size_strings];
+    let struct_blk = &data[off_struct..struct_end];
+    let strings_blk = &data[off_strings..strings_end];
     let ext_base = align4(totalsize);
 
     let mut pos = 0usize;
@@ -141,14 +143,14 @@ pub fn parse_fit(data: &[u8]) -> Option<FitArchive> {
                         let start = if let Some(abs_pos) = p.data_position {
                             Some(abs_pos)
                         } else {
-                            p.data_offset.map(|rel| ext_base + rel)
+                            p.data_offset.and_then(|rel| ext_base.checked_add(rel))
                         };
-                        start.and_then(|s| data.get(s..s.saturating_add(sz)).map(|sl| sl.to_vec()))
+                        start.and_then(|s| s.checked_add(sz).and_then(|e| data.get(s..e)).map(|sl| sl.to_vec()))
                     } else {
                         None
                     };
                     if let Some(raw_bytes) = raw {
-                        let decompressed = decompress_fit_payload(&raw_bytes, &p.compression);
+                        let decompressed = decompress_fit_payload(&p.name, &raw_bytes, &p.compression);
                         images.push(FitImage {
                             name: p.name,
                             description: p.description,
@@ -166,9 +168,10 @@ pub fn parse_fit(data: &[u8]) -> Option<FitArchive> {
             FDT_PROP => {
                 let len = be32(struct_blk, pos)? as usize;
                 let nameoff = be32(struct_blk, pos + 4)? as usize;
-                pos += 8;
-                let val = struct_blk.get(pos..pos + len)?;
-                pos = align4(pos + len);
+                pos = pos.checked_add(8)?;
+                let end = pos.checked_add(len)?;
+                let val = struct_blk.get(pos..end)?;
+                pos = align4(end);
                 let prop_name = cstr_from(strings_blk, nameoff).unwrap_or("");
 
                 if path.len() == 1 && prop_name == "description" {
@@ -209,23 +212,31 @@ pub fn parse_fit(data: &[u8]) -> Option<FitArchive> {
     })
 }
 
-fn decompress_fit_payload(raw: &[u8], compression: &str) -> Vec<u8> {
+/// (`name` for what is said where it is too large: it stays compressed.)
+fn decompress_fit_payload(name: &str, raw: &[u8], compression: &str) -> Vec<u8> {
+    let most = crate::util::limits::FIT_PAYLOAD.bytes();
+    let too_large = || crate::util::left_out::note(&format!("{name}, decompressed"), &crate::util::limits::FIT_PAYLOAD.over());
     match compression {
         "gzip" => {
-            let mut dec = flate2::read::GzDecoder::new(raw);
+            let dec = flate2::read::GzDecoder::new(raw);
             let mut out = Vec::new();
-            if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
-                return out;
+            if dec.take(most as u64 + 1).read_to_end(&mut out).is_ok() && !out.is_empty() {
+                if out.len() <= most {
+                    return out;
+                }
+                too_large();
             }
         }
-        "lzma" => {
-            if let Ok(out) = super::lzma::decompress_lzma_alone(raw, 128 * 1024 * 1024) {
-                return out;
-            }
-        }
-        "xz" => {
-            if let Ok(out) = super::lzma::decompress_xz(raw, 128 * 1024 * 1024) {
-                return out;
+        "lzma" | "xz" => {
+            let out = if compression == "xz" {
+                super::lzma::decompress_xz(raw, most)
+            } else {
+                super::lzma::decompress_lzma_alone(raw, most)
+            };
+            match out {
+                Ok(out) => return out,
+                Err(e) if e.contains(" cap ") => too_large(),
+                Err(_) => {}
             }
         }
         _ => {}

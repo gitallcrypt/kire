@@ -242,9 +242,10 @@ impl WasmModule {
     pub fn read_u32(&self, addr: u32) -> Option<u32> {
         for seg in &self.data_segments {
             let Some(base) = seg.offset else { continue };
-            if addr >= base && (addr - base) as usize + 4 <= seg.data.len() {
-                let off = (addr - base) as usize;
-                return Some(u32::from_le_bytes(seg.data[off..off + 4].try_into().unwrap()));
+            if let Some(off) = addr.checked_sub(base)
+                && let Some(v) = crate::util::bytes::u32_le(&seg.data, off as usize)
+            {
+                return Some(v);
             }
         }
         None
@@ -354,12 +355,12 @@ impl<'a> Reader<'a> {
 
     pub fn f32(&mut self) -> Result<f32, String> {
         let b = self.bytes(4)?;
-        Ok(f32::from_le_bytes(b.try_into().unwrap()))
+        crate::util::bytes::f32_le(b, 0).ok_or_else(|| "unexpected EOF in WASM".into())
     }
 
     pub fn f64(&mut self) -> Result<f64, String> {
         let b = self.bytes(8)?;
-        Ok(f64::from_le_bytes(b.try_into().unwrap()))
+        crate::util::bytes::f64_le(b, 0).ok_or_else(|| "unexpected EOF in WASM".into())
     }
 
     pub fn name(&mut self) -> Result<String, String> {
@@ -462,12 +463,12 @@ pub fn parse(data: &[u8]) -> Result<WasmModule, String> {
                         return Err(format!("unsupported WASM type form 0x{form:02x}"));
                     }
                     let np = sr.u32()?;
-                    let mut params = Vec::with_capacity(np as usize);
+                    let mut params = Vec::with_capacity((np as usize).min(1024));
                     for _ in 0..np {
                         params.push(ValType::from_byte(sr.u8()?).unwrap_or(ValType::I32));
                     }
                     let nr = sr.u32()?;
-                    let mut results = Vec::with_capacity(nr as usize);
+                    let mut results = Vec::with_capacity((nr as usize).min(1024));
                     for _ in 0..nr {
                         results.push(ValType::from_byte(sr.u8()?).unwrap_or(ValType::I32));
                     }
@@ -850,5 +851,14 @@ mod tests {
         assert!(dec.contains("int32_t fact(int32_t p0)"), "{dec}");
         assert!(dec.contains("while (1)"), "{dec}");
         assert!(dec.contains("if (p0 <= 1) break;"), "{dec}");
+    }
+
+    #[test]
+    fn malformed_type_section_huge_param_count_returns_err_not_oom() {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Type section: 1 func type, form 0x60, np = 0x7fff_ffff (truncated right after)
+        let body = [0x01, 0x60, 0xff, 0xff, 0xff, 0xff, 0x07];
+        push_section(&mut wasm, 1, &body);
+        assert!(parse(&wasm).is_err());
     }
 }

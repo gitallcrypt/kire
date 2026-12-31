@@ -203,7 +203,23 @@ pub fn take_handlers(
             i += 1;
             continue;
         };
-        let Some(&a) = note_of.get(c) else {
+        // (Several of one text, a function's `cleanup`s: each by the block
+        // after it; only one was taken out before. Change 1063,
+        // `KIRE_ONE_CLEANUP_PLACED`.)
+        let own = || {
+            let mut b = HashSet::default();
+            blocks_in(nodes.get(i + 1..i + 2)?, &mut b);
+            let l = nodes[i + 1..].iter().take(2).find_map(|n| match n {
+                Node::Label(b) | Node::Block(b) => Some(*b),
+                _ => None,
+            });
+            b.into_iter()
+                .chain(l)
+                .filter_map(|b| f.blocks.get(b).map(|b| b.start))
+                .find(|t| targets.contains(t) && f.entry_notes.get(t).is_some_and(|n| c.strip_suffix(':') == Some(n)))
+        };
+        let own = if crate::switches::on("KIRE_ONE_CLEANUP_PLACED") { None } else { own() };
+        let Some(a) = own.or_else(|| note_of.get(c).copied()) else {
             i += 1;
             continue;
         };
@@ -219,9 +235,22 @@ pub fn take_handlers(
             }
             _ => false,
         };
+        // (A catch's code that is over, by a jump or a return: what the
+        // entry reaches after that is the function's too, blocks its
+        // `goto`s lead to, which had no label then. Change 1022,
+        // `KIRE_GOTO_BLOCKS_IN_CATCH`.)
+        let over = |n: &Node| match n {
+            Node::Goto(_) | Node::Break | Node::Continue => true,
+            Node::Stmt(s) => matches!(s.kind, StmtKind::Return(_) | StmtKind::NoReturn | StmtKind::Call { tail: true, .. }),
+            Node::Block(b) => f.blocks.get(*b).is_some_and(|b| {
+                b.succs.is_empty() && matches!(b.stmts.last().map(|s| &s.kind), Some(StmtKind::Return(_) | StmtKind::NoReturn))
+            }),
+            _ => false,
+        };
+        let apart = !crate::switches::on("KIRE_GOTO_BLOCKS_IN_CATCH");
         while j < nodes.len()
             && !matches!(&nodes[j], Node::Comment(c) if c.ends_with(':'))
-            && (j == i + 1 || !reached(&nodes[j]) || !cleanups.contains(&a))
+            && (j == i + 1 || !reached(&nodes[j]) || !cleanups.contains(&a) && !(apart && over(&nodes[j - 1])))
         {
             j += 1;
         }
@@ -241,12 +270,59 @@ pub fn take_handlers(
     out
 }
 
+/// Two landing pads that go on alike: the second's code ends in a `goto`
+/// into the first's, `goto L_7b147`, whose label isn't where the second is
+/// printed (each in its own `catch`), or anywhere. The code from there on is
+/// repeated instead. Change 1022, `KIRE_GOTO_BLOCKS_IN_CATCH`.
+pub fn repeat_handler_tails(handlers: &mut crate::hmap::HashMap<u64, Vec<Node>>) {
+    if crate::switches::on("KIRE_GOTO_BLOCKS_IN_CATCH") {
+        return;
+    }
+    let mut keys: Vec<u64> = handlers.keys().copied().collect();
+    keys.sort_unstable();
+    // (A tail that ends so itself: once more.)
+    for _ in 0..3 {
+        let mut changed = false;
+        for k in &keys {
+            let Some(Node::Goto(t)) = handlers[k].last() else { continue };
+            let label = |n: &Node| matches!(n, Node::Label(b) if b == t);
+            if handlers[k].iter().any(label) {
+                continue;
+            }
+            let tail = keys.iter().filter(|o| *o != k).find_map(|o| {
+                let body = &handlers[o];
+                body.iter().position(label).map(|i| &body[i + 1..])
+            });
+            // (Not one with jumps of its own but the last, whose labels
+            // would then be there twice.)
+            let Some(tail) = tail.filter(|t| t.len() <= 24) else { continue };
+            let inner = match tail.last() {
+                Some(Node::Goto(_)) => &tail[..tail.len() - 1],
+                Some(Node::Stmt(_)) => tail,
+                _ => continue,
+            };
+            if !goto_targets(inner).is_empty() {
+                continue;
+            }
+            let more: Vec<Node> = tail.iter().filter(|n| !matches!(n, Node::Label(_))).cloned().collect();
+            if let Some(body) = handlers.get_mut(k) {
+                body.pop();
+                body.extend(more);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
 /// How a run of blocks `tail_copy_in` repeats ends.
 enum Tail {
     /// Where the construct goes on.
     Stop,
     /// A return (or another statement that ends the function).
-    Term(Stmt),
+    Term(Box<Stmt>),
     /// Round the loop again.
     Continue,
     /// Out of the loop.
@@ -259,7 +335,7 @@ impl Tail {
     fn nodes(self) -> Vec<Node> {
         match self {
             Tail::Stop => Vec::new(),
-            Tail::Term(t) => vec![Node::Stmt(t)],
+            Tail::Term(t) => vec![Node::Stmt(*t)],
             Tail::Continue => vec![Node::Continue],
             Tail::Break => vec![Node::Break],
             // `if (c) break; continue;`
@@ -921,7 +997,11 @@ impl<'a> Structurer<'a> {
                 || lp.is_some_and(|h| self.latch.get(&h) == Some(&x))
                 || body.is_some_and(|bd| !bd.contains(&x))
                 || self.f.blocks[x].preds.len() < 2
-                || self.reaches_within(x, b, lp)
+                // (A loop's first statement is the `switch`: all of it leads
+                // back there, by its end. Change 1049,
+                // `KIRE_HEADER_SWITCH_JOIN_OFF`.)
+                || (self.reaches_within(x, b, lp)
+                    && (lp != Some(b) || crate::switches::on("KIRE_HEADER_SWITCH_JOIN_OFF")))
                 || self.loops.contains_key(&x)
             {
                 continue;
@@ -938,6 +1018,11 @@ impl<'a> Structurer<'a> {
                 .iter()
                 .filter(|&&(t, _)| t == x || self.reaches_within(t, x, lp))
                 .count();
+            // (Round such a loop, half the cases at least: a piece two of them
+            // share isn't what comes after the `switch`.)
+            if lp == Some(b) && 2 * n < cases.len() {
+                continue;
+            }
             if n >= 2 && best.is_none_or(|(_, m)| n > m) {
                 best = Some((x, n));
             }
@@ -988,7 +1073,7 @@ impl<'a> Structurer<'a> {
     fn tail_copy(&self, b: usize, stop: Option<usize>) -> Option<(Vec<usize>, Option<Stmt>)> {
         match self.tail_copy_in(b, stop, None)? {
             (chain, Tail::Stop) => Some((chain, None)),
-            (chain, Tail::Term(t)) => Some((chain, Some(t))),
+            (chain, Tail::Term(t)) => Some((chain, Some(*t))),
             _ => None,
         }
     }
@@ -1031,7 +1116,7 @@ impl<'a> Structurer<'a> {
                     .count()
                     - 1;
                 chain.push(x);
-                return (count <= 4).then_some((chain, Tail::Term(term)));
+                return (count <= 4).then_some((chain, Tail::Term(Box::new(term))));
             }
             let blk = &self.f.blocks[x];
             // The loop's latch (`p += 16; if (p == end) break;`): both ways
@@ -1833,6 +1918,7 @@ impl<'a> Structurer<'a> {
         let mut folded_said = false;
         let mut first = true;
         let mut epilogue = false;
+        let mut end_traps: HashSet<usize> = HashSet::default();
         for b in order {
             if folded_dead.contains(&b) && !self.done[b] {
                 if !folded_said {
@@ -1855,6 +1941,28 @@ impl<'a> Structurer<'a> {
                     .stmts
                     .iter()
                     .all(|s| matches!(s.kind, StmtKind::Jump(_) | StmtKind::Nop));
+            // Microsoft's ARM64 compiler ends a function that leaves by a
+            // jump or a call that doesn't return with a trap nothing
+            // reaches (`svc #3`, `brk #0xf000`): it says nothing.
+            // Change 1057, `KIRE_TRAP_AFTER_END_KEPT`.
+            if unreached
+                && self.f.blocks[b].preds.is_empty()
+                && !self.f.blocks[b].stmts.is_empty()
+                && self.f.blocks[b].stmts.iter().all(|s| match &s.kind {
+                    StmtKind::Nop | StmtKind::NoReturn => true,
+                    StmtKind::Asm { text, .. } => {
+                        text == "svc #0x3" || text.starts_with("/* falls through to ")
+                    }
+                    StmtKind::Call { callee: super::ir::Callee::Named(n), args, .. } => {
+                        n == "__breakpoint" && matches!(args[..], [Expr::Const(0xf000, _)])
+                    }
+                    _ => false,
+                })
+                && !crate::switches::on("KIRE_TRAP_AFTER_END_KEPT")
+            {
+                end_traps.insert(b);
+                continue;
+            }
             // An epilogue after a jump nothing reaches (`pop ebp; ret` after
             // an AROS library stub's `jmp [eax - 0x14]`): said, not shown.
             if unreached
@@ -1914,6 +2022,7 @@ impl<'a> Structurer<'a> {
             .filter(|b| {
                 !have.contains(b)
                     && !folded_dead.contains(b)
+                    && !end_traps.contains(b)
                     && !self.latch.values().any(|l| l == b)
                     && self.f.blocks[*b]
                         .stmts
@@ -2491,6 +2600,22 @@ impl<'a> Structurer<'a> {
         }
     }
 
+    /// The branch that leads to block `b`'s switch alone reads `x` too: a
+    /// bound on memory.
+    fn bound_reads(&self, b: usize, x: &Expr) -> bool {
+        let mut b = b;
+        for _ in 0..4 {
+            let [p] = self.f.blocks[b].preds[..] else { return false };
+            if let Some(StmtKind::Branch(c, ..)) = self.f.blocks[p].stmts.last().map(|s| &s.kind) {
+                let mut hit = false;
+                c.walk(&mut |e| hit |= e == x);
+                return hit && !crate::switches::on("KIRE_MEMORY_BOUND_OFF");
+            }
+            b = p;
+        }
+        false
+    }
+
     /// Emit blocks from `start` until `stop` (the join of an enclosing
     /// construct). `lp` is the innermost loop being built.
     fn seq(
@@ -2930,7 +3055,12 @@ impl<'a> Structurer<'a> {
                 }
                 StmtKind::IndirectJump(e, targets) if !targets.is_empty() => {
                     let addrs = term.addrs.clone();
-                    let value = switch_value(&self.jump_target(b, e));
+                    // (By values, not places in a table: `trees`.)
+                    let sparse = self.f.sparse.get(&self.f.blocks[b].start);
+                    let value = match sparse {
+                        Some(_) => e.clone(),
+                        None => switch_value(&self.jump_target(b, e), &|x| self.bound_reads(b, x)),
+                    };
                     let mut join = self.ipdom[b];
                     if let Some(h) = lp
                         && join.is_some_and(|j| !self.loops[&h].body.contains(&j))
@@ -2939,14 +3069,31 @@ impl<'a> Structurer<'a> {
                     }
                     // Case values by target, in table order.
                     let mut cases: Vec<(usize, Vec<u64>)> = Vec::new();
+                    let mut default = None;
                     for (k, t) in targets.iter().enumerate() {
                         let Some(bi) = self.f.index_of(*t) else {
                             continue;
+                        };
+                        let k = match sparse {
+                            Some(v) => match v.get(k) {
+                                Some(&v) => v as usize,
+                                // The others: last, a list of its own.
+                                None => {
+                                    default = Some(bi);
+                                    continue;
+                                }
+                            },
+                            None => k,
                         };
                         match cases.iter_mut().find(|c| c.0 == bi) {
                             Some(c) => c.1.push(k as u64),
                             None => cases.push((bi, vec![k as u64])),
                         }
+                    }
+                    if let Some(d) = default {
+                        // (Cases that go where the others go: those.)
+                        cases.retain(|c| c.0 != d);
+                        cases.push((d, Vec::new()));
                     }
                     // Where no one place follows every case (some return,
                     // or go round the loop): where most of them go on to,
@@ -2989,6 +3136,11 @@ impl<'a> Structurer<'a> {
                         });
                     let mut arms = Vec::new();
                     for (bi, vals) in cases {
+                        // (The others go on after the switch: no `default:
+                        // break;`.)
+                        if vals.is_empty() && Some(bi) == join {
+                            continue;
+                        }
                         let body = if Some(bi) == join {
                             vec![Node::Break]
                         } else {
@@ -3088,6 +3240,22 @@ impl Structurer<'_> {
     /// kept apart because something reads `rax` after), where what the
     /// read is indexed with doesn't change in between.
     fn jump_target(&self, b: usize, e: &Expr) -> Expr {
+        // (The entry in a variable, the table's address added in the jump:
+        // `rax = table[r9b]; result._M_p = ...; goto *(table + rax)`, a store
+        // between that might be the table's. LevelDB's `Status::ToString`,
+        // whose `switch` was on the address. Change 1042,
+        // `KIRE_JUMP_ENTRY_KEPT`.)
+        if let Expr::Bin(BinOp::Add, x, y, w) = e
+            && !crate::switches::on("KIRE_JUMP_ENTRY_KEPT")
+        {
+            let base = |e: &Expr| matches!(e, Expr::Global(_) | Expr::Const(..));
+            if base(x) && matches!(**y, Expr::Loc(_)) {
+                return Expr::Bin(BinOp::Add, x.clone(), Box::new(self.jump_target(b, y)), *w);
+            }
+            if base(y) && matches!(**x, Expr::Loc(_)) {
+                return Expr::Bin(BinOp::Add, Box::new(self.jump_target(b, x)), y.clone(), *w);
+            }
+        }
         let Expr::Loc(l) = e else {
             return e.clone();
         };
@@ -3241,7 +3409,7 @@ pub(super) fn biased_byte(f: &Func, b: usize, v: Expr, n: usize) -> Expr {
     v
 }
 
-fn switch_value(e: &Expr) -> Expr {
+fn switch_value(e: &Expr, bounded: &dyn Fn(&Expr) -> bool) -> Expr {
     let v = e.scaled_index().unwrap_or_else(|| e.clone());
     let v = match v {
         // (A byte widened without its sign is read as unsigned: `movzx
@@ -3256,12 +3424,15 @@ fn switch_value(e: &Expr) -> Expr {
         && *w > 1
         && a.scaled_index().is_some()
     {
-        return switch_value(a);
+        return switch_value(a, bounded);
     }
     // Through a table of byte indexes (MSVC: `table[bytes[idx]]`): the
     // index into that, which the cases number.
+    // (Not where the bound is on the byte itself, `if (aiClass[*z] <= 30)
+    // switch (aiClass[*z])`: the cases number that. Change 1027.)
     if let Expr::Load(a, 1, false) = &v
         && let Expr::Bin(BinOp::Add, x, y, _) = &**a
+        && !bounded(&v)
     {
         let parts = [x, y];
         let consts = |e: &Expr| matches!(e, Expr::Const(..) | Expr::Global(_));
@@ -3513,6 +3684,13 @@ fn bypass(f: &mut Func, b: usize, t: usize) {
                     }
                     if *y == from {
                         *y = to;
+                    }
+                }
+                // (A `switch`'s: left, the case led to an emptied block,
+                // and what it does was lost. Change 1049.)
+                StmtKind::IndirectJump(_, ts) => {
+                    for a in ts.iter_mut().filter(|a| **a == from) {
+                        *a = to;
                     }
                 }
                 _ => {}
@@ -5116,4 +5294,103 @@ pub fn merge_goto_cases(nodes: &mut [Node]) -> usize {
         }
     }
     n
+}
+
+/// The cases of a `switch` with the same code, statement for statement (the
+/// end they shared written in each of them): one, with the values of them
+/// all, as the source has it (`case META_ATOMIC: case META_CAPTURE: ...
+/// nestlevel++; break;`, PCRE2's `parsed_skip`). The `default` stays its
+/// own. Change 1049, `KIRE_SAME_CASES_APART`.
+pub fn merge_same_cases(nodes: &mut [Node], f: &Func, targets: &HashSet<usize>) {
+    if crate::switches::on("KIRE_SAME_CASES_APART") {
+        return;
+    }
+    // What the code is, without its places; None: a label something jumps
+    // to, a loop, a `switch`, long code.
+    fn code(nodes: &[Node], f: &Func, targets: &HashSet<usize>, out: &mut Vec<String>) -> Option<()> {
+        for n in nodes {
+            let own: &[Stmt] = match n {
+                Node::Block(b) => &f.blocks[*b].stmts,
+                Node::Stmt(s) => std::slice::from_ref(s),
+                _ => &[],
+            };
+            for s in own {
+                if !matches!(s.kind, StmtKind::Nop | StmtKind::Jump(_) | StmtKind::Branch(..)) {
+                    out.push(format!("{:?}", s.kind));
+                }
+            }
+            match n {
+                Node::Block(_) | Node::Stmt(_) => {}
+                Node::Break | Node::Continue => out.push(format!("{n:?}")),
+                Node::Goto(b) => out.push(format!("goto {b}")),
+                Node::Label(b) if !targets.contains(b) => {}
+                Node::If(c, t, e, _) => {
+                    out.push(format!("if {c:?}"));
+                    code(t, f, targets, out)?;
+                    out.push("else".into());
+                    code(e, f, targets, out)?;
+                    out.push("end".into());
+                }
+                _ => return None,
+            }
+            if out.len() > 40 {
+                return None;
+            }
+        }
+        Some(())
+    }
+    for n in nodes.iter_mut() {
+        match n {
+            Node::If(_, t, e, _) => {
+                merge_same_cases(t, f, targets);
+                merge_same_cases(e, f, targets);
+            }
+            Node::Loop(_, body, _) => merge_same_cases(body, f, targets),
+            Node::Switch(_, arms, _) => {
+                for a in arms.iter_mut() {
+                    merge_same_cases(&mut a.1, f, targets);
+                }
+                let mut first: HashMap<Vec<String>, usize> = HashMap::default();
+                let mut into: Vec<(usize, usize)> = Vec::new();
+                for (i, a) in arms.iter().enumerate() {
+                    let mut c = Vec::new();
+                    if a.0.is_empty() || code(&a.1, f, targets, &mut c).is_none() {
+                        continue;
+                    }
+                    match first.get(&c) {
+                        Some(&j) => into.push((i, j)),
+                        None => {
+                            first.insert(c, i);
+                        }
+                    }
+                }
+                for (i, j) in into.into_iter().rev() {
+                    let (vals, _) = arms.remove(i);
+                    arms[j].0.extend(vals);
+                    arms[j].0.sort_by_key(|v| *v as i64);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+
+    #[test]
+    fn a_catch_that_goes_on_in_anothers_code_repeats_it() {
+        let end = || Node::Stmt(Stmt::new(StmtKind::NoReturn, 9));
+        let mut h: crate::hmap::HashMap<u64, Vec<Node>> = Default::default();
+        h.insert(1, vec![Node::Label(1), Node::Block(1), Node::Label(3), Node::Block(3), end()]);
+        h.insert(2, vec![Node::Block(2), Node::Goto(3)]);
+        // (One whose code there has a jump of its own: as it was.)
+        h.insert(4, vec![Node::Label(5), Node::Goto(5), Node::Block(5), end()]);
+        h.insert(6, vec![Node::Block(6), Node::Goto(5)]);
+        repeat_handler_tails(&mut h);
+        assert!(matches!(&h[&2][..], [Node::Block(2), Node::Block(3), Node::Stmt(_)]));
+        assert!(matches!(&h[&6][..], [Node::Block(6), Node::Goto(5)]));
+        assert_eq!(h[&1].len(), 5);
+    }
 }

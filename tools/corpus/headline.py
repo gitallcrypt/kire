@@ -17,6 +17,7 @@ function's verdict): also the two compared on the functions both
 difftest samples hold, and how many moved from one verdict to another.
 """
 import json
+import os
 import sys
 
 
@@ -127,6 +128,11 @@ def load(fn, only, without):
     """The results, of the configurations whose name starts with `only`,
     without those starting with `without`."""
     r = json.load(open(fn))
+    # (A run cut off: what corpus.py had saved, the copies' beside it.)
+    if os.path.basename(fn) == "part-full.json":
+        more = os.path.join(os.path.dirname(fn), "part-stripped.json")
+        if os.path.exists(more):
+            r["stripped"] = json.load(open(more))
     if only or without:
         for k in ("binaries", "recompile", "symbols_only", "stripped"):
             if isinstance(r.get(k), dict):

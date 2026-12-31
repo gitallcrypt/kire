@@ -501,6 +501,18 @@ pub fn recognise_over_loads(e: &Expr) -> Option<Expr> {
         }
         x => x,
     });
+    // (Each read whole again: one may be read through another, `L->ci->func`.
+    // Until change 1053 the inner one was left as `t60001`.)
+    for i in 1..loads.len() {
+        let (inner, rest) = loads.split_at_mut(i);
+        let l = std::mem::replace(&mut rest[0], Expr::Const(0, 1));
+        rest[0] = l.map(&mut |x| match x {
+            Expr::Loc(Loc::Temp(t)) if t >= 60_000 && ((t - 60_000) as usize) < inner.len() => {
+                inner[(t - 60_000) as usize].clone()
+            }
+            x => x,
+        });
+    }
     let r = recognise(&masked).or_else(|| recognise_over_dividend(&masked))?;
     Some(r.map(&mut |x| match x {
         Expr::Loc(Loc::Temp(t)) if t >= 60_000 && ((t - 60_000) as usize) < loads.len() => {

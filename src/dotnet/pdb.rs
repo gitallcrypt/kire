@@ -162,6 +162,9 @@ pub fn parse_portable_pdb(meta: &[u8]) -> Option<LocalNamesByMethod> {
                 let var_w = eff_count(TBL_LOCAL_VAR) >= 0x1_0000;
                 let const_w = eff_count(TBL_LOCAL_CONST) >= 0x1_0000;
                 for _ in 0..n {
+                    if cur >= ts.len() {
+                        break;
+                    }
                     let method_row = read_idx(&mut cur, m_w);
                     let _import_scope = read_idx(&mut cur, imp_w);
                     let var_start = read_idx(&mut cur, var_w);
@@ -173,6 +176,9 @@ pub fn parse_portable_pdb(meta: &[u8]) -> Option<LocalNamesByMethod> {
             }
             TBL_LOCAL_VAR => {
                 for _ in 0..n {
+                    if cur >= ts.len() {
+                        break;
+                    }
                     let _attrs = read_u16(&mut cur);
                     let index = read_u16(&mut cur);
                     let name_idx = read_idx(&mut cur, str_w) as usize;
@@ -217,4 +223,95 @@ pub fn parse_portable_pdb(meta: &[u8]) -> Option<LocalNamesByMethod> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_bsjb(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        let ver = b"PDB v1.0\0\0\0\0"; // 12 bytes (4-byte aligned)
+        let mut header = Vec::new();
+        header.extend_from_slice(b"BSJB");
+        header.extend_from_slice(&1u16.to_le_bytes()); // major
+        header.extend_from_slice(&1u16.to_le_bytes()); // minor
+        header.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        header.extend_from_slice(&(ver.len() as u32).to_le_bytes());
+        header.extend_from_slice(ver);
+        header.extend_from_slice(&0u16.to_le_bytes()); // flags
+        header.extend_from_slice(&(streams.len() as u16).to_le_bytes());
+
+        // Compute stream directory size
+        let mut dir_len = 0usize;
+        for (name, _) in streams {
+            dir_len += 8 + ((name.len() + 1 + 3) & !3);
+        }
+        let mut data_off = header.len() + dir_len;
+        let mut body = Vec::new();
+        for (name, data) in streams {
+            header.extend_from_slice(&(data_off as u32).to_le_bytes());
+            header.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            header.extend_from_slice(name.as_bytes());
+            header.push(0);
+            while header.len() % 4 != 0 {
+                header.push(0);
+            }
+            body.extend_from_slice(data);
+            data_off += data.len();
+        }
+        header.extend_from_slice(&body);
+        header
+    }
+
+    #[test]
+    fn parses_synthetic_portable_pdb_local_variable_names() {
+        // `#Strings`: "\0total\0CS$<>8__locals\0item\0"
+        let strings = b"\0total\0CS$<>8__locals\0item\0";
+        let off_total = 1u16;
+        let off_cs = 7u16;
+        let off_item = 22u16;
+
+        // `#Pdb` stream: 20B id + 4B entrypoint + 8B ref_mask (MethodDef 0x06) + u32 count (5)
+        let mut pdb = vec![0u8; 24];
+        pdb.extend_from_slice(&(1u64 << TBL_METHOD_DEF).to_le_bytes());
+        pdb.extend_from_slice(&5u32.to_le_bytes());
+
+        // `#~` stream: LocalScope (0x32, 1 row) + LocalVariable (0x33, 3 rows)
+        let mut ts = vec![0u8; 24];
+        let valid = (1u64 << 0x32) | (1u64 << 0x33);
+        ts[8..16].copy_from_slice(&valid.to_le_bytes());
+        ts.extend_from_slice(&1u32.to_le_bytes()); // 1 LocalScope row
+        ts.extend_from_slice(&3u32.to_le_bytes()); // 3 LocalVariable rows
+        // LocalScope row: method=3, import_scope=0, var_start=1, const_start=1, start_off=0, len=16
+        ts.extend_from_slice(&3u16.to_le_bytes());
+        ts.extend_from_slice(&0u16.to_le_bytes());
+        ts.extend_from_slice(&1u16.to_le_bytes());
+        ts.extend_from_slice(&1u16.to_le_bytes());
+        ts.extend_from_slice(&0u32.to_le_bytes());
+        ts.extend_from_slice(&16u32.to_le_bytes());
+        // LocalVariable rows: (attrs, index, name_idx)
+        for (idx, name_off) in [(0u16, off_total), (1, off_cs), (2, off_item)] {
+            ts.extend_from_slice(&0u16.to_le_bytes());
+            ts.extend_from_slice(&idx.to_le_bytes());
+            ts.extend_from_slice(&name_off.to_le_bytes());
+        }
+
+        let blob = build_bsjb(&[("#Pdb", &pdb), ("#~", &ts), ("#Strings", strings)]);
+        let map = parse_portable_pdb(&blob).expect("portable pdb");
+        let m3 = map.get(&3).expect("method 3 locals");
+        assert_eq!(m3.get(&0).map(String::as_str), Some("total"));
+        assert!(!m3.contains_key(&1), "compiler-generated CS$ local must be skipped");
+        assert_eq!(m3.get(&2).map(String::as_str), Some("item"));
+    }
+
+    #[test]
+    fn rejects_malformed_pdb_with_huge_row_count_without_oom() {
+        let mut ts = vec![0u8; 24];
+        ts[8..16].copy_from_slice(&(1u64 << 0x33).to_le_bytes());
+        ts.extend_from_slice(&0x7fff_ffffu32.to_le_bytes()); // absurd LocalVariable row count
+        let blob = build_bsjb(&[("#~", &ts)]);
+        let map = parse_portable_pdb(&blob).expect("returns empty map cleanly");
+        assert!(map.is_empty());
+        assert!(parse_portable_pdb(b"not-a-pdb").is_none());
+    }
 }

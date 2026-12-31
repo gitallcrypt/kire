@@ -18,12 +18,107 @@ are set, the `KIRE_*` one counts.
 
 | Switch | What it does |
 |---|---|
+| `KIRE_A64_FCMP_NAN_OFF` | AArch64's conditions after a float compare as before change 1047: `mi` true for a NaN, `vs` (`isnan`) never true. |
+| `KIRE_NAN_BITS_A_NUMBER` | A constant put in a slot declared `double` that is no plain number (a NaN) is written as the integer it is, and arithmetic on such a slot's bits only in C that compiles on them, as before change 1047. |
+| `KIRE_HOME_SLOT_PARTS_OFF` | Windows x64: a slot above the return address written in part (a `double`, then its top two bytes) is two variables, as before change 1047, not a union. |
+| `KIRE_SLOT_PUNS_OFF` | Windows x64: a stack slot given a `double` and read back as an integer is taken for the number converted where integers are put in it too, as before change 1047, not for its bits. |
+| `KIRE_TABLE_SEEDS_SKIP_BLOCK` | The registers a jump table is read with, set in its own block where only branches lead (`lea rdx, [__ImageBase]`), are skipped where the block's start isn't what is tried, as before change 1047. |
+| `KIRE_NEGATIVE_HEX64` | A 64-bit sum with a large negative constant is written with the constant unsigned (`t + 0xfe624e212ac18000`), as before change 1047, not as a difference. |
+| `KIRE_GLOBAL_FLOAT_CONVERTED` | A global declared an integer read as a `double` as wide (or the other way) is written by its name, a number converted, as before change 1047, not by its bytes. |
+| `KIRE_PDB_LAST_SIZE` | Of two complete types of one name in a PDB, a forward declaration stands for the last, as before change 1047, not the larger. |
+| `KIRE_VECTOR_FIXED_POINT_OFF` | AArch64's vector conversions from and to fixed point (`scvtf v0.4s, v0.4s, #31`) lose their scale, as before change 1047. |
+| `KIRE_IMPORT_PAGE_OFF` | Windows on ARM64: an import called through a slot whose page another block left in a register is called through a cast, as before change 1047, not by name. |
+| `KIRE_ROUND_NUMBERS_HEX` | Round decimal numbers (`1000000`, `86400`) are written in hex from 4096 up, as before change 1048. |
+| `KIRE_WALKED_TO_MARK_OFF` | Stack slots a pointer walks until it reads a mark stay variables of their own, as before change 1049, not one array. |
+| `KIRE_SIGNED_INDEX_ARITH_OFF` | An index below zero that C computes unsigned (`(c + n & 127) - n` for a `uint32_t c`) has no cast, as before change 1049. |
+| `KIRE_STRINGS_BY_OFFSET_OFF` | A table of strings read at an offset from memory (`texts[offsets[n]]`) is written as the first string, as before change 1049. |
+| `KIRE_SHIFT_COUNT_WRAPPED` | A shift's count that wraps in its byte (`op + 119` for `op - 137`) stays a sum past the width, as before change 1049. |
+| `KIRE_TREE_SWITCH_OFF` | A sparse `switch` made a tree of comparisons stays `if`s. |
+| `KIRE_ROUND_HEX_DECIMAL` | Negative 32-bit constants round in hex (`0x80140000`) are printed in decimal. |
+| `KIRE_MASK_ABOVE_VALUE` | A mask of a value widened with zeros keeps the bits above it. |
+| `KIRE_ELEMENT_CAST_TWICE` | An element of an unsigned array is cast to its own type. |
+| `KIRE_SAME_CASES_APART` | `case`s with the same code stay apart. |
+| `KIRE_UNSIGNED_NAME_CAST` | A variable declared unsigned is cast to its own type before a shift or comparison. |
+| `KIRE_HEADER_SWITCH_JOIN_OFF` | A `switch` that is a loop's first statement has no common place after its cases, which repeat what follows. |
+| `KIRE_DIV8_ASM` | x86's 8-bit `div` and `idiv` (`ax` divided) stay inline asm. |
+| `KIRE_RSQRTSS_ASM` | x86's `rsqrtss` and `rcpss` stay inline asm. |
+| `KIRE_INTRINSIC_LANE_OFF` | An intrinsic's whole vector is given where C takes one `float` or number. |
+| `KIRE_GLOBAL_NAMED_AS_PARAM` | A global with a parameter's name keeps it. |
+| `KIRE_SMALL_STRUCT_GLOBAL_WHOLE` | C that compiles: a struct global of 8 bytes or fewer read as a number is written as the struct. |
+| `KIRE_ISRA_POINTERS_KEPT` | A GCC clone whose pointer parameter became the values it points to keeps the source's prototype. |
+| `KIRE_CLONE_PARAMS_COUNTED` | A GCC clone of a C++ function with as many parameters as its name says is taken to have no this. |
+| `KIRE_MERGE_IN_BLOCK` | x86: a movss or movsd between registers keeps the rest of the register only for reads in the same straight run. |
+| `KIRE_FLOAT_TAIL_AS_STRUCT` | C that compiles: a jump on to a function giving a double, from one giving a struct of eight bytes, returns the number. |
+| `KIRE_RENAMED_ARRAY_BYTES` | C that compiles: an array known by another name is stepped through as bytes. |
+| `KIRE_FLOATS_AS_STRING` | The start of a table of floats is written as a string where its bytes look like one. |
+| `KIRE_FLOAT_BITS_AS_DOUBLE` | A float constant's register stored as eight bytes is written as the double of the same value. |
+| `KIRE_FLOAT_PARAM_SPILL_AS_INT` | C that compiles: a float parameter kept whole on the stack is converted to an integer. |
+| `KIRE_FLOAT_ARG_LOADED_AS_INT` | A float argument the code loads from the constants as a number is written as that number. |
+| `KIRE_PIE_IMMEDIATES` | A 32-bit number in position-independent x86-64 ELF code may be a function's address. |
+| `KIRE_KEPT_LANES_SCALED_OFF` | x86-64: a float added to the first of a pair in one register loses the second. |
+| `KIRE_FIRST_STRING_SIZE` | A stack buffer several strings are built in is as long as the first. |
+| `KIRE_COPIED_STRUCT_PIECES` | A struct copied whole onto the stack from a parameter is several variables. |
+| `KIRE_FOLDED_LONGER_PROTO` | Of two functions the linker made one, the PDB's prototype keeps the unnamed parameters of the longer. |
+| `KIRE_FIRST_FLOAT_AS_DOUBLE` | The first of two floats loaded together is written as the double their bytes make. |
+| `KIRE_RETURN_CUT_TWICE` | The low part of a sum returned by a function that returns that much is cast too. |
+| `KIRE_BYTES_DIVIDED_CAST` | A byte divided by a byte is written with casts to 32 bits. |
+| `KIRE_PAIR_AS_FLOAT_ARG` | C that compiles: two floats in one register given to a float parameter are converted as a double. |
+| `KIRE_CONVERTED_SAME_VARIABLE` | A double made a float in its own register is the same variable. |
+| `KIRE_TABLE_AFTER_CALL_OFF` | AArch64: a jump table's block after a call that doesn't return has no bound. |
+| `KIRE_FCVTZU_SIGNED` | AArch64: a float made an unsigned number is written as made a signed one. |
+| `KIRE_FLOAT_LANES_OFF` | Pairs and fours of floats stay the vector intrinsics they were worked out with. |
+| `KIRE_MEMBER_PASSED_AS_BYTES` | A struct that is a member of another, passed by value, is written as its bytes. |
+| `KIRE_MEMBERS_SET_TOGETHER` | Several members set by one constant of 8 or 16 bytes are written as that constant. |
+| `KIRE_SMALL_STRUCT_COPIED_AS_BYTES` | A struct of 8 or 16 bytes copied as one is written as its bytes. |
+| `KIRE_NUMBER_INTO_POINTER_PARAM` | A number a call returns in a pointer parameter's register is given to the parameter, as before change 1051. |
+| `KIRE_UNSIGNED_INTO_VECTOR_OFF` | C that compiles: what `fcvtzu` makes in a vector variable is given as a number, C that doesn't compile. |
+| `KIRE_CHOSEN_VECTOR_AS_FLOAT` | C that compiles: a float variable given one of two vector variables gets the whole vector, C that doesn't compile. |
+| `KIRE_VA_START_WRITTEN_OUT` | What `va_start` does is written out: the argument registers kept on the stack, `args[0].gp_offset = 16;`. |
+| `KIRE_PC_THUNK_CALLED` | 32-bit x86 position-independent code: `call __x86.get_pc_thunk.bx` and `call next; pop ebx` are calls (change 1053) |
+| `KIRE_X86_PLT_STUB_OFF` | 32-bit x86 ELF: a PLT entry is a function of the program that returns nothing (change 1053) |
+| `KIRE_FROM_GOT_KEPT` | 32-bit x86: a table reached from the GOT stays `_GLOBAL_OFFSET_TABLE_ + k * 4 - 168`, not `names[k]` (change 1053) |
+| `KIRE_PADDING_PASSED` | 32-bit x86: the words that keep the stack aligned before a call are passed as arguments (change 1053) |
+| `KIRE_PUSHED_BEFORE_JOIN_LOST` | 32-bit x86: arguments pushed in each of the blocks that meet before a call aren't seen (change 1053) |
+| `KIRE_FLOAT_BITS_WIDENED` | A `float` constant loaded as its bits and widened to `double` stays a conversion of an integer (change 1053) |
+| `KIRE_FLOAT_PARAM_STORED_AS_INT` | A `double` parameter stored in a union member is stored in its integer one (change 1053) |
+| `KIRE_REG_PARAMS_BESIDE_PAIR` | 32-bit x86: a function that takes a 64-bit number on the stack isn't seen to take others in registers (change 1053) |
+| `KIRE_RELOADED_ARG_TAKEN_FOR_SAVED` | 32-bit x86: an argument register kept in the frame and loaded again to be used counts as saved for the caller (change 1053) |
+| `KIRE_X86_FORMAT_COUNT_OFF` | 32-bit x86: a variadic call's format doesn't say how many arguments it takes (change 1053) |
+| `KIRE_DOUBLE_HALF_AS_FLOAT` | Four bytes pushed where a `double` starts elsewhere are a `float`, converted (change 1053) |
+| `KIRE_TABLE_AFTER_WAY_OUT_OFF` | 32-bit x86 position-independent code: the GOT's register isn't known for a jump table after a way out that changes it (change 1053) |
+| `KIRE_TABLE_GOT_UNKNOWN_OFF` | 32-bit x86 position-independent code: a jump table read through a register not known to hold the GOT's address isn't found (change 1053) |
+| `KIRE_METHOD_TABLES_OFF` | 32-bit x86 PE: the functions of a vtable need a return or padding before them to be found (change 1054) |
+| `KIRE_EH_PROLOG_START_OFF` | 32-bit x86: code that reads the frame after `mov eax, handler; call __EH_prolog` isn't where a function starts (change 1054) |
+| `KIRE_CLEANUPS_NOT_FOUND` | MSVC x64: a clean-up piece without unwind data of its own isn't listed as a function (change 1054) |
+| `KIRE_LONG_JUMP_NEAR_OFF` | MSVC: a jump to the function right after, in its long form, is one within the function (change 1054) |
+| `KIRE_REF_AFTER_RET_OFF` | A function whose address the code just before it takes isn't found without a frame or padding (x86-64, 32-bit PE; change 1054) |
+| `KIRE_LABEL_TABLES_OFF` | x86 and 64-bit ARM without unwind data: a computed goto's labels are functions (change 1054) |
+| `KIRE_OBJECTS_AS_THEY_ARE` | An object file (`a.o`, `a.ko`) is decompiled with its sections at 0 and no relocation applied (change 1055) |
+| `KIRE_STRING_DISTANCES_KEPT` | clang's table of strings by distance is read as it is kept, `(char*)&reltable.show + reltable.show[k]`, not `show_strings[k]` (change 1056) |
+| `KIRE_TRAP_AFTER_END_KEPT` | the trap Microsoft's ARM64 compiler puts after a function's last jump (`svc #3`, `brk #0xf000`), which nothing reaches, is shown (change 1057) |
+| `KIRE_FCCMP_MIXED_AS_ASM` | ARM64's `fccmpe` stays assembly where the flags given for when it doesn't compare set `lo` and `lt` apart, as Microsoft's `#0xa` and `#0xe` do (change 1058) |
+| `KIRE_ARM64_POOLS_AS_CODE` | words of an ARM64 literal pool that happen to decode are shown as code nothing reaches (change 1058) |
+| `KIRE_ARM64_LANES_AS_ASM` | `ld2`, `st4` and the like of one lane of each register stay assembly (change 1059) |
+| `KIRE_LOW_LANE_READ_KEPT` | a load into the lowest lane of an ARM64 vector register reads what it held, so the register is a parameter (change 1059) |
+| `KIRE_AVX_LOW_AS_ASM` | `vmovss` of two registers, `vcmpltsd` and the like, and `cvtpd2dq` stay assembly (change 1060) |
+| `KIRE_BYTE_ARGS_WHOLE` | 64-bit x86: an argument for a parameter whose function takes only its low byte or word is the whole register, `a2 & -256 | 1` (change 1061) |
+| `KIRE_BOOL_RESULT_ALL_PATHS` | a function returns a byte only where every path is known to (a path through a pointer's call, beside `return rax & -256 | 1`, makes it an `int64_t`; change 1061) |
+| `KIRE_BYTE_CLEARED_KEPT` | `xor al, al` keeps the rest of the register where nothing reads it: `return rax & -256;` for `return 0;` (change 1062) |
+| `KIRE_ARM64_FUNCLET_FRAMES_OFF` | ARM64 Windows' funclets read their function's variables through a register nothing sets (`x26 + 0x1978`), and aren't brought into it (change 1063) |
+| `KIRE_ONE_CLEANUP_PLACED` | of several exception handlers of a function with one description (`cleanup`), only the last is placed where it runs (change 1063) |
+| `KIRE_ARM64_FMA_IN_TWO` | ARM64's `fmadd` and the like are a multiply and an add, rounded twice, in C that compiles and where code is run, and the C is compiled with the compiler's own fusing (change 1064) |
+| `KIRE_FILTERS_BY_NAME` | an `__except` block's filter in code is named (`filter 0x10157524`), not written out (change 1065) |
+| `KIRE_ARM64_IMPORT_STUB_OFF` | on Windows on ARM a call of an import nothing describes, through its stub, takes and gives nothing (change 1065) |
+| `KIRE_QUIET_TRY_KEPT` | a range of a `__try` that only keeps a register in the frame is a `__try` block of its own (change 1065) |
+| `KIRE_DOUBLE_SIGN_BY_PS_OFF` | clang's `-x` and `fabs(x)` of a `double` by `xorps` and `andps` are left as the vector instruction (change 1068) |
+| `KIRE_NEGATIVE_SHIFT_COUNTS` | A shift's count that is something less a value (`x >> -(n + 32)`) stays as the machine computes it, as before change 1046, not the bits the machine takes (`32 - n`). |
 | `KIRE_THREADS` | Threads Kire may use (default: the cores): the whole-program analysis, the decompiler, `db add`'s binaries at once, `check-decompiler`, a local `recompile`. tools/corpus sets it to the cores less `--spare-cores` (2). |
 | `KIRE_THREADS_KEPT` | Threads stay where they were first given: `db add`'s workers keep theirs after the last binary is taken, and a binary's whole-program analysis keeps the threads it got at its start, rather than taking the cores the others give back (a big binary that started while the others ran stayed on one thread). |
 | `KIRE_SERVER_JOBS` | Units `recompile` sends the compile server at once (default 4; the server's own `--jobs` limits it too). |
 | `KIRE_MCP_TOKEN` | The token `db serve`'s MCP endpoint (`/mcp`) asks for (`Authorization: Bearer TOKEN`); without it, one is made up and printed when the server listens beyond loopback, and none is asked for on loopback. |
-| `KIRE_COMPILE_CACHE` | A folder where `recompile` keeps compiled units by their text, so a measure run again compiles only what changed. |
+| `KIRE_COMPILE_CACHE` | A folder where `recompile` keeps compiled units by their text, so a measure run again compiles only what changed. A compiler that failed by itself, not over the code (`fatal error C1121`, or no message), isn't kept. |
 | `KIRE_MSVC_AS_CLANG` | `recompile` compiles an MSVC binary's C with clang for the MSVC ABI where no MSVC is at hand (the comparison does, for every tool). |
+| `KIRE_FORMAT_ORDER_OFF` | What a `printf` format takes is passed integers first, then floating-point numbers, as before change 1045. |
 | `KIRE_FREEBSD_SYSROOT` | A folder with FreeBSD's headers and libraries (`lib`, `usr/lib`, `usr/include` from its `base.txz`): `recompile` compiles a FreeBSD program's C with clang for FreeBSD against them, not against Linux's (change 866). tools/corpus sets it from `FREEBSD_SYSROOT`. |
 | `KIRE_FREEBSD_SYSROOT_ARM64` | The same for FreeBSD on AArch64 (its `base.txz` for arm64): `recompile` takes it for an AArch64 FreeBSD program. tools/corpus sets it from `FREEBSD_ARM64_SYSROOT` (default `~/sysroots/freebsd-14.5-arm64`). |
 | `KIRE_CHECK_SOURCE` | `check-decompiler` prints each function's source, from two lines before its first line to its last, as `KIRE_SOURCE\t{json}` (the comparison's judge reads it). |
@@ -40,6 +135,7 @@ are set, the `KIRE_*` one counts.
 | `DIFFTEST_FORMAT_OUT_OFF` | tools/difftest's stand-in for a function of a 32-bit x86 binary given a buffer, its size and a `printf` format (`snprintf(buf, size, "%d", v)`, MSVC's `_snprintf_s`) writes nothing there, as before change 828, and code reading the buffer after reads what each side's stack held (MSVC tinyxml2's `XMLAttribute::SetAttribute(int)` took `strlen` of it); by default the text, the same on both sides (since 831 only into the stack, the arguments' buffers or the heap, and not for a scanf-like call). |
 | `DIFFTEST_BINARY_API_POPS_OFF` | tools/difftest's stand-in for a Windows API function (not the C runtime's) called by the binary takes off what the C's declaration says (none where the C calls it through an undeclared pointer), as before change 834, not the API's stdcall bytes: the binary calls the API as it is, and through a pointer kept in its data (SQLite's `aSyscall[]`, `call [0x4dd480]`) its stack had been 4 bytes off after each call. |
 | `DIFFTEST_BRK_AS_CALL` | tools/difftest takes an AArch64 `brk` with a number of its own (Windows' `__fastfail`, `brk #0xf003`, or `__debugbreak`, `#0xf000`) for a call to wherever it is, as before change 838, not for a trap on both sides as x86's `int 0x29` is: the binary's address against the recompiled object's, always different (MSVC ARM64's `__scrt_fastfail`, `_invoke_watson`). |
+| `DIFFTEST_RETURNED_AS_MEMORY` | tools/difftest compares a struct returned through memory as any memory, as before change 1016: the C returns a copy of a variable, so a short `std::string`'s pointer to its own characters is into the variable, bytes the binary never set are the variable's, and a callee given the place is given the variable's. |
 | `DIFFTEST_RESULT_PLACE` | tools/difftest compares where a callee is told to put a struct it returns in memory, as before change 1012: the binary may give it a static object, where the C assigns the result, through a temporary of the compiler's. What ends up there is compared either way. |
 | `DIFFTEST_TERMINATE_SELF_RETURNS` | tools/difftest's stand-in for `TerminateProcess` of the process itself (the handle `GetCurrentProcess`'s stand-in gave, or -1) returns, as before change 838, rather than ending the run as the process ends: Kire takes the call to end the process, so the C of MSVC's `exit_or_terminate_process` returned after it where the binary went on to `ExitProcess`. |
 | `DIFFTEST_CALL_POPS_OFF` | tools/difftest's stand-in for code that isn't there (a garbage vtable's method, 32-bit x86) takes nothing off, as before change 847, not what the manifest's `call_pops` says the binary's callee takes (and, for the recompiled code's n-th such call, what it took for the binary's n-th): the runs then give no verdict. |
@@ -90,6 +186,7 @@ worth. The feature is on unless the switch is set.
 | `KIRE_SMALL_RESULT_OFF` | Bytes from callees that return only small constants. |
 | `KIRE_RET_CONST64` | A small constant (`mov eax, 1`) counted as a 32-bit result, so a function returning only such values returns an `int`. |
 | `KIRE_KEEP_RESULTS`, `KIRE_KEEP_FLOAT_RESULTS` | Results no caller reads made `void` (for functions others may call too; floating-point ones). |
+| `KIRE_PAIR_READ_UNSAID` | On 32-bit ARM and MIPS the second register read after a call of a function that isn't known to give two isn't its result, as before change 1046. |
 | `KIRE_PARAM_INT_OFF` | `int32_t` for parameters used only as 32 bits. |
 | `KIRE_DERIVED_PARAM_OFF` | A parameter read through after an index is added typed as a pointer. |
 | `KIRE_CALLED_PARAM_OFF` | A parameter called through typed as a function pointer. |
@@ -103,6 +200,7 @@ worth. The feature is on unless the switch is set.
 | `KIRE_CASE_HEX_OFF` | Case values of 0x10000 or more (in size) printed as signed decimal numbers (`case -1073741683:`), not in hex at the value's width (`case 0xc000008d:`). |
 | `KIRE_RETURN_COPY_OFF` | A block that only returns a value, jumped to from several places, left as the one way out (`result = 10; break; ... return result;`), not copied onto each jump (`return 10;`). |
 | `KIRE_IMPORT_REG_OFF` | A call through a register that every path loaded from one import slot (`mov esi, [__imp__CloseHandle@4]; call esi`) left as a call through a pointer, not named for the import. |
+| `KIRE_AL_ALONE_UNREAD` | The number of vector registers a variadic call uses isn't read from clang's `mov al, 1`, as before change 1045. |
 | `KIRE_API_CALLBACKS_OFF` | A code address pushed for a call of an API taking a callback (`CreateThread`, `SetWindowsHookEx`, `RegisterClass`, `DialogBoxParam`, ...) only a possible function start (on 32-bit x86, then needing a `ret` or padding before it), not a sure one. |
 | `KIRE_TEXT_NOT_CODE_OFF` | Text kept in the code section (four printable characters or more ended by a NUL) can start a function an address taken points to. |
 | `KIRE_ADDRESSES_NOT_CODE_OFF` | Bytes in the code section that start with two pointer-sized addresses in the image (a record kept with the code) can start a function an address taken points to. |
@@ -121,8 +219,10 @@ worth. The feature is on unless the switch is set.
 | `KIRE_PASSED_NEIGHBOURS_OFF` | A slot right after an object whose address a callee gets, written and read here (within 32 bytes of its start), stays a variable of its own, as before change 610, instead of part of the object; the recompiled code could keep it in a register where the callee reads it (stripped Lua's `sub_fe80`, `var_50` beside `&var_58`). |
 | `KIRE_DIFFTEST_A32_VFP_OFF` | tools/difftest: 32-bit ARM runs without the floating point unit enabled, as before change 610 (a recompiled `vpush {d8}` was an invalid instruction: gcc SQLite's `sqlite3IndexedExprLookup`). |
 | `KIRE_A32_POOL_FLOATS_OFF` | 32-bit ARM: a float loaded from a literal pool inside a function's code is read through the function's address, as before change 611 (`*(double*)((char*)&sqlite3VdbeIntValue + 120)`, which the recompiled copy read from its own code), instead of the constant it holds. |
+| `KIRE_A32_POOL_WORDS_OFF` | A word of a constant in 32-bit ARM's literal pool, half of a `double`, is read from the function's own code, as before change 1046. |
 | `KIRE_PAIR_BY_CODE_OFF` | 32-bit ARM, MIPS without a prototype: a function returns a 64-bit pair only when callers read its second register, as before change 611, not also when every path sets it and some return gives back a loaded pair or a pair a callee returned (`sqlite3_value_int64`, which was `int32_t`). |
 | `KIRE_A32_FCMP_NAN_OFF` | 32-bit ARM: the conditions after a float compare's `vmrs` as before change 611, `mi` as `!(a >= b)` (true for a NaN) and `hi` as `a > b`, instead of an ordered `a < b` and `!(a <= b)`. |
+| `KIRE_A32_FLAGS_AT_VCMP` | A 32-bit ARM floating-point compare's flags are those left when it is read, not set again at `vmrs` where an instruction between changed them, as before change 1046. |
 | `KIRE_A32_CONV_BITS_OFF` | 32-bit ARM: a float variable passed to one of the EABI's float conversions (`__fixdfdi`, which takes the double's bits) is passed as it is, as before change 611 (C converts its value to `long long`), not as its bits: Lua's `luaV_flttointeger`. |
 | `KIRE_INT_TO_FLOAT_MIXED_OFF` | A signed conversion to floating point of a sum C makes unsigned (an unsigned operand as wide in it) isn't cast to signed first, as before change 612: SQLite's `computeJD` on 32-bit ARM converted a negative day count as a huge unsigned one. |
 | `KIRE_INT_TO_FLOAT_REG_BITS_OFF` | A conversion to floating point of an integer held in a register the C declares `float` converts the float, as before change 617, not its bits as the integer they are (32-bit ARM's `vldr s15; vcvt.f64.s32`: SQLite's `toLocaltime` had `(double)s15`). |
@@ -132,6 +232,7 @@ worth. The feature is on unless the switch is set.
 | `KIRE_WINMAIN_OFF` | An MSVC program's `WinMain` not named from its start-up (the function a few calls from the entry point calls with the program's base address first), as before 304. |
 | `KIRE_BORLAND_MAIN_OFF` | `main` not found from Borland's 32-bit start-up (the module table the entry point pushes, `main`'s address at 0x18 in it), as before. |
 | `KIRE_MAIN_PROTO_OFF` | `main`'s parameters left as `a1`, `a2` (as before), not named `argc`, `argv`, `envp`; and a `main` found without being passed as a callback (Borland's) not given C's prototype. |
+| `KIRE_LONG_DOUBLE_OFF` | 64-bit x86's x87 values are taken for `double`s, its 80-bit loads and stores left as `__asm`, and `long double` parameters and results for others', as before change 1045. |
 | `KIRE_LX_OWN_STRINGS_OFF` | An OS/2 LX executable's strings as the PE image it is rebuilt as has them (as before): offsets into that image, its headers' section names, `.idata`'s import names and the `.rsolx` note among them, and not the LX file's own header, fixup and name tables. |
 | `KIRE_MZ_OFF` | A DOS MZ program refused as not supported (as before), not read as a file without code (its header, load module and overlay). |
 | `KIRE_OS2_STANDINS_OFF` | OS/2's functions (DosOpen, DosRead, DosGetInfoBlocks, ...) without stand-ins in the emulator, as before: an LX program stops at its first call of one. |
@@ -181,11 +282,12 @@ worth. The feature is on unless the switch is set.
 | `KIRE_JUNK_CHECK_OFF` | A function whose bytes aren't code (8 or more instructions programs don't run or compilers don't write, at least one in 50: `in`, `iret`, far jumps, BCD adjustments, bytes that don't decode; an encrypted region read as code; or mostly zero bytes, 16 or more `00 00` and a quarter of what was read), or with more instructions than `KIRE_DECOMPILE_MAX_INSNS`, is decompiled anyway (it may take minutes). |
 | `KIRE_DECOMPILE_MAX_INSNS` | The most instructions one function may have to be decompiled (default 60000; past it the function is said to be too big, its disassembly shows it). |
 | `KIRE_DLSYM_OFF` | On ELF, a global the program sets to `dlsym(handle, "name")` stays a global, not a slot for that function (as `KIRE_LOOKED_UP_OFF` does for both, and for `GetProcAddress`). |
-| `KIRE_ORDINAL_NAMES_OFF` | A Windows DLL's function by ordinal that nothing names (not the table, the project's copy of the DLL or a name given by hand) stays `#23` in decompiled code, not `ws2_32_ordinal_23` (a name made from the library and the number, as before change 331). |
+| `KIRE_ORDINAL_MADE_NAMES_OFF` | A Windows DLL's function by ordinal that nothing names (not the table, the project's copy of the DLL or a name given by hand) stays `#23` in decompiled code, not `ws2_32_ordinal_23` (a name made from the library and the number, as before change 331). |
 | `KIRE_ORDINAL_TABLE_OFF` | A Windows DLL's function by ordinal stays `#23` (an import by ordinal) or unnamed (`GetProcAddress(module, 100)`), not named from `src/decompile/ordinals.txt` (ws2_32, wsock32, oleaut32, xinput, and the ordinal-only functions of comctl32, shell32, shlwapi) when the DLL isn't in the project to say. |
 | `KIRE_LOOKUP_WRAPPERS_OFF` | On x86-64, a function wrapping `GetProcAddress` or `dlsym` (its first call is the lookup with the module and name it was given, and it returns what that found: SDL's `SDL_LoadFunction`) isn't taken as a lookup itself: a global set to `load_fn(handle, "sin")` stays a variable. |
 | `KIRE_LOOKED_UP_OFF` | A global the program sets to `GetProcAddress(module, "Name")` stays a global (`g_10003060`), not a slot for that function: named after it, called with its prototype (`ZwQuerySystemInformation(a1, a2, a3, a4)`). |
 | `KIRE_LOOKED_UP_NAMED_OFF` | C that compiles: a global holding a function looked up by name (`GetProcAddress`) is written by the function's name where it is read or called, even when the debug information declares it a function pointer of another name (x86 SDL3's `SDL_HidP_GetButtonCaps`), and such a function with no prototype takes none from the variable's type; by default it is that variable, `(*SDL_HidP_GetButtonCaps)(...)`, so it isn't declared both as a variable and as a function (change 650). |
+| `KIRE_PROMOTED_SHIFTS_UNSIGNED` | A byte shifted into the sign bit of the `int` C makes of it, `(uint8_t)p[4] << 24`, is taken for unsigned where it is made wider, as before change 1046. |
 | `KIRE_PUSH_SAVES_OFF` | 32-bit x86: pushes of the registers a function saves, and of registers pushed right before a call and popped right after it, count as pushed for a call after them, so a callee through a pointer that pops what it was given (stdcall) takes them as arguments (`(a1, a2, edi, esi, result)`). |
 | `KIRE_TRY_PADS_OFF` | GCC's and Clang's landing pads stay as they were (a comment marks the protected range; the pad's code, testing the selector, after the function's), not split into a `try` block's catch clauses. |
 | `KIRE_UNWIND_HELP_KEEP` | MSVC x64's slot for the C++ runtime (FuncInfo's `dispUnwindHelp`), set to -2 by the prologue, is printed (`var_20 = -2;`). |
@@ -230,6 +332,7 @@ worth. The feature is on unless the switch is set.
 | `KIRE_WIN64_LANE_PROTO_KEPT` | Win64, C that compiles: a vector passed where a function of the binary takes a float in its vector register is its low 8 bytes even where the callee's prototype says `float`, as change 779 had it until 785 (MSVC SDL3's `SDL_PrivateJoystickSensorRate(..., __lo_f64(...))` passed the double). |
 | `KIRE_MOVEHL_READ_KEPT` | A vector register's low half written from another's high half (`movhlps xmm3, xmm11`, its own high half kept) counts as a read of what it held on entry, so a parameter where nothing else reads it, as before change 786: mingw bzip2's `BZ2_decompress(s)` called with four arguments, gcc OpenSSL's `ossl_gf_sqr` with six doubles too many. |
 | `KIRE_ARM64_TABLE_INTO_ITSELF_OFF` | AArch64: a jump table without a range check found is read on past an entry leading into the table itself (the zeros after it), as before change 806: MSVC ARM64 Lua's `markmt` had its table of 8 read as 13, jumps on to `markmt+0x14c` with every argument register, and so seven parameters for it and its callers. |
+| `KIRE_X18_A_VARIABLE` | Windows on ARM64: a read of the thread's block, `[x18, #8]`, goes through a variable nothing sets, as before change 1047, not `__readx18qword(8)`. |
 | `KIRE_X86_PAIR_CHAIN_OFF` | 32-bit x86 without a prototype: two stack parameters next to each other are not one 64-bit number for the low one compared unsigned only on the way where the high one was tested (MSVC's 64-bit compare: `test ecx, ecx; ja; jb; cmp esi, 0x7ffffeff; ja`), as before change 808 (SQLite's `sqlite3Malloc(n)` read as two, its calls "2 of 1"). |
 | `KIRE_SHIFT_TAIL_BLIND_OFF` | 32-bit x86, a function without a prototype nor a second result found yet: a jump on to MSVC's 64-bit shift (`jmp __allshl`, `__allshr`, `__aullshr`) stays a call without arguments, as before change 809 (cl x86 Lua's `luaV_shiftl`: `return __allshl();`), not the shift of edx:eax by cl. |
 | `KIRE_X86_POPS_NOT_VARIADIC_OFF` | 32-bit x86 without a prototype: a function taking its stack arguments off as it returns (`ret 8`) may still be found variadic, where it takes the address of one of its arguments, as before change 813 (MSVC tinyxml2's `XMLElement::IntAttribute`, passing `&i` kept in its `defaultValue`, declared cdecl and so run with `this` on the stack); and C that compiles counts the parameters a stdcall or thiscall function is declared with one for each, not 4-byte words (`DoubleAttribute(name, double)` given a fourth). |
@@ -508,6 +611,20 @@ worth. The feature is on unless the switch is set.
 | `KIRE_UNPACK_OWN_SECTION_OFF` | `unpack` of a Windows program doesn't stop where code jumps from another section into bytes written in the stub entry's own section (a loader that wrote the program over its first stage, ASProtect's): the stop as before 303, only outside that section. |
 | `KIRE_UNPACK_SAME_SECTION_OFF` | `unpack` of a Windows program stops at the first run of bytes the stub wrote outside the entry's section, also where code goes on into bytes written in its own section (a later stage of the stub decrypting itself there, as ASProtect's loader does in `.data`): the stop as before 301. |
 | `KIRE_UNPACK_KERNEL32_OFF` | `unpack` of a Windows program puts no kernel32 of the emulator's in memory (headers and an export table whose functions lead to the stand-ins, where the entry returns to, for a stub that finds kernel32 by itself, as ASProtect's loader does): the entry returns to an address with nothing there, as before 301; nor the thread's and the process's blocks as Windows has them (the SEH chain's end, the stack's limits, a PEB without a debugger). |
+| `KIRE_MAX_JAR_ENTRY` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest file in a JAR: past it, it is left out and said to be (64 MB by default). |
+| `KIRE_MAX_BUNDLE_ENTRY` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest compressed file in a .NET single-file bundle: past it, it is left out and said to be (256 MB by default). |
+| `KIRE_MAX_JFFS2_FILE` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest file in a JFFS2 image: past it, it is left out and said to be (64 MB by default). |
+| `KIRE_MAX_SQUASHFS` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) How much is taken out of one SquashFS image: past it, the rest is left out and said to be (256 MB by default). |
+| `KIRE_MAX_UBI_VOLUME` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest volume of a UBI image: past it, it is left out and said to be (256 MB by default). |
+| `KIRE_MAX_FIT_PAYLOAD` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest image in a FIT, decompressed: past it, it is left out and said to be (128 MB by default). |
+| `KIRE_MAX_UIMAGE_PAYLOAD` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest uImage's payload, decompressed: past it, it is left out and said to be (256 MB by default). |
+| `KIRE_MAX_TRX_PART` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest TRX partition, decompressed: past it, it is left out and said to be (128 MB by default). |
+| `KIRE_MAX_7Z_FOLDER` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest folder of a 7-Zip archive (the files compressed together): past it, it is left out and said to be (128 MB by default). |
+| `KIRE_MAX_NSIS_ITEM` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest item of an NSIS installer: past it, it is left out and said to be (64 MB by default). |
+| `KIRE_MAX_INNO_STREAM` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest stream of an Inno Setup installer: past it, it is left out and said to be (128 MB by default). |
+| `KIRE_MAX_RAR_FILE` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest file in a RAR archive: past it, it is left out and said to be (1024 MB by default). |
+| `KIRE_MAX_KERNEL_MODULE` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) The largest `.ko.gz` or `.ko.xz`, decompressed: past it, it is left out and said to be (128 MB by default). |
+| `KIRE_MAX_INFLATED` | (A byte size, e.g. `1G`, `512M`, 0 for no limit, not a switch.) How much a piece of a file inflated by hand (`carve`, the bytes shown) may come to (1024 MB by default). |
 | `KIRE_UNPACK_STEPS` | (A number, not a switch.) How many instructions `unpack` lets a stub run (1,000,000,000 by default: VMProtect's stub of a small program runs 452 million, a few minutes). |
 | `KIRE_MEMORY_BUDGET` | (A byte size, e.g. `8G`, `4096M`, not a switch.) Peak RAM budget for parallel binary analysis (default: half of physical memory, clamped to 1–64 GiB); oversized binaries run alone with fewer threads. |
 | `KIRE_DEAD_KEPT_BITS_OFF` | An 8- or 16-bit write keeps the rest of its register even where nothing reads the rest (`rcx = rcx & ~0xff \| (c == ' ')`), so the register may be taken for a parameter. |
@@ -721,6 +838,35 @@ worth. The feature is on unless the switch is set.
 | `KIRE_NOEXCEPT_AS_CATCH` | The end of the program for an exception leaving a `noexcept` function is a `try` with a `catch (...)`, as before change 1010; else a comment, and the unit stays C. |
 | `KIRE_LOCAL_REFERENCES_KEPT` | C that compiles: a variable that is a C++ reference stays one (`PROPVARIANT& prop;`), and the variables after it are declared `extern` too, as before change 1010. |
 | `KIRE_CPP_WORDS_KEPT` | C that compiles, a unit for a C++ compiler: names that are words of C++ (`this`, `new`) stay, and `()` says that a function takes nothing, as before change 1010. |
+| `KIRE_INLINED_LIBRARY_KEPT` | The readable view shows the code of C++'s standard library (libstdc++) that the compiler put inline, as before change 1019: `if (s._M_dataplus._M_p != s._M_local_buf) delete(...)`, the branches that copy a string, `std::__ostream_insert(os, "found ", 6)`, a stream's flags set bit by bit. Now it has what the source does: `std::string::~string(&s)`, `std::string::string(&s, from)`, `std::operator<<(os, "found ")`, `std::setw(16)`; and `std::string` for the template's long name. C that compiles is the same either way. |
+| `KIRE_OPERATORS_AS_CALLS` | The readable view writes C++'s `<<` and `>>` and what is done to a `std::string` as calls (`std::operator<<(os, "found ")`, `std::string::string(&s, "text")`), a statement each, as before change 1020; now `os << "found " << n << '\n'`, `s = "text"`, and a string only made to be passed on is made where it is passed. |
+| `KIRE_SLOT_NAMES_MANGLED` | With `-C`, a function called through the import table (clang's, `-fno-plt`) keeps its symbol, `_ZNSolsEi(o, n)`, as before change 1019; now `std::ostream::operator<<(o, n)`. |
+| `KIRE_UNUSED_DECLARED_KEPT` | The readable view declares registers its code never mentions (`int64_t rax;`, used only by the stack protector's check that is left out), as before change 1019. |
+| `KIRE_GOTO_BLOCKS_IN_CATCH` | Blocks only a `goto` of the function reaches, placed after the code of a `catch`, are taken for that catch's, as before change 1022: in C that compiles the `goto`s had no label. |
+| `KIRE_ENTRY_IN_LOOP` | A function whose first instruction is where its loop jumps back to (clang's, without `endbr64`) isn't given a way in of its own, as before change 1021: the loop's step (`n = n->up`) was lost, and in C that compiles sometimes the whole body. |
+| `KIRE_PAIR_CALLEES_AS_ONE` | C that compiles: a function without a prototype whose call gives two results (`{ unsigned __int128 pair_ = sub_35ea0(a1); ... }`) is declared `int64_t sub_35ea0();`, as before change 1021: the second result was the sign of the first. |
+| `KIRE_TAGGED_MEMBERS_UNDECLARED` | C that compiles: the types of the members of a struct reached by its tag alone (`struct std__locale`, a class one build of a program only declares and another in the project describes) aren't declared, as before change 1018. |
+| `KIRE_VIRTUAL_PROTOS_OFF` | A call through a C++ object's vtable is a call through any pointer, as before change 1017: a struct passed or returned in two registers lost its second (`benchmarkFailed(error.m_start)`), a class returned through memory was lost and its pointer passed in the object's place, a `double` read from no one, a `bool` from all of rax. Now the object's class is followed from the function's parameters to the call, which has the prototype of what is in the slot. |
+| `KIRE_EMPTY_BASES_FIRST` | The first member of a class behind an empty base (a `std::vector`'s and `std::string`'s first pointer, behind the allocator) isn't found: `*(int64_t*)&this->m_names`, not `this->m_names._M_impl._M_start`, as before change 1017. |
+| `KIRE_BASE_PATHS_KEPT` | The readable view names the base classes on the way to a member (`this->base_StreamingReporterBase.base_ReporterBase.m_stream`), as before change 1017; now `this->m_stream` where only one member can be meant. |
+| `KIRE_POINTER_TYPEDEFS_KEPT` | A library class's name for a pointer to what it holds stays (`std::_Vector_base<X, std::allocator<X> >::pointer`), as before change 1017; now `X*`. |
+| `KIRE_LIBRARY_ARGS_UNSAID` | A C++ library function of another file takes what its registers seem to hold (`std::ios_base::~ios_base(p, rsi, rdx, rcx)`, AArch64 `std::ostream::put()`), as before change 1017, not the arguments its name declares. |
+| `KIRE_SHARED_EMPTY_STRING_KEPT` | An empty string that shares another string's end is an address (`0xa0950`), as before change 1017, also where the function doesn't use that other string. |
+| `KIRE_STRING_END_ADDRESS` | The end of a string the function names is an address of its own (`std::string("Reporter", 0xa0b67)`), as before change 1017, not `("Reporter" + 8)`: in C that compiles the two were pointers into different things. |
+| `KIRE_CHECK_LEAVES_NOTHING_OFF` | Without a prototype: a function whose return comes right after a stack check that leaves the guard, its address or the canary in the result register (`mov rax, [rsp+8]; sub rax, fs:0x28; jne`) may be taken to return something, as before change 1016 (`return var_10 - __readfsqword(40);`); a compiler does so only where nothing is returned. |
+| `KIRE_CLASS_SIZES_KEPT` | Without debug information: a pointer to a C++ class RTTI names keeps the size its vtable pointers take where the class was completed with the members the code uses, as before change 1016 (`this[1].base_IRegistryHub.vptr` for a member at 16), and a class its bases without the members they were completed with, which moved all after them in the C. |
+| `KIRE_SPLIT_FUNCTIONS_UNREAD` | DWARF: a function in two places (GCC's with its unlikely code in `f.cold`), whose entry says ranges and no start, has no prototype nor variables, as before change 1016: none of the 250 such functions of a C++ program had. The project must be added with it. |
+| `KIRE_COLD_PARTS_AS_FUNCTIONS` | A C++ function's `.cold` part has the function's name, and the function its address after it (`Session::cli_1c5c0`), as before change 1016: the part wasn't found to be its own, and jumps there read as calls (`return ((int64_t (*)())((char*)Catch__Session__cli + 0x38))();`). |
+| `KIRE_ANONYMOUS_NAMES_CUT` | A function of an anonymous namespace, or of a type in a function, is named from the last space on (`namespace)::Printer::print`), as before change 1016; else `Catch::(anonymous namespace)::Printer::print`. |
+| `KIRE_STRUCT_WORDS_AS_ARRAY` | 64-bit code: a struct passed in two registers is `*(struct StringRef*)(uint64_t[2]){"filename", 8}`, as before change 1016, which C doesn't take with a string in it; else `(struct StringRef){"filename", 8}`. |
+| `KIRE_MEMBER_POINTERS_KEPT` | C that compiles: a pointer to a member (`void (std::_Undefined_class*) ::* p;`) and one to a type without a name (`?* p;`) stay as the debug information says them, as before change 1016; else `int64_t p[2];` (a function's address and what is added to `this`), `int64_t` (a data member's offset), `void*`. |
+| `KIRE_LOCAL_TYPE_NAMES_CUT` | A typedef of a class in an anonymous namespace or a function (`vector<(anonymous namespace)::Column>::pointer`) isn't read as a type, as before change 1016: it stood in C as it is. |
+| `KIRE_ARRAY_REFERENCES_KEPT` | A reference to an array (`const char (&)[2]`) is `char[2]&`, as before change 1016; else `char*`. |
+| `KIRE_MANGLED_GLOBALS_UNTYPED` | C that compiles: a class's static member and a function's static variable, which the code names by the symbol (`_ZN5Catch7Context14currentContextE`), are declared `int64_t`, as before change 1016; else by their types. |
+| `KIRE_HANDLER_JUMPS_KEPT` | A handler's `goto` to code in another handler, or into the end of its `try` block, stays, as before change 1016, which C++ doesn't take; else that code itself, or nothing. |
+| `KIRE_STACK_CHECK_SAVES_KEPT` | A block that only saves registers and goes on to the call of `__stack_chk_fail` shared by several ends of a function (AArch64), or runs into it after a call that doesn't return, is kept when the check is left out, as before change 1016: `return f + 0xec`. |
+| `KIRE_CLONE_RESULTS_KEPT` | A function its debug information says returns something, which ends by jumping on to one that returns nothing (GCC's `vector::emplace_back.isra.0`), returns 0 there, as before change 1016; else it returns nothing. |
+| `KIRE_CPP_GENERIC_KEPT` | A unit for a C++ compiler: the vector helpers' macros choose by `_Generic`, as before change 1016, which C++ doesn't have; else functions of one name. |
 | `KIRE_TYPEDEF_OF_DECLARED_OFF` | A typedef of a class the debug information only declares (`std::ostream`) isn't known, as before change 1012: `std::ostream* out` stood in C as it is, in half of a C++ program's functions. |
 | `KIRE_TEMPLATE_NUMBERS_AS_WRITTEN` | A template's numbers keep their type's suffix as the compiler wrote it (`_Tuple_impl<0UL, T>`, `<0, T>` in another unit), as before change 1012, two names of one class. |
 | `KIRE_TEMPLATE_POINTERS_UNSAID` | C that compiles: a template argument's `*` and `&` are left out of its C name, as before change 1012: `vector<Token>` and `vector<Token*>` were both `vector_Token`; else `vector_Token_ptr`. |
@@ -752,7 +898,7 @@ worth. The feature is on unless the switch is set.
 | `KIRE_PARAM_SLOT_WEBS_OFF` | 32-bit x86: a parameter's own stack slot stays one variable whatever it later holds, as before change 640, not one variable per value (MSVC reuses a dead parameter's slot: `window = esi`, later a float, in x86 SDL3's `ConstrainMousePosition`). |
 | `KIRE_SLOT_WEB_NAMES_KEPT_OFF` | A register variable may take the name of a stack slot's other value (`slot_2`), as before change 640 (x86 SDL3's `SwizzleAudio` declared `channels_2` twice). |
 | `KIRE_SLOT_CONVERT_SAME` | A stack slot converted in place between integer and floating point (x87's `fild [slot]; fstp [slot]`) stays one variable, as before change 640, not two of their own types. |
-| `KIRE_SLOT_FLOAT_BITS_OFF` | C that compiles: a float stored into or read from a stack slot declared a pointer or an integer as wide (MSVC x86 reusing a dead parameter's slot) is written as that variable, `window = (float)st0` and `(double)window`, as before change 651; by default through its bytes, `*(float*)&window`. |
+| `KIRE_SLOT_FLOAT_BYTES_OFF` | C that compiles: a float stored into or read from a stack slot declared a pointer or an integer as wide (MSVC x86 reusing a dead parameter's slot) is written as that variable, `window = (float)st0` and `(double)window`, as before change 651; by default through its bytes, `*(float*)&window`. |
 | `KIRE_FN_PTR_PARAM_NAME_OFF` | C that compiles: a function pointer parameter's or variable's name (`bool (*enumerator)(char*, ...)`) is taken as before change 652: its parameters' last word is left out instead, and the name becomes a type word (`typedef struct enumerator enumerator;`, hiding a global of that name). |
 | `KIRE_STRUCT_LOW_BYTES_OFF` | C that compiles: the low bytes of a small struct variable taken as a number are a cast, `(int32_t)c1`, as before change 653 (C refuses it for a struct); by default its bytes, `*(int32_t*)&c1`. |
 | `KIRE_NEON_SCALAR_LOW_OFF` | C that compiles: an AArch64 intrinsic giving a number (`vgetq_lane_u32`) where a scalar goes is wrapped as a vector's low lane, `__lo_f32(vgetq_lane_u32(v17, 1))`, as before change 653 (clang refuses it); by default its bits, `__bits_float(...)`. |
@@ -847,6 +993,71 @@ worth. The feature is on unless the switch is set.
 | `KIRE_OPAQUE_PARAM_VAR_OFF` | A parameter of an opaque type, or of a struct that is the first part of another (`Vdbe *v = (Vdbe*)pStmt`), is used by offsets, as before change 992, where debug information has the variable in the same register. |
 | `KIRE_SCALED_SUMS_KEEP` | An index times the size of its element stays the sum the processor made of it (`(i + i * 2) * 8`, not `i * 24`), as before change 993. |
 | `KIRE_CMP_MIXED_OFF` | Arithmetic with an unsigned operand among signed ones, compared signed or widened with its sign, is left as it is, which C does unsigned, as before change 994. |
+| `KIRE_CALL_RESULT_SIGN_OFF` | What a call returns, declared unsigned or wider, is widened with its sign without a cast to the signed type, as before change 1025. |
+| `KIRE_SIZED_INSIDE_COVER` | A buffer passed with a size is that size, also when a `memset` covers more of it, as before change 1025. |
+| `KIRE_ALLOCA_ADDRESS_OFF` | Memory taken with `alloca` and reached from where the stack pointer was before is written as that sum, as before change 1025. |
+| `KIRE_SET_BY_CALLEE_OFF` | The address right behind an array is the array's end also where a variable a callee sets starts there, as before change 1025. |
+| `KIRE_CHECK_FLAGS_KNOWN_OFF` | Instructions that run by the flags of a stack protector's check, before its branch (32-bit ARM), are kept conditional, as before change 1025. |
+| `KIRE_CHOSEN_FLOATS_OFF` | 32-bit ARM: memory a floating-point register gets on a condition is read as an integer and converted, as before change 1025. |
+| `KIRE_MEMORY_BOUND_OFF` | x86: a `switch` whose bound is checked on memory isn't told which value the bound is on, as before change 1027. |
+| `KIRE_BELOW_ESCAPE_OFF` | Slots reached from a higher one's address with a constant below it are taken for variables of their own, their stores dropped when nothing reads them, as before change 1027. |
+| `KIRE_CONST_DIVIDED_SIGNED` | A constant divided unsigned by a signed variable is written without a cast, as before change 1027. |
+| `KIRE_IDIV_ZERO_ASM` | A signed division whose upper half is set to zero before it (`xor edx, edx; idiv`) isn't read as `/`, as before change 1027. |
+| `KIRE_BUILT_VECTOR_STORES_OFF` | Two or four values put together in a vector register and stored at once are one 16-byte store, as before change 1028. |
+| `KIRE_DERIVED_STRUCTS_OFF` | A pointer read past the struct it points at is written as an array of them, `face[1].face_flags`, as before change 1029. |
+| `KIRE_EMPTY_STRUCT_AS_REGISTER` | An empty class passed by value on AArch64 is what the register holds, not `(tag){0}`, as before change 1031. |
+| `KIRE_VOID_BESIDE_A_TYPE` | A register debug information has as a `void*` and a typed pointer at once has neither's type, as before change 1032. |
+| `KIRE_FUNCTION_POINTER_VARS_OFF` | A variable given a function pointer (a member's) is a number, called through a cast, as before change 1032. |
+| `KIRE_MEMBER_NAMES_OFF` | A variable given one member isn't named after it, as before change 1033. |
+| `KIRE_PARAM_VAR_ONE_VALUE` | A parameter that is a larger struct in the source is a variable of that type only where its register holds nothing else, as before change 1034. |
+| `KIRE_PARAMETER_PACKS_OFF` | The parameters of a C++ parameter pack (`Args&&... args`) in GCC's debug information aren't read, as before change 1035. |
+| `KIRE_FIXED_GOT_OFF` | An ELF program at a fixed address: what a GOT entry without a relocation holds is read from memory, not taken for the function or data it is, as before change 1036. |
+| `KIRE_FLAGS_BY_THE_CODE_BEFORE` | AArch64 and 32-bit ARM: a condition in code only a branch leads to is read by what set the flags in the code before it in memory, as before change 1037. |
+| `KIRE_NAMED_AS_TYPES` | C that compiles: a parameter or a register's variable may have the name of a type (`dict* dict`), as before change 1039. |
+| `KIRE_FLOAT_PARAM_AS_VECTOR` | A `double` or `float` parameter whose register vector code reads whole is taken for a vector, as before change 1039. |
+| `KIRE_A64_VA_LIST_OFF` | AArch64: a `va_list` passed on is the address of its copy, not the struct, as before change 1039. |
+| `KIRE_NUMBER_INTO_FLOAT` | An integer's bits stored where a `double` or `float` is declared, or through a float register, may be converted (`R_PosInf = 0x7ff0000000000000`), as before change 1040. |
+| `KIRE_TABLE_INDEX_SEEDED` | x86: a jump table's index register may be taken for an address another path left in it, as before change 1040. |
+| `KIRE_TABLE_BRANCHED_TO_OFF` | A jump table's block reached only by branches: its bound (AArch64) and the registers set before it are looked for in the code laid out before it, not before the branch, as before change 1040. |
+| `KIRE_STRUCTS_BY_POINTER_OFF` | A call through a function pointer whose type takes a struct by value is written through that type though the arguments are its registers as numbers, as before change 1040. |
+| `KIRE_STEP_UNDONE_TWICE` | A register tested against itself and then stepped (`test r, r; r -= 1; je`) has the step undone once for each time it is read, as before change 1040 (wrong). |
+| `KIRE_SLOT_REACHES_ESCAPE_OFF` | A stack slot that starts before an address taken and reaches past it may become a variable of its own, its store dropped, as before change 1040. |
+| `KIRE_TABLE_ADRP_APART_OFF` | AArch64: a jump table's address, set in a register before the table's block, is only found where its `adrp` and `add` stand together, as before change 1040. |
+| `KIRE_UNSIGNED_CONST32_OFF` | A 32-bit constant written `0xcccccccd` isn't seen to make the arithmetic around it unsigned in C, as before change 1040. |
+| `KIRE_ARRAY_FROM_VECTOR_OFF` | A stack array indexed from its second element, whose first was set with a vector store, starts at the second, as before change 1040. |
+| `KIRE_NEGATIVE_SHIFTED_IN_INT` | A negative constant shifted left in 64 bits is written `-1 << n`, shifted in 32 bits in C, as before change 1040. |
+| `KIRE_NARROW_LESS_BYTE_OFF` | A 32-bit variable less an 8 or 16-bit one, in 64 bits, is written without a cast, subtracted in 32 bits in C, as before change 1040. |
+| `KIRE_STORED_ADDRESS_ONE_SLOT` | A stack address stored in memory (`fs->bl = &bl`) is one slot's, not the object the slots written after it make, as before change 1040. |
+| `KIRE_UNORDERED_SAID` | A float compared equal or not keeps the test of what isn't a number beside it, `x != y || __isunordered(x, y)`, as before change 1041. |
+| `KIRE_LOW_BYTES_INSERTED` | A variable only the low byte of which is read keeps what its upper bytes were, `v = v & 0xffffff00 | (uint8_t)(x == 1)`, as before change 1041. |
+| `KIRE_FLAG_BYTES_KEPT` | A flag tested, set or cleared in one byte of a wider member is that byte, `*(int8_t*)((char*)c + 9) & 4`, as before change 1041. |
+| `KIRE_FLAGS_JOINED_KEPT` | Two conditions read off one compare's flags apart from it (`jne L; jp L`) stay `__cc_ne(flags) || !__cc_np(flags)`, as before change 1041. |
+| `KIRE_SECOND_BYTE_TESTS` | A flag tested in a register's second byte is `((int8_t)(x >> 8) & 4) == 0`, as before change 1041. |
+| `KIRE_FLAGS_KEPT_NOT_CLEARED` | Flags cleared in place are written as those kept, `c->flags &= 0xffffbfffffffffff`, as before change 1041. |
+| `KIRE_LOW_BYTES_WIDENED` | A byte put in a variable of 32 bits or fewer is widened to 64 first, `c = c | 32`, `ecx = (uint64_t)(uint8_t)x`, as before change 1042. |
+| `KIRE_HIDDEN_RESULT_A_VARIABLE` | The hidden pointer to a returned class can be taken for a variable debug information has in its register later, as before change 1044. |
+| `KIRE_HIDDEN_RESULT_NAME_KEPT` | The hidden pointer to a returned class is `result` though a parameter is too, as before change 1042. |
+| `KIRE_ANONYMOUS_DATA_CUT` | Data in an unnamed namespace, `ns::(anonymous namespace)::table`, has its name cut there, `ns::`, as before change 1042. |
+| `KIRE_FUNCTION_CLASSES_OFF` | A class declared inside a function with methods or a base isn't given to C, as before change 1042. |
+| `KIRE_FUNCTION_TYPES_BARE` | A class declared inside a function has its bare name, and isn't given to C where another of that name differs, as before change 1044. |
+| `KIRE_JUMP_ENTRY_KEPT` | A `switch` whose table entry is in a variable is on the address it jumps to, as before change 1042. |
+| `KIRE_DERIVED_LIBRARY_STRUCTS` | The C++ standard library's structs count among those that start with another, as before change 1042. |
+| `KIRE_STRUCT_GLOBAL_FROM_NUMBER` | A global struct of eight bytes or fewer is assigned a number whole, which C refuses, as before change 1042. |
+| `KIRE_RESULT_PAST_ITS_SLOT` | A class returned into the place of a smaller variable (a temporary sharing its stack slot) is written past the variable's end, as before change 1043. |
+| `KIRE_SLOT_RESULT_KEPT` | A virtual method called through its class's vtable struct whose result is used as two registers, a struct, a `bool` or a `double` gives an `int64_t`, as before change 1043. |
+| `KIRE_VTABLE_SYMBOL_OFF` | A class whose vtable only its symbol names (a C++ program built without RTTI) has no name of its own, `class_45130`, as before change 1043. |
+| `KIRE_COMPARED_CALLEE_OFF` | A call through a pointer the code compares with one of the binary's functions (GCC's guess at a virtual method) is one through any pointer, without that function's prototype, as before change 1043. |
+| `KIRE_DELETE_SLOT_OFF` | A call of a class's second destructor (the Itanium C++ ABI's deleting one, in the slot after its virtual destructor) is through the slot's number, not `delete p`, as before change 1042. |
+| `KIRE_OWN_IMPORTS_OFF` | A shared library's functions called through its own import table (PLT) are imports, without the name and prototype they have, as before change 1042. |
+| `KIRE_VIRTUAL_RESULT_POINTER_OFF` | A virtual method called with the object second, its result's pointer first, loses that pointer where the method's prototype isn't known, as before change 1042. |
+| `KIRE_VECTOR_REG_POINTER` | A vector register that carries a pointer's bits is declared a pointer, which C gives no `double`, as before change 1042. |
+| `KIRE_DECLARED_CLASS_PASSED_OFF` | A class passed or returned by value that the unit only declares has no size, so it isn't placed as the calling convention does (clang's C++ units), as before change 1042. |
+| `KIRE_CALL_INTO_UNREAD_PARAM` | A call's result put in a parameter's register, the parameter never read before, is the parameter given another value, as before change 1042. |
+| `KIRE_MEMBER_TYPED_BY_STORE` | A member of a struct on the stack has the type of what is stored in it, not the one the struct declares, as before change 1042. |
+| `KIRE_POINTER_SECOND_RESULT_OFF` | A call through a pointer nothing is known of gives one result, though the code after it reads the second register, as before change 1042. |
+| `KIRE_POINTER_STRUCT_RESULT_OFF` | A struct returned as the result of a jump through a pointer is returned as an `int64_t`, which C refuses, as before change 1042. |
+| `KIRE_POINTER_CMP_CASTS` | Two pointers of one type compared are cast to numbers first, as before change 1030. |
+| `KIRE_COPIED_ARRAY_OFF` | What a `memcpy` of a constant size fills on the stack, indexed from a place inside it, stays the variables its uses show, as before change 1025. |
 | `KIRE_SHIFTED_ROWS_OFF` | An array's rows of 64 bytes and more indexed by a shift, and what is added to such a sum in C that compiles, are as before change 995 (`t7 + a - 64`, 64 rows back in C). |
 | `KIRE_PAST_END_NUMBER` | In C that compiles: the address where a pointer into the image's last variable stops, past the image's end, is a bare number, as before change 995. |
 | `KIRE_GLOBALS_SHADOWED` | A local variable named after its type may have the name of a global the function uses, as before change 995. |

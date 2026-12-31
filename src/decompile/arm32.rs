@@ -591,6 +591,9 @@ enum FlagsBy {
 pub struct Lifter<'a> {
     ctx: &'a Ctx<'a>,
     flags_by: FlagsBy,
+    /// What the last compare of floating-point numbers compared, while both
+    /// hold it.
+    compared: Option<(Expr, Expr)>,
     /// The flags were last set by a 32-bit add or subtract whose operands
     /// are kept in `LOW_A` and `LOW_B` (and which): a carry read next is
     /// the low half's of a 64-bit add or subtract (`subs r0, r0, r2; sbc
@@ -638,6 +641,7 @@ impl<'a> Lifter<'a> {
         Lifter {
             ctx,
             flags_by: FlagsBy::Other,
+            compared: None,
             low: None,
             vfp_last: [0; 16],
             singles_written: u16::MAX,
@@ -1016,6 +1020,16 @@ impl<'a> Lifter<'a> {
         let out = out.unwrap_or_else(|| vec![self.asm(i)]);
         for k in &out {
             if let StmtKind::Assign(Loc::Reg(r), _) = k {
+                // (`s14` is half of `d7`, too.)
+                let d = if (S0..S0 + 32).contains(r) { D0 + (r - S0) / 2 } else { *r };
+                let holds = |e: &Expr| {
+                    !e.walk_any(&Expr::reg(*r))
+                        && !e.walk_any(&Expr::reg(d))
+                        && (!(D0..D0 + 16).contains(r) || (0..2).all(|k| !e.walk_any(&Expr::reg(S0 + 2 * (r - D0) + k))))
+                };
+                if self.compared.as_ref().is_some_and(|(a, b)| !holds(a) || !holds(b)) {
+                    self.compared = None;
+                }
                 if (D0..D0 + 16).contains(r) {
                     self.vfp_last[(r - D0) as usize] = 1;
                 } else if (S0..S0 + 32).contains(r) {
@@ -1030,6 +1044,7 @@ impl<'a> Lifter<'a> {
     /// A new block: what was written last isn't known.
     pub fn block_start(&mut self) {
         self.vfp_last = [0; 16];
+        self.compared = None;
     }
 
     fn set_flags(&mut self, op: FlagOp, a: Expr, b: Expr, by: FlagsBy, out: &mut Vec<StmtKind>) {
@@ -2164,6 +2179,17 @@ impl<'a> Lifter<'a> {
             if !dbl && opc == 7 {
                 // vmrs APSR_nzcv, fpscr: the flags of the last compare.
                 if l == 1 && rt == 15 {
+                    // (Its flags, where an instruction since the compare set
+                    // others, `vcmpe.f64 d7, #0; movs r5, #0; vmrs`: the sign
+                    // of SQLite's `absFunc` was lost. Change 1046,
+                    // `KIRE_A32_FLAGS_AT_VCMP`.)
+                    if self.flags_by != FlagsBy::FCmp
+                        && let Some((a, b)) = self.compared.clone()
+                        && !crate::switches::on("KIRE_A32_FLAGS_AT_VCMP")
+                    {
+                        self.set_flags(FlagOp::FCmp, a, b, FlagsBy::FCmp, &mut out);
+                        return Some(out);
+                    }
                     out.push(StmtKind::Nop);
                     return Some(out);
                 }
@@ -2287,6 +2313,7 @@ impl<'a> Lifter<'a> {
                         } else {
                             fl(vm(dbl))
                         };
+                        self.compared = Some((fl(vd(dbl)), b.clone()));
                         self.set_flags(FlagOp::FCmp, fl(vd(dbl)), b, FlagsBy::FCmp, &mut out);
                         // (FCmp's flags: the integer flags after `vmrs`.)
                         self.flags_by = FlagsBy::FCmp;
@@ -2415,8 +2442,15 @@ fn vfp_imm(imm8: u32) -> f64 {
 pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
     // (First which doubles' singles the function writes.)
     let mut scan = Lifter::new(ctx);
+    // (And what set the flags as each branch leaves, for the code only a
+    // branch leads to: as AArch64's, change 1037.)
+    let mut branches: HashMap<u64, FlagsBy> = HashMap::default();
+    let from_branch = !crate::switches::on("KIRE_FLAGS_BY_THE_CODE_BEFORE");
     for (&a, i) in &d.insns {
         let _ = scan.lift(i, a);
+        if from_branch && let Flow::Jump(t) = flow(i, a) {
+            branches.entry(t).or_insert(scan.flags_by);
+        }
     }
     let mut lifter = Lifter::new(ctx);
     lifter.singles_written = scan.written_now;
@@ -2450,6 +2484,14 @@ pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
         if blocks.starts_at(a, &d.leaders) {
             blocks.start(a, true);
             lifter.block_start();
+            let follows = k > 0 && {
+                let (p, j) = (addrs[k - 1], &d.insns[&addrs[k - 1]]);
+                p + j.len as u64 == a
+                    && (j.cond != ConditionCode::AL || matches!(flow(j, p), Flow::Next | Flow::Call(_) | Flow::CallIndirect))
+            };
+            if !follows && let Some(&by) = branches.get(&a) {
+                lifter.flags_by = by;
+            }
         }
         // (A block of its own starts at each such instruction; only where
         // something else leads is what was chosen before not known.)

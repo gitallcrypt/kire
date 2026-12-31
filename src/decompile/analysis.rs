@@ -2798,8 +2798,12 @@ pub fn apply_structs(
         // Declared types (the project's, debug information) win.
         let mut all = mine;
         all.extend(&env);
+        let any = !completed.is_empty();
         for rec in completed {
             all.records.insert(rec.name.clone(), rec);
+        }
+        if any && !crate::switches::on("KIRE_CLASS_SIZES_KEPT") {
+            bases_completed(&mut all, ctx.abi);
         }
         // Classes known by their vtables only (no RTTI): the vtables, so
         // virtual methods take `this` and calls through them are named.
@@ -2823,6 +2827,26 @@ pub fn apply_structs(
             .or_insert_with(|| env.parse_type(text, ctx.abi))
             .clone()
     };
+    // (A class completed above, which a type given before it is known by
+    // its vtable pointers' size: `this` had been stepped by 16 bytes,
+    // `this[1].base_IRegistryHub.vptr` for a member at 16. Change 1016,
+    // `KIRE_CLASS_SIZES_KEPT`.)
+    if !crate::switches::on("KIRE_CLASS_SIZES_KEPT") {
+        for s in summaries.values_mut() {
+            for t in s.param_types.iter_mut().chain([&mut s.ret_type]) {
+                if let Some(x) = t
+                    && let Some(p) = &x.pointee
+                    && let Some(r) = env.record_of(p)
+                    && p.size > 0
+                    && r.size > p.size
+                    && laid_out_as_said(&env, r)
+                    && let Some(new) = ty(&x.text)
+                {
+                    *t = Some(new);
+                }
+            }
+        }
+    }
     // What a pointer's type says less than a struct's.
     // (`void *`, `int64_t *`: not `char *`, a string.)
     let weaker = |t: &Option<CType>| match t {
@@ -2905,6 +2929,64 @@ pub fn apply_structs(
     }
     drop(protos);
     ctx.summaries.borrow_mut().clear();
+}
+
+/// The bases of classes, which may have been completed with members (as
+/// may theirs, a level up): at their size now, the members both had left to the base
+/// (`this->base_Case.f_8`). A base was still its vtable pointer's 8 bytes
+/// in the class's own layout, and the C's struct had all after it moved.
+/// Not where the base would run into another. Change 1016,
+/// `KIRE_CLASS_SIZES_KEPT`.
+fn bases_completed(env: &mut super::ctypes::TypeEnv, abi: super::ctypes::Abi) {
+    let mut names: Vec<String> = env
+        .records
+        .iter()
+        .filter(|(_, r)| !r.union && r.fields.iter().any(|f| f.name.starts_with("base_")))
+        .map(|(n, _)| n.clone())
+        .collect();
+    names.sort();
+    for _ in 0..8 {
+        let mut any = false;
+        for n in &names {
+            let Some(mut rec) = env.records.get(n).cloned() else { continue };
+            let mut k = 0;
+            while k < rec.fields.len() {
+                let f = rec.fields[k].clone();
+                let grown = f.name.starts_with("base_")
+                    && env.record_of(&f.ty).is_some_and(|r| r.size > f.ty.size && !r.incomplete);
+                if grown
+                    && let Some(t) = env.parse_type(&f.ty.text, abi)
+                    && let (from, to) = (f.offset, f.offset + t.size)
+                    && rec.fields.iter().enumerate().all(|(i, g)| {
+                        i == k
+                            || g.offset >= to
+                            || g.offset + g.ty.size <= from
+                            || g.offset > from && g.offset + g.ty.size <= to && !g.name.starts_with("base_") && !g.name.starts_with("vptr")
+                    })
+                {
+                    rec.fields[k].ty = t;
+                    let mut i = 0;
+                    rec.fields.retain(|g| {
+                        i += 1;
+                        i == k + 1 || g.offset >= to || g.offset < from
+                    });
+                    rec.size = rec.size.max(to);
+                    k = rec.fields.iter().position(|g| g.offset == from).unwrap_or(k);
+                    any = true;
+                }
+                k += 1;
+            }
+            env.records.insert(n.clone(), rec);
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
+/// Is a class laid out as its members' types are?
+fn laid_out_as_said(env: &super::ctypes::TypeEnv, r: &super::ctypes::Record) -> bool {
+    r.fields.iter().all(|f| env.record_of(&f.ty).is_none_or(|q| q.size <= f.ty.size))
 }
 
 /// Is `new` a pointer to a base of the class `old` points to?
@@ -3621,6 +3703,47 @@ pub fn reanalyze(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_class_is_laid_out_with_its_completed_bases() {
+        use crate::decompile::ctypes::{Abi, Field, Record, TypeEnv};
+        let abi = Abi::new(8, false);
+        let mut env = TypeEnv::default();
+        let class = |n: &str, size, fields: Vec<(&str, u32, &str, u32)>| Record {
+            name: n.into(),
+            size,
+            align: 8,
+            union: false,
+            fields: fields
+                .into_iter()
+                .map(|(name, offset, ty, size)| {
+                    let mut t = crate::decompile::proto::base_type(ty, 8);
+                    t.size = size;
+                    if name.starts_with("base_") {
+                        t.kind = crate::decompile::proto::TKind::Aggregate;
+                    }
+                    Field { name: name.into(), offset, ty: t, bits: None }
+                })
+                .collect(),
+            incomplete: false,
+        };
+        // `Test: Fixture: Case`, all their vtable pointers' 8 bytes to
+        // each other; Case and Test completed.
+        for r in [
+            class("t::Case", 16, vec![("vptr", 0, "int64_t", 8), ("f_8", 8, "int64_t", 8)]),
+            class("t::Fixture", 8, vec![("base_Case", 0, "t::Case", 8)]),
+            class("t::Test", 24, vec![("base_Fixture", 0, "t::Fixture", 8), ("f_8", 8, "int64_t", 8), ("f_10", 16, "int64_t", 8)]),
+        ] {
+            env.records.insert(r.name.clone(), r);
+        }
+        assert!(!super::laid_out_as_said(&env, &env.records["t::Fixture"]));
+        super::bases_completed(&mut env, abi);
+        let r = &env.records["t::Test"];
+        let f: Vec<(&str, u32, u32)> = r.fields.iter().map(|f| (f.name.as_str(), f.offset, f.ty.size)).collect();
+        assert_eq!(f, [("base_Fixture", 0, 16), ("f_10", 16, 8)]);
+        assert_eq!((env.records["t::Fixture"].size, r.size), (16, 24));
+        assert!(super::laid_out_as_said(&env, r));
+    }
 
     #[test]
     fn parameters_named_by_their_callers() {

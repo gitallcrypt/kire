@@ -86,8 +86,22 @@ pub fn parse_method_body(obj: &Obj, asm: &Assembly, method: &MethodDef) -> Optio
         return None;
     }
     let slice = asm.rva_slice(obj, method.rva)?;
-    let b0 = *slice.first()?;
     let header_va = asm.image_base + method.rva as u64;
+    let mut body = parse_raw_method_body(slice, header_va)?;
+    if body.local_var_sig_tok.table() == super::TBL_STAND_ALONE_SIG
+        && body.local_var_sig_tok.row() > 0
+        && let Some(locals) = asm
+            .stand_alone_sigs
+            .get((body.local_var_sig_tok.row() - 1) as usize)
+            .and_then(|b| sig::parse_local_var_sig(b))
+    {
+        body.locals = locals;
+    }
+    Some(body)
+}
+
+fn parse_raw_method_body(slice: &[u8], header_va: u64) -> Option<MethodBody> {
+    let b0 = *slice.first()?;
 
     let (hdr_len, max_stack, code_size, init_locals, local_tok, has_more_sects) =
         match b0 & 0x03 {
@@ -140,16 +154,12 @@ pub fn parse_method_body(obj: &Obj, asm: &Assembly, method: &MethodDef) -> Optio
                         if p + 24 > slice.len() {
                             break;
                         }
-                        let flags = u32::from_le_bytes(slice[p..p + 4].try_into().unwrap());
-                        let try_offset =
-                            u32::from_le_bytes(slice[p + 4..p + 8].try_into().unwrap());
-                        let try_length =
-                            u32::from_le_bytes(slice[p + 8..p + 12].try_into().unwrap());
-                        let handler_offset =
-                            u32::from_le_bytes(slice[p + 12..p + 16].try_into().unwrap());
-                        let handler_length =
-                            u32::from_le_bytes(slice[p + 16..p + 20].try_into().unwrap());
-                        let tok = u32::from_le_bytes(slice[p + 20..p + 24].try_into().unwrap());
+                        let flags = crate::util::bytes::u32_le(slice, p).unwrap_or(0);
+                        let try_offset = crate::util::bytes::u32_le(slice, p + 4).unwrap_or(0);
+                        let try_length = crate::util::bytes::u32_le(slice, p + 8).unwrap_or(0);
+                        let handler_offset = crate::util::bytes::u32_le(slice, p + 12).unwrap_or(0);
+                        let handler_length = crate::util::bytes::u32_le(slice, p + 16).unwrap_or(0);
+                        let tok = crate::util::bytes::u32_le(slice, p + 20).unwrap_or(0);
                         eh_clauses.push(EhClause {
                             kind: eh_kind_from_flags(flags),
                             try_offset,
@@ -180,7 +190,7 @@ pub fn parse_method_body(obj: &Obj, asm: &Assembly, method: &MethodDef) -> Optio
                         let handler_offset =
                             u16::from_le_bytes([slice[p + 5], slice[p + 6]]) as u32;
                         let handler_length = slice[p + 7] as u32;
-                        let tok = u32::from_le_bytes(slice[p + 8..p + 12].try_into().unwrap());
+                        let tok = crate::util::bytes::u32_le(slice, p + 8).unwrap_or(0);
                         eh_clauses.push(EhClause {
                             kind: eh_kind_from_flags(flags),
                             try_offset,
@@ -200,15 +210,6 @@ pub fn parse_method_body(obj: &Obj, asm: &Assembly, method: &MethodDef) -> Optio
         }
     }
 
-    let locals = if local_tok.table() == super::TBL_STAND_ALONE_SIG && local_tok.row() > 0 {
-        asm.stand_alone_sigs
-            .get((local_tok.row() - 1) as usize)
-            .and_then(|b| sig::parse_local_var_sig(b))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
     Some(MethodBody {
         header_va,
         code_va: header_va + hdr_len as u64,
@@ -216,7 +217,7 @@ pub fn parse_method_body(obj: &Obj, asm: &Assembly, method: &MethodDef) -> Optio
         code_size,
         init_locals,
         local_var_sig_tok: local_tok,
-        locals,
+        locals: Vec::new(),
         raw_code,
         instrs,
         eh_clauses,
@@ -531,26 +532,17 @@ pub fn decode_cil(code: &[u8]) -> Vec<Instr> {
                 Operand::I32(v)
             }
             OpKind::I64 => {
-                let v = code
-                    .get(pos..pos + 8)
-                    .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-                    .unwrap_or(0);
+                let v = crate::util::bytes::i64_le(code, pos).unwrap_or(0);
                 pos = (pos + 8).min(code.len());
                 Operand::I64(v)
             }
             OpKind::F32 => {
-                let v = code
-                    .get(pos..pos + 4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .unwrap_or(0.0);
+                let v = crate::util::bytes::f32_le(code, pos).unwrap_or(0.0);
                 pos = (pos + 4).min(code.len());
                 Operand::F32(v)
             }
             OpKind::F64 => {
-                let v = code
-                    .get(pos..pos + 8)
-                    .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
-                    .unwrap_or(0.0);
+                let v = crate::util::bytes::f64_le(code, pos).unwrap_or(0.0);
                 pos = (pos + 8).min(code.len());
                 Operand::F64(v)
             }
@@ -907,4 +899,75 @@ pub fn method_calls(obj: &Obj, asm: &Assembly, method: &MethodDef) -> Vec<CilCal
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_tiny_and_fat_headers_and_cil_instructions() {
+        // Tiny method header: (code_size << 2) | 0x2
+        // Body: ldarg.0 (0x02), ldarg.1 (0x03), add (0x58), ret (0x2a)
+        let tiny = [((4u8) << 2) | 0x02, 0x02, 0x03, 0x58, 0x2a];
+        let body = parse_raw_method_body(&tiny, 0x1000).expect("tiny header");
+        assert_eq!(body.code_size, 4);
+        assert_eq!(body.max_stack, 8);
+        assert_eq!(body.code_va, 0x1001);
+        assert!(body.eh_clauses.is_empty());
+        assert_eq!(body.instrs.len(), 4);
+        assert_eq!(body.instrs[0].mnemonic, "ldarg.0");
+        assert_eq!(body.instrs[2].mnemonic, "add");
+        assert_eq!(body.instrs[3].mnemonic, "ret");
+
+        // Two-byte opcode `ceq` (0xFE 0x01), `ldc.i4` (0x20), `br.s` (0x2b), `switch` (0x45)
+        let mut rich: Vec<u8> = vec![
+            0x20, 0x78, 0x56, 0x34, 0x12, // 0: ldc.i4 0x12345678
+            0xfe, 0x01,                   // 5: ceq
+            0x2b, 0x02,                   // 7: br.s +2 -> target 11
+            0x00, 0x00,                   // 9: nop, nop
+            0x45, 0x02, 0x00, 0x00, 0x00, // 11: switch (2 targets) -> base 24
+            0x00, 0x00, 0x00, 0x00,       // target[0] = 24
+            0x01, 0x00, 0x00, 0x00,       // target[1] = 25
+            0x2a,                         // 24: ret
+        ];
+        let rich_insns = decode_cil(&rich);
+        assert!(rich_insns.iter().any(|i| i.mnemonic == "ldc.i4" && matches!(i.operand, Operand::I32(0x1234_5678))));
+        assert!(rich_insns.iter().any(|i| i.mnemonic == "ceq"));
+        assert!(rich_insns.iter().any(|i| i.mnemonic == "br.s" && matches!(i.operand, Operand::Branch(11))));
+        assert!(rich_insns.iter().any(|i| i.mnemonic == "switch" && matches!(&i.operand, Operand::Switch(t) if t == &[24, 25])));
+
+        // Truncated switch must not panic or OOM
+        rich.truncate(16);
+        let trunc = decode_cil(&rich);
+        assert!(!trunc.is_empty());
+        assert!(parse_raw_method_body(&[], 0).is_none());
+    }
+
+    #[test]
+    fn parses_fat_method_header_with_small_eh_clause() {
+        // Fat header (12 bytes): flags=0x300b (Fat=3 | MoreSects=8 | size=3 dwords), max_stack=4, code_size=4, local_sig=0
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x300bu16.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x2a]); // 4-byte code (already 4-byte aligned)
+        // Small EH section: kind=0x01 (EHTable), data_size=16 (4 + 12), reserved=0
+        buf.extend_from_slice(&[0x01, 16, 0, 0]);
+        buf.extend_from_slice(&0u16.to_le_bytes()); // flags = Catch
+        buf.extend_from_slice(&0u16.to_le_bytes()); // try_offset
+        buf.push(2);                                // try_length
+        buf.extend_from_slice(&2u16.to_le_bytes()); // handler_offset
+        buf.push(2);                                // handler_length
+        buf.extend_from_slice(&0x0100_0001u32.to_le_bytes()); // class token
+
+        let body = parse_raw_method_body(&buf, 0x2000).expect("fat header");
+        assert_eq!(body.max_stack, 4);
+        assert_eq!(body.eh_clauses.len(), 1);
+        assert_eq!(body.eh_clauses[0].kind, EhKind::Catch);
+        assert_eq!(body.eh_clauses[0].try_offset, 0);
+        assert_eq!(body.eh_clauses[0].handler_offset, 2);
+        assert_eq!(body.eh_clauses[0].class_token_or_filter, 0x0100_0001);
+    }
 }

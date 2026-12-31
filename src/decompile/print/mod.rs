@@ -5,6 +5,10 @@ use crate::hmap::{HashMap, HashSet};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+/// C that compiles, AArch64: the note at a call through a pointer giving a
+/// class through x8 that C has in x0 (its address, the class's size).
+pub const X8_NOTE: &str = "/* through x8: ";
+
 /// Each instruction address and the line it is printed on.
 pub type LineMap = Vec<(u64, u32)>;
 /// The start of the mark a call's cast as one whose callee takes its
@@ -15,9 +19,9 @@ pub(super) const POPS_MARK: &str = "/*kire-pops ";
 /// address, and whether its object is in ecx (`Printer::call_pops`).
 pub(super) type CallPops = Option<(Option<(u64, u32)>, bool)>;
 /// The mark before a call of a member of a class's vtable struct, C that
-/// compiles (`/*kire-vslot tinyxml2::XMLVisitor|2|__fastcall|void*,
+/// compiles (`/*kire-vslot tinyxml2::XMLVisitor|2||__fastcall|void*,
 /// int32_t, void*||13*/visitor->vptr->VisitEnter(...)`: the class, the
-/// slot, the member's convention and parameters (none: `()`), the name
+/// slot, the member's result (none: `int64_t`), convention and parameters (none: `()`), the name
 /// for a const method's if another slot has its name (`ToText_const`), the
 /// length of the vtable pointer's text after it), from which `emit`
 /// declares the struct and writes the call through it (change 850).
@@ -35,6 +39,8 @@ use super::passes::Func;
 use super::structure::{LoopKind, Node};
 
 mod calls;
+mod derived;
+pub(crate) use derived::Extends;
 mod exprs;
 mod stmts;
 mod vars;
@@ -66,6 +72,8 @@ pub struct Printer<'a> {
     tries_opened: HashSet<usize>,
     tries_open: Vec<(usize, usize, usize)>,
     pub handler_nodes: HashMap<u64, Vec<Node>>,
+    /// What `__except` blocks' filters give, by the block's code.
+    pub filters: HashMap<u64, Expr>,
     /// How deep in nested statement sequences the printing is.
     seq_depth: usize,
     /// Printing a landing pad's clause: the C++ runtime's calls that
@@ -84,7 +92,7 @@ pub struct Printer<'a> {
     /// normal-path copy `skip_lines` is looking for (change 840), and the
     /// lines taken for that copy so far.
     finally_open: Option<(usize, usize)>,
-    skipped: Vec<(String, Vec<u64>)>,
+    skipped: Vec<(String, Vec<u64>, usize)>,
     /// Those whose copy wasn't the next lines: judged at the function's
     /// end (`guard_finallies`).
     finally_pending: Vec<(usize, usize)>,
@@ -101,6 +109,9 @@ pub struct Printer<'a> {
     indent: usize,
     /// Widths each stack slot is used with.
     slot_widths: BTreeMap<i64, Vec<u8>>,
+    /// Stack slots whose first four bytes are only ever a number
+    /// (`number_words`).
+    number_words: std::collections::BTreeSet<i64>,
     /// Stack slots that hold a parameter (Win64 home area).
     param_slots: HashMap<i64, u32>,
     /// 32-bit x86: stack slots declared as parameters (in a gap between
@@ -116,6 +127,10 @@ pub struct Printer<'a> {
     slot_renames: HashMap<i64, String>,
     /// Struct and array stack variables: (start, type), by start.
     stack_vars: BTreeMap<i64, super::proto::CType>,
+    /// See `vars::set_by_callee`.
+    set_by_callee: HashSet<i64>,
+    /// See `derived.rs`.
+    derived: HashMap<derived::Key, super::proto::CType>,
     /// Where stack arrays walked by a pointer end (`walked_arrays`).
     walked_ends: HashSet<i64>,
     /// Stack slots read or written as a variable (not only through an
@@ -148,11 +163,16 @@ pub struct Printer<'a> {
     unions: super::typing::Unions,
     /// The call being printed: its result is used.
     result_used: std::cell::Cell<bool>,
+    /// Whether that result is put in a variable that is a struct.
+    result_a_struct: std::cell::Cell<bool>,
     /// The call being printed is a statement's (Some), whose callee takes
     /// this many bytes of arguments off at this call (its `pops_at` and
     /// `callee_pops`, change 846; 848), and whether its object is in ecx
     /// (`this_ecx`, 852).
     call_pops: std::cell::Cell<CallPops>,
+    /// The call being written and the function its pointer was compared
+    /// with (`CallHints::compared`).
+    compared: std::cell::RefCell<Option<(Callee, u64)>>,
     /// Register variables named from how they are used (`fd` for what
     /// `fileno` returns), where nothing gives them a name.
     named: std::cell::RefCell<HashMap<(u8, u16), String>>,
@@ -250,6 +270,20 @@ fn sign_idiom<'e>(ctx: &Ctx, e: &'e Expr) -> Option<(bool, &'e Expr, u8)> {
         _ => return None,
     };
     let [x, m] = args.as_slice() else { return None };
+    // (clang's for `double`s, a byte shorter: the mask says which. The same
+    // for both: `(x, -y)` of two `float`s has it for one. Change 1068.)
+    let w = match m {
+        Expr::Load(a, 16, _) if w == 4 && !crate::switches::on("KIRE_DOUBLE_SIGN_BY_PS_OFF") => match **a {
+            Expr::Global(g) => {
+                let b = (ctx.read)(g, 16)?;
+                let half = |k: usize| b.get(k..k + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+                let want = if neg { 1u64 << 63 } else { !(1u64 << 63) };
+                if half(0) == Some(want) && half(8) == Some(want) { 8 } else { 4 }
+            }
+            _ => w,
+        },
+        _ => w,
+    };
     let bits = match m {
         Expr::Const(v, _) => *v,
         Expr::Load(a, _, _) => match **a {
@@ -766,6 +800,7 @@ pub fn int_type(w: u8, signed: bool) -> String {
     match w {
         32 => "__m256".into(),
         16 => "__m128".into(),
+        crate::decompile::simplify::X87_W => "long double".into(),
         1..=8 => format!("{}int{}_t", if signed { "" } else { "u" }, w as u32 * 8),
         _ => format!("{}int{}_t", if signed { "" } else { "u" }, 64),
     }
@@ -838,6 +873,7 @@ fn float_type(w: u8) -> &'static str {
     // fit. `KIRE_FLOAT16_RESULT_OFF` too.)
     match w {
         4 => "float",
+        crate::decompile::simplify::X87_W => "long double",
         32 => "__m256",
         16 if !crate::switches::on("KIRE_FLOAT16_RESULT_OFF") => "__m128",
         _ => "double",
@@ -847,7 +883,7 @@ fn float_type(w: u8) -> &'static str {
 fn type_of(w: u8, float: bool) -> String {
     if w >= 32 {
         "__m256".into()
-    } else if w > 8 {
+    } else if w > 8 && w != crate::decompile::simplify::X87_W {
         "__m128".into()
     } else if float {
         float_type(w).into()
@@ -871,16 +907,43 @@ fn constant(v: u64, w: u8) -> String {
         let cleared = !v & mask(u64::MAX, w);
         let low = cleared & cleared.wrapping_neg();
         let run = cleared.wrapping_add(low) & cleared == 0;
-        if !run && cleared.count_ones() > 2 {
+        // (Nor one round in hex, `& 0xfffd0000`, not `& -196608`: PCRE2's
+        // codes in the upper half of a word. Change 1049,
+        // `KIRE_ROUND_HEX_DECIMAL`.)
+        let round = w == 4 && v & 0xffff == 0 && !crate::switches::on("KIRE_ROUND_HEX_DECIMAL");
+        if !run && cleared.count_ones() > 2 && !round {
             return s.to_string();
         }
     }
     let v = mask(v, w);
-    if v < 0x1000 {
+    if v < 0x1000 || round_number(v) {
         v.to_string()
     } else {
         format!("{v:#x}")
     }
+}
+
+/// A number someone wrote in decimal: `1000000`, `86400`, `10000000`, not
+/// `0xf4240`; one shorter in hex, without its zeros, is one of the
+/// machine's (`0x12000`, `0xfff0`). Change 1048, `KIRE_ROUND_NUMBERS_HEX`.
+fn round_number(v: u64) -> bool {
+    if !v.is_multiple_of(100) || v > 1 << 53 || crate::switches::on("KIRE_ROUND_NUMBERS_HEX") {
+        return false;
+    }
+    let digits = |base: u64| {
+        let mut v = v;
+        while v.is_multiple_of(base) {
+            v /= base;
+        }
+        let mut n = 0;
+        while v > 0 {
+            v /= base;
+            n += 1;
+        }
+        n
+    };
+    let (dec, hex) = (digits(10), digits(16));
+    dec < hex || dec == hex && v.is_multiple_of(1000)
 }
 
 /// A type's text without qualifiers and tags, for comparing types written
@@ -942,6 +1005,72 @@ impl Drop for Printer<'_> {
         let copy = std::mem::take(&mut self.env);
         *self.ctx.scratch_types.borrow_mut() = Some((base, copy));
     }
+}
+
+/// 32-bit x86: the stack slots where a `double` starts in one place and
+/// four bytes are only put or copied in another (a number pushed as two
+/// words where another call's `double` goes, or a `double`'s own halves):
+/// those four are a number, which a `float` would convert,
+/// `var_28.f0 = n`. Change 1053, `KIRE_DOUBLE_HALF_AS_FLOAT`.
+fn number_words(f: &Func) -> std::collections::BTreeSet<i64> {
+    let mut put = std::collections::BTreeSet::new();
+    let mut float = std::collections::BTreeSet::new();
+    if f.conv != crate::decompile::Conv::Cdecl32
+        || f.float_slots.is_empty()
+        || crate::switches::on("KIRE_DOUBLE_HALF_AS_FLOAT")
+    {
+        return put;
+    }
+    let mut whole = std::collections::BTreeSet::new();
+    for s in f.blocks.iter().flat_map(|b| &b.stmts) {
+        let copied = match &s.kind {
+            StmtKind::Assign(Loc::Stack(o, 4), v) | StmtKind::Store(Expr::StackAddr(o), v, 4) => {
+                if v.is_float() { &mut float } else { &mut put }.insert(*o);
+                match v {
+                    Expr::Loc(Loc::Stack(from, 4)) => Some(*from),
+                    Expr::Load(a, 4, false) => match **a {
+                        Expr::StackAddr(from) => Some(from),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            StmtKind::Assign(Loc::Stack(o, 8), _) | StmtKind::Store(Expr::StackAddr(o), _, 8) => {
+                whole.insert(*o);
+                None
+            }
+            _ => None,
+        };
+        if let Some(from) = copied {
+            put.insert(from);
+            continue;
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| match x {
+                Expr::Loc(Loc::Stack(o, 4)) => {
+                    float.insert(*o);
+                }
+                Expr::Load(a, 4, true) => {
+                    if let Expr::StackAddr(o) = **a {
+                        float.insert(o);
+                    }
+                }
+                Expr::Loc(Loc::Stack(o, 8)) => {
+                    whole.insert(*o);
+                }
+                Expr::Load(a, 8, _) => {
+                    if let Expr::StackAddr(o) = **a {
+                        whole.insert(o);
+                    }
+                }
+                _ => {}
+            });
+        }
+    }
+    put.retain(|o| f.float_slots.contains(o) && !float.contains(o));
+    // (The second half too: four on from where eight start.)
+    put.retain(|o| whole.contains(o) || whole.contains(&(o - 4)));
+    put
 }
 
 impl<'a> Printer<'a> {
@@ -1079,10 +1208,19 @@ impl<'a> Printer<'a> {
                         // A call's result in it (`rdi = malloc(n)`); not
                         // in a narrower parameter (`int size` given a
                         // pointer: two variables).
-                        StmtKind::Call { ret, ret2, .. }
+                        StmtKind::Call { ret, ret2, callee, .. }
                             if *ret == Some(*l) || *ret2 == Some(*l) =>
                         {
                             first_update[bi].get_or_insert(si);
+                            // (Nor a number declared one, where the
+                            // parameter is a pointer: AArch64's `x0` for
+                            // both, `label = BeginCombo(label, ...)`, a
+                            // `bool`, in Dear ImGui's `ShowStyleSelector`.
+                            // Change 1051, `KIRE_NUMBER_INTO_POINTER_PARAM`.)
+                            let pointer = f.proto.as_ref().and_then(|p| p.params.get(i)).is_some_and(|p| p.ty.kind == crate::decompile::proto::TKind::Pointer);
+                            let number = pointer
+                                && ctx.callee_proto(callee).is_some_and(|p| matches!(p.ret.kind, crate::decompile::proto::TKind::Int | crate::decompile::proto::TKind::Uint))
+                                && !crate::switches::on("KIRE_NUMBER_INTO_POINTER_PARAM");
                             // (Nor where debug information says it is
                             // another there: Lua's `luaH_new`, its new
                             // table `t` in `L`'s register, was `L->l_G`.
@@ -1090,7 +1228,18 @@ impl<'a> Printer<'a> {
                             let other = f.debug_names.get(&(*r, 0)).is_some_and(|n| {
                                 f.proto.as_ref().and_then(|p| p.params.get(i)?.name.as_ref()).is_some_and(|m| m != n)
                             });
-                            if *w < f.full || other {
+                            // (Nor where nothing read the parameter
+                            // before: `new NoOpLogger` in the register of
+                            // LevelDB's `InMemoryEnv::NewLogger`'s own
+                            // `this`. Change 1042,
+                            // `KIRE_CALL_INTO_UNREAD_PARAM`.)
+                            let unread = bi == 0
+                                && !b.stmts[..=si].iter().any(|s| {
+                                    s.uses().contains(l)
+                                        || s.exprs().iter().any(|e| e.walk_any(&Expr::Param(i as u32, *w)))
+                                })
+                                && !crate::switches::on("KIRE_CALL_INTO_UNREAD_PARAM");
+                            if *w < f.full || other || unread || number {
                                 ok = false;
                             }
                         }
@@ -1173,7 +1322,24 @@ impl<'a> Printer<'a> {
                 _ => None,
             })
             .collect();
-        let mut stack_vars = passed_structs(f, ctx, stack_vars, &param_slots);
+        let mut stack_vars: BTreeMap<i64, super::proto::CType> = passed_structs(f, ctx, stack_vars, &param_slots);
+        // (One a larger class is returned into: as that class, which its
+        // first bytes, passed as a smaller one, don't say;
+        // `results_fill_their_slots`.)
+        if !crate::switches::on("KIRE_RESULT_PAST_ITS_SLOT") {
+            for (o, t) in super::results_into_slots(ctx, f) {
+                let end = o + i64::from(t.size);
+                if end <= 0
+                    && !stack_vars.range(o + 1..end).any(|_| true)
+                    && !f.vars.contains_key(&super::typing::Var::Stack(o))
+                    && let Some(have) = stack_vars.get_mut(&o)
+                    && have.kind == super::proto::TKind::Aggregate
+                    && have.size < t.size
+                {
+                    *have = t;
+                }
+            }
+        }
         // Structs returned in registers: the function's and its calls'.
         // (Not one put together where it is returned, `return (angle){x};`.)
         let result_used = || {
@@ -1200,10 +1366,11 @@ impl<'a> Printer<'a> {
                 if let StmtKind::Call {
                     ret: Some(Loc::Stack(o, _)),
                     callee,
+                    hints,
                     ..
                 } = &st.kind
                     && *o > super::passes::STRUCT_LOCALS
-                    && let Some(p) = ctx.callee_proto(callee)
+                    && let Some(p) = ctx.callee_proto(callee).or_else(|| ctx.callee_proto(&Callee::Addr(hints.compared?)))
                 {
                     stack_vars.insert(*o, p.ret.clone());
                 }
@@ -1215,11 +1382,12 @@ impl<'a> Printer<'a> {
                     ret: None,
                     ret2: Some(Loc::Stack(o, _)),
                     callee,
+                    hints,
                     ..
                 } = &st.kind
                     && *o > super::passes::STRUCT_LOCALS + 8
                     && !crate::switches::on("KIRE_STRUCT_RESULT_HALF_OFF")
-                    && let Some(p) = ctx.callee_proto(callee)
+                    && let Some(p) = ctx.callee_proto(callee).or_else(|| ctx.callee_proto(&Callee::Addr(hints.compared?)))
                     && p.ret.kind == super::proto::TKind::Aggregate
                 {
                     // (Where its slot starts.)
@@ -1257,6 +1425,8 @@ impl<'a> Printer<'a> {
             slot_widths.remove(o);
         }
         let p = Printer {
+            set_by_callee: vars::set_by_callee(f),
+            derived: HashMap::default(),
             one_below,
             widths,
             unsigned,
@@ -1269,7 +1439,9 @@ impl<'a> Printer<'a> {
             hint: Default::default(),
             unions: Default::default(),
             result_used: Default::default(),
+            result_a_struct: Default::default(),
             call_pops: Default::default(),
+            compared: Default::default(),
             named: Default::default(),
             param_named: Default::default(),
             slot_named: Default::default(),
@@ -1348,6 +1520,7 @@ impl<'a> Printer<'a> {
             tries_opened: HashSet::default(),
             tries_open: Vec::new(),
             handler_nodes: HashMap::default(),
+            filters: HashMap::default(),
             seq_depth: 0,
             in_pad_clause: 0,
             catch_obj: Default::default(),
@@ -1365,6 +1538,7 @@ impl<'a> Printer<'a> {
             ret_text: String::new(),
             indent: 0,
             slot_widths,
+            number_words: number_words(f),
             param_slots,
             slot_params: Default::default(),
         };
@@ -1381,6 +1555,7 @@ impl<'a> Printer<'a> {
         p.overlay_slots();
         p.array_ends = p.find_array_ends();
         p.slot_renames = p.find_slot_renames();
+        p.derived = p.find_derived();
         p.infer_var_types();
         p.note_unions();
         if !crate::switches::on("KIRE_NO_USE_NAMES") {
@@ -1573,7 +1748,10 @@ impl<'a> Printer<'a> {
     /// `&`, `|` or `^` takes (change 962, `KIRE_PTR_BITS_ANY_OFF`).
     fn any_ptr_bits(&self, e: &Expr) -> bool {
         // (One arm of `?:` a pointer: all of it is one to C. Change 996.)
-        let arm = |x: &Expr| self.c_pointer(x) || matches!(x, Expr::Select(..)) && self.any_ptr_bits(x);
+        // (Or a step from one, `n != 1 ? 1 : (char*)n - 1`: change 1046.)
+        let arm = |x: &Expr| {
+            self.c_pointer(x) || self.pointer_text(x) || matches!(x, Expr::Select(..)) && self.any_ptr_bits(x)
+        };
         self.ctx.compilable.get()
             && !crate::switches::on("KIRE_PTR_BITS_ANY_OFF")
             && match e {
@@ -1894,7 +2072,95 @@ impl<'a> Printer<'a> {
         ))
     }
 
+    /// `p` without the base classes on its way, as C++ writes a member of a
+    /// base: `this->m_stream`, not `this->base_StreamingReporterBase.
+    /// base_ReporterBase.m_stream`; where the name means that member (the
+    /// class and its other bases have none of the name). Not in C that
+    /// compiles, whose structs have the bases as members. Change 1017,
+    /// `KIRE_BASE_PATHS_KEPT`.
+    fn without_bases<'e>(&self, p: &super::typing::Path<'e>) -> Option<super::typing::Path<'e>> {
+        use super::typing::{Base, Index, Seg};
+        let is_base = |s: &Seg| matches!(s, Seg::Field(n) if n.starts_with("base_"));
+        if self.ctx.compilable.get()
+            || !p.segs.iter().any(is_base)
+            || crate::switches::on("KIRE_BASE_PATHS_KEPT")
+        {
+            return None;
+        }
+        let mut ty = match &p.base {
+            Base::Ptr(e) => {
+                let t = super::typing::expr_type(self, e)?;
+                let to = t.pointee.as_deref()?.clone();
+                // (`p[1].x`: the first index is the pointer's own.)
+                if matches!(p.segs.first(), Some(Seg::Index(_))) { t } else { to }
+            }
+            Base::As(..) => return None,
+            Base::Stack(o) => super::typing::Types::stack_var(self, *o).filter(|(s, _)| s == o)?.1,
+            Base::Global(a, _) => self.env.global_at(*a)?.2.clone(),
+        };
+        // How many members called `n` the class and its bases have.
+        fn count(env: &super::ctypes::TypeEnv, r: &super::ctypes::Record, n: &str, depth: u32) -> usize {
+            r.fields
+                .iter()
+                .map(|f| {
+                    if f.name == n {
+                        1
+                    } else if depth < 8 && f.name.starts_with("base_") {
+                        env.record_of(&f.ty).map_or(0, |b| count(env, b, n, depth + 1))
+                    } else {
+                        0
+                    }
+                })
+                .sum()
+        }
+        // (The vtable pointer of the object itself: `this->vptr`; one of a
+        // base further in says which.)
+        let own_vptr = |i: usize, r: &super::ctypes::Record| {
+            let mut r = r;
+            for s in p.segs[i..].iter().take_while(|s| is_base(s)) {
+                let Seg::Field(n) = s else { return false };
+                let Some(f) = r.fields.iter().find(|f| f.name == *n && f.offset == 0) else { return false };
+                let Some(next) = self.env.record_of(&f.ty) else { return false };
+                r = next;
+            }
+            true
+        };
+        let mut segs = Vec::new();
+        for (i, s) in p.segs.iter().enumerate() {
+            match s {
+                Seg::Index(Index::Const(_) | Index::Expr(..)) => {
+                    ty = ty.pointee.as_deref()?.clone();
+                    segs.push(s.clone());
+                }
+                Seg::Field(n) => {
+                    let r = self.env.record_of(&ty)?;
+                    let f = r.fields.iter().find(|f| f.name == *n)?;
+                    // The member it is on the way to.
+                    let to = p.segs[i..].iter().find(|s| !is_base(s));
+                    let left_out = is_base(s)
+                        && super::ctypes::base_member_name(super::ctypes::strip_quals(&f.ty.text)) == *n
+                        && matches!(to, Some(Seg::Field(m)) if if m == "vptr" {
+                            own_vptr(i, r)
+                        } else {
+                            count(&self.env, r, m, 0) == 1
+                        });
+                    if !left_out {
+                        segs.push(s.clone());
+                    }
+                    ty = f.ty.clone();
+                }
+            }
+        }
+        Some(super::typing::Path {
+            base: p.base.clone(),
+            segs,
+            ty: p.ty.clone(),
+        })
+    }
+
     fn path(&self, p: &super::typing::Path) -> String {
+        let short = self.without_bases(p);
+        let p = short.as_ref().unwrap_or(p);
         // A global debug information names as another thing of the same
         // name is (two files' static `feature_names`): by the name the
         // binary's names give it (`feature_names_b6420`), which C that
@@ -1906,6 +2172,22 @@ impl<'a> Printer<'a> {
             {
                 renamed = super::typing::Path {
                     base: super::typing::Base::Global(*s, format!("{n}_{s:x}")),
+                    segs: p.segs.clone(),
+                    ty: p.ty.clone(),
+                };
+                &renamed
+            }
+            // (Or as a parameter is: a function's static variable that clang,
+            // knowing it is what every caller passes, uses itself,
+            // `demo_data` in Dear ImGui's demo. By its name in full. Change
+            // 1050, `KIRE_GLOBAL_NAMED_AS_PARAM`.)
+            super::typing::Base::Global(s, n)
+                if self.f.param_decls.iter().flatten().any(|p| p.0 == *n)
+                    && !crate::switches::on("KIRE_GLOBAL_NAMED_AS_PARAM")
+                    && let Some(x) = (self.ctx.name_at)(*s).filter(|x| x != n) =>
+            {
+                renamed = super::typing::Path {
+                    base: super::typing::Base::Global(*s, x),
                     segs: p.segs.clone(),
                     ty: p.ty.clone(),
                 };
@@ -1957,6 +2239,11 @@ impl<'a> Printer<'a> {
                     } else {
                         format!("{cast}{}", self.expr(x, 15))
                     };
+                }
+                if let Expr::Sext(x, 4, _) = e
+                    && matches!(**x, Expr::Bin(..))
+                {
+                    return self.signed_index(x).unwrap_or_else(|| self.expr(x, prec));
                 }
                 // A byte or 16 bits widened without its sign, as an index:
                 // as unsigned unless known to be (`a1[(uint8_t)r9d]` for
@@ -2459,6 +2746,7 @@ impl<'a> Printer<'a> {
                     4 => "float".to_string(),
                     8 => "double".to_string(),
                     32 => "__m256".to_string(),
+                    crate::decompile::simplify::X87_W => "long double".to_string(),
                     _ => "__m128".to_string(),
                 }
             } else {
@@ -2501,6 +2789,7 @@ impl<'a> Printer<'a> {
         } else {
             HashSet::default()
         };
+        let mut declared: Vec<String> = Vec::new();
         for ((r, n), t) in regs.iter().chain(rest.iter()) {
             let l = if *n == 0 {
                 Loc::Reg(*r)
@@ -2554,6 +2843,7 @@ impl<'a> Printer<'a> {
                 decl.push_str(&" ".repeat(pad));
                 let _ = write!(decl, "// {own}");
             }
+            declared.push(name);
             self.line(decl, &[]);
         }
         // Flags kept as a condition (`flags = eax_10 != 0; ... if (flags)`).
@@ -2660,6 +2950,19 @@ impl<'a> Printer<'a> {
         self.indent = 0;
         self.line("}".into(), &[]);
         self.guard_finallies();
+        self.join_handlers();
+        // A register nothing in the code shown reads or sets (the stack
+        // protector's, whose check is left out: `int64_t rax;` alone): no
+        // declaration in the readable view. Change 1019,
+        // `KIRE_UNUSED_DECLARED_KEPT`.
+        if !self.ctx.compilable.get() && !crate::switches::on("KIRE_UNUSED_DECLARED_KEPT") {
+            let said: HashSet<&str> = self.lines[decl_end..]
+                .iter()
+                .flat_map(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_'))
+                .collect();
+            let none: Vec<String> = declared.into_iter().filter(|n| !said.contains(n.as_str())).collect();
+            self.dropped.extend(none);
+        }
         // A variable whose only line a switch took (`eax = e->k - 9;`): no
         // declaration either.
         for name in std::mem::take(&mut self.dropped) {
@@ -2828,6 +3131,13 @@ impl super::typing::Types for Printer<'_> {
         self.f.full as u32
     }
 
+    fn derived(&self, e: &Expr) -> Option<super::proto::CType> {
+        if self.derived.is_empty() {
+            return None;
+        }
+        self.derived.get(&self.derived_key(e)?).cloned()
+    }
+
     fn leaf_type(&self, e: &Expr) -> Option<super::proto::CType> {
         use super::typing::Var;
         let (var, width) = match e {
@@ -2897,9 +3207,21 @@ impl super::typing::Types for Printer<'_> {
         }
         let t = match self.var_info(var).and_then(|v| v.ty.clone()) {
             Some(t) => t,
+            // (A member of a struct on the stack: as the struct declares
+            // it, which is how it is written, not as what is stored there
+            // is typed: `tree._M_header._M_left = &tree` made the member a
+            // pointer to the tree, and its nodes read as trees. LevelDB.
+            // Change 1042, `KIRE_MEMBER_TYPED_BY_STORE`.)
+            None if let Var::Stack(o) = var
+                && self.stack_var_at(o).is_some_and(|(_, t)| t.kind == super::proto::TKind::Aggregate && t.pointee.is_none())
+                && !crate::switches::on("KIRE_MEMBER_TYPED_BY_STORE")
+                && let Some(p) = super::typing::stack_access(self, o, width, false) =>
+            {
+                return Some(p.ty);
+            }
             None => self.inferred.borrow().get(&var)?.clone(),
         };
-        (t.size == width as u32 && t.kind != super::proto::TKind::Aggregate).then_some(t)
+        (t.holds(width.into()) && t.kind != super::proto::TKind::Aggregate).then_some(t)
     }
 
     fn stack_var(&self, o: i64) -> Option<(i64, super::proto::CType)> {
@@ -3491,6 +3813,8 @@ impl Printer<'_> {
         } else if w == 16 {
             // Sixteen bytes moved at once: a vector.
             format!("__m128 {name}")
+        } else if w == crate::decompile::simplify::X87_W {
+            format!("long double {name}")
         } else if w > 8 {
             format!("uint8_t {name}[{w}]")
         } else if self.f.float_slots.contains(&o) {
@@ -3511,6 +3835,14 @@ impl Printer<'_> {
                     .get(&o)
                     .and_then(|i| self.param_decl(*i))
                     .map(|d| d.1.clone())
+            })
+            // (Not a class known only by its vtable, with no members
+            // known, in C that compiles: no size either, `class_56158
+            // number;`. Change 1043.)
+            .filter(|t| {
+                !self.ctx.compilable.get()
+                    || super::unnamed_class_vtable(&t.text).is_none()
+                    || self.env.record_of(t).is_some_and(|r| r.size > 0 && !r.layout_unknown())
             })
     }
 

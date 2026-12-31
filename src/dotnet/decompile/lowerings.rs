@@ -940,12 +940,13 @@ fn rewrite_expr(obj: &Obj, asm: &Assembly, e: &mut Expr, depth: usize) {
                 }
                 other => other,
             });
-            let mut acc = iter.next().unwrap();
-            for next in iter {
-                acc = Expr::Binary(BinOp::Add, Box::new(acc), Box::new(next));
+            if let Some(mut acc) = iter.next() {
+                for next in iter {
+                    acc = Expr::Binary(BinOp::Add, Box::new(acc), Box::new(next));
+                }
+                *e = acc;
+                return;
             }
-            *e = acc;
-            return;
         }
     }
 
@@ -3286,4 +3287,182 @@ fn transform_iterator_stmts(stmts: &mut Vec<Stmt>) {
         i += 1;
     }
     *stmts = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_using_and_lock_statements_from_try_finally() {
+        // `res = Open(); try { Work(res); } finally { if (res != null) res.Dispose(); }`
+        let res = Expr::Local(0, "res".into());
+        let mut stmts = vec![
+            Stmt::Assign {
+                lhs: res.clone(),
+                rhs: Expr::Call {
+                    owner: "App".into(),
+                    name: "Open".into(),
+                    target: None,
+                    args: Vec::new(),
+                    is_static: true,
+                    generic_args: Vec::new(),
+                },
+                offset: 0,
+            },
+            Stmt::Try {
+                body: vec![Stmt::Expr {
+                    expr: Expr::Call {
+                        owner: "App".into(),
+                        name: "Work".into(),
+                        target: None,
+                        args: vec![res.clone()],
+                        is_static: true,
+                        generic_args: Vec::new(),
+                    },
+                    offset: 4,
+                }],
+                catches: Vec::new(),
+                finally_body: vec![Stmt::If {
+                    cond: Expr::Binary(BinOp::Ne, Box::new(res.clone()), Box::new(Expr::Null)),
+                    then_body: vec![Stmt::Expr {
+                        expr: Expr::Call {
+                            owner: "IDisposable".into(),
+                            name: "Dispose".into(),
+                            target: Some(Box::new(res)),
+                            args: Vec::new(),
+                            is_static: false,
+                            generic_args: Vec::new(),
+                        },
+                        offset: 12,
+                    }],
+                    else_body: Vec::new(),
+                    offset: 10,
+                }],
+                fault_body: Vec::new(),
+                offset: 2,
+            },
+        ];
+        recover_using(&mut stmts, &["res".into()], &["Stream".into()]);
+        assert_eq!(stmts.len(), 1);
+        assert!(
+            matches!(
+                &stmts[0],
+                Stmt::Using {
+                    var_decl: Some((ty, name)),
+                    body,
+                    ..
+                } if ty == "Stream" && name == "res" && body.len() == 1
+            ),
+            "got: {:?}",
+            stmts[0]
+        );
+
+        // `taken = false; try { Monitor.Enter(gate, ref taken); Work(); } finally { if (taken) Monitor.Exit(gate); }`
+        let taken = Expr::Local(1, "taken".into());
+        let gate = Expr::Local(0, "gate".into());
+        let mut lock_stmts = vec![
+            Stmt::Assign {
+                lhs: taken.clone(),
+                rhs: Expr::Bool(false),
+                offset: 0,
+            },
+            Stmt::Try {
+                body: vec![
+                    Stmt::Expr {
+                        expr: Expr::Call {
+                            owner: "Monitor".into(),
+                            name: "Enter".into(),
+                            target: None,
+                            args: vec![gate.clone(), Expr::Ref(Box::new(taken.clone()))],
+                            is_static: true,
+                            generic_args: Vec::new(),
+                        },
+                        offset: 4,
+                    },
+                    Stmt::Expr {
+                        expr: Expr::Call {
+                            owner: "App".into(),
+                            name: "Work".into(),
+                            target: None,
+                            args: Vec::new(),
+                            is_static: true,
+                            generic_args: Vec::new(),
+                        },
+                        offset: 8,
+                    },
+                ],
+                catches: Vec::new(),
+                finally_body: vec![Stmt::If {
+                    cond: taken,
+                    then_body: vec![Stmt::Expr {
+                        expr: Expr::Call {
+                            owner: "Monitor".into(),
+                            name: "Exit".into(),
+                            target: None,
+                            args: vec![gate.clone()],
+                            is_static: true,
+                            generic_args: Vec::new(),
+                        },
+                        offset: 16,
+                    }],
+                    else_body: Vec::new(),
+                    offset: 14,
+                }],
+                fault_body: Vec::new(),
+                offset: 2,
+            },
+        ];
+        recover_lock(&mut lock_stmts);
+        assert_eq!(lock_stmts.len(), 1);
+        assert!(
+            matches!(&lock_stmts[0], Stmt::Lock { obj, body, .. } if obj == &gate && body.len() == 1),
+            "got: {:?}",
+            lock_stmts[0]
+        );
+    }
+
+    #[test]
+    fn recovers_linear_string_switch_from_if_else_chain() {
+        let key = Expr::Local(0, "cmd".into());
+        let branch = |lit: &str, ret: i64, off: u32, else_body: Vec<Stmt>| Stmt::If {
+            cond: Expr::Binary(BinOp::Eq, Box::new(key.clone()), Box::new(Expr::Str(lit.into()))),
+            then_body: vec![Stmt::Return {
+                val: Some(Expr::Int(ret)),
+                offset: off + 2,
+            }],
+            else_body,
+            offset: off,
+        };
+        let chain = branch(
+            "start",
+            1,
+            0,
+            vec![branch(
+                "stop",
+                2,
+                10,
+                vec![branch(
+                    "status",
+                    3,
+                    20,
+                    vec![Stmt::Return {
+                        val: Some(Expr::Int(0)),
+                        offset: 30,
+                    }],
+                )],
+            )],
+        );
+        let mut stmts = vec![chain];
+        recover_string_switch(&mut stmts);
+        assert_eq!(stmts.len(), 1);
+        assert!(
+            matches!(
+                &stmts[0],
+                Stmt::Switch { cases, default, .. } if cases.len() == 3 && default.len() == 1
+            ),
+            "got: {:?}",
+            stmts[0]
+        );
+    }
 }

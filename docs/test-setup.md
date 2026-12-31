@@ -12,7 +12,7 @@ for measuring.
 | Rebuilding test fixtures | Linux | the compilers each `tests/fixtures/src/*/build.sh` names |
 | The corpus (`tools/corpus/corpus.py`) | Linux (or WSL) | compilers, cross compilers, Python modules, below |
 | The hold-out (`--holdout`) | Linux (or WSL) | as the corpus, and Rust (for `fd`) |
-| Side by side (`tools/difftest`) | Linux (or WSL) | Python with `unicorn` and `pyelftools` |
+| Side by side (`tools/difftest`) | Linux (or WSL); Windows for the MSVC corpus | Python with `unicorn` and `pyelftools` (on Windows the Python that runs `corpus.py --msvc`) |
 | The MSVC corpus (`--msvc`) | Windows | Visual Studio's C++ tools (or an EWDK) and Python |
 | Lua bytecode | Linux (or WSL) | `lua5.1`, `lua5.3`, `lua5.4` and their `luac`s |
 | WebAssembly | Linux (or WSL) | clang with WASI's C library, and `wasmtime` (Python) |
@@ -60,6 +60,7 @@ What it installs, and what for:
 |---|---|
 | `build-essential gcc g++ clang lld llvm cmake make git curl xz-utils nasm` | the corpus's `gcc-O2` and `clang-O2` builds, the programs' own build systems, fetching sources |
 | `gcc-12 gcc-13 gcc-14` | the release pairs across gcc versions (`--pairs`); the ones missing are skipped |
+| `libstdc++-14-dev` | clang++, which takes the C++ library of the newest gcc there is |
 | `mingw-w64` | `mingw-O2`: Windows programs built on Linux |
 | `gcc-aarch64-linux-gnu`, `gcc-arm-linux-gnueabihf`, `gcc-mips-linux-gnu`, `gcc-mipsel-linux-gnu` (and their `g++`) | `arm64-O2`, `arm32-O2`, `arm32a-O2`, `mips-O2`, `mipsel-O2` |
 | `wasi-libc libclang-rt-18-dev-wasm32` | WebAssembly builds: `clang --target=wasm32-wasi` (with `wasm-ld` from `lld`) |

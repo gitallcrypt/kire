@@ -644,7 +644,7 @@ impl<'a> MarshalReader<'a> {
         if count == 0 {
             return Ok(PyObj::Int(0));
         }
-        let mut digits = Vec::with_capacity(count);
+        let mut digits = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
             digits.push(self.read_u16()?);
         }
@@ -890,5 +890,14 @@ mod tests {
         crate::headers::dump_file_header(&obj_h, &mut hdr);
         assert!(hdr.contains("0x1122334455667788"));
         assert!(hdr.contains("check_source=true"));
+    }
+
+    #[test]
+    fn malformed_marshal_long_huge_count_returns_err_not_oom() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&SAMPLE_PYC_312[..16]);
+        data.push(b'l'); // TYPE_LONG
+        data.extend_from_slice(&i32::MIN.to_le_bytes()); // count = 2^31
+        assert!(parse(&data).is_err());
     }
 }

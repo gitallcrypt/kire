@@ -6,7 +6,6 @@ use std::fmt::Write;
 use super::bytecode::{CMP_OPS, NB_OPS, PyInsn, PyOp, decode_code};
 use super::{
     CO_COROUTINE, CO_VARARGS, CO_VARKEYWORDS, PyCode, PyFuncEntry, PyObj, PyVersion, PycFile,
-    format_py_str,
 };
 
 /// Stack value during expression lifting.
@@ -712,8 +711,9 @@ impl<'a> DecompCtx<'a> {
                 }
                 PyOp::RotThree => {
                     let len = stack.len();
-                    if len >= 3 {
-                        let top = stack.pop().unwrap();
+                    if len >= 3
+                        && let Some(top) = stack.pop()
+                    {
                         stack.insert(len - 3, top);
                     }
                     i += 1;
@@ -2010,7 +2010,7 @@ impl<'a> DecompCtx<'a> {
             }
         }
         if stack.len() == 1 {
-            Some(stack.pop().unwrap().as_expr())
+            stack.pop().map(|v| v.as_expr())
         } else {
             None
         }
@@ -2465,8 +2465,142 @@ fn is_pure_cond_op(op: PyOp) -> bool {
     )
 }
 
-/// Keep `format_py_str` referenced for future f-string escaping helpers.
-#[allow(dead_code)]
-fn _use_fmt(s: &str) -> String {
-    format_py_str(s)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyc::{CO_OPTIMIZED, ExcEntry, PYC_BASE_VMA, PyCode, PyFuncEntry, PyObj, PyVersion, PycFile};
+
+    fn wrap_pyc(minor: u8, code: PyCode) -> PycFile {
+        let entry = PyFuncEntry {
+            index: 0,
+            vma: PYC_BASE_VMA,
+            display_name: code.qualname.clone(),
+            code: code.clone(),
+        };
+        PycFile {
+            magic: match minor {
+                8 => 3413,
+                10 => 3439,
+                11 => 3495,
+                12 => 3531,
+                _ => 3571,
+            },
+            version: PyVersion { major: 3, minor },
+            flags: 0,
+            timestamp: 0,
+            source_size: 0,
+            source_hash: None,
+            root: code,
+            funcs: vec![entry],
+        }
+    }
+
+    #[test]
+    fn decompiles_python_38_and_310_if_else_and_binary_ops() {
+        // def max2(a, b):
+        //     if a > b: return a
+        //     return b
+        // 3.8/3.10 opcodes: LOAD_FAST(124), COMPARE_OP(107, 4='>'), POP_JUMP_IF_FALSE(114), RETURN_VALUE(83)
+        // Note: 3.10 jump args are instruction-index (word) offsets; 3.8 are byte offsets.
+        let code_38 = PyCode {
+            argcount: 2,
+            posonlyargcount: 0,
+            kwonlyargcount: 0,
+            nlocals: 2,
+            stacksize: 2,
+            flags: CO_OPTIMIZED,
+            code: vec![
+                124, 0, // 0: LOAD_FAST a
+                124, 1, // 2: LOAD_FAST b
+                107, 4, // 4: COMPARE_OP >
+                114, 12, // 6: POP_JUMP_IF_FALSE -> 12
+                124, 0, // 8: LOAD_FAST a
+                83, 0, // 10: RETURN_VALUE
+                124, 1, // 12: LOAD_FAST b
+                83, 0, // 14: RETURN_VALUE
+            ],
+            consts: vec![PyObj::None],
+            names: Vec::new(),
+            varnames: vec!["a".into(), "b".into()],
+            freevars: Vec::new(),
+            cellvars: Vec::new(),
+            localsplusnames: vec!["a".into(), "b".into()],
+            filename: "m.py".into(),
+            name: "max2".into(),
+            qualname: "max2".into(),
+            firstlineno: 1,
+            exceptiontable: Vec::new(),
+        };
+        let pyc38 = wrap_pyc(8, code_38);
+        let src38 = decompile_func(&pyc38, &pyc38.funcs[0]);
+        assert!(src38.contains("def max2(a, b):"), "{src38}");
+        assert!(src38.contains("if a > b:"), "{src38}");
+        assert!(src38.contains("return a"), "{src38}");
+        assert!(src38.contains("return b"), "{src38}");
+
+        // Python 3.10: POP_JUMP_IF_FALSE arg=6 (word offset -> byte 12)
+        let mut code_310 = pyc38.root.clone();
+        code_310.code[7] = 6;
+        let pyc310 = wrap_pyc(10, code_310);
+        let src310 = decompile_func(&pyc310, &pyc310.funcs[0]);
+        assert!(src310.contains("if a > b:"), "{src310}");
+        assert!(src310.contains("return b"), "{src310}");
+    }
+
+    #[test]
+    fn decompiles_python_311_and_313_with_exception_table() {
+        // Python 3.11: try: return a // b except Exception: return 0
+        // 0: RESUME(151, 0)
+        // 2: LOAD_FAST(124, 0) a
+        // 4: LOAD_FAST(124, 1) b
+        // 6: BINARY_OP(122, 2='//') + CACHE(0, 0)
+        // 10: RETURN_VALUE(83, 0)
+        // 12: PUSH_EXC_INFO(35, 0)
+        // 14: POP_TOP(1, 0)
+        // 16: LOAD_CONST(100, 1) 0
+        // 18: POP_EXCEPT(89, 0)
+        // 20: RETURN_VALUE(83, 0)
+        let code_311 = PyCode {
+            argcount: 2,
+            posonlyargcount: 0,
+            kwonlyargcount: 0,
+            nlocals: 2,
+            stacksize: 4,
+            flags: CO_OPTIMIZED,
+            code: vec![
+                151, 0, 124, 0, 124, 1, 122, 2, 0, 0, 83, 0, 35, 0, 1, 0, 100, 1, 89, 0, 83, 0,
+            ],
+            consts: vec![PyObj::None, PyObj::Int(0)],
+            names: Vec::new(),
+            varnames: vec!["a".into(), "b".into()],
+            freevars: Vec::new(),
+            cellvars: Vec::new(),
+            localsplusnames: vec!["a".into(), "b".into()],
+            filename: "div.py".into(),
+            name: "safe_div".into(),
+            qualname: "safe_div".into(),
+            firstlineno: 1,
+            exceptiontable: vec![ExcEntry {
+                start: 2,
+                end: 12,
+                target: 12,
+                depth: 0,
+                lasti: false,
+            }],
+        };
+        let pyc311 = wrap_pyc(11, code_311);
+        let src311 = decompile_func(&pyc311, &pyc311.funcs[0]);
+        assert!(src311.contains("try:"), "{src311}");
+        assert!(src311.contains("return a // b"), "{src311}");
+        assert!(src311.contains("except"), "{src311}");
+        assert!(src311.contains("return 0"), "{src311}");
+
+        // Python 3.13: RETURN_CONST(121)
+        let mut code_313 = pyc311.root.clone();
+        code_313.exceptiontable.clear();
+        code_313.code = vec![151, 0, 121, 1];
+        let pyc313 = wrap_pyc(13, code_313);
+        let src313 = decompile_func(&pyc313, &pyc313.funcs[0]);
+        assert!(src313.contains("return 0"), "{src313}");
+    }
 }

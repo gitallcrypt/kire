@@ -313,7 +313,7 @@ the app doesn't stop it). One task of each name runs at a time.
 `task_status` gives a task's state (`running`, `finished` with its exit
 code and time, `stopped`, `failed to start`, or `lost` when its runner
 died) and the end of its output; without an id, the recent tasks.
-`task_output` reads the output from an offset. `tasks-kire.example.json`
+`task_output` reads the output from an offset. `tasks-rsobjdump.example.json`
 has Kire's (build, tests, clippy, the demo project, the corpus in
 WSL, and `patch`: `patch_step.py apply N` / `commit N` / `undo N` / `tree`
 applies and commits a patch made elsewhere, `target/change-N.patch` with

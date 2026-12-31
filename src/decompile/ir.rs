@@ -413,6 +413,20 @@ impl Expr {
         }
     }
 
+    /// Whether it has more than `n` parts.
+    pub fn larger_than(&self, n: usize) -> bool {
+        let mut seen = 0;
+        let mut work = vec![self];
+        while let Some(e) = work.pop() {
+            seen += 1;
+            if seen > n {
+                return true;
+            }
+            work.extend(e.children());
+        }
+        false
+    }
+
     /// Visit every sub-expression, this one first.
     /// The longest path from it to a leaf, counted without recursion (so
     /// it is safe on any tree).
@@ -541,6 +555,18 @@ impl Expr {
             }
         });
         found
+    }
+
+    /// Is parameter `k` in it, and no other?
+    pub fn only_param(&self, k: u32) -> bool {
+        let (mut own, mut other) = (false, false);
+        self.walk(&mut |e| {
+            if let Expr::Param(n, _) = e {
+                own |= *n == k;
+                other |= *n != k;
+            }
+        });
+        own && !other
     }
 
     pub fn count_loc(&self, l: Loc) -> usize {
@@ -719,6 +745,9 @@ pub struct CallHints {
     pub nargs: Option<usize>,
     /// The most 4-byte slots of arguments it takes (a Windows API).
     pub maxargs: Option<usize>,
+    /// The argument registers it takes, no more and no fewer (a C++ library
+    /// function's, by its name: `library_args`).
+    pub regargs: Option<usize>,
     /// Its arguments are as a prototype without `...` lays them out
     /// (`call_args`).
     pub by_proto: bool,
@@ -735,6 +764,10 @@ pub struct CallHints {
     /// 32-bit x86: a virtual call whose object is in ecx, MSVC's thiscall
     /// (`this_of_virtual`): its first argument is ecx (change 852).
     pub this_ecx: bool,
+    /// The function the pointer called was compared with on the way here
+    /// (`if (f != Env::Open) f(env)`, GCC's guess at a virtual method):
+    /// one of its type (change 1043).
+    pub compared: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

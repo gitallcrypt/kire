@@ -141,21 +141,30 @@ fn lossy(b: &[u8]) -> String {
 /// those that something refers to are kept. With `functions`, the
 /// functions and the calls between them are found too, and those using
 /// the known constants of `consts` (none given: the built-in set).
-#[allow(clippy::too_many_arguments)]
-pub fn extract(
-    obj: &Obj,
-    path: &str,
-    name: &str,
-    strings: Option<&crate::strings::Options>,
-    scan_strings: bool,
-    code_strings: bool,
-    functions: bool,
-    types: bool,
-    analysis: Option<&str>,
-    debug: &crate::debuginfo::Lookup,
-    hints: &crate::functions::CodeHints,
-    consts: &[crate::consts::Set],
-) -> Facts {
+pub struct ExtractOpts<'a> {
+    pub strings: Option<&'a crate::strings::Options>,
+    pub scan_strings: bool,
+    pub code_strings: bool,
+    pub functions: bool,
+    pub types: bool,
+    pub analysis: Option<&'a str>,
+    pub debug: &'a crate::debuginfo::Lookup,
+    pub hints: &'a crate::functions::CodeHints,
+    pub consts: &'a [crate::consts::Set],
+}
+
+pub fn extract(obj: &Obj, path: &str, name: &str, opts: &ExtractOpts) -> Facts {
+    let ExtractOpts {
+        strings,
+        scan_strings,
+        code_strings,
+        functions,
+        types,
+        analysis,
+        debug,
+        hints,
+        consts,
+    } = *opts;
     // (None: a DOS program, read as a file without code.)
     let file = obj.file.as_ref();
     let mut f = Facts {
@@ -503,6 +512,7 @@ pub fn extract(
             }
         }
         Some(ObjectKind::Relocatable) => "object",
+        Some(ObjectKind::Executable) if obj.file.as_ref().is_some_and(crate::objlink::is_laid_out) => "object",
         Some(ObjectKind::Executable) => "executable",
         Some(ObjectKind::Dynamic) => "shared-library",
         Some(ObjectKind::Core) => "core",
@@ -919,7 +929,14 @@ fn coff_data_symbols(file: &object::File, f: &mut Facts) {
 /// globals are what the object offers to the linker and undefined symbols
 /// are what it needs.
 fn generic_symbols(file: &object::File, f: &mut Facts, skip_names: bool) {
-    let relocatable = file.kind() == ObjectKind::Relocatable;
+    // (An object file laid out as a program is one still: what it uses
+    // from elsewhere in the places made for it.)
+    let laid_out = crate::objlink::is_laid_out(file);
+    let relocatable = laid_out || file.kind() == ObjectKind::Relocatable;
+    let elsewhere = |s: &object::Symbol| {
+        s.is_undefined()
+            || laid_out && matches!(section_name(file, s.section()).as_deref(), Some(".kire.stubs" | ".kire.extern"))
+    };
     let seen: HashSet<(String, u64)> = if skip_names {
         f.symbols
             .iter()
@@ -936,7 +953,7 @@ fn generic_symbols(file: &object::File, f: &mut Facts, skip_names: bool) {
         if matches!(s.kind(), SymbolKind::Section | SymbolKind::File) {
             continue;
         }
-        if s.is_undefined() {
+        if elsewhere(&s) {
             if relocatable {
                 f.imports.push(ImportRow {
                     library: None,
@@ -1042,7 +1059,9 @@ fn elf_facts<Elf: FileHeader<Endian = Endianness>>(obj: &Obj, e: &ElfFile<'_, El
     // versions. A version needed from another file names the library.
     let table = e.elf_section_table();
     let versions = table.versions(endian, data).ok().flatten();
-    let file = obj.file.as_ref().unwrap();
+    let Some(file) = obj.file.as_ref() else {
+        return;
+    };
     for s in file.dynamic_symbols() {
         let name = match s.name() {
             Ok(n) if !n.is_empty() => n.to_string(),

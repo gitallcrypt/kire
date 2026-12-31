@@ -90,14 +90,14 @@ pub fn decompress_xz(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
         let comp_size = if has_comp_size {
             let (v, n) = read_vli(&bh[p..])?;
             p += n;
-            Some(v as usize)
+            Some(usize::try_from(v).map_err(|_| "XZ compressed size overflow")?)
         } else {
             None
         };
         let _uncomp_size = if has_uncomp_size {
             let (v, n) = read_vli(&bh[p..])?;
             p += n;
-            Some(v as usize)
+            Some(v)
         } else {
             None
         };
@@ -109,12 +109,13 @@ pub fn decompress_xz(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
             p += n;
             let (plen, n) = read_vli(&bh[p..])?;
             p += n;
-            let plen = plen as usize;
-            if p + plen > bh.len() {
-                return Err("XZ filter properties out of bounds".into());
-            }
-            let props = &bh[p..p + plen];
-            p += plen;
+            let plen = usize::try_from(plen).map_err(|_| "XZ filter properties out of bounds")?;
+            let pend = p
+                .checked_add(plen)
+                .filter(|&e| e <= bh.len())
+                .ok_or("XZ filter properties out of bounds")?;
+            let props = &bh[p..pend];
+            p = pend;
             match fid {
                 0x21 => {
                     if plen != 1 {
@@ -134,10 +135,11 @@ pub fn decompress_xz(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
         let block_start_out = out.len();
         let avail = match comp_size {
             Some(cs) => {
-                if pos + cs > data.len() {
-                    return Err("XZ block payload truncated".into());
-                }
-                &data[pos..pos + cs]
+                let end = pos
+                    .checked_add(cs)
+                    .filter(|&e| e <= data.len())
+                    .ok_or("XZ block payload truncated")?;
+                &data[pos..end]
             }
             None => &data[pos..],
         };
@@ -711,4 +713,20 @@ fn decode_literal_matched(
         offset = 0x100;
     }
     Ok((symbol - 0x100) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xz_huge_vli_comp_size_and_filter_plen_return_err() {
+        // Valid 12-byte XZ stream header + block header with huge filter property length VLI
+        let mut xz = vec![0xfd, b'7', b'z', b'X', b'Z', 0x00, 0x00, 0x01, 0, 0, 0, 0];
+        // Block header size byte = 3 => 16 bytes total; flags = 0 (1 filter), fid = 0x21, plen = max 63-bit VLI
+        xz.extend_from_slice(&[
+            3, 0x00, 0x21, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0,
+        ]);
+        assert!(decompress_xz(&xz, 1024).is_err());
+    }
 }

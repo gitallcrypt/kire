@@ -84,17 +84,25 @@ pub fn has_multiple_code_sections(data: &[u8]) -> bool {
     false
 }
 
-/// If `data` is a relocatable ELF `.o` with multiple executable sections
-/// (C++ COMDAT / `-ffunction-sections`), lay its sections out at distinct
-/// non-overlapping addresses and apply relocations so functions don't
-/// collide at `0x0`. Otherwise returns `data` unchanged.
-pub fn linked_comdat(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if has_multiple_code_sections(data)
-        && let Ok(laid_out) = link(data)
-    {
-        return std::borrow::Cow::Owned(laid_out);
+/// An ELF object file (`gcc -c`, a kernel module) laid out as a program to
+/// be decompiled and analysed: its sections at addresses of their own (all
+/// are at 0 in the file), its relocations applied, what it uses from
+/// elsewhere named: a function called gets a stub, as in a program's PLT,
+/// a variable a place in `.kire.extern`. Any other data unchanged. Change
+/// 1055, `KIRE_OBJECTS_AS_THEY_ARE` (but for one with several sections of
+/// code, whose functions would all be at 0).
+pub fn laid_out(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let wanted = wanted(data) && (!crate::switches::on("KIRE_OBJECTS_AS_THEY_ARE") || has_multiple_code_sections(data));
+    if wanted && let Ok(d) = place(data, BASE, &|_| None, true) {
+        return std::borrow::Cow::Owned(d);
     }
     std::borrow::Cow::Borrowed(data)
+}
+
+/// Is this an object file `laid_out` (or `link`) made a program of?
+pub fn is_laid_out(file: &object::File) -> bool {
+    use object::Object;
+    matches!(file.format(), object::BinaryFormat::Elf) && file.section_by_name(".kire.stubs").is_some()
 }
 
 fn rd(d: &[u8], o: usize, n: usize) -> Option<u64> {
@@ -140,6 +148,11 @@ pub fn link_with(
     base: u64,
     resolve: &dyn Fn(&str) -> Option<u64>,
 ) -> Result<Vec<u8>, String> {
+    place(data, base, resolve, false)
+}
+
+/// `link_with`; `view`: to be read, not run (`laid_out`).
+fn place(data: &[u8], base: u64, resolve: &dyn Fn(&str) -> Option<u64>, view: bool) -> Result<Vec<u8>, String> {
     if !wanted(data) {
         return Err("not an ELF object file of x86, x86-64, AArch64 or 32-bit ARM".into());
     }
@@ -255,6 +268,12 @@ pub fn link_with(
     let stubs_at = at;
     let mut sym_addr = vec![0u64; nsyms];
     let mut stubs: Vec<(usize, String)> = Vec::new();
+    // To be read: a symbol only used is a function where something calls
+    // it, else a variable, with room for the members and elements the code
+    // may use of it.
+    const ROOM: u64 = 0x1000;
+    let called = if view { called_symbols(data, b64, machine, &shs, symtab_i) } else { Default::default() };
+    let mut externs: Vec<usize> = Vec::new();
     // (Those given an address by `resolve`: absolute symbols after.)
     let mut resolved: Vec<usize> = Vec::new();
     for (k, s) in syms.iter().enumerate() {
@@ -263,6 +282,10 @@ pub fn link_with(
             SHN_UNDEF if k > 0 && s.0 != 0 && let Some(a) = resolve(&cstr(strtab.off, s.0)) => {
                 resolved.push(k);
                 a
+            }
+            SHN_UNDEF if view && k > 0 && s.0 != 0 && !called.contains(&k) => {
+                externs.push(k);
+                0
             }
             SHN_UNDEF if k > 0 && s.0 != 0 => {
                 let a = stubs_at + 16 * stubs.len() as u64;
@@ -301,6 +324,14 @@ pub fn link_with(
     }
     let stubs_size = 16 * stubs.len() as u64;
     at = stubs_at + stubs_size;
+    let externs_at = at.div_ceil(ROOM) * ROOM;
+    if !externs.is_empty() {
+        for (n, &k) in externs.iter().enumerate() {
+            sym_addr[k] = externs_at + ROOM * n as u64;
+        }
+        at = externs_at + ROOM * externs.len() as u64;
+    }
+    let externs_size = at.saturating_sub(externs_at) * u64::from(!externs.is_empty());
     // The GOT: an entry per symbol read through it, found from the
     // relocations first.
     let got_reloc = |t: u32| match machine {
@@ -383,13 +414,16 @@ pub fn link_with(
                     sv = to.wrapping_add(t - from).wrapping_sub(a as u64);
                 }
             }
+            if view && relax(&mut out, machine, typ, at_file, p, sv, got_at, addend) {
+                continue;
+            }
             let g = got_entry(sym).unwrap_or(0);
             if !apply(&mut out, machine, typ, at_file, p, sv, g, got_at, addend) {
                 unknown.insert(typ);
             }
         }
     }
-    if !unknown.is_empty() {
+    if !unknown.is_empty() && !view {
         return Err(format!(
             "relocations of a kind this doesn't apply (machine {machine}, types {})",
             unknown.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")
@@ -400,6 +434,7 @@ pub fn link_with(
     // below).
     let stubs_index = shnum as u64;
     let commons_index = shnum as u64 + 2;
+    let externs_index = shnum as u64 + 4;
     for (k, s) in syms.iter().enumerate() {
         let o = s.5;
         let is_stub = stubs.iter().any(|x| x.0 == k);
@@ -415,6 +450,10 @@ pub fn link_with(
             // Global, a function, 16 bytes.
             out[info_off] = 0x12;
             wr(&mut out, size_off, size_n, 16);
+        } else if externs.contains(&k) {
+            wr(&mut out, shndx_off, 2, externs_index);
+            // (A variable, of no size known.)
+            out[info_off] = (s.3 & 0xf0) | 1;
         } else if s.2 == SHN_COMMON {
             wr(&mut out, shndx_off, 2, commons_index);
             out[info_off] = (s.3 & 0xf0) | 1;
@@ -456,6 +495,7 @@ pub fn link_with(
     let n_got = add_name(".kire.got");
     let n_common = add_name(".kire.common");
     let n_shstr = add_name(".kire.shstrtab");
+    let n_externs = add_name(".kire.extern");
     let names_off = out.len();
     out.extend_from_slice(&names);
     align(&mut out, 8);
@@ -495,7 +535,10 @@ pub fn link_with(
     let common_start = common.iter().map(|c| c.1).min().unwrap_or(commons_end);
     header(&mut out, n_common, SHT_NOBITS, SHF_ALLOC | 1, common_start, got_off, commons_end - common_start, 0, 0, 16, 0);
     header(&mut out, n_shstr, SHT_STRTAB, 0, 0, names_off, names.len() as u64, 0, 0, 1, 0);
-    let new_shnum = shnum as u64 + 4;
+    if !externs.is_empty() {
+        header(&mut out, n_externs, SHT_NOBITS, SHF_ALLOC | 1, externs_at, got_off, externs_size, 0, 0, 16, 0);
+    }
+    let new_shnum = shnum as u64 + 4 + u64::from(!externs.is_empty());
     // An executable, entered at `.text` (or the first code).
     let entry = shs
         .iter()
@@ -509,18 +552,99 @@ pub fn link_with(
         wr(&mut out, 24, 8, entry);
         wr(&mut out, 40, 8, new_shoff as u64);
         wr(&mut out, 60, 2, new_shnum);
-        wr(&mut out, 62, 2, new_shnum - 1);
+        wr(&mut out, 62, 2, shnum as u64 + 3);
     } else {
         wr(&mut out, 24, 4, entry);
         wr(&mut out, 32, 4, new_shoff as u64);
         wr(&mut out, 48, 2, new_shnum);
-        wr(&mut out, 50, 2, new_shnum - 1);
+        wr(&mut out, 50, 2, shnum as u64 + 3);
     }
     // (For looking at: the laid-out file written where asked.)
     if let Some(p) = crate::switches::var_os("KIRE_OBJLINK_DUMP") {
         let _ = std::fs::write(p, &out);
     }
     Ok(out)
+}
+
+/// An address read from the GOT made the address itself, as a linker does
+/// for a symbol of the program (`mov rax, [rip+x@GOTPCREL]` is `lea rax,
+/// [rip+x]`, `ldr x0, [x0, :got_lo12:x]` an `add`), so the code reads as in
+/// one. False: not such a relocation or instruction.
+#[allow(clippy::too_many_arguments)]
+fn relax(out: &mut [u8], machine: u16, typ: u32, o: usize, p: u64, s: u64, got: u64, addend: Option<i64>) -> bool {
+    let (s, p, got) = (s as i64, p as i64, got as i64);
+    let op = |out: &[u8], n: usize| o.checked_sub(n).and_then(|k| out.get(k)).copied().unwrap_or(0);
+    match (machine, typ) {
+        (EM_X86_64, 9 | 41 | 42) => {
+            let v = s + addend.unwrap_or(0) - p;
+            match (op(out, 2), op(out, 1)) {
+                // `mov reg, [rip+d]`: `lea`.
+                (0x8b, m) if m & 0xc7 == 0x05 => {
+                    out[o - 2] = 0x8d;
+                    wr(out, o, 4, v as u64).is_some()
+                }
+                // `call [rip+d]`: `call`, a prefix filling the byte left.
+                (0xff, 0x15) => {
+                    out[o - 2] = 0x67;
+                    out[o - 1] = 0xe8;
+                    wr(out, o, 4, v as u64).is_some()
+                }
+                // `jmp [rip+d]`: `jmp`, and a `nop`.
+                (0xff, 0x25) => {
+                    out[o - 2] = 0xe9;
+                    wr(out, o - 1, 4, (v + 1) as u64).is_some() && wr(out, o + 3, 1, 0x90).is_some()
+                }
+                _ => false,
+            }
+        }
+        // `mov reg, [ebx+x@GOT]`: `lea reg, [ebx+x@GOTOFF]`.
+        (EM_386, 3 | 43) if op(out, 2) == 0x8b && op(out, 1) & 0xc0 == 0x80 => {
+            let a = addend.unwrap_or_else(|| rd(out, o, 4).unwrap_or(0) as u32 as i32 as i64);
+            out[o - 2] = 0x8d;
+            wr(out, o, 4, (s + a - got) as u64).is_some()
+        }
+        (EM_AARCH64, 311) => apply(out, machine, 275, o, p as u64, s as u64, 0, 0, addend),
+        // `ldr xt, [xn, #lo]`: `add xt, xn, #lo`.
+        (EM_AARCH64, 312) => {
+            let ins = rd(out, o, 4).unwrap_or(0) as u32;
+            if ins & 0xffc0_0000 != 0xf940_0000 {
+                return false;
+            }
+            let v = (s + addend.unwrap_or(0)) as u32 & 0xfff;
+            wr(out, o, 4, u64::from(0x9100_0000 | v << 10 | ins & 0x3ff)).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// The symbols something calls or jumps to, by the relocations of the
+/// code's calls (and the instruction, where a kind serves both).
+fn called_symbols(data: &[u8], b64: bool, machine: u16, shs: &[Sh], symtab: usize) -> std::collections::BTreeSet<usize> {
+    let ptr = if b64 { 8 } else { 4 };
+    let mut out = std::collections::BTreeSet::new();
+    for s in shs.iter().filter(|s| matches!(s.typ, SHT_REL | SHT_RELA) && s.link as usize == symtab) {
+        let Some(target) = shs.get(s.info as usize) else { continue };
+        let ent = ptr * if s.typ == SHT_RELA { 3 } else { 2 };
+        for k in 0..s.size / ent {
+            let o = s.off + k * ent;
+            let (Some(at), Some(info)) = (rd(data, o, ptr), rd(data, o + ptr, ptr)) else { continue };
+            let (sym, typ) = if b64 { ((info >> 32) as usize, info as u32) } else { ((info >> 8) as usize, (info & 0xff) as u32) };
+            let before = |n: usize| data.get((target.off + at as usize).wrapping_sub(n)).copied().unwrap_or(0);
+            let near = matches!(before(1), 0xe8 | 0xe9) || before(2) == 0x0f && before(1) & 0xf0 == 0x80;
+            let through = before(2) == 0xff && matches!(before(1), 0x15 | 0x25 | 0x90..=0x97 | 0xa0..=0xa7);
+            let calls = target.flags & SHF_EXECINSTR != 0
+                && match machine {
+                    EM_X86_64 => typ == 4 || typ == 2 && near || matches!(typ, 9 | 41 | 42) && through,
+                    EM_386 => typ == 4 || typ == 2 && near || matches!(typ, 3 | 43) && through,
+                    EM_AARCH64 => matches!(typ, 279 | 280 | 282 | 283),
+                    _ => matches!(typ, 1 | 10 | 27..=30 | 51),
+                };
+            if calls {
+                out.insert(sym);
+            }
+        }
+    }
+    out
 }
 
 /// One relocation applied at `o` (file offset; `p` its address): `s` the
@@ -785,7 +909,7 @@ mod tests {
     fn comdat_object_sections_get_distinct_addresses_and_resolved_calls() {
         let raw = make_two_comdat_elf64();
         assert!(has_multiple_code_sections(&raw));
-        let laid = linked_comdat(&raw);
+        let laid = laid_out(&raw);
         let obj = crate::model::Obj::parse("comdat.o", &laid).expect("parse laid-out COMDAT object");
         assert!(!obj.relocatable);
         let fx = crate::functions::find(&obj, true, None);

@@ -1527,22 +1527,49 @@ pub mod session {
         Some((addr.to_string(), size))
     }
 
-    /// Snapshot the current `Machine` state into the same JSON shape as `run()`.
-    #[allow(clippy::too_many_arguments)]
-    fn build_snapshot(
-        m: &mut Machine,
-        ctx: &crate::decompile::Ctx,
+    struct SnapCtx<'a> {
+        ctx: &'a crate::decompile::Ctx<'a>,
         session_id: u64,
         fn_id: Option<i64>,
         fn_addr: u64,
-        fn_label: &str,
-        args_json: &Value,
+        fn_label: &'a str,
+        args_json: &'a Value,
+        extra: &'a Value,
+    }
+
+    struct LoopSetup<'a> {
+        session_id: u64,
+        obj: &'a crate::model::Obj<'a>,
+        lib_objs: &'a [(&'a crate::model::Obj<'a>, String)],
+        ctx: &'a crate::decompile::Ctx<'a>,
+        resolve: &'a std::collections::HashMap<(usize, String), (usize, u64)>,
+        fn_id: Option<i64>,
+        fn_addr: u64,
+        fn_label: String,
+        spec: Value,
+        pause_first: bool,
+        mem_req: Option<(String, usize)>,
+        extra: Value,
+    }
+
+    /// Snapshot the current `Machine` state into the same JSON shape as `run()`.
+    fn build_snapshot(
+        m: &mut Machine,
+        sc: &SnapCtx,
         last_res: &crate::decompile::emulate::CallResult,
         buffers: &[(String, u64, u64, Vec<u8>)],
         dumps: &[Value],
         mem_req: Option<&(String, usize)>,
-        extra: &Value,
     ) -> Value {
+        let SnapCtx {
+            ctx,
+            session_id,
+            fn_id,
+            fn_addr,
+            fn_label,
+            args_json,
+            extra,
+        } = *sc;
         let mut res_v = json!({
             "function_id": fn_id,
             "function": fn_label,
@@ -1676,23 +1703,25 @@ pub mod session {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_loop(
-        session_id: u64,
-        obj: &crate::model::Obj,
-        lib_objs: &[(&crate::model::Obj, String)],
-        ctx: &crate::decompile::Ctx,
-        resolve: &std::collections::HashMap<(usize, String), (usize, u64)>,
-        fn_id: Option<i64>,
-        fn_addr: u64,
-        fn_label: String,
-        spec: Value,
-        pause_first: bool,
-        mem_req: Option<(String, usize)>,
-        extra: Value,
+        setup: LoopSetup,
         init_tx: mpsc::Sender<Result<Value, String>>,
         rx: mpsc::Receiver<Cmd>,
     ) {
+        let LoopSetup {
+            session_id,
+            obj,
+            lib_objs,
+            ctx,
+            resolve,
+            fn_id,
+            fn_addr,
+            fn_label,
+            spec,
+            pause_first,
+            mem_req,
+            extra,
+        } = setup;
         let max_steps = spec["max_steps"]
             .as_u64()
             .unwrap_or(2_000_000)
@@ -1808,20 +1837,16 @@ pub mod session {
                 return;
             }
         };
-        let snap = build_snapshot(
-            &mut m,
+        let sc = SnapCtx {
             ctx,
             session_id,
             fn_id,
             fn_addr,
-            &fn_label,
-            &args_json,
-            &last_res,
-            &buffers,
-            &dumps,
-            mem_req.as_ref(),
-            &extra,
-        );
+            fn_label: &fn_label,
+            args_json: &args_json,
+            extra: &extra,
+        };
+        let snap = build_snapshot(&mut m, &sc, &last_res, &buffers, &dumps, mem_req.as_ref());
         if init_tx.send(Ok(snap)).is_err() {
             return;
         }
@@ -1836,20 +1861,7 @@ pub mod session {
                     m.pause_after = Some(m.total_steps.saturating_add(count.max(1)));
                     m.pause_at.clear();
                     last_res = m.resume(pc);
-                    let snap = build_snapshot(
-                        &mut m,
-                        ctx,
-                        session_id,
-                        fn_id,
-                        fn_addr,
-                        &fn_label,
-                        &args_json,
-                        &last_res,
-                        &buffers,
-                        &dumps,
-                        mem.as_ref(),
-                        &extra,
-                    );
+                    let snap = build_snapshot(&mut m, &sc, &last_res, &buffers, &dumps, mem.as_ref());
                     let _ = reply.send(Ok(snap));
                 }
                 Cmd::Continue {
@@ -1865,20 +1877,7 @@ pub mod session {
                     m.pause_at = breakpoints;
                     m.pause_from = m.total_steps.saturating_add(1);
                     last_res = m.resume(pc);
-                    let snap = build_snapshot(
-                        &mut m,
-                        ctx,
-                        session_id,
-                        fn_id,
-                        fn_addr,
-                        &fn_label,
-                        &args_json,
-                        &last_res,
-                        &buffers,
-                        &dumps,
-                        mem.as_ref(),
-                        &extra,
-                    );
+                    let snap = build_snapshot(&mut m, &sc, &last_res, &buffers, &dumps, mem.as_ref());
                     let _ = reply.send(Ok(snap));
                 }
                 Cmd::Back {
@@ -1891,20 +1890,7 @@ pub mod session {
                         buffers = nb;
                         dumps = nd;
                         last_res = nr;
-                        let snap = build_snapshot(
-                            &mut m,
-                            ctx,
-                            session_id,
-                            fn_id,
-                            fn_addr,
-                            &fn_label,
-                            &args_json,
-                            &last_res,
-                            &buffers,
-                            &dumps,
-                            mem.as_ref(),
-                            &extra,
-                        );
+                        let snap = build_snapshot(&mut m, &sc, &last_res, &buffers, &dumps, mem.as_ref());
                         let _ = reply.send(Ok(snap));
                     }
                     Err(e) => {
@@ -1956,20 +1942,7 @@ pub mod session {
                         let _ = reply.send(Err(format!("unknown register: {name}")));
                         continue;
                     }
-                    let snap = build_snapshot(
-                        &mut m,
-                        ctx,
-                        session_id,
-                        fn_id,
-                        fn_addr,
-                        &fn_label,
-                        &args_json,
-                        &last_res,
-                        &buffers,
-                        &dumps,
-                        None,
-                        &extra,
-                    );
+                    let snap = build_snapshot(&mut m, &sc, &last_res, &buffers, &dumps, None);
                     let _ = reply.send(Ok(snap));
                 }
             }
@@ -2124,18 +2097,20 @@ pub mod session {
                 let ctx =
                     crate::decompile::context_with(&obj, Box::new(|_| None), Default::default());
                 run_loop(
-                    session_id,
-                    &obj,
-                    &[],
-                    &ctx,
-                    &Default::default(),
-                    None,
-                    BASE,
-                    "<snippet>".into(),
-                    spec,
-                    pause_first,
-                    mem_req,
-                    extra,
+                    LoopSetup {
+                        session_id,
+                        obj: &obj,
+                        lib_objs: &[],
+                        ctx: &ctx,
+                        resolve: &Default::default(),
+                        fn_id: None,
+                        fn_addr: BASE,
+                        fn_label: "<snippet>".into(),
+                        spec,
+                        pause_first,
+                        mem_req,
+                        extra,
+                    },
                     init_tx,
                     cmd_rx,
                 );
@@ -2267,18 +2242,20 @@ pub mod session {
                     sized,
                 );
                 run_loop(
-                    session_id,
-                    &obj,
-                    &lib_refs,
-                    &ctx,
-                    &resolve,
-                    fn_id,
-                    fn_addr,
-                    fn_label,
-                    spec,
-                    pause_first,
-                    mem_req,
-                    json!({ "binary_id": binary }),
+                    LoopSetup {
+                        session_id,
+                        obj: &obj,
+                        lib_objs: &lib_refs,
+                        ctx: &ctx,
+                        resolve: &resolve,
+                        fn_id,
+                        fn_addr,
+                        fn_label,
+                        spec,
+                        pause_first,
+                        mem_req,
+                        extra: json!({ "binary_id": binary }),
+                    },
                     init_tx,
                     cmd_rx,
                 );

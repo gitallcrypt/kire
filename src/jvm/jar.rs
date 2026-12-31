@@ -1,6 +1,8 @@
 //! Minimal ZIP / JAR reader for extracting `.class` files and `META-INF/MANIFEST.MF`
 //! using `flate2` (supports Stored method 0 and Deflate method 8 via the ZIP central directory).
 
+use crate::util::left_out;
+use crate::util::limits::JAR_ENTRY;
 use std::io::{Read, Write};
 
 /// An extracted entry from a `.jar` archive.
@@ -60,6 +62,7 @@ pub fn extract_jar(data: &[u8]) -> Option<JarArchive> {
 
     let mut manifest = None;
     let mut classes = Vec::new();
+    let most = JAR_ENTRY.bytes();
     let mut pos = cd_off;
     for _ in 0..total_entries {
         if pos + 46 > cd_off + cd_size {
@@ -86,16 +89,24 @@ pub fn extract_jar(data: &[u8]) -> Option<JarArchive> {
         if data.get(local_off..local_off + 4) != Some(&[0x50, 0x4B, 0x03, 0x04]) {
             continue;
         }
-        let l_name_len = u16_le(data, local_off + 26)? as usize;
-        let l_extra_len = u16_le(data, local_off + 28)? as usize;
-        let data_off = local_off + 30 + l_name_len + l_extra_len;
+        let l_name_len = u16_le(data, local_off.checked_add(26)?)? as usize;
+        let l_extra_len = u16_le(data, local_off.checked_add(28)?)? as usize;
+        let data_off = local_off
+            .checked_add(30)?
+            .checked_add(l_name_len)?
+            .checked_add(l_extra_len)?;
         let comp = data.get(data_off..data_off.checked_add(comp_size)?)?;
         let raw = match method {
             0 => comp.to_vec(),
             8 => {
-                let mut dec = flate2::read::DeflateDecoder::new(comp);
+                let dec = flate2::read::DeflateDecoder::new(comp);
                 let mut buf = Vec::new();
-                if dec.read_to_end(&mut buf).is_err() {
+                if let Err(e) = dec.take(most as u64 + 1).read_to_end(&mut buf) {
+                    left_out::note(&path, &e.to_string());
+                    continue;
+                }
+                if buf.len() > most {
+                    left_out::note(&path, &JAR_ENTRY.over());
                     continue;
                 }
                 buf
@@ -211,4 +222,49 @@ pub fn jar_name_from_path(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_zip_and_extract_jar_roundtrip_and_malformed() {
+        // Minimal valid .class header (major 61 / Java 17)
+        let fake_class = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61, 0, 1];
+        let entries = vec![
+            (
+                "META-INF/MANIFEST.MF".to_string(),
+                b"Manifest-Version: 1.0\r\nMain-Class: demo.App\r\n".to_vec(),
+            ),
+            ("demo/App.class".to_string(), fake_class.clone()),
+            ("README.txt".to_string(), b"ignored".to_vec()),
+        ];
+        let zip = write_zip(&entries);
+        assert!(is_zip(&zip));
+        let jar = extract_jar(&zip).expect("extract jar");
+        assert!(jar.manifest.as_deref().unwrap_or("").contains("demo.App"));
+        assert_eq!(jar.classes.len(), 1);
+        assert_eq!(jar.classes[0].path, "demo/App.class");
+        assert_eq!(jar.classes[0].data, fake_class);
+
+        // Non-ZIP & truncated ZIP must return None cleanly
+        assert!(!is_zip(b"not a zip"));
+        assert!(extract_jar(b"not a zip").is_none());
+        assert!(extract_jar(&zip[..zip.len() / 2]).is_none());
+
+        // A class over 64 MB is left out, and said to be.
+        let mut huge = fake_class.clone();
+        huge.resize(JAR_ENTRY.bytes() + 1, 0);
+        let zip = write_zip(&[("demo/App.class".into(), fake_class.clone()), ("demo/Huge.class".into(), huge)]);
+        let (jar, left) = left_out::during(|| extract_jar(&zip).expect("extract jar"));
+        assert_eq!(jar.classes.len(), 1);
+        assert_eq!(left.as_deref(), Some("left out: demo/Huge.class (over 64 MB; KIRE_MAX_JAR_ENTRY)"));
+
+        assert_eq!(
+            jar_name_from_path("/tmp/demo.jar.extracted/demo/App.class"),
+            Some("demo.jar".to_string())
+        );
+        assert_eq!(jar_name_from_path("/tmp/plain/App.class"), None);
+    }
 }

@@ -12,17 +12,26 @@ use serde_json::{Value, json};
 use super::e;
 
 /// Insert one runtime fact row and return its new `id`.
-#[allow(clippy::too_many_arguments)]
-pub fn record_fact(
-    conn: &Connection,
-    binary_sha256: &str,
-    kind: &str,
-    address: Option<u64>,
-    target_address: Option<u64>,
-    value: &str,
-    source: &str,
-    note: &str,
-) -> Result<i64, String> {
+pub struct FactInput<'a> {
+    pub binary_sha256: &'a str,
+    pub kind: &'a str,
+    pub address: Option<u64>,
+    pub target_address: Option<u64>,
+    pub value: &'a str,
+    pub source: &'a str,
+    pub note: &'a str,
+}
+
+pub fn record_fact(conn: &Connection, fact: &FactInput) -> Result<i64, String> {
+    let FactInput {
+        binary_sha256,
+        kind,
+        address,
+        target_address,
+        value,
+        source,
+        note,
+    } = *fact;
     let ts = super::now();
     conn.execute(
         "INSERT INTO debugger_facts(binary_sha256, kind, address, target_address, value, source, note, recorded_at)
@@ -95,13 +104,15 @@ pub fn capture_from_session(
             };
             let id = record_fact(
                 conn,
-                &sha,
-                "breakpoint_regs",
-                addr,
-                None,
-                &val,
-                &backend,
-                note,
+                &FactInput {
+                    binary_sha256: &sha,
+                    kind: "breakpoint_regs",
+                    address: addr,
+                    target_address: None,
+                    value: &val,
+                    source: &backend,
+                    note,
+                },
             )?;
             recorded_ids.push(id);
         }
@@ -118,7 +129,18 @@ pub fn capture_from_session(
                 let base = m["base"]
                     .as_str()
                     .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
-                let id = record_fact(conn, &sha, "module", None, base, mname, &backend, note)?;
+                let id = record_fact(
+                    conn,
+                    &FactInput {
+                        binary_sha256: &sha,
+                        kind: "module",
+                        address: None,
+                        target_address: base,
+                        value: mname,
+                        source: &backend,
+                        note,
+                    },
+                )?;
                 recorded_ids.push(id);
             }
         }
@@ -127,13 +149,15 @@ pub fn capture_from_session(
             let val = explicit_value.unwrap_or("");
             let id = record_fact(
                 conn,
-                &sha,
-                "indirect_call",
-                addr,
-                Some(tgt),
-                val,
-                &backend,
-                note,
+                &FactInput {
+                    binary_sha256: &sha,
+                    kind: "indirect_call",
+                    address: addr,
+                    target_address: Some(tgt),
+                    value: val,
+                    source: &backend,
+                    note,
+                },
             )?;
             recorded_ids.push(id);
         }
@@ -141,13 +165,15 @@ pub fn capture_from_session(
             let val = explicit_value.unwrap_or("");
             let id = record_fact(
                 conn,
-                &sha,
-                "memory_value",
-                addr,
-                explicit_target,
-                val,
-                &backend,
-                note,
+                &FactInput {
+                    binary_sha256: &sha,
+                    kind: "memory_value",
+                    address: addr,
+                    target_address: explicit_target,
+                    value: val,
+                    source: &backend,
+                    note,
+                },
             )?;
             recorded_ids.push(id);
         }
@@ -166,7 +192,18 @@ pub fn capture_from_session(
                         .unwrap_or_else(|| serde_json::to_string(&status["stack"]).unwrap_or_default())
                 }
             };
-            let id = record_fact(conn, &sha, "crash_stack", addr, None, &val, &backend, note)?;
+            let id = record_fact(
+                conn,
+                &FactInput {
+                    binary_sha256: &sha,
+                    kind: "crash_stack",
+                    address: addr,
+                    target_address: None,
+                    value: &val,
+                    source: &backend,
+                    note,
+                },
+            )?;
             recorded_ids.push(id);
         }
         "all" => {
@@ -177,13 +214,15 @@ pub fn capture_from_session(
             if !regs_val.is_empty() && regs_val != "null" {
                 let id = record_fact(
                     conn,
-                    &sha,
-                    "breakpoint_regs",
-                    addr,
-                    None,
-                    &regs_val,
-                    &backend,
-                    note,
+                    &FactInput {
+                        binary_sha256: &sha,
+                        kind: "breakpoint_regs",
+                        address: addr,
+                        target_address: None,
+                        value: &regs_val,
+                        source: &backend,
+                        note,
+                    },
                 )?;
                 recorded_ids.push(id);
             }
@@ -196,8 +235,18 @@ pub fn capture_from_session(
                     let base = m["base"]
                         .as_str()
                         .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
-                    let id =
-                        record_fact(conn, &sha, "module", None, base, mname, &backend, note)?;
+                    let id = record_fact(
+                        conn,
+                        &FactInput {
+                            binary_sha256: &sha,
+                            kind: "module",
+                            address: None,
+                            target_address: base,
+                            value: mname,
+                            source: &backend,
+                            note,
+                        },
+                    )?;
                     recorded_ids.push(id);
                 }
             }

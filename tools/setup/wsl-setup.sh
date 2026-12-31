@@ -15,8 +15,9 @@ set -euo pipefail
 
 PACKAGES=(
   # compilers and build tools (the corpus's gcc-O2 and clang-O2, the
-  # release pairs' gcc-12/13/14, the hold-out's autotools and cmake builds)
-  build-essential gcc g++ gcc-12 gcc-13 gcc-14 clang lld llvm cmake make git curl xz-utils nasm
+  # release pairs' gcc-12/13/14, the hold-out's autotools and cmake builds;
+  # clang takes the newest gcc's C++ library, so gcc-14 needs its own)
+  build-essential gcc g++ gcc-12 gcc-13 gcc-14 libstdc++-14-dev clang lld llvm cmake make git curl xz-utils nasm
   # Windows programs from Linux (mingw-O2)
   mingw-w64
   # other machines' Linux programs (arm64-O2, arm32-O2, arm32a-O2, mips-O2, mipsel-O2)
@@ -43,6 +44,8 @@ check() {
     if command -v "$t" >/dev/null; then printf '  %-26s %s\n' "$t" "$(command -v "$t")"
     else printf '  %-26s MISSING\n' "$t"; missing=1; fi
   done
+  if echo 'int main() {}' | clang++ -x c++ - -o /dev/null 2>/dev/null; then echo "  clang++ links              ok"
+  else echo "  clang++ links              NO (its C++ library: libstdc++-14-dev)"; missing=1; fi
   if [ -f /usr/lib/wasm32-wasi/libc.a ]; then echo "  wasi-libc                  ok"
   else echo "  wasi-libc                  MISSING"; missing=1; fi
   for m in unicorn elftools wasmtime; do

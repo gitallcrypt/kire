@@ -5,6 +5,15 @@
 //! MSVC all take (no header, no vector extensions); a vector argument of
 //! another type (a number, a pointer) is taken as its bits.
 
+/// A lane of a fused multiply-add, `a * b + c` rounded once, by the
+/// preamble's helper (change 1064; before, by the compiler's own fusing).
+fn fused(bits: u32, a: &str, b: &str, c: &str) -> String {
+    if crate::switches::on("KIRE_ARM64_FMA_IN_TWO") {
+        return format!("r[i] = {c} + {a} * {b};");
+    }
+    format!("r[i] = __fused_madd{}({a}, {b}, {c});", if bits == 32 { "f" } else { "" })
+}
+
 /// The C element type of a NEON type suffix (`s32`, `u8`, `f64`): (C
 /// type, bits).
 fn elem(t: &str) -> Option<(String, u32)> {
@@ -255,7 +264,7 @@ fn floats(name: &str) -> Option<String> {
             make(&[("a", &ty), ("b", &ty), ("c", &ty)], false, &ty, n,
                 &format!("r[i] = ({ty})(a[i] {o} (uint64_t)b[i] * (uint64_t)c[i]);"), full / 8)
         }
-        "fms" if float => make(&[("a", &ty), ("b", &ty), ("c", &ty)], false, &ty, n, "r[i] = a[i] - b[i] * c[i];", full / 8),
+        "fms" if float => make(&[("a", &ty), ("b", &ty), ("c", &ty)], false, &ty, n, &fused(bits, "-b[i]", "c[i]", "a[i]"), full / 8),
         "maxnm" if float => two(&format!("r[i] = {};", num(">", "a[i]", "b[i]"))),
         "minnm" if float => two(&format!("r[i] = {};", num("<", "a[i]", "b[i]"))),
         "pmaxnm" if float => pairs("n>"),
@@ -318,6 +327,19 @@ pub fn helper(name: &str) -> Option<String> {
     }
     if let Some(c) = crypto(name).or_else(|| saturating(name)).or_else(|| table(name)) {
         return Some(c);
+    }
+    // (A vector's two lanes added: a number, `addp d0, v0.2d`. Change
+    // 1031: only declared before, `int64_t vpaddd_u64();`, an intrinsic
+    // that C with `<arm_neon.h>` left out doesn't have.)
+    if let Some((ret, t)) = match name {
+        "vpaddd_u64" | "vpaddd_s64" => Some(("uint64_t", "uint64_t")),
+        "vpaddd_f64" => Some(("double", "double")),
+        "vpadds_f32" => Some(("float", "float")),
+        _ => None,
+    } {
+        return Some(format!(
+            "static __inline {ret} __n_{name}(__m128 X) {{ {t} x[16 / sizeof({t})]; __vcp(x, &X, 16); return x[0] + x[1]; }}\n#define {name}(v) __n_{name}(__nv(v))"
+        ));
     }
     let s = name.strip_prefix('v')?;
     let op = OPS.iter().find(|o| s.starts_with(*o))?;
@@ -446,7 +468,7 @@ pub fn helper(name: &str) -> Option<String> {
             "__m128 X, __m128 Y, __m128 Z",
             "X, Y, Z",
             &["x", "y", "z"],
-            "r[i] = x[i] + y[i] * z[i];",
+            &fused(bits, "y[i]", "z[i]", "x[i]"),
         ),
         "bsl" if !float => lanes(
             "__m128 X, __m128 Y, __m128 Z",
@@ -455,7 +477,10 @@ pub fn helper(name: &str) -> Option<String> {
             "r[i] = (x[i] & y[i]) | (~x[i] & z[i]);",
         ),
         "dup" | "mov" if mid == ["n"] => format!(
-            "static __inline __m128 {f}(int64_t v) {{ {ty} r[16 / sizeof({ty})] = {{0}}; for (int i = 0; i < {n}; i++) r[i] = ({ty})v; return __vmk(r, {}); }}\n#define {name}(v) {f}(v)",
+            // (A `float` as itself: `vmov_n_f32(0.5f)` had set zeros. Change
+            // 1050.)
+            "static __inline __m128 {f}({} v) {{ {ty} r[16 / sizeof({ty})] = {{0}}; for (int i = 0; i < {n}; i++) r[i] = ({ty})v; return __vmk(r, {}); }}\n#define {name}(v) {f}(v)",
+            if float { ty.as_str() } else { "int64_t" },
             full / 8
         ),
         "dup" if mid == ["laneq"] || mid == ["lane"] => {
@@ -498,6 +523,18 @@ pub fn helper(name: &str) -> Option<String> {
             let (wide, _) = resized(t, bits * 2)?;
             format!(
                 "static __inline uint64_t {f}(__m128 X) {{ {ty} x[16 / sizeof({ty})]; __vcp(x, &X, 16); {wide} a = 0; for (int i = 0; i < {n}; i++) a += x[i]; return a; }}\n#define {name}(v) {f}(__nv(v))"
+            )
+        }
+        // (`vcvtq_n_f32_s32(v, 31)`: fixed point, 31 bits after the point.
+        // Change 1047.)
+        "cvt" if mid.first() == Some(&"n") => {
+            let (to, _) = elem(mid.get(1)?)?;
+            let to_float = mid.get(1)?.starts_with('f');
+            let scale = if to_float { "/" } else { "*" };
+            format!(
+                "static __inline __m128 {f}(__m128 X, int k) {{ {ty} x[16 / sizeof({ty})]; {to} r[16 / sizeof({to})] = {{0}}; double d = 1; __vcp(x, &X, 16); while (k-- > 0) d *= 2; for (int i = 0; i < {n}; i++) r[i] = ({to})(({float_to})x[i] {scale} d); return __vmk(r, {}); }}\n#define {name}(v, k) {f}(__nv(v), k)",
+                full / 8,
+                float_to = if to_float { to.as_str() } else { "double" },
             )
         }
         "cvt" => {
@@ -1988,6 +2025,7 @@ int main(void) {
             "_mm_cvtepi32_ps",
             "_mm_cvtps_pd",
             "_mm_cvtps_epi32",
+            "_mm_cvtpd_epi32",
             "_mm_cvtepu8_epi32",
             "_mm_bslli_si128",
             "_mm_bsrli_si128",
@@ -2135,6 +2173,8 @@ int main(void) {
             "vminvq_u8",
             "vaddlvq_u8",
             "vcvtq_f32_s32",
+            "vcvtq_n_f32_s32",
+            "vcvt_n_s32_f32",
             "vld1q_u8",
             "vld2q_u8",
             "vld3q_u16",

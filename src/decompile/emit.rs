@@ -402,10 +402,10 @@ pub fn member_ident(n: &str) -> String {
 /// is `Name_7` in slot 7. Change 850.
 fn vtable_structs(texts: &[String], env: &TypeEnv, odd: &Renames) -> VtableStructs {
     use super::print::VSLOT_MARK;
-    // A call: (class, slot, the member type's convention and parameters,
+    // A call: (class, slot, the member type's result, convention and parameters,
     // the method's name, its name as a const method's or none), and where
     // the vtable pointer's text is.
-    type Key = (String, i64, String, String, String, String);
+    type Key = (String, i64, (String, String), String, String, String);
     struct Call {
         key: Key,
         vp: (usize, usize),
@@ -417,7 +417,8 @@ fn vtable_structs(texts: &[String], env: &TypeEnv, odd: &Renames) -> VtableStruc
         let mut it = t[body..close].split('|');
         let class = it.next()?.to_string();
         let slot: i64 = it.next()?.parse().ok()?;
-        let conv = it.next()?.to_string();
+        let ret = it.next()?.to_string();
+        let conv = (ret, it.next()?.to_string());
         let params = it.next()?.to_string();
         let alt = it.next()?.to_string();
         let len: usize = it.next()?.parse().ok()?;
@@ -469,7 +470,7 @@ fn vtable_structs(texts: &[String], env: &TypeEnv, odd: &Renames) -> VtableStruc
     let mut used: HashMap<String, HashSet<String>> = HashMap::default();
     let mut by_slot: HashMap<(String, i64), usize> = HashMap::default();
     for k in &seen {
-        let (class, slot, conv, params, method, alt) = k;
+        let (class, slot, (ret, conv), params, method, alt) = k;
         let taken = used.entry(class.clone()).or_default();
         let nth = by_slot.entry((class.clone(), *slot)).or_insert(0);
         *nth += 1;
@@ -485,7 +486,9 @@ fn vtable_structs(texts: &[String], env: &TypeEnv, odd: &Renames) -> VtableStruc
         taken.insert(n.clone());
         names.insert(k.clone(), n.clone());
         let decl = if params.is_empty() && conv.is_empty() {
-            format!("int64_t (*{n})()")
+            // (A struct as the types name it.)
+            let ret = c_words(&sanitize(ret, odd));
+            format!("{} (*{n})()", if ret.is_empty() { "int64_t" } else { &ret })
         } else {
             let conv = if conv.is_empty() { String::new() } else { format!("{conv} ") };
             format!("int64_t ({conv}*{n})({params})")
@@ -611,7 +614,9 @@ fn sanitize(text: &str, odd: &Renames) -> String {
 /// reads through. Known by the keyword before them. Change 1012,
 /// `KIRE_DECLARED_NAMES_KEPT`.
 fn declared_names(text: &str) -> std::borrow::Cow<'_, str> {
-    const WORDS: [&str; 4] = ["struct ", "class ", "union ", "enum "];
+    // (And what a catch clause names, `catch (std::invalid_argument)`, a
+    // library's: it had made `std` a type. Change 1016.)
+    const WORDS: [&str; 5] = ["struct ", "class ", "union ", "enum ", "} catch ("];
     if !text.contains("::") || !WORDS.iter().any(|w| text.contains(w)) || crate::switches::on("KIRE_DECLARED_NAMES_KEPT") {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -886,13 +891,29 @@ fn no_refs(decl: &str) -> String {
 /// space and a name; between two values there is a space before it. Change
 /// 1010, `KIRE_LOCAL_REFERENCES_KEPT`.
 fn local_refs(body: &str) -> String {
-    if !body.contains("& ") || crate::switches::on("KIRE_LOCAL_REFERENCES_KEPT") {
+    if !body.contains('&') || crate::switches::on("KIRE_LOCAL_REFERENCES_KEPT") {
         return body.to_string();
     }
     let mut out = String::with_capacity(body.len());
     for l in body.split_inclusive('\n') {
         let t = l.trim_start();
         let declares = t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !t.starts_with("return");
+        // (A pointer to a function taking some, `void (*f)(void*, const
+        // Slice&);`: LevelDB's `Table::InternalGet`. Change 1042.)
+        if declares
+            && let Some((d, rest)) = l.split_once(';')
+            && d.contains(" (*")
+            && d.ends_with(')')
+            && d.contains('&')
+            && !d.contains(['=', '"'])
+        {
+            out.push_str(&no_refs(d));
+            out.push(';');
+            out.push_str(rest);
+            continue;
+        }
+        // (`struct Node* & child`, a reference to a pointer. Change 1016.)
+        let l = &*if declares && l.contains("* & ") { std::borrow::Cow::Owned(l.replacen("* & ", "*& ", 1)) } else { std::borrow::Cow::Borrowed(l) };
         match l.find("& ").filter(|&i| {
             declares
                 // (`T&& x` too, but not `a && b`.)
@@ -1568,7 +1589,15 @@ fn parse_function(text: &str) -> Option<Func> {
         let named = fn_ptr_name(&words_of).or_else(|| ts[..end].iter().rposition(|t| t.k == K::Ident));
         if let Some(n) = named {
             locals.insert(ts[n].t.to_string());
-            let words: Vec<&str> = ts[..n].iter().map(|t| t.t).collect();
+            // (A function pointer's parameters name types too, `void
+            // (*x8)(VkCommandBuffer_T*, VkBuffer_T**)`: a type only they
+            // use was declared a variable, SDL3's `VULKAN_...` since 1032.
+            // Change 1047.)
+            let words: Vec<&str> = if fn_ptr {
+                ts.iter().enumerate().filter(|&(i, t)| i != n && t.t != ";").map(|(_, t)| t.t).collect()
+            } else {
+                ts[..n].iter().map(|t| t.t).collect()
+            };
             type_words(&words.join(" "), &mut types);
         }
     }
@@ -1741,7 +1770,17 @@ fn types_c(
         if let Some(t) = env.typedefs.get(&n) {
             type_words(&t.declare(""), &mut more);
         }
-        if let Some(r) = env.records.get(&n) {
+        // (By its tag too, `struct std__locale` of a typedef, the record under
+        // its bare name: a class one build only declares, laid out as
+        // another build in the project has it, whose members' types weren't
+        // declared: `unknown type name 'std__locale___Impl'`, 135 of the 148
+        // functions of clang's Catch2 beside gcc's that didn't compile.
+        // Change 1018, `KIRE_TAGGED_MEMBERS_UNDECLARED`.)
+        let bare = ["struct ", "union ", "class "]
+            .iter()
+            .find_map(|k| n.strip_prefix(k))
+            .filter(|_| !crate::switches::on("KIRE_TAGGED_MEMBERS_UNDECLARED"));
+        if let Some(r) = env.records.get(&n).or_else(|| env.records.get(bare?)) {
             for f in &r.fields {
                 type_words(&f.ty.declare(""), &mut more);
             }
@@ -2599,7 +2638,28 @@ static inline int __fpcr_rmode(uint64_t c) { int r = (int)(c >> 22) & 3; return 
 /* with a product below 2^-960. */\n\
 static inline double __ro_add(double x, double y) { double s = x + y, bb = s - x, e = (x - (s - bb)) + (y - bb); if (e != 0.0) { union { double d; uint64_t u; } v; v.d = s; if (!(v.u & 1)) { if ((e > 0.0) == (s > 0.0)) v.u++; else v.u--; } s = v.d; } return s; }\n\
 static inline double __fused_madd(double a, double b, double c) { double p = a * b; double ap = a < 0 ? -a : a, bp = b < 0 ? -b : b, pp = p < 0 ? -p : p, cp = c < 0 ? -c : c; if (!(ap < 1e299 && bp < 1e299 && pp < 1e306 && cp < 1e306) || pp < 1.0e-289 || ap == 0.0 || bp == 0.0) { if (cp > 1.7976931348623157e308 && ap <= 1.7976931348623157e308 && bp <= 1.7976931348623157e308) return c; return p + c; } double t = 134217729.0 * a, ah = t - (t - a), al = a - ah; t = 134217729.0 * b; double bh = t - (t - b), bl = b - bh; double pl = ((ah * bh - p) + ah * bl + al * bh) + al * bl; double uh = c + p, bb = uh - c, ul = (c - (uh - bb)) + (p - bb); return uh + __ro_add(ul, pl); }\n\
+#if defined(__GNUC__) && defined(__SSE__)\n\
+typedef float __ss4 __attribute__((vector_size(16)));\n\
+static inline float __rsqrtss(float x) { __ss4 v = { x, 0, 0, 0 }; v = __builtin_ia32_rsqrtss(v); return v[0]; }\n\
+static inline float __rcpss(float x) { __ss4 v = { x, 0, 0, 0 }; v = __builtin_ia32_rcpss(v); return v[0]; }\n\
+#else\n\
+static inline float __rsqrtss(float x) { extern double sqrt(double); return (float)(1.0 / sqrt((double)x)); }\n\
+static inline float __rcpss(float x) { return 1.0f / x; }\n\
+#endif\n\
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))\n\
+#define __fused_madd(a, b, c) __builtin_fma((a), (b), (c))\n\
+#define __fused_maddf(a, b, c) __builtin_fmaf((a), (b), (c))\n\
+#else\n\
 static inline float __fused_maddf(float a, float b, float c) { return (float)__ro_add((double)a * (double)b, (double)c); }\n\
+#endif\n\
+#if defined(_MSC_VER) && !defined(__clang__)\n\
+#include <stdarg.h>\n\
+#ifndef __builtin_va_list\n\
+typedef va_list __builtin_va_list;\n\
+#endif\n\
+#else\n\
+#define va_start(args, last) __builtin_va_start(*(__builtin_va_list*)&(args), last)\n\
+#endif\n\
 typedef struct { uint64_t lo, hi; } __pair128;\n\
 static inline __pair128 __pair128_make(uint64_t lo, uint64_t hi) { __pair128 p; p.lo = lo; p.hi = hi; return p; }\n\
 static inline __pair128 __pair128_id(__pair128 p) { return p; }\n\
@@ -3219,6 +3279,9 @@ const DEFINED: &[&str] = &[
     "__ro_add",
     "__fused_madd",
     "__fused_maddf",
+    "__rsqrtss",
+    "__rcpss",
+    "va_start",
     "__pair128",
     "__pair128_make",
     "__pair128_id",
@@ -3671,6 +3734,10 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                             "__m256"
                         }
                     ),
+                    // (Two results read: the type they come in. Declared
+                    // `int64_t`, the second was the sign of the first.
+                    // Change 1021, `KIRE_PAIR_CALLEES_AS_ONE`.)
+                    _ if let Some(t) = pair_given(&funcs, c) => format!("{t} {cv}{c}({ps});"),
                     _ if let Some(t) = (names.float_ret)(c) => format!("{t} {cv}{c}({ps});"),
                     // (A Windows API function's result is eax: `!= 0` on
                     // an `int64_t` would read edx too, which it leaves as
@@ -3982,6 +4049,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     for f in &funcs {
         let _ = writeln!(out, "{};", no_refs(&with_conv(&f.signature, &f.name)));
     }
+    let pairs: Vec<&String> = protos.iter().filter(|(c, d)| d.contains(&format!("__pair128 {c}("))).map(|p| p.0).collect();
     for f in &funcs {
         let text = match f.text.split_once('\n') {
             Some((sig, rest)) => format!("{}\n{rest}", no_refs(&with_conv(sig, &f.name))),
@@ -3991,6 +4059,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
             .iter()
             .filter(|g| !f.locals.contains(*g))
             .fold(text, |t, g| index_as_bytes(&t, g));
+        let text = pairs.iter().fold(text, |t, c| pair_as_given(t, c));
         let head = if f.head.is_empty() {
             String::new()
         } else {
@@ -4161,6 +4230,11 @@ fn cpp_catch_namespaces(mut out: String, env: &TypeEnv) -> String {
             );
             out.replace_range(td_pos..td_pos + td.len(), &replacement);
         }
+
+        // (Not `struct std__exception` then, a name `using` gives: change
+        // 1016.)
+        out = out.replace(&format!("\nstruct {san};\n"), "\n");
+        out = out.replace(&format!("struct {san}*"), &format!("{san}*"));
 
         // Restore the real C++ qualified name in `catch (...)` clauses.
         for suffix in [" ", "&", "*", ")"] {
@@ -4440,6 +4514,62 @@ fn blank_literals(t: &str) -> String {
 
 /// How many arguments each call to `c` in the functions' text passes
 /// (`c(a, f(b, c), "x,y")`: 3).
+/// The type a call of `c` is taken in where its two results are taken
+/// apart (`print::pair_type`): `{ unsigned __int128 pair_ = f(x); ... }`.
+fn pair_given(funcs: &[Func], c: &str) -> Option<&'static str> {
+    if crate::switches::on("KIRE_PAIR_CALLEES_AS_ONE") {
+        return None;
+    }
+    ["unsigned __int128", "_Complex double"]
+        .into_iter()
+        .find(|t| funcs.iter().any(|f| f.text.contains(&format!("{{ {t} pair_ = {c}("))))
+        // (Windows on ARM64: `print::PAIR_STRUCT`. Change 1023.)
+        .or_else(|| funcs.iter().any(|f| f.text.contains(&format!("pair_ = __pair128_of({c}("))).then_some("__pair128"))
+}
+
+/// `__pair128_of(f(x))` as `f(x)`, for an `f` declared to give the pair:
+/// the macro is for a callee that may give a number, and C++, which an
+/// older MSVC compiles the unit as, has no `_Generic`. Change 1023.
+fn pair_as_given(text: String, c: &str) -> String {
+    let what = format!("__pair128_of({c}(");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(&what) {
+        out.push_str(&rest[..i]);
+        let from = &rest[i + "__pair128_of(".len()..];
+        let (mut depth, mut quote, mut skip, mut end) = (1, None, false, None);
+        for (k, ch) in from.char_indices() {
+            match (quote, ch) {
+                _ if skip => skip = false,
+                (Some(_), '\\') => skip = true,
+                (Some(q), _) => {
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                (None, '"' | '\'') => quote = Some(ch),
+                (None, '(') => depth += 1,
+                (None, ')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            out.push_str("__pair128_of(");
+            rest = from;
+            continue;
+        };
+        out.push_str(&from[..end]);
+        rest = &from[end + 1..];
+    }
+    out + rest
+}
+
 fn call_arg_counts(funcs: &[Func], c: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let ident = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
@@ -4782,7 +4912,7 @@ mod tests {
     fn vtable_structs_from_the_calls() {
         let m = super::super::print::VSLOT_MARK;
         let texts = vec![format!(
-            "// f at 0x10\nint32_t f(struct shape* a1, int32_t a2)\n{{\n    int32_t r;\n\n    r = {m}struct shape|2|__fastcall|void*, int32_t, int32_t||8*/a1->vptr->area(a1, 0, a2);\n    r += {m}struct shape|1||||8*/a1->vptr->area(a1);\n    r += {m}struct shape|1||||8*/a1->vptr->area(a1);\n    r += {m}struct shape|4|||area_const|8*/a1->vptr->area(a1);\n    r += {m}struct shape|4|__stdcall|void*||8*/a1->vptr->area(a1);\n    return r;\n}}\n"
+            "// f at 0x10\nint32_t f(struct shape* a1, int32_t a2)\n{{\n    int32_t r;\n\n    r = {m}struct shape|2||__fastcall|void*, int32_t, int32_t||8*/a1->vptr->area(a1, 0, a2);\n    r += {m}struct shape|1|||||8*/a1->vptr->area(a1);\n    r += {m}struct shape|1|||||8*/a1->vptr->area(a1);\n    r += {m}struct shape|4||||area_const|8*/a1->vptr->area(a1);\n    r += {m}struct shape|4||__stdcall|void*||8*/a1->vptr->area(a1);\n    return r;\n}}\n"
         )];
         let mut env = TypeEnv::default();
         let (mine, _) = super::super::ctypes::parse_header(
@@ -4955,6 +5085,15 @@ void* f(void)
     }
 
     #[test]
+    fn a_pair_from_a_callee_declared_with_it() {
+        let t = "{ __pair128 pair_ = __pair128_of(f(g(1), \")\")); a = pair_.lo; } __pair128_of(h(2))";
+        assert_eq!(
+            pair_as_given(t.into(), "f"),
+            "{ __pair128 pair_ = f(g(1), \")\"); a = pair_.lo; } __pair128_of(h(2))"
+        );
+    }
+
+    #[test]
     fn a_function_pointer_parameters_name_is_no_type() {
         // (Change 652: `enumerator` a parameter in one function, a global
         // another reads, not `typedef struct enumerator enumerator;`.)
@@ -5040,6 +5179,7 @@ int64_t g(void)
             "void f(struct YAML___Indent* a, struct b* c, class n__T_int_x__y d);"
         );
         assert_eq!(super::declared_names("struct a { A::b c; }"), "struct a { A::b c; }");
+        assert_eq!(super::declared_names("} catch (std::out_of_range) {"), "} catch (std__out_of_range) {");
         assert_eq!(ident("X::~X"), "X__dtor_X");
         assert_eq!(ident("f.isra.0"), "f_isra_0");
         // `operator delete[]` and `operator delete` stay two functions.

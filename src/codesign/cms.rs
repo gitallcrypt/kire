@@ -361,3 +361,145 @@ pub fn check(s: &mut Signer, certs: &[Cert], content_digest: Option<&[u8]>) {
         s.valid = ecdsa_verify(*curve, pb, &s.signature, &digest);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 0x80 {
+            out.push(val.len() as u8);
+        } else if val.len() < 0x100 {
+            out.push(0x81);
+            out.push(val.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((val.len() >> 8) as u8);
+            out.push((val.len() & 0xff) as u8);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn rdn_cn(cn: &str) -> Vec<u8> {
+        // OID 2.5.4.3 (CN)
+        let oid = tlv(0x06, &[0x55, 0x04, 0x03]);
+        let val = tlv(0x0c, cn.as_bytes());
+        let mut atv_inner = Vec::new();
+        atv_inner.extend_from_slice(&oid);
+        atv_inner.extend_from_slice(&val);
+        let atv = tlv(der::SEQUENCE, &atv_inner);
+        let rdn = tlv(der::SET, &atv);
+        tlv(der::SEQUENCE, &rdn)
+    }
+
+    fn synthetic_x509_cert(cn: &str, ec: bool) -> Vec<u8> {
+        let ver = tlv(0xa0, &tlv(0x02, &[2]));
+        let serial = tlv(0x02, &[0x01, 0x23, 0x45]);
+        // sha256WithRSAEncryption: 1.2.840.113549.1.1.11
+        let sig_alg_oid = tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]);
+        let sig_alg = tlv(der::SEQUENCE, &sig_alg_oid);
+        let issuer = rdn_cn("Test Root CA");
+        let subject = rdn_cn(cn);
+        let mut val_body = Vec::new();
+        val_body.extend_from_slice(&tlv(0x17, b"260101000000Z"));
+        val_body.extend_from_slice(&tlv(0x17, b"271231235959Z"));
+        let validity = tlv(der::SEQUENCE, &val_body);
+
+        let spki = if ec {
+            // id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
+            let mut ka = Vec::new();
+            ka.extend_from_slice(&tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]));
+            ka.extend_from_slice(&tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]));
+            let mut sp = Vec::new();
+            sp.extend_from_slice(&tlv(der::SEQUENCE, &ka));
+            let mut bits = vec![0x00, 0x04];
+            bits.extend_from_slice(&[0x11u8; 64]);
+            sp.extend_from_slice(&tlv(0x03, &bits));
+            tlv(der::SEQUENCE, &sp)
+        } else {
+            // rsaEncryption (1.2.840.113549.1.1.1)
+            let ka = tlv(der::SEQUENCE, &tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]));
+            let mut pub_seq_body = Vec::new();
+            let mut modulus = vec![0x00];
+            modulus.extend_from_slice(&[0xab; 128]); // 1024-bit modulus
+            pub_seq_body.extend_from_slice(&tlv(0x02, &modulus));
+            pub_seq_body.extend_from_slice(&tlv(0x02, &[0x01, 0x00, 0x01]));
+            let mut bits = vec![0x00];
+            bits.extend_from_slice(&tlv(der::SEQUENCE, &pub_seq_body));
+            let mut sp = Vec::new();
+            sp.extend_from_slice(&ka);
+            sp.extend_from_slice(&tlv(0x03, &bits));
+            tlv(der::SEQUENCE, &sp)
+        };
+
+        let mut tbs_body = Vec::new();
+        for part in [&ver, &serial, &sig_alg, &issuer, &validity, &subject, &spki] {
+            tbs_body.extend_from_slice(part);
+        }
+        let tbs = tlv(der::SEQUENCE, &tbs_body);
+        let sig_bits = tlv(0x03, &[0x00, 0xde, 0xad, 0xbe, 0xef]);
+
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&sig_alg);
+        cert_body.extend_from_slice(&sig_bits);
+        tlv(der::SEQUENCE, &cert_body)
+    }
+
+    #[test]
+    fn parses_synthetic_rsa_and_ec_x509_certificates() {
+        let rsa_raw = synthetic_x509_cert("Kire Signer", false);
+        let c = cert(&rsa_raw).expect("parse RSA cert");
+        assert_eq!(c.subject, "CN=Kire Signer");
+        assert_eq!(c.issuer, "CN=Test Root CA");
+        assert_eq!(c.serial, "012345");
+        assert_eq!(c.not_before, "2026-01-01 00:00:00 UTC");
+        assert_eq!(c.not_after, "2027-12-31 23:59:59 UTC");
+        assert_eq!(c.key, "RSA 1024");
+        assert!(c.rsa.is_some());
+
+        let ec_raw = synthetic_x509_cert("EC Signer", true);
+        let c2 = cert(&ec_raw).expect("parse EC cert");
+        assert_eq!(c2.key, "EC P-256");
+        assert!(c2.ec.is_some());
+    }
+
+    #[test]
+    fn parses_synthetic_cms_signed_data_and_rejects_malformed() {
+        // ContentInfo { signedData OID, [0] EXPLICIT SignedData }
+        let cert_bytes = synthetic_x509_cert("App Dev", false);
+        let version = tlv(0x02, &[1]);
+        let digest_algs = tlv(der::SET, &[]);
+        // encapContentInfo: id-data (1.2.840.113549.1.7.1) + [0] OCTET STRING "hello"
+        let mut encap_body = Vec::new();
+        encap_body.extend_from_slice(&tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01]));
+        encap_body.extend_from_slice(&tlv(0xa0, &tlv(der::OCTET_STRING, b"hello")));
+        let encap = tlv(der::SEQUENCE, &encap_body);
+        let certs_wrap = tlv(0xa0, &cert_bytes);
+        let signer_infos = tlv(der::SET, &[]);
+
+        let mut sd_body = Vec::new();
+        for p in [&version, &digest_algs, &encap, &certs_wrap, &signer_infos] {
+            sd_body.extend_from_slice(p);
+        }
+        let sd = tlv(der::SEQUENCE, &sd_body);
+
+        let mut ci_body = Vec::new();
+        ci_body.extend_from_slice(&tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]));
+        ci_body.extend_from_slice(&tlv(0xa0, &sd));
+        let ci = tlv(der::SEQUENCE, &ci_body);
+
+        let parsed = signed(&ci).expect("parse SignedData");
+        assert_eq!(parsed.content_type, "1.2.840.113549.1.7.1");
+        assert_eq!(parsed.content_value.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(parsed.certs.len(), 1);
+        assert_eq!(parsed.certs[0].subject, "CN=App Dev");
+
+        // Truncated/wrong OID must return None cleanly
+        assert!(signed(&[]).is_none());
+        assert!(signed(&ci[..ci.len() / 2]).is_none());
+        assert!(cert(&cert_bytes[..10]).is_none());
+    }
+}

@@ -4,8 +4,6 @@
 //! (`#Strings`, `#US`, `#Blob`, `#GUID`), and metadata tables (`#~`/`#-`)
 //! directly from PE files with zero external .NET dependencies.
 
-#![allow(dead_code)]
-
 pub mod bundle;
 pub mod cil;
 pub mod decompile;

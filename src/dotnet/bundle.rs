@@ -47,10 +47,11 @@ pub fn parse_bundle(data: &[u8]) -> Option<Bundle> {
         return None;
     }
     let hdr_off = i64::from_le_bytes(data[sig_pos - 8..sig_pos].try_into().ok()?);
-    if hdr_off <= 0 || (hdr_off as usize) + 12 > data.len() {
+    let hdr_off = usize::try_from(hdr_off).ok()?;
+    if hdr_off == 0 || hdr_off.checked_add(12).is_none_or(|e| e > data.len()) {
         return None;
     }
-    let mut pos = hdr_off as usize;
+    let mut pos = hdr_off;
     let major = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
     let minor = u32::from_le_bytes(data.get(pos + 4..pos + 8)?.try_into().ok()?);
     let file_count = i32::from_le_bytes(data.get(pos + 8..pos + 12)?.try_into().ok()?);
@@ -69,16 +70,22 @@ pub fn parse_bundle(data: &[u8]) -> Option<Bundle> {
 
     let mut entries = Vec::with_capacity((file_count as usize).min(1024));
     for _ in 0..file_count {
-        let offset = i64::from_le_bytes(data.get(pos..pos + 8)?.try_into().ok()?) as u64;
-        let size = i64::from_le_bytes(data.get(pos + 8..pos + 16)?.try_into().ok()?) as u64;
+        let raw_off = i64::from_le_bytes(data.get(pos..pos + 8)?.try_into().ok()?);
+        let raw_size = i64::from_le_bytes(data.get(pos + 8..pos + 16)?.try_into().ok()?);
         pos += 16;
-        let compressed_size = if major >= 6 {
-            let cs = i64::from_le_bytes(data.get(pos..pos + 8)?.try_into().ok()?) as u64;
+        let raw_comp = if major >= 6 {
+            let cs = i64::from_le_bytes(data.get(pos..pos + 8)?.try_into().ok()?);
             pos += 8;
             cs
         } else {
             0
         };
+        if raw_off < 0 || raw_size < 0 || raw_comp < 0 {
+            return None;
+        }
+        let offset = raw_off as u64;
+        let size = raw_size as u64;
+        let compressed_size = raw_comp as u64;
         let file_type = *data.get(pos)?;
         pos += 1;
         let relative_path = read_7bit_string(data, &mut pos)?;
@@ -101,16 +108,24 @@ pub fn parse_bundle(data: &[u8]) -> Option<Bundle> {
 
 /// Extract the raw (decompressed if needed) bytes of a `BundleEntry` from `data`.
 pub fn extract_entry(data: &[u8], entry: &BundleEntry) -> Option<Vec<u8>> {
-    let start = entry.offset as usize;
+    let most = crate::util::limits::BUNDLE_ENTRY.bytes();
+    let start = usize::try_from(entry.offset).ok()?;
     if entry.compressed_size > 0 {
-        let end = start.checked_add(entry.compressed_size as usize)?;
+        let comp_len = usize::try_from(entry.compressed_size).ok()?;
+        let end = start.checked_add(comp_len)?;
         let raw = data.get(start..end)?;
-        let mut dec = flate2::read::ZlibDecoder::new(raw);
-        let mut out = Vec::with_capacity(entry.size as usize);
-        dec.read_to_end(&mut out).ok()?;
+        let dec = flate2::read::ZlibDecoder::new(raw);
+        let cap = usize::try_from(entry.size).unwrap_or(0).min(1 << 20);
+        let mut out = Vec::with_capacity(cap);
+        dec.take(most as u64 + 1).read_to_end(&mut out).ok()?;
+        if out.len() > most {
+            crate::util::left_out::note(&entry.relative_path, &crate::util::limits::BUNDLE_ENTRY.over());
+            return None;
+        }
         Some(out)
     } else {
-        let end = start.checked_add(entry.size as usize)?;
+        let size = usize::try_from(entry.size).ok()?;
+        let end = start.checked_add(size)?;
         Some(data.get(start..end)?.to_vec())
     }
 }
@@ -134,4 +149,18 @@ fn read_7bit_string(data: &[u8], pos: &mut usize) -> Option<String> {
     let s = std::str::from_utf8(data.get(*pos..end)?).ok()?.to_string();
     *pos = end;
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_overflowing_header_offset() {
+        let mut data = vec![0u8; 80];
+        // Place i64::MAX right before BUNDLE_SIG
+        data[8..16].copy_from_slice(&i64::MAX.to_le_bytes());
+        data[16..48].copy_from_slice(&BUNDLE_SIG);
+        assert!(parse_bundle(&data).is_none());
+    }
 }

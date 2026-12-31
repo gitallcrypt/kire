@@ -119,6 +119,11 @@ pub fn discover(code: &[u8], start: u64, ctx: &Ctx, roots: &[u64], fill: bool) -
         .filter(|&r| inside(r) && r % 4 == 0)
         .collect();
     let mut tried: BTreeSet<u64> = BTreeSet::new();
+    // (The words of literal pools the code reads: data, however they
+    // decode. Microsoft's compiler keeps pi after the function,
+    // `44 2d 18 54` its low word: `bc.hi`. Change 1058.)
+    let pools = !crate::switches::on("KIRE_ARM64_POOLS_AS_CODE");
+    let mut pool: BTreeSet<u64> = BTreeSet::new();
     loop {
         while let Some(mut pc) = work.pop() {
             loop {
@@ -132,6 +137,9 @@ pub fn discover(code: &[u8], start: u64, ctx: &Ctx, roots: &[u64], fill: bool) -
                     break;
                 }
                 d.insns.insert(pc, ins);
+                if pools && let Some((t, n)) = pool_read(&ins, pc) {
+                    pool.extend((0..n).step_by(4).map(|k| t.wrapping_add(k)));
+                }
                 if noreturn_call(&ins, pc, ctx) {
                     break;
                 }
@@ -177,7 +185,7 @@ pub fn discover(code: &[u8], start: u64, ctx: &Ctx, roots: &[u64], fill: bool) -
             }
             continue;
         }
-        if fill && let Some(r) = gap_root(&d, code, start, &tried) {
+        if fill && let Some(r) = gap_root(&d, code, start, &tried, &pool) {
             tried.insert(r);
             d.leaders.insert(r);
             work.push(r);
@@ -188,9 +196,33 @@ pub fn discover(code: &[u8], start: u64, ctx: &Ctx, roots: &[u64], fill: bool) -
     d
 }
 
+/// Where a load from a literal pool (`ldr d0, 0x18006f958`) reads, and how
+/// many bytes.
+fn pool_read(ins: &Instruction, pc: u64) -> Option<(u64, u64)> {
+    if !matches!(ins.opcode, Opcode::LDR | Opcode::LDRSW) {
+        return None;
+    }
+    let Operand::PCOffset(off) = ins.operands[1] else {
+        return None;
+    };
+    let n = match ins.operands[0] {
+        Operand::Register(SizeCode::X, _) if ins.opcode == Opcode::LDR => 8,
+        Operand::SIMDRegister(SIMDSizeCode::D, _) => 8,
+        Operand::SIMDRegister(SIMDSizeCode::Q, _) => 16,
+        _ => 4,
+    };
+    Some((pc.wrapping_add(off as u64), n))
+}
+
 /// The first instruction in the function's range that nothing reached
 /// (padding and jump tables aside), not tried before.
-fn gap_root(d: &Decoded, code: &[u8], start: u64, tried: &BTreeSet<u64>) -> Option<u64> {
+fn gap_root(
+    d: &Decoded,
+    code: &[u8],
+    start: u64,
+    tried: &BTreeSet<u64>,
+    pool: &BTreeSet<u64>,
+) -> Option<u64> {
     let end = start + (code.len() as u64 & !3);
     let mut p = start;
     while p < end {
@@ -204,7 +236,7 @@ fn gap_root(d: &Decoded, code: &[u8], start: u64, tried: &BTreeSet<u64>) -> Opti
         }
         let off = (p - start) as usize;
         let w = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
-        if w == 0 || w == 0xd503_201f || tried.contains(&p) {
+        if w == 0 || w == 0xd503_201f || tried.contains(&p) || pool.contains(&p) {
             p += 4;
             continue;
         }
@@ -302,6 +334,63 @@ fn jump_table(
             _ => count,
         };
     }
+    // The table's block after a way out, reached by branches only (`cmp w4,
+    // #0x55; b.ls L; ...; ret; L: ldrh w4, [x22, w4, uxtw #1]; ...; br
+    // x4`, GCC's `moduleCreateArgvFromUserFormat` in Redis): the bound is
+    // before the branch, and so are the registers set before the table.
+    // Change 1040, `KIRE_TABLE_BRANCHED_TO_OFF`.
+    let mut from = path.first().map_or(br, |(a, _)| *a);
+    if !crate::switches::on("KIRE_TABLE_BRANCHED_TO_OFF")
+        && d.insns
+            .get(&from.wrapping_sub(4))
+            // (Or after a call that doesn't come back, `__assert_fail`: Dear
+            // ImGui's `GetTableRect`, whose switch was then on the byte
+            // read from the table. Change 1050,
+            // `KIRE_TABLE_AFTER_CALL_OFF`.)
+            .is_none_or(|i| {
+                matches!(i.opcode, Opcode::B | Opcode::BR | Opcode::RET)
+                    || i.opcode == Opcode::BL && count.is_none() && !crate::switches::on("KIRE_TABLE_AFTER_CALL_OFF")
+            })
+    {
+        let into: Vec<(u64, Instruction)> = d
+            .insns
+            .range(start..end)
+            .filter(|(a, i)| {
+                !matches!(i.opcode, Opcode::BL) && target(i, **a) == Some(from)
+            })
+            .map(|(a, i)| (*a, *i))
+            .collect();
+        // (In range on every way in, and by the same bound.)
+        let bounds: Vec<Option<u64>> = into
+            .iter()
+            .map(|(a, i)| {
+                let more = match i.opcode {
+                    Opcode::Bcc(9) => 1, // ls
+                    Opcode::Bcc(3) => 0, // lo
+                    _ => return None,
+                };
+                for k in 1..=4 {
+                    let c = d.insns.get(&a.checked_sub(4 * k)?)?;
+                    if sets_flags(c.opcode) {
+                        return (c.opcode == Opcode::SUBS && matches!(c.operands[0], Operand::Register(_, 31)))
+                            .then(|| imm(&c.operands[2]))
+                            .flatten()
+                            .map(|n| n + more);
+                    }
+                }
+                None
+            })
+            .collect();
+        if count.is_none()
+            && let Some(&Some(n)) = bounds.first()
+            && bounds.iter().all(|b| *b == Some(n))
+        {
+            count = Some(n);
+        }
+        if let Some((a, _)) = into.first() {
+            from = *a;
+        }
+    }
     // An unsigned lower bound too, the index less it (MSVC: `cmp w8, #10;
     // b.hi; cmp w8, #5; b.lo; sub w10, w8, #5`; ARM64 Lua's `getgclist`,
     // whose table of 6 had been read as 11 and given up, a computed jump
@@ -346,11 +435,11 @@ fn jump_table(
     let mut env: HashMap<Loc, Expr> = HashMap::default();
     // Registers set to an address before the path (MSVC sets the table's
     // address once, before the loop around the switch: `adr x9, table`).
-    if let Some((first, _)) = path.first() {
+    {
         let mut seen: crate::hmap::HashSet<u16> = crate::hmap::HashSet::default();
         let before: Vec<(u64, Instruction)> = d
             .insns
-            .range(..*first)
+            .range(..from)
             .rev()
             .take(400)
             .map(|(a, i)| (*a, *i))
@@ -387,17 +476,32 @@ fn jump_table(
             if !seen.insert(*r) {
                 continue;
             }
-            // adr; or adrp then add.
+            // adr; or adrp then add. (Other instructions scheduled between
+            // the two, a store of the register's no write: `adrp x22,
+            // table; ...; stp x19, x20, [sp, #64]; add x22, x22, #0xbf8`,
+            // Lua's `luaV_execute` in Redis by GCC, whose whole `switch`
+            // was missing. Change 1040, `KIRE_TABLE_ADRP_APART_OFF`.)
+            let far = if crate::switches::on("KIRE_TABLE_ADRP_APART_OFF") { 1 } else { 24 };
+            let page = (k + 1..before.len().min(k + 1 + far)).find(|&j| {
+                let i = &before[j].1;
+                far == 1
+                    || (!matches!(i.opcode, Opcode::STR | Opcode::STP | Opcode::STRB | Opcode::STRH)
+                        && matches!(i.operands.first(),
+                            Some(Operand::Register(_, x) | Operand::RegisterOrSP(_, x)) if x == r))
+                    || matches!(i.opcode, Opcode::B | Opcode::BR | Opcode::RET)
+                    || (i.opcode == Opcode::LDP && matches!(i.operands.get(1), Some(Operand::Register(_, x)) if x == r))
+            });
             let seq: Vec<&(u64, Instruction)> = match ins.opcode {
                 Opcode::ADR => vec![&before[k]],
                 Opcode::ADD
                     if matches!(ins.operands[1], Operand::RegisterOrSP(_, x) | Operand::Register(_, x) if x == *r)
-                        && before.get(k + 1).is_some_and(|(_, p)| {
+                        && page.is_some_and(|j| {
+                            let p = &before[j].1;
                             p.opcode == Opcode::ADRP
                                 && matches!(p.operands[0], Operand::Register(_, x) if x == *r)
                         }) =>
                 {
-                    vec![&before[k + 1], &before[k]]
+                    vec![&before[page.unwrap_or(k + 1)], &before[k]]
                 }
                 _ => continue,
             };
@@ -556,6 +660,13 @@ pub struct Lifter<'a> {
     /// Whether the next `fccmp` may be lifted: none of the conditions that
     /// read its flags would read its fixed NZCV wrongly (see `fccmp_safe`).
     pub fccmp_ok: bool,
+    /// What the conditions `lo` and `mi` after it are to read where it
+    /// didn't compare (`fccmp_reads`).
+    pub fccmp_less: Option<bool>,
+    /// Multiply-adds as the one instruction they are, rounded once
+    /// (`__fused_madd`): in C that compiles and where code is run. The
+    /// readable view has `a * b + c`.
+    pub fused: bool,
 }
 
 fn width(s: SizeCode) -> u8 {
@@ -565,12 +676,27 @@ fn width(s: SizeCode) -> u8 {
     }
 }
 
+/// The place in the thread's block (x18, Windows) an address is.
+pub(super) fn teb_offset(a: &Expr) -> Option<u64> {
+    let x18 = |e: &Expr| matches!(e, Expr::Loc(Loc::Reg(18)));
+    match a {
+        a if x18(a) => Some(0),
+        Expr::Bin(BinOp::Add, b, c, _) if x18(b) => match **c {
+            Expr::Const(c, _) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl<'a> Lifter<'a> {
     pub fn new(ctx: &'a Ctx<'a>) -> Lifter<'a> {
         Lifter {
             ctx,
             flags_by: FlagsBy::Other,
             fccmp_ok: false,
+            fccmp_less: None,
+            fused: ctx.compilable.get() && !crate::switches::on("KIRE_ARM64_FMA_IN_TWO"),
         }
     }
 
@@ -684,11 +810,45 @@ impl<'a> Lifter<'a> {
         kinds.into_iter().map(|k| Stmt::new(k, pc)).collect()
     }
 
+    /// Before an `fccmp` is lifted: `next` the instructions after it.
+    pub fn look_after_fccmp(&mut self, ins: &Instruction, next: &[Instruction]) {
+        if crate::switches::on("KIRE_FCCMP_MIXED_AS_ASM") || crate::switches::on("KIRE_A64_FCMP_NAN_OFF") {
+            self.fccmp_ok = fccmp_safe(ins, next);
+            self.fccmp_less = None;
+        } else {
+            self.fccmp_less = fccmp_reads(ins, next);
+            self.fccmp_ok = self.fccmp_less.is_some();
+        }
+    }
+
     fn cond(&self, c: u8) -> Expr {
         // AArch64 condition -> x86 condition with the same meaning for
         // the operation that set the flags (after a subtraction the carry
         // means "no borrow").
         let sub = self.flags_by == FlagsBy::Sub;
+        // (A float compare's: V is unordered, `mi` and `ls` an ordered less,
+        // `hi` and `hs` greater or unordered, as 32-bit ARM's since change
+        // 611: `isnan(x)`, `fcmp d0, d0; b.vs`, was never true (MSVC's
+        // `__math_invalid`), and `a < b` was `!(a >= b)`, true for a NaN.
+        // Change 1047, `KIRE_A64_FCMP_NAN_OFF`.)
+        if self.flags_by == FlagsBy::FCmp && !crate::switches::on("KIRE_A64_FCMP_NAN_OFF") {
+            let cc = match c {
+                0 => Cc::E,
+                1 => Cc::Ne,
+                2 | 5 => Cc::Ge,
+                3 | 4 => Cc::L,
+                6 => Cc::P,
+                7 => Cc::Np,
+                8 => Cc::G,
+                9 => Cc::Le,
+                10 => Cc::Ae,
+                11 => Cc::B,
+                12 => Cc::A,
+                13 => Cc::Be,
+                _ => return Expr::Const(1, 1),
+            };
+            return Expr::Cond(cc, Box::new(Expr::Loc(Loc::Flags)));
+        }
         let cc = match c & 0xe {
             0 => Cc::E,
             2 => {
@@ -1721,6 +1881,17 @@ impl<'a> Lifter<'a> {
                 let n = self.read(&ops[1], w0)?;
                 let m = self.read(&ops[2], w0)?;
                 let a = self.read(&ops[3], w0)?;
+                if self.fused {
+                    let neg = |x: Expr| Expr::Neg(Box::new(x), w0);
+                    let (n, a) = match ins.opcode {
+                        O::FMADD => (n, a),
+                        O::FMSUB => (neg(n), a),
+                        O::FNMADD => (neg(n), neg(a)),
+                        _ => (n, neg(a)),
+                    };
+                    self.write(&ops[0], fused(n, m, a, w0), &mut out)?;
+                    return Some(out);
+                }
                 let p = Expr::bin(BinOp::FMul, n, m, w0);
                 let v = match ins.opcode {
                     O::FMADD => Expr::bin(BinOp::FAdd, a, p, w0),
@@ -1885,7 +2056,16 @@ impl<'a> Lifter<'a> {
                 {
                     a = Expr::bin(BinOp::FMul, a, Expr::FConst((1u64 << fb) as f64, from), from);
                 }
-                self.write(&ops[0], Expr::FloatToInt(Box::new(a), from, w0), &mut out)?;
+                // (Into an unsigned number, `(uint32_t)x`: as a signed one,
+                // what is past 2^31 came out as that. Change 1050,
+                // `KIRE_FCVTZU_SIGNED`.)
+                let e = if ins.opcode == O::FCVTZU && !crate::switches::on("KIRE_FCVTZU_SIGNED") {
+                    let f = if w0 == 8 { "__f2u64" } else { "__f2u32" };
+                    Expr::Call(Box::new(Callee::Named(f.into())), vec![a])
+                } else {
+                    Expr::FloatToInt(Box::new(a), from, w0)
+                };
+                self.write(&ops[0], e, &mut out)?;
             }
             // flags = cond ? fcmp(a, b) : nzcv, as `ccmp`'s (clang 21:
             // `fcmp d0, d1; fccmp d0, d2, #0, ge; b.mi` for `f >= LLONG_MIN
@@ -1903,7 +2083,14 @@ impl<'a> Lifter<'a> {
                 let nzcv = imm(&ops[2])?;
                 let cond = self.cond(c);
                 let (n, z, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 1 != 0);
-                let fixed = ((n != v) as u64) | ((z as u64) << 1) | ((n as u64) << 2) | ((v as u64) << 3);
+                // (`lt` and `gt` read the carry, `lo` and `hi` the sign,
+                // `vs` the parity: `cond`.)
+                let fixed = match self.fccmp_less {
+                    Some(less) => {
+                        ((n != v) as u64) | ((z as u64) << 1) | ((less as u64) << 2) | ((v as u64) << 4)
+                    }
+                    None => ((n != v) as u64) | ((z as u64) << 1) | ((n as u64) << 2) | ((v as u64) << 3),
+                };
                 let fixed = Expr::Flags(
                     FlagOp::Fixed,
                     Box::new(Expr::c(fixed, 1)),
@@ -1936,6 +2123,12 @@ impl<'a> Lifter<'a> {
         }
         Some(out)
     }
+}
+
+/// `a * b + c`, rounded once. Change 1064.
+fn fused(a: Expr, b: Expr, c: Expr, w: u8) -> Expr {
+    let f = if w == 4 { "__fused_maddf" } else { "__fused_madd" };
+    Expr::Call(Box::new(Callee::Named(f.into())), vec![a, b, c])
 }
 
 /// Bits of a vector element.
@@ -2158,7 +2351,13 @@ impl<'a> Lifter<'a> {
                 let w = if *sz == SIMDSizeCode::S { 4 } else { 8 };
                 let low = |r: u16| Expr::Bits(Box::new(vreg(r)), w, true);
                 let lane = call(format!("vgetq_lane_u{}", w as u32 * 8), vec![vreg(*m), Expr::c(*lane as u64, 4)]);
-                let product = Expr::bin(BinOp::FMul, low(*n), Expr::Bits(Box::new(lane), w, true), w);
+                let lane = Expr::Bits(Box::new(lane), w, true);
+                if self.fused && ins.opcode != O::FMUL {
+                    let n = if ins.opcode == O::FMLS { Expr::Neg(Box::new(low(*n)), w) } else { low(*n) };
+                    self.write(&ops[0], fused(n, lane, low(*d), w), &mut out)?;
+                    return Some(out);
+                }
+                let product = Expr::bin(BinOp::FMul, low(*n), lane, w);
                 let v = match ins.opcode {
                     O::FMUL => product,
                     O::FMLA => Expr::bin(BinOp::FAdd, low(*d), product, w),
@@ -2419,6 +2618,18 @@ impl<'a> Lifter<'a> {
                     O::FCVTZS => ('s', 'f'),
                     _ => ('u', 'f'),
                 };
+                // (Fixed point, `scvtf v16.4s, v16.4s, #31`, which divides by
+                // 2^31: SDL3's conversions of sound samples were 2^31 times
+                // as loud. Change 1047, `KIRE_VECTOR_FIXED_POINT_OFF`.)
+                if let Some(o) = ops.get(2)
+                    && !crate::switches::on("KIRE_VECTOR_FIXED_POINT_OFF")
+                    && let Some(Expr::Const(k, _)) = self.read(o, 4)
+                    && k != 0
+                {
+                    let f = format!("vcvt{}_n_{to}{bits}_{from}{bits}", if q { "q" } else { "" });
+                    assign(&ops[0], call(f, vec![arg(&ops[1])?, Expr::c(k, 4)]), &mut out)?;
+                    return Some(out);
+                }
                 let f = format!("vcvt{}_{to}{bits}_{from}{bits}", if q { "q" } else { "" });
                 assign(&ops[0], call(f, vec![arg(&ops[1])?]), &mut out)?;
                 return Some(out);
@@ -2564,6 +2775,44 @@ impl<'a> Lifter<'a> {
                         tail: false,
                         hints: Default::default(),
                     });
+                }
+                out.extend(post);
+                return Some(out);
+            }
+            // One lane of several registers, one after another in memory:
+            // `ld2 {v0.b, v1.b}[0], [x1], #2` (Microsoft's `memcpy`), as
+            // `ld1`'s of one. Change 1059, `KIRE_ARM64_LANES_AS_ASM`.
+            O::LD2 | O::LD3 | O::LD4 | O::ST2 | O::ST3 | O::ST4
+                if matches!(ops[0], Operand::SIMDRegisterGroupLane(..))
+                    && !crate::switches::on("KIRE_ARM64_LANES_AS_ASM") =>
+            {
+                let Operand::SIMDRegisterGroupLane(r, e, n, lane) = ops[0] else {
+                    return None;
+                };
+                let bits = elem_bits(e);
+                let (a, pre, post) = self.mem(&ops[1], pc)?;
+                out.extend(pre);
+                for k in 0..n as u16 {
+                    let v = (r + k) % 32;
+                    let at = Expr::bin(BinOp::Add, a.clone(), Expr::c(k as u64 * bits as u64 / 8, 8), 8);
+                    let args = vec![at, vreg(v), Expr::c(lane as u64, 4)];
+                    if matches!(ins.opcode, O::LD2 | O::LD3 | O::LD4) {
+                        out.push(StmtKind::Assign(
+                            Loc::Reg(V0 + v as u8),
+                            call(format!("vld1q_lane_u{bits}"), args),
+                        ));
+                    } else {
+                        out.push(StmtKind::Call {
+                            ret: None,
+                            ret2: None,
+                            callee: Callee::Named(format!("vst1q_lane_u{bits}")),
+                            args,
+                            clobbers: Vec::new(),
+                            arg_regs: Vec::new(),
+                            tail: false,
+                            hints: Default::default(),
+                        });
+                    }
                 }
                 out.extend(post);
                 return Some(out);
@@ -2858,23 +3107,64 @@ fn asm(ins: &Instruction) -> StmtKind {
     }
 }
 
-/// Lift the whole function to blocks.
+/// What `lo` and `mi` read after the `fccmp` `ins` where it didn't compare,
+/// `next` the instructions after it in a straight line; none if it can't be
+/// lifted. After a compare `mi` (N) and `lo` (not C) are the same thing,
+/// and one bit; the NZCV given can set them apart (`fccmpe s20, s18, #0xa,
+/// ls`: N and C both), and then the conditions up to the next instruction
+/// that sets the flags must all be of one kind. Change 1058.
+pub fn fccmp_reads(ins: &Instruction, next: &[Instruction]) -> Option<bool> {
+    let nzcv = ins.operands.get(2).and_then(imm)?;
+    let (n, c) = (nzcv & 8 != 0, nzcv & 2 != 0);
+    if n != c {
+        return Some(n);
+    }
+    let mut said = None;
+    for nx in next.iter().take(48) {
+        let cond = match nx.opcode {
+            Opcode::Bcc(cc) => Some(cc),
+            _ => nx.operands.iter().find_map(|o| match o {
+                Operand::ConditionCode(cc) => Some(*cc),
+                _ => None,
+            }),
+        };
+        let less = match cond {
+            Some(2 | 3 | 8 | 9) => Some(!c),
+            Some(4 | 5) => Some(n),
+            _ => None,
+        };
+        if less.is_some() {
+            if said.is_some_and(|s| Some(s) != less) {
+                return None;
+            }
+            said = less;
+        }
+        if sets_flags(nx).is_some()
+            || matches!(nx.opcode, Opcode::B | Opcode::BR | Opcode::RET | Opcode::BL | Opcode::BLR)
+        {
+            return Some(said.unwrap_or(n));
+        }
+    }
+    None
+}
+
 /// Whether the `fccmp` `ins` can be lifted, `next` the instructions after
 /// it in a straight line: the conditions that read its flags, up to the
 /// next instruction that sets them or leaves the straight line, are none
 /// of `hs`, `lo`, `hi`, `ls` (which, after a float compare, read the
 /// carry as not C), or its NZCV gives them the same answer (N != V is not
-/// C). Item 7.
+/// C). Item 7; before change 1058, `KIRE_FCCMP_MIXED_AS_ASM`.
 pub fn fccmp_safe(ins: &Instruction, next: &[Instruction]) -> bool {
     let Some(nzcv) = ins.operands.get(2).and_then(imm) else {
         return false;
     };
-    let (n, c, v) = (nzcv & 8 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
+    let (n, z, c, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
     if (n != v) == !c {
         return true;
     }
-    let carry_reader = |cc: u8| matches!(cc & 0xe, 2 | 8);
-    for nx in next.iter().take(16) {
+    // (With Z, `hi` never holds and `ls` always does, whatever the carry.)
+    let carry_reader = |cc: u8| cc & 0xe == 2 || (cc & 0xe == 8 && !z);
+    for nx in next.iter().take(48) {
         let cond = match nx.opcode {
             Opcode::Bcc(cc) => Some(cc),
             _ => nx.operands.iter().find_map(|o| match o {
@@ -2905,25 +3195,92 @@ pub fn fccmp_safe(ins: &Instruction, next: &[Instruction]) -> bool {
     false
 }
 
+/// What an instruction sets the flags by, if it sets them.
+fn sets_flags(ins: &Instruction) -> Option<FlagsBy> {
+    Some(match ins.opcode {
+        Opcode::SUBS | Opcode::SBCS | Opcode::CCMP | Opcode::CCMN => FlagsBy::Sub,
+        // (`cmn x0, #n`, lifted as `cmp x0, #-n`.)
+        Opcode::ADDS
+            if matches!(ins.operands[0], Operand::Register(_, 31))
+                && ins.operands.get(2).and_then(imm).is_some_and(|n| n != 0)
+                && !crate::switches::on("KIRE_ARM64_CMN_AS_CMP_OFF") =>
+        {
+            FlagsBy::Sub
+        }
+        Opcode::ADDS | Opcode::ANDS | Opcode::BICS | Opcode::ADCS => FlagsBy::Other,
+        Opcode::FCMP | Opcode::FCMPE | Opcode::FCCMP | Opcode::FCCMPE => FlagsBy::FCmp,
+        _ => return None,
+    })
+}
+
+/// Does the instruction after this one not follow it?
+fn goes_away(ins: &Instruction) -> bool {
+    matches!(ins.opcode, Opcode::B | Opcode::BR | Opcode::RET)
+}
+
+/// What set the flags as the branch at `br` leaves, `from` the branches to
+/// each address: the last instruction before it that sets them, on the way
+/// the code runs.
+fn flags_leaving(d: &Decoded, from: &HashMap<u64, u64>, br: u64) -> Option<FlagsBy> {
+    let mut at = br;
+    for _ in 0..256 {
+        let ins = d.insns.get(&at)?;
+        if let Some(by) = sets_flags(ins) {
+            return Some(by);
+        }
+        // (A call leaves them undefined.)
+        if matches!(ins.opcode, Opcode::BL | Opcode::BLR) {
+            return None;
+        }
+        at = match d.insns.get(&at.wrapping_sub(4)) {
+            Some(p) if !goes_away(p) => at - 4,
+            _ => *from.get(&at)?,
+        };
+    }
+    None
+}
+
+/// Lift the whole function to blocks.
 pub fn lift(d: &Decoded, ctx: &Ctx) -> Vec<Block> {
     let mut lifter = Lifter::new(ctx);
     let mut blocks = super::lift::Blocks::default();
     let addrs: Vec<u64> = d.insns.keys().copied().collect();
+    // (The first branch to each address.)
+    let mut from: HashMap<u64, u64> = HashMap::default();
+    for (&a, ins) in &d.insns {
+        if (ins.opcode == Opcode::B || is_branch_with_fallthrough(ins.opcode))
+            && let Some(t) = target(ins, a)
+        {
+            from.entry(t).or_insert(a);
+        }
+    }
+    let from_branch = !crate::switches::on("KIRE_FLAGS_BY_THE_CODE_BEFORE");
     for (k, &a) in addrs.iter().enumerate() {
         let ins = &d.insns[&a];
         if matches!(ins.opcode, Opcode::FCCMP | Opcode::FCCMPE) {
             let next: Vec<Instruction> = addrs
                 .iter()
                 .skip(k + 1)
-                .take(16)
+                .take(48)
                 .enumerate()
                 .take_while(|&(i, &x)| x == a + 4 * (i as u64 + 1))
                 .map(|(_, x)| d.insns[x])
                 .collect();
-            lifter.fccmp_ok = fccmp_safe(ins, &next);
+            lifter.look_after_fccmp(ins, &next);
         }
         if blocks.starts_at(a, &d.leaders) {
             blocks.start(a, true);
+            // (Code only a branch leads to: its flags are the branch's, not
+            // those of the code that happens to be before it. `cmp w4, w7;
+            // b.ne L; ...; b M; L: b.ls` had been `__unknown("hi")`, and a
+            // `b.lo` there read the carry the wrong way round after an
+            // `adds`: FreeType's `ps_unicodes_char_next`. Change 1037.)
+            if from_branch
+                && !d.insns.get(&a.wrapping_sub(4)).is_some_and(|p| !goes_away(p))
+                && let Some(by) = from.get(&a).and_then(|&br| flags_leaving(d, &from, br))
+            {
+                lifter.flags_by = by;
+            }
         }
         let stmts = if let Some(targets) = d.tables.get(&a) {
             let Operand::Register(_, r) = ins.operands[0] else {

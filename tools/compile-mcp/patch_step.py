@@ -16,6 +16,10 @@ md5 of each file the patch makes, `md5sum` format) and commitmsg-N.txt.
         copy a file a compile-server build made (its out/ folder, under the
         server's default work folder) to target/fetched/, with its sha256:
         for the cloud session to stage (fixtures built by MSVC)
+    python tools/compile-mcp/patch_step.py lost TASK
+        end a task the server still takes for running after the computer
+        restarted, where its process is another program's now: written as
+        lost in its folder, nothing stopped
 
 The tree's checksum is the md5 of `HASH  PATH` lines of `git ls-tree -r
 HEAD`, sorted by path (file modes left out: core.filemode is off here).
@@ -121,6 +125,27 @@ def fetch(args):
     print("%s: %d bytes, sha256 %s" % (dst, len(data), hashlib.sha256(data).hexdigest()))
 
 
+def lost(args):
+    if len(args) != 1 or not re.match(r"^[0-9]{8}-[0-9]{6}(-[0-9]+)?-[a-z-]+$", args[0]):
+        sys.exit("lost TASK_ID")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import json, time
+    from compile_mcp import default_work_dir, pid_alive
+    d = os.path.join(default_work_dir(), "tasks", args[0])
+    ended = os.path.join(d, "exit.json")
+    if os.path.exists(ended):
+        sys.exit("%s has ended" % args[0])
+    with open(os.path.join(d, "task.json"), encoding="utf-8") as f:
+        m = json.load(f)
+    for k in ("runner_pid", "child_pid"):
+        if pid_alive(m.get(k), m["started"]):
+            sys.exit("%s still runs (%s %s)" % (args[0], k, m[k]))
+        print("%s %s: %s" % (k, m.get(k), "another program's" if pid_alive(m.get(k)) else "gone"))
+    with open(ended, "w", encoding="utf-8") as f:
+        json.dump({"exit_code": None, "error": "lost: the computer restarted", "seconds": round(time.time() - m["started"], 1)}, f)
+    print("%s: lost" % args[0])
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -128,6 +153,9 @@ def main():
     n = sys.argv[2] if len(sys.argv) > 2 else None
     if what == "fetch":
         fetch(sys.argv[2:])
+        return
+    if what == "lost":
+        lost(sys.argv[2:])
         return
     if what not in ("tree", "lf", "diff", "incoming", "merge") and (not n or not re.match(r"^[0-9]+[a-z]?$", n)):
         sys.exit("give the change's number (243, 243b)")

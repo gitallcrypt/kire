@@ -488,35 +488,22 @@ pub fn listing_end(text: &str) -> Option<u64> {
         .max()
 }
 
+pub struct DisasmOpts<'a> {
+    pub section: &'a str,
+    pub address: u64,
+    pub size: u64,
+    pub intel: bool,
+    pub functions: &'a [(u64, String, String, bool)],
+    pub debug_file: Option<&'a str>,
+    pub source_dirs: &'a [std::path::PathBuf],
+    pub data: &'a [(u64, u64)],
+}
+
 /// `functions` (address, name, section) label the code, so calls in a
 /// stripped binary show `<sub_401000>` rather than a distant symbol.
-#[allow(clippy::too_many_arguments)]
-pub fn disassemble(
-    path: &str,
-    sha256: &str,
-    section: &str,
-    address: u64,
-    size: u64,
-    intel: bool,
-    functions: &[(u64, String, String, bool)],
-    debug_file: Option<&str>,
-    source_dirs: &[std::path::PathBuf],
-    data: &[(u64, u64)],
-) -> Result<Listing, String> {
+pub fn disassemble(path: &str, sha256: &str, opts: &DisasmOpts) -> Result<Listing, String> {
     with_binary(path, sha256, |obj, full, file| {
-        disassemble_obj(
-            obj,
-            full,
-            file,
-            section,
-            address,
-            size,
-            intel,
-            functions,
-            debug_file,
-            source_dirs,
-            data,
-        )
+        disassemble_obj(obj, full, file, opts)
     })
 }
 
@@ -529,10 +516,10 @@ pub fn with_binary<T>(
     f: impl FnOnce(&crate::model::Obj, &str, &str) -> Result<T, String>,
 ) -> Result<T, String> {
     let b = load_binary(path, sha256)?;
-    // (An AROS program laid out as its loader does: `link`; a C++ `.o` with
-    // COMDAT / multiple `.text.*` sections laid out so functions don't collide at 0.)
+    // (An AROS program laid out as its loader does: `link`; an object
+    // file as a program: `objlink::laid_out`.)
     let bytes = crate::link::linked(&b.data);
-    let bytes = crate::objlink::linked_comdat(&bytes);
+    let bytes = crate::objlink::laid_out(&bytes);
     let obj = crate::model::Obj::parse(&b.name, &bytes).map_err(|err| format!("{path}: {err}"))?;
     f(&obj, &b.full, &b.file)
 }
@@ -713,22 +700,29 @@ pub fn disassemble_code(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn disassemble_obj(
     obj: &crate::model::Obj,
     full: &str,
     file: &str,
-    section: &str,
-    address: u64,
-    size: u64,
-    intel: bool,
-    functions: &[(u64, String, String, bool)],
-    debug_file: Option<&str>,
-    source_dirs: &[std::path::PathBuf],
-    data: &[(u64, u64)],
+    opts: &DisasmOpts,
 ) -> Result<Listing, String> {
-    let prep = DisasmPrep::new(obj, full, file, functions, debug_file, source_dirs);
-    disassemble_with(obj, &prep, section, address, size, intel, data)
+    let prep = DisasmPrep::new(
+        obj,
+        full,
+        file,
+        opts.functions,
+        opts.debug_file,
+        opts.source_dirs,
+    );
+    disassemble_with(
+        obj,
+        &prep,
+        opts.section,
+        opts.address,
+        opts.size,
+        opts.intel,
+        opts.data,
+    )
 }
 
 /// What a section's disassembly needs of the whole binary: its symbols with
@@ -1642,14 +1636,16 @@ pub fn instruction_starts(conn: &Connection, id: i64) -> Result<Vec<u64>, String
     let l = disassemble(
         &path,
         &sha,
-        &section,
-        address as u64,
-        size.max(1) as u64,
-        false,
-        &[],
-        None,
-        &[],
-        &[],
+        &DisasmOpts {
+            section: &section,
+            address: address as u64,
+            size: size.max(1) as u64,
+            intel: false,
+            functions: &[],
+            debug_file: None,
+            source_dirs: &[],
+            data: &[],
+        },
     )?;
     let mut out = Vec::new();
     for line in l.text.lines() {

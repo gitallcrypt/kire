@@ -68,7 +68,7 @@ fn commas(s: &str) -> Vec<&str> {
 /// None for an array, a function pointer, `...`.
 fn type_of(decl: &str) -> Option<String> {
     let d = decl.trim();
-    if d.is_empty() || d.contains(['(', '[', '&', '.', ':']) {
+    if d.is_empty() || d.contains(['(', '[', '&', '.', ':']) || d.contains("->") {
         return None;
     }
     const WORDS: &[&str] = &["int", "char", "short", "long", "unsigned", "signed", "float", "double", "void", "bool", "__int64"];
@@ -123,8 +123,10 @@ struct Unit {
     vars: HashMap<String, String>,
     /// Typedefs of pointers.
     pointers: std::collections::HashSet<String>,
-    /// The structs' members by name: is each of that name a pointer?
+    /// The structs' members by name: is one of that name a pointer?
     members: HashMap<String, bool>,
+    /// Members that are arrays.
+    arrays: std::collections::HashSet<String>,
 }
 
 impl Unit {
@@ -144,7 +146,7 @@ impl Unit {
         let number = e.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit())
             && e.trim_start_matches('-').chars().all(|c| word(c) || c == '.');
         if number {
-            return e == "0" || !t.ends_with('*');
+            return !t.starts_with("enum ") && (e == "0" || !t.ends_with('*'));
         }
         if e.chars().all(word) {
             return self.vars.get(e).is_some_and(|v| goes(v, t));
@@ -189,6 +191,15 @@ impl Unit {
         if e.starts_with('&') && e.len() > 1 {
             return Some("&");
         }
+        // (A cast to one: `(char*)&s`, and a step from it.)
+        if e.starts_with('(')
+            && let Some(end) = close(e.as_bytes(), 0)
+            && e[1..end].ends_with('*')
+            && !e[1..end].contains('(')
+            && e[end + 1..].starts_with(|c| word(c) || c == '&')
+        {
+            return Some("&");
+        }
         if !e.chars().all(word) {
             // (A step from one, and a member: change 1012,
             // `KIRE_CPP_MEMBERS_UNCOMPARED`.)
@@ -200,10 +211,13 @@ impl Unit {
             {
                 return self.pointer(p);
             }
-            let (of, m) = e.rsplit_once("->").or_else(|| e.rsplit_once('.'))?;
+            let (of, m) = match e.rfind(['>', '.']) {
+                Some(i) if e.as_bytes()[i] == b'.' => (&e[..i], &e[i + 1..]),
+                _ => e.rsplit_once("->")?,
+            };
             return (m.chars().all(word)
                 && of.chars().all(|c| word(c) || matches!(c, '.' | '-' | '>' | '[' | ']'))
-                && self.members.get(m) == Some(&true))
+                && (self.members.get(m) == Some(&true) || !self.members.contains_key(m) && self.arrays.contains(m)))
             .then_some("->");
         }
         match self.vars.get(e) {
@@ -428,12 +442,154 @@ fn parts_of<'a>(text: &'a str, literal: &str, unit: &str) -> std::borrow::Cow<'a
     std::borrow::Cow::Owned(out)
 }
 
+/// `((union { T s_; uint64_t i_; }){ f() }).i_`, a struct as the number its
+/// register holds, as a block: C++ defines no type in a cast. Change 1016,
+/// with `KIRE_CPP_PARTS_AS_LITERAL`.
+fn unions(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("(union { ") || crate::switches::on("KIRE_CPP_PARTS_AS_LITERAL") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut from = 0;
+    while let Some(k) = text[from..].find("(union { ").map(|k| from + k) {
+        let found = (|| {
+            let ty = close(b, k)?;
+            let end = (b.get(ty + 1) == Some(&b'{')).then(|| close(b, ty + 1))??;
+            Some((ty, end, text[end + 1..].strip_prefix(".i_")?))
+        })();
+        let Some((ty, end, _)) = found else {
+            out.push_str(&text[from..k + 9]);
+            from = k + 9;
+            continue;
+        };
+        out.push_str(&text[from..k]);
+        out.push_str(&format!("({{ {} u_ = {{ {} }}; u_.i_; }})", &text[k + 1..ty], unions(text[ty + 2..end].trim())));
+        from = end + 4;
+    }
+    out.push_str(&text[from..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// A macro choosing by its argument's type, `#define __nv(x)
+/// _Generic((x), __m128: __nv_id, ..., default: __nv_i)(x)`, which C++
+/// doesn't have, as functions of one name. Change 1016,
+/// `KIRE_CPP_GENERIC_KEPT`.
+fn generics(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(" _Generic((x), ") || crate::switches::on("KIRE_CPP_GENERIC_KEPT") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 1024);
+    for l in text.split_inclusive('\n') {
+        let parts = (|| {
+            let (name, of) = l.strip_prefix("#define ")?.trim_end().strip_suffix(")(x)")?.split_once("(x) _Generic((x), ")?;
+            let to = if name.contains("256") {
+                "__m256"
+            } else if name.contains("pair128") {
+                "__pair128"
+            } else {
+                "__m128"
+            };
+            Some((name, to, of.split(", ").map(|c| c.split_once(": ")).collect::<Option<Vec<_>>>()?))
+        })();
+        let Some((name, to, cases)) = parts else {
+            out.push_str(l);
+            continue;
+        };
+        for (t, f) in cases {
+            out.push_str(&match t {
+                "default" => format!("template <class T> static __inline {to} {name}_any(T x) {{ return {f}((int64_t)x); }}\n"),
+                _ => format!("static __inline {to} {name}_any({t} x) {{ return {f}(x); }}\n"),
+            });
+        }
+        out.push_str(&format!("#define {name}(x) {name}_any(x)\n"));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// `(struct T){a, 8}`, a struct of what its registers hold: each value cast
+/// to its member's type, which C++ converts nothing to in braces. Change
+/// 1016, with `KIRE_CPP_PARTS_AS_LITERAL`.
+fn members_cast(text: &str) -> std::borrow::Cow<'_, str> {
+    if crate::switches::on("KIRE_CPP_PARTS_AS_LITERAL") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut records: HashMap<&str, Vec<Option<String>>> = HashMap::new();
+    let mut open: Option<(&str, Vec<Option<String>>)> = None;
+    // (By a typedef too.)
+    let mut names: HashMap<&str, &str> = HashMap::new();
+    for l in text.lines() {
+        if let Some((t, n)) = l.strip_prefix("typedef ").and_then(|t| t.strip_suffix(';')).and_then(|t| t.rsplit_once(' ')) {
+            let t = t.strip_prefix("struct ").unwrap_or(t);
+            if t != n && t.chars().all(word) {
+                names.insert(n, t);
+            }
+        }
+        if let Some(n) = l.strip_prefix("struct ").and_then(|n| n.strip_suffix(" {")) {
+            open = Some((n, Vec::new()));
+        } else if l.starts_with('}') {
+            if let Some((n, m)) = open.take() {
+                records.insert(n, m);
+            }
+        } else if let Some((_, m)) = &mut open
+            && let Some(d) = l.trim_start().strip_suffix(';')
+        {
+            // (An array, a function pointer: not a register's.)
+            m.push(if d.contains(['[', '(', ':']) { None } else { type_of(d) });
+        }
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 256);
+    let mut from = 0;
+    let mut at = 0;
+    while let Some(k) = text[at..].find("){").map(|k| at + k) {
+        at = k + 2;
+        let found = (|| {
+            let start = text[..k].rfind('(')?;
+            let ty = &text[start + 1..k];
+            let mut ty = ty.strip_prefix("struct ").unwrap_or(ty);
+            for _ in 0..8 {
+                match names.get(ty) {
+                    Some(t) if !records.contains_key(ty) => ty = t,
+                    _ => break,
+                }
+            }
+            let members = records.get(ty)?;
+            let end = close(b, k + 1)?;
+            let values = commas(&text[k + 2..end]);
+            (start >= from && values.len() == members.len()).then_some((end, members, values))
+        })();
+        let Some((end, members, values)) = found else { continue };
+        let cast: Vec<String> = values
+            .iter()
+            .zip(members)
+            .map(|(v, t)| match t {
+                Some(t) => format!("({t})({})", members_cast(v.trim())),
+                None => v.trim().to_string(),
+            })
+            .collect();
+        out.push_str(&text[from..k + 2]);
+        out.push_str(&cast.join(", "));
+        out.push('}');
+        from = end + 1;
+        at = from;
+    }
+    if from == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[from..]);
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn cpp_casts(text: &str) -> String {
     if crate::switches::on("KIRE_CPP_CASTS_OFF") {
         return text.to_string();
     }
+    let text = &*unions(text);
+    let text = &*generics(text);
     let text = &*parts(text);
-    let mut u = Unit { protos: HashMap::new(), vars: HashMap::new(), pointers: Default::default(), members: HashMap::new() };
+    let text = &*members_cast(text);
+    let mut u = Unit { protos: HashMap::new(), vars: HashMap::new(), pointers: Default::default(), members: HashMap::new(), arrays: Default::default() };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     // (A number any member takes, but for a pointer's unlikely ones.)
     let plain = |e: &str| {
@@ -487,11 +643,19 @@ pub fn cpp_casts(text: &str) -> String {
             record = false;
         } else if record
             && let Some(d) = t.trim_start().strip_suffix(';')
+            && let Some(i) = d.find('[')
+            && !d.contains('(')
+        {
+            // (An array is one where it is compared.)
+            let n = &d[d[..i].rfind(|c| !word(c)).map_or(0, |i| i + 1)..i];
+            u.arrays.insert(n.to_string());
+        } else if record
+            && let Some(d) = t.trim_start().strip_suffix(';')
             && let Some(ty) = type_of(d)
         {
             let n = &d[d.rfind(|c| !word(c)).map_or(0, |i| i + 1)..];
             let p = u.is_pointer(&ty);
-            u.members.entry(n.to_string()).and_modify(|x| *x &= p).or_insert(p);
+            u.members.entry(n.to_string()).and_modify(|x| *x |= p).or_insert(p);
         }
     }
     let mut out = String::with_capacity(text.len() + text.len() / 16);
@@ -542,7 +706,11 @@ pub fn cpp_casts(text: &str) -> String {
                 None => (trimmed, ""),
             },
         };
-        let flow = ["if (", "for (", "while (", "switch (", "else", "do ", "}", "case ", "goto ", "try", "catch"];
+        let flow = ["if (", "for (", "while (", "switch (", "else ", "do ", "}", "case ", "goto ", "try {", "catch ("];
+        // (A function that declares nothing has no empty line after its
+        // declarations: 7-Zip's `CMultiOutStream::SetSize`, by MSVC for
+        // ARM64, `this_->_length = (this_->)newSize;`. Change 1063.)
+        decls &= !(flow.iter().any(|w| stmt.starts_with(w)) || stmt.split(" = ").next().is_some_and(|l| l.contains("->")));
         let new = if after.is_empty() || flow.iter().any(|w| stmt.starts_with(w)) {
             u.calls(stmt)
         } else if let Some(e) = stmt.strip_prefix("return ") {
@@ -555,6 +723,13 @@ pub fn cpp_casts(text: &str) -> String {
             if let Some(ty) = type_of(stmt) {
                 let n = stmt.rfind(|c| !word(c)).map_or(0, |i| i + 1);
                 u.vars.insert(stmt[n..].to_string(), ty);
+            } else if let Some((d, n)) = stmt.split_once('[')
+                && !n.contains(['[', '('])
+                && let Some(ty) = type_of(d)
+            {
+                // (An array goes as a pointer.)
+                let n = d.rfind(|c| !word(c)).map_or(0, |i| i + 1);
+                u.vars.insert(d[n..].to_string(), format!("{ty}*"));
             }
             stmt.to_string()
         } else if let Some(at) = assign(stmt) {
@@ -569,7 +744,14 @@ pub fn cpp_casts(text: &str) -> String {
                 Some(ty) => format!("{lhs} = {}", u.cast(&ty, &e)),
                 // (A chain's, and what a type isn't known of: as they are;
                 // a member's by asking for it.)
-                None if decls || simple || assign(&e).is_some() || plain(&e) => format!("{lhs} = {e}"),
+                None if decls
+                    || simple
+                    || assign(&e).is_some()
+                    || plain(&e)
+                        && (e == "0" || u.members.get(&lhs[lhs.rfind(|c| !word(c)).map_or(0, |i| i + 1)..]) != Some(&true)) =>
+                {
+                    format!("{lhs} = {e}")
+                }
                 None => {
                     let lhs = u.calls(lhs);
                     format!("{lhs} = (__typeof__({lhs}))({e})")
@@ -598,6 +780,28 @@ mod tests {
     }
 
     #[test]
+    fn a_struct_as_a_number_is_a_block() {
+        assert_eq!(
+            super::unions("x = (int64_t)((union { T s_; uint64_t i_; }){ f(1) }.i_);"),
+            "x = (int64_t)(({ union { T s_; uint64_t i_; } u_ = { f(1) }; u_.i_; }));"
+        );
+    }
+
+    #[test]
+    fn a_choice_by_type_is_functions() {
+        assert_eq!(
+            super::generics("#define __nv(x) _Generic((x), double: __nv_d, default: __nv_i)(x)\n"),
+            "static __inline __m128 __nv_any(double x) { return __nv_d(x); }\ntemplate <class T> static __inline __m128 __nv_any(T x) { return __nv_i((int64_t)x); }\n#define __nv(x) __nv_any(x)\n"
+        );
+    }
+
+    #[test]
+    fn a_struct_of_members_has_them_cast() {
+        let u = "struct S {\n    char* p;\n    unsigned long n;\n};\n    f((struct S){\"a, b\", 4}, (int){3});\n";
+        assert!(super::members_cast(u).contains("f((struct S){(char*)(\"a, b\"), (unsigned long)(4)}, (int){3});"), "{}", super::members_cast(u));
+    }
+
+    #[test]
     fn members_and_steps_that_are_pointers_compare_as_numbers() {
         let u = "typedef char* chars;\nstruct S {\n    chars at;\n    int n;\n};\nint h(struct S* s, long k)\n{\n    char* c;\n    int* i;\n\n    if (k != s->at) {\n    }\n    if (c - 24 != i) {\n    }\n    if (k != s->n) {\n    }\n    return 0;\n}\n";
         let c = super::cpp_casts(u);
@@ -611,6 +815,12 @@ mod tests {
         let u = "int h(char* a, struct T* b)\n{\n    int k;\n\n    for (; a != b; a += 4) {\n    }\n    return 0;\n}\n";
         let c = super::cpp_casts(u);
         assert!(c.contains("for (; (uintptr_t)(a) != (uintptr_t)(b); a += 4) {"), "{c}");
+    }
+
+    #[test]
+    fn a_function_that_declares_nothing() {
+        let c = super::cpp_casts("struct S {\n    unsigned long long n;\n};\nvoid f(struct S* s, uint64_t v)\n{\n    s->n = v;\n    if (v == 0) {\n        s->n = v;\n    }\n}\n");
+        assert!(!c.contains("(s->)"), "{c}");
     }
 
     #[test]

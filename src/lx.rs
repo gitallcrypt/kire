@@ -205,7 +205,9 @@ pub fn parse(data: &[u8]) -> Result<Lx, String> {
             let ty = r.u8(at + 1)? & 0x7f;
             at += 2;
             match ty {
-                0 => ord += cnt,
+                0 => {
+                    ord = ord.checked_add(cnt).ok_or("LX entry ordinal overflow")?;
+                }
                 1..=3 => {
                     let object = r.u16(at)?;
                     at += 2;
@@ -295,7 +297,15 @@ pub fn file_layout(data: &[u8]) -> Option<(Vec<FilePart>, u64)> {
     // Each object's pages with file data.
     for (k, o) in lx.objects.iter().enumerate() {
         for i in 0..o.npages {
-            let e = lx.pagetab + 8 * (o.first_page + i - 1) as usize;
+            let Some(page) = o.first_page.checked_add(i).and_then(|p| p.checked_sub(1)) else {
+                continue;
+            };
+            let Some(e) = (page as usize)
+                .checked_mul(8)
+                .and_then(|o| lx.pagetab.checked_add(o))
+            else {
+                continue;
+            };
             let (Ok(off), Ok(size), Ok(flags)) = (r.u32(e), r.u16(e + 4), r.u16(e + 6)) else {
                 continue;
             };
@@ -870,7 +880,11 @@ pub fn to_pe(data: &[u8]) -> Result<(Vec<u8>, Lx, Left), String> {
         let rva0 = va - image_base;
         let first = addressed[0].0;
         let last = addressed.last().unwrap().0;
-        let count = last - first + 1;
+        let count = last
+            .checked_sub(first)
+            .and_then(|d| d.checked_add(1))
+            .filter(|&c| c <= 1_000_000)
+            .ok_or("LX export ordinal range too large")?;
         let named: Vec<(String, u32)> = {
             let mut v: Vec<(String, u32)> = lx
                 .names

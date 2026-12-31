@@ -212,11 +212,13 @@ fn msvc_scan(obj: &Obj) -> Option<MsvcScan> {
 }
 
 fn msvc(obj: &Obj) -> Vec<TypeDef> {
+    let Some(file) = obj.file.as_ref() else {
+        return Vec::new();
+    };
     let Some(MsvcScan { tds, cols }) = msvc_scan(obj) else {
         return Vec::new();
     };
     let mem = Mem { obj };
-    let file = obj.file.as_ref().unwrap();
     let base = file.relative_address_base();
     let x64 = obj.bits64;
     let ptr = if x64 { 8u64 } else { 4 };
@@ -675,11 +677,14 @@ pub fn structures(obj: &Obj) -> Vec<Structure> {
 }
 
 fn msvc_structures(obj: &Obj) -> Vec<Structure> {
+    let Some(file) = obj.file.as_ref() else {
+        return Vec::new();
+    };
     let Some(MsvcScan { tds, cols }) = msvc_scan(obj) else {
         return Vec::new();
     };
     let mem = Mem { obj };
-    let base = obj.file.as_ref().unwrap().relative_address_base();
+    let base = file.relative_address_base();
     let x64 = obj.bits64;
     let ptr = if x64 { 8u64 } else { 4 };
     let at = |v: u32| -> u64 { if x64 { base + v as u64 } else { v as u64 } };

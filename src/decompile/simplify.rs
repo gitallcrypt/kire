@@ -24,6 +24,81 @@ pub fn big_endian() -> bool {
 /// 8-byte floating point values.
 pub const FPU0: u8 = 72;
 
+/// The bytes of an 80-bit `long double`: `x86::X87_W`.
+pub const X87_W: u8 = 10;
+
+/// An 80-bit number's mantissa, and the exponent of its lowest bit.
+fn long_parts(bytes: &[u8]) -> Option<(bool, u64, i32)> {
+    let m = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
+    let e = u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?);
+    let x = i32::from(e & 0x7fff);
+    // (A number as the unit writes it: its first bit said.)
+    (x != 0x7fff && (m >> 63 == 1 || m == 0 && x == 0)).then_some((e >> 15 == 1, m, x - 16383 - 63))
+}
+
+/// The number, where a `double` is exactly it.
+pub fn long_value(bytes: &[u8]) -> Option<f64> {
+    if bytes.get(..10)? == [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x7f] {
+        return Some(f64::INFINITY);
+    }
+    let (neg, m, e) = long_parts(bytes)?;
+    if m != 0 && !(-1000..=950).contains(&e) || m & 0x7ff != 0 {
+        return None;
+    }
+    let x = m as f64 * 2f64.powi(e);
+    Some(if neg { -x } else { x })
+}
+
+/// The number as C writes it: `LDBL_MAX` to read, a decimal one that is it
+/// (`0.1L`), else its bits, `0xc90fdaa22168c235p-62L`.
+pub fn long_literal(bytes: &[u8], names: bool) -> Option<String> {
+    let (neg, m, e) = long_parts(bytes)?;
+    let sign = if neg { "-" } else { "" };
+    if names && m == u64::MAX && e == 16383 - 63 {
+        return Some(format!("{sign}LDBL_MAX"));
+    }
+    if names && m == 1 << 63 && e == 1 - 16383 - 63 {
+        return Some(format!("{sign}LDBL_MIN"));
+    }
+    if m != 0 && (-1000..=950).contains(&e) {
+        let near = format!("{}", m as f64 * 2f64.powi(e));
+        if decimal_as_long(&near) == Some((m, e)) {
+            return Some(format!("{sign}{near}L"));
+        }
+    }
+    Some(format!("{sign}{m:#x}p{e}L"))
+}
+
+/// The nearest 80-bit number to a decimal one (`0.1`) of a few digits: its
+/// mantissa and the exponent of its lowest bit.
+fn decimal_as_long(text: &str) -> Option<(u64, i32)> {
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    if part.len() > 18 {
+        return None;
+    }
+    let digits: u128 = format!("{whole}{part}").parse().ok()?;
+    let by = 10u128.pow(part.len() as u32);
+    if digits == 0 || digits >= 1 << 64 {
+        return None;
+    }
+    // Its bits, one after another, 64 from the first set and one to round.
+    let (mut m, mut rest) = (digits / by, digits % by);
+    let mut e = 0;
+    while m < 1 << 64 {
+        rest *= 2;
+        m = m << 1 | u128::from(rest >= by);
+        rest %= by;
+        e -= 1;
+    }
+    let half = m & 1 == 1;
+    m >>= 1;
+    e += 1;
+    if half && (rest > 0 || m & 1 == 1) {
+        m += 1;
+    }
+    Some(if m == 1 << 64 { (1 << 63, e + 1) } else { (m as u64, e) })
+}
+
 pub fn is_fpu(r: u8) -> bool {
     (FPU0..FPU0 + 8).contains(&r)
 }
@@ -266,6 +341,7 @@ fn step(e: Expr) -> Expr {
         Expr::LOr(p, q) => match super::pairs::compare(&p, &q)
             .or_else(|| super::pairs::equal(CmpOp::Ne, &p, &q))
             .or_else(|| super::pairs::above(&p, &q, true))
+            .or_else(|| float_equality(&p, &q, CmpOp::Ne))
         {
             Some(c) => c,
             None => Expr::LOr(p, q),
@@ -273,6 +349,7 @@ fn step(e: Expr) -> Expr {
         Expr::LAnd(p, q) => match super::pairs::compare_and(&p, &q)
             .or_else(|| super::pairs::equal(CmpOp::Eq, &p, &q))
             .or_else(|| super::pairs::above(&p, &q, false))
+            .or_else(|| float_equality(&p, &q, CmpOp::Eq))
         {
             Some(c) => c,
             None => Expr::LAnd(p, q),
@@ -280,6 +357,9 @@ fn step(e: Expr) -> Expr {
         Expr::Select(c, x, y) => {
             if x == y {
                 return *x;
+            }
+            if let Some(e) = float_equality_chosen(&c, &x, &y) {
+                return e;
             }
             // c ? 1 : 0 and c ? 0 : 1 are the condition as a number.
             if c.is_condition() {
@@ -326,6 +406,14 @@ fn step(e: Expr) -> Expr {
         }
         Expr::Cond(cc, f) => cond(cc, *f),
         Expr::Bits(x, w, fl) => match *x {
+            // (A `float` where eight bytes are taken, `movss xmm0, [one];
+            // movlps [rbx+0x534], xmm0`: its four, then the zeros the load
+            // left after them, two members `1.0f` and `0.0f`, not the
+            // `double` 1.0. Dear ImGui's `ImGuiStyle`. Change 1050,
+            // `KIRE_FLOAT_BITS_AS_DOUBLE`.)
+            Expr::FConst(v, 4) if fl && w == 8 && !crate::switches::on("KIRE_FLOAT_BITS_AS_DOUBLE") => {
+                Expr::Const(u64::from((v as f32).to_bits()), 8)
+            }
             Expr::FConst(v, _) if fl => Expr::FConst(v, w),
             // An integer constant used as a float: the float it holds.
             Expr::Const(v, cw) if fl && cw == w && float_bits(v, w).is_some() => {
@@ -333,6 +421,12 @@ fn step(e: Expr) -> Expr {
             }
             Expr::Bits(y, _, _) => Expr::Bits(y, w, fl),
             x if fl && x.is_float() && x.width() == w => x,
+            // (The first of two floats loaded together: it, `min.x > *want`'s
+            // `x`, not the eight bytes as a `double`. Change 1050,
+            // `KIRE_FIRST_FLOAT_AS_DOUBLE`.)
+            Expr::Load(a, 8, true) if fl && w == 4 && !big_endian() && !crate::switches::on("KIRE_FIRST_FLOAT_AS_DOUBLE") => {
+                Expr::Load(a, 4, true)
+            }
             // (A zero vector's half as a number: 0, not `__bits_int64_t(0.0)`
             // (two null pointers passed through `xorps xmm0, xmm0; movups
             // [rsp+8], xmm0`). Change 728.)
@@ -373,14 +467,32 @@ fn step(e: Expr) -> Expr {
         },
         // A float constant widened: the double, where it reads the same
         // (`100.0`; `0.1f` is 0.10000000149011612 as a double: kept).
-        Expr::FloatToFloat(x, 4, 8) => match *x {
+        Expr::FloatToFloat(x, 4, to @ (8 | X87_W)) => match *x {
             Expr::FConst(v, 4)
-                if format!("{}", v as f32).parse::<f64>() == Ok(v)
+                if (format!("{}", v as f32).parse::<f64>() == Ok(v)
+                    // (A whole number: `9223372036854775808.0`.)
+                    || (v.fract() == 0.0 && v.abs() < 2e19 && !crate::switches::on("KIRE_FLOAT_BITS_WIDENED")))
                     && !crate::switches::on("KIRE_FCONST_WIDEN_OFF") =>
             {
-                Expr::FConst(v, 8)
+                Expr::FConst(v, to)
             }
-            x => Expr::FloatToFloat(b(x), 4, 8),
+            // (One loaded as its bits, `flds [ebx - 0x1234]`: the number, not
+            // `(double)0x5f000000`, which C converts. Change 1053,
+            // `KIRE_FLOAT_BITS_WIDENED`.)
+            Expr::Const(v, 4)
+                if f32::from_bits(v as u32).is_finite() && !crate::switches::on("KIRE_FLOAT_BITS_WIDENED") =>
+            {
+                simplify(Expr::FloatToFloat(b(Expr::FConst(f32::from_bits(v as u32).into(), 4)), 4, to))
+            }
+            // (An infinity's bits: `v == HUGE_VALL`.)
+            Expr::Const(v, 4) if to == X87_W && f32::from_bits(v as u32).is_infinite() => {
+                Expr::FConst(f32::from_bits(v as u32).into(), to)
+            }
+            x => Expr::FloatToFloat(b(x), 4, to),
+        },
+        Expr::FloatToFloat(x, 8, X87_W) => match *x {
+            Expr::FConst(v, 8) => Expr::FConst(v, X87_W),
+            x => Expr::FloatToFloat(b(x), 8, X87_W),
         },
         Expr::Load(a, w, fl) => Expr::Load(a, w, fl),
         // (A zero vector's high half: zero. Change 728.)
@@ -803,6 +915,10 @@ fn trunc(x: Expr, w: u8) -> Expr {
             q,
             _,
         ) => bin(op, trunc(*p, w), trunc(*q, w), w),
+        // (All of it shifted past what is kept: `(uint8_t)(r << 8 | q)` is q.)
+        Expr::Bin(BinOp::Shl, _, q, v) if matches!(*q, Expr::Const(k, _) if k >= 8 * u64::from(w) && k < 8 * u64::from(v)) => {
+            Expr::c(0, w)
+        }
         Expr::Bin(BinOp::Shl, p, q, _) => bin(BinOp::Shl, trunc(*p, w), *q, w),
         Expr::Neg(p, _) => Expr::Neg(b(trunc(*p, w)), w),
         Expr::Not(p, _) => Expr::Not(b(trunc(*p, w)), w),
@@ -841,6 +957,23 @@ fn cmp(op: CmpOp, x: Expr, y: Expr, w: u8) -> Expr {
             return Expr::Cmp(op, p, q, 8);
         }
         return Expr::Cmp(op, b(v), b(Expr::Const(0, 8)), 8);
+    }
+    // A flag in a register's second byte, `test ah, 4`: `(x & 0x400) == 0`,
+    // not `((int8_t)(x >> 8) & 4) == 0`. Change 1041,
+    // `KIRE_SECOND_BYTE_TESTS`.
+    if matches!(op, CmpOp::Eq | CmpOp::Ne)
+        && konst(&y) == Some(0)
+        && let Expr::Bin(BinOp::And, p, m, _) = &x
+        && let Expr::Const(m, _) = **m
+        && let Expr::Trunc(s, n @ (1 | 2)) = &**p
+        && let Expr::Bin(BinOp::Shr, v, k, vw) = &**s
+        && let Expr::Const(k, _) = **k
+        && m != 0
+        && m < 1 << (8 * n)
+        && k + 8 * u64::from(*n) <= 8 * u64::from(*vw)
+        && !crate::switches::on("KIRE_SECOND_BYTE_TESTS")
+    {
+        return Expr::Cmp(op, b(Expr::Bin(BinOp::And, v.clone(), b(Expr::Const(m << k, *vw)), *vw)), b(Expr::Const(0, *vw)), *vw);
     }
     // Unsigned against 0 and 1: `x > 0` is `x != 0`.
     match (op, konst(&y)) {
@@ -1204,9 +1337,96 @@ fn cond(cc: Cc, f: Expr) -> Expr {
     }
 }
 
+/// What an `__isunordered(a, b)` compares, and whether it is negated.
+fn unordered(e: &Expr) -> Option<(&Expr, &Expr, bool)> {
+    match e {
+        Expr::Zext(x, ..) | Expr::Trunc(x, _) => unordered(x),
+        Expr::LNot(x) => unordered(x).map(|(a, b, n)| (a, b, !n)),
+        Expr::Cmp(CmpOp::Eq, x, z, _) if matches!(**z, Expr::Const(0, _)) => unordered(x).map(|(a, b, n)| (a, b, !n)),
+        Expr::Cmp(CmpOp::Ne, x, z, _) if matches!(**z, Expr::Const(0, _)) => unordered(x),
+        Expr::Call(c, args) if matches!(&**c, Callee::Named(n) if n == "__isunordered" || n == "__builtin_isunordered") => {
+            let [a, b] = args.as_slice() else { return None };
+            Some((a, b, false))
+        }
+        _ => None,
+    }
+}
+
+/// `x != y || isunordered(x, y)` (`jne L; jp L` after `ucomisd`) is C's `x
+/// != y`, true of what isn't a number already, and `x == y &&
+/// !isunordered(x, y)` its `x == y`. Change 1041, `KIRE_UNORDERED_SAID`.
+fn float_equality(p: &Expr, q: &Expr, want: CmpOp) -> Option<Expr> {
+    if crate::switches::on("KIRE_UNORDERED_SAID") {
+        return None;
+    }
+    let one = |p: &Expr, q: &Expr| -> Option<Expr> {
+        let Expr::Cmp(op, a, b, _) = p else { return None };
+        let (x, y, negated) = unordered(q)?;
+        let same = (**a == *x && **b == *y) || (**a == *y && **b == *x);
+        (*op == want && same && negated == (want == CmpOp::Eq)).then(|| p.clone())
+    };
+    one(p, q).or_else(|| one(q, p))
+}
+
+/// The same as a number chosen (`setnp dl; cmovne edx, ecx`): `x != y ? 0 :
+/// !isunordered(x, y)` is `x == y`.
+fn float_equality_chosen(c: &Expr, x: &Expr, y: &Expr) -> Option<Expr> {
+    let Expr::Cmp(op @ (CmpOp::Eq | CmpOp::Ne), a, b, w) = c else { return None };
+    // (What it is where they aren't equal, and the test where they are.)
+    let (k, test) = if *op == CmpOp::Eq { (y, x) } else { (x, y) };
+    let Expr::Const(k @ (0 | 1), kw) = *k else { return None };
+    let (_, _, negated) = unordered(test)?;
+    let is = if k == 0 && negated {
+        CmpOp::Eq
+    } else if k == 1 && !negated {
+        CmpOp::Ne
+    } else {
+        return None;
+    };
+    let e = Expr::Cmp(is, a.clone(), b.clone(), *w);
+    float_equality(&e, test, is)?;
+    Some(Expr::zext(e, 1, kw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_doubles_written_as_numbers() {
+        let text = |b: [u8; 10], names| (super::long_value(&b), super::long_literal(&b, names));
+        // 1.5, 0.1L, LDBL_MAX and M_PIl.
+        assert_eq!(text([0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x3f], false).0, Some(1.5));
+        let tenth = [0xcd, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xfb, 0x3f];
+        assert_eq!(text(tenth, false), (None, Some("0.1L".into())));
+        let most = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x7f];
+        assert_eq!(text(most, true), (None, Some("LDBL_MAX".into())));
+        assert_eq!(text(most, false).1, Some("0xffffffffffffffffp16320L".into()));
+        let pi = [0x35, 0xc2, 0x68, 0x21, 0xa2, 0xda, 0x0f, 0xc9, 0x00, 0xc0];
+        assert_eq!(text(pi, true).1, Some("-0xc90fdaa22168c235p-62L".into()));
+    }
+
+    #[test]
+    fn a_float_compared_equal_says_it_is_a_number() {
+        // Change 1041.
+        let (x, y) = (Expr::Loc(Loc::Temp(1)), Expr::Loc(Loc::Temp(2)));
+        let un = || Expr::Call(Box::new(Callee::Named("__isunordered".into())), vec![x.clone(), y.clone()]);
+        let c = |op| Expr::cmp(op, x.clone(), y.clone(), 8);
+        let or = Expr::LOr(Box::new(c(CmpOp::Ne)), Box::new(un()));
+        assert_eq!(simplify(or), c(CmpOp::Ne));
+        let and = Expr::LAnd(Box::new(Expr::lnot(un())), Box::new(c(CmpOp::Eq)));
+        assert_eq!(simplify(and), c(CmpOp::Eq));
+        let chosen = |op, p, q| Expr::Select(Box::new(c(op)), Box::new(p), Box::new(q));
+        let np = || Expr::zext(Expr::lnot(un()), 1, 4);
+        assert_eq!(simplify(chosen(CmpOp::Ne, Expr::c(0, 4), np())), Expr::zext(c(CmpOp::Eq), 1, 4));
+        assert_eq!(
+            simplify(chosen(CmpOp::Eq, Expr::zext(un(), 1, 4), Expr::c(1, 4))),
+            Expr::zext(c(CmpOp::Ne), 1, 4)
+        );
+        // Not `x == y || isunordered(x, y)`, which C has no operator for.
+        let or = Expr::LOr(Box::new(c(CmpOp::Eq)), Box::new(un()));
+        assert_eq!(simplify(or.clone()), or);
+    }
 
     #[test]
     fn halves_of_a_64_bit_value_compared_as_it() {

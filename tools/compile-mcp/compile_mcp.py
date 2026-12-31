@@ -1688,7 +1688,7 @@ class Tasks:
                 m["state"] = "finished"
             else:
                 m["state"] = "stopped" if m.get("error") == "stopped" else "failed to start"
-        elif pid_alive(m.get("runner_pid")):
+        elif pid_alive(m.get("runner_pid"), m.get("started")):
             m["state"] = "running"
             m["seconds"] = round(time.time() - m["started"], 1)
         else:
@@ -1757,7 +1757,10 @@ class Tasks:
                     # Out of the app's job object, so it outlives the server.
                     p = subprocess.Popen(runner, creationflags=flags | 0x01000000, **kw)  # CREATE_BREAKAWAY_FROM_JOB
                 except OSError:
+                    # The app doesn't let its processes leave the job: the task
+                    # ends when the app does.
                     p = subprocess.Popen(runner, creationflags=flags, **kw)
+                    meta["ends_with_app"] = True
             else:
                 p = subprocess.Popen(runner, start_new_session=True, **kw)
             meta["runner_pid"] = p.pid
@@ -1765,7 +1768,11 @@ class Tasks:
                 json.dump(meta, f)
         log("task %s: %s" % (tid, " ".join(quote(x) for x in argv)))
         res = {"task_id": tid, "name": name, "argv": argv}
-        return "Started task %s: %s" % (tid, " ".join(quote(x) for x in argv)), res, False
+        note = ""
+        if meta.get("ends_with_app"):
+            res["ends_with_app"] = True
+            note = "\n(Windows didn't let it leave the app's job: it ends if the app is closed.)"
+        return "Started task %s: %s%s" % (tid, " ".join(quote(x) for x in argv), note), res, False
 
     def t_task_status(self, a, ctx):
         tid = a.get("task_id")
@@ -1816,17 +1823,50 @@ class Tasks:
         return "Stopped %s" % tid, {"task_id": tid, "stopped": True}, False
 
 
-def pid_alive(pid):
+def pid_alive(pid, since=None):
+    """Is the process still there? With `since` (when it was started), not
+    another one given its number since: after a restart the numbers begin
+    again, and a lost task looked as if it ran, and stop_task would have
+    ended whatever has the number now."""
     if not pid:
         return False
     if IS_WINDOWS:
-        r = subprocess.run(["tasklist", "/FI", "PID eq %d" % int(pid), "/NH"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        return str(int(pid)) in decode(r.stdout)
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False  # (gone, or another user's: not ours)
+        try:
+            code = wintypes.DWORD()
+            if not k.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+                return False
+            made, x, y, z = (wintypes.FILETIME() for _ in range(4))
+            if since is None or not k.GetProcessTimes(h, *(ctypes.byref(t) for t in (made, x, y, z))):
+                return True
+            at = ((made.dwHighDateTime << 32) | made.dwLowDateTime) / 1e7 - 11644473600
+            return at <= since + 60
+        finally:
+            k.CloseHandle(h)
     try:
         os.kill(int(pid), 0)
-        return True
     except OSError:
         return False
+    if since is not None:
+        try:
+            with open("/proc/%d/stat" % int(pid)) as f:
+                ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+            with open("/proc/stat") as f:
+                boot = next(int(l.split()[1]) for l in f if l.startswith("btime"))
+            return boot + ticks / os.sysconf("SC_CLK_TCK") <= since + 60
+        except (OSError, ValueError, IndexError, StopIteration):
+            pass  # (no /proc)
+    return True
 
 
 def kill_tree(pid):

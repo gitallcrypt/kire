@@ -83,7 +83,9 @@ fn find_pclntab<'a>(obj: &'a Obj) -> Option<(&'a [u8], u64)> {
         let d: &[u8] = &s.data;
         let mut i = 0;
         while i + 16 <= d.len() {
-            let m = u32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+            let Some(m) = crate::util::bytes::u32_le(d, i) else {
+                break;
+            };
             if matches!(m, 0xffff_fffb | 0xffff_fffa | 0xffff_fff0 | 0xffff_fff1)
                 && d[i + 4] == 0
                 && d[i + 5] == 0
@@ -145,18 +147,10 @@ struct Table<'a> {
 
 impl Table<'_> {
     fn u32(&self, off: usize) -> Option<u32> {
-        self.d
-            .get(off..off + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        crate::util::bytes::u32_le(self.d, off)
     }
     fn uptr(&self, off: usize) -> Option<u64> {
-        if self.ptr == 8 {
-            self.d
-                .get(off..off + 8)
-                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-        } else {
-            self.u32(off).map(u64::from)
-        }
+        crate::util::bytes::ptr_le(self.d, off, self.ptr)
     }
     fn cstr(&self, off: usize) -> Option<String> {
         let rest = self.d.get(off..)?;
@@ -204,7 +198,7 @@ fn parse(obj: &Obj, d: &[u8], _at: u64) -> Option<Vec<GoFunc>> {
     if d.len() < 16 {
         return None;
     }
-    let magic = u32::from_le_bytes(d[0..4].try_into().unwrap());
+    let magic = crate::util::bytes::u32_le(d, 0)?;
     let ver = match magic {
         0xffff_fffb => Ver::V12,
         0xffff_fffa => Ver::V116,
@@ -214,14 +208,8 @@ fn parse(obj: &Obj, d: &[u8], _at: u64) -> Option<Vec<GoFunc>> {
     };
     let ptr = d[7] as usize;
     let word = |i: usize| -> Option<u64> {
-        let off = 8 + i * ptr;
-        if ptr == 8 {
-            d.get(off..off + 8)
-                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-        } else {
-            d.get(off..off + 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64)
-        }
+        let off = 8usize.checked_add(i.checked_mul(ptr)?)?;
+        crate::util::bytes::ptr_le(d, off, ptr)
     };
     let text_section = obj
         .sections
@@ -389,13 +377,7 @@ pub fn build_info(obj: &Obj) -> Option<BuildInfo> {
         (s()?, s().unwrap_or_default())
     } else {
         // Older: pointers to Go string headers (pointer, length).
-        let rd = |b: &[u8]| -> u64 {
-            if ptr == 8 {
-                u64::from_le_bytes(b[..8].try_into().unwrap())
-            } else {
-                u32::from_le_bytes(b[..4].try_into().unwrap()) as u64
-            }
-        };
+        let rd = |b: &[u8]| crate::util::bytes::ptr_le(b, 0, ptr).unwrap_or(0);
         let string = |hdr: u64| -> Option<String> {
             let h = bytes_at(obj, hdr, 2 * ptr)?;
             let (p, n) = (rd(h), rd(&h[ptr..]));
@@ -616,8 +598,7 @@ impl GoRuntimeTypes {
 }
 
 fn read_u32_at(obj: &Obj, addr: u64) -> Option<u32> {
-    let b = bytes_at(obj, addr, 4)?;
-    Some(u32::from_le_bytes(b.try_into().unwrap()))
+    crate::util::bytes::u32_le(bytes_at(obj, addr, 4)?, 0)
 }
 
 fn read_i32_at(obj: &Obj, addr: u64) -> Option<i32> {
@@ -625,12 +606,7 @@ fn read_i32_at(obj: &Obj, addr: u64) -> Option<i32> {
 }
 
 fn read_ptr_at(obj: &Obj, addr: u64, ptr: usize) -> Option<u64> {
-    if ptr == 8 {
-        let b = bytes_at(obj, addr, 8)?;
-        Some(u64::from_le_bytes(b.try_into().unwrap()))
-    } else {
-        read_u32_at(obj, addr).map(u64::from)
-    }
+    crate::util::bytes::ptr_le(bytes_at(obj, addr, ptr)?, 0, ptr)
 }
 
 fn read_abi_name(obj: &Obj, addr: u64, varint: bool) -> Option<String> {
@@ -681,20 +657,20 @@ fn decode_go_type(
     let hdr_sz = if ptr == 8 { 48u64 } else { 32u64 };
     let hdr = bytes_at(obj, addr, hdr_sz as usize)?;
     let (size, ptrbytes, tflag, align, kind_b, str_off) = if ptr == 8 {
-        let size = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let ptrbytes = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let size = crate::util::bytes::u64_le(hdr, 0)?;
+        let ptrbytes = crate::util::bytes::u64_le(hdr, 8)?;
         let tflag = hdr[20];
         let align = hdr[21];
         let kind_b = hdr[23];
-        let str_off = i32::from_le_bytes(hdr[40..44].try_into().unwrap());
+        let str_off = crate::util::bytes::i32_le(hdr, 40)?;
         (size, ptrbytes, tflag, align, kind_b, str_off)
     } else {
-        let size = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as u64;
-        let ptrbytes = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as u64;
+        let size = crate::util::bytes::u32_le(hdr, 0)? as u64;
+        let ptrbytes = crate::util::bytes::u32_le(hdr, 4)? as u64;
         let tflag = hdr[12];
         let align = hdr[13];
         let kind_b = hdr[15];
-        let str_off = i32::from_le_bytes(hdr[24..28].try_into().unwrap());
+        let str_off = crate::util::bytes::i32_le(hdr, 24)?;
         (size, ptrbytes, tflag, align, kind_b, str_off)
     };
     let kind = GoTypeKind::from_byte(kind_b);
@@ -854,25 +830,13 @@ fn locate_type_tables(
     if pcln_data.len() < 8 + 4 * ptr {
         return None;
     }
-    let magic = u32::from_le_bytes(pcln_data[0..4].try_into().unwrap());
+    let magic = crate::util::bytes::u32_le(pcln_data, 0)?;
     let funcnames_idx = match magic {
         0xffff_fff0 | 0xffff_fff1 => 3,
         0xffff_fffa => 2,
         _ => return None,
     };
-    let funcnames_off = if ptr == 8 {
-        u64::from_le_bytes(
-            pcln_data[8 + funcnames_idx * 8..8 + (funcnames_idx + 1) * 8]
-                .try_into()
-                .unwrap(),
-        )
-    } else {
-        u32::from_le_bytes(
-            pcln_data[8 + funcnames_idx * 4..8 + (funcnames_idx + 1) * 4]
-                .try_into()
-                .unwrap(),
-        ) as u64
-    };
+    let funcnames_off = crate::util::bytes::ptr_le(pcln_data, 8 + funcnames_idx * ptr, ptr)?;
     let funcnametab_va = pcln_at.checked_add(funcnames_off)?;
 
     let ro_contains = |a: u64| {
@@ -888,27 +852,16 @@ fn locate_type_tables(
     {
         let mut off = 0usize;
         while off + 55 * ptr <= sec.data.len() {
-            let w0 = if ptr == 8 {
-                u64::from_le_bytes(sec.data[off..off + 8].try_into().unwrap())
-            } else {
-                u32::from_le_bytes(sec.data[off..off + 4].try_into().unwrap()) as u64
+            let Some(w0) = crate::util::bytes::ptr_le(&sec.data, off, ptr) else {
+                break;
             };
             if w0 == pcln_at {
-                let w1 = if ptr == 8 {
-                    u64::from_le_bytes(sec.data[off + 8..off + 16].try_into().unwrap())
-                } else {
-                    u32::from_le_bytes(sec.data[off + 4..off + 8].try_into().unwrap()) as u64
-                };
+                let w1 = crate::util::bytes::ptr_le(&sec.data, off + ptr, ptr).unwrap_or(0);
                 if w1 == funcnametab_va {
                     // Found `firstmoduledata`! Scan words 24..48 for:
                     //   `types, etypes, rodata (== types), gofunc, textsectmap(ptr,len,cap), typelinks(ptr,len,cap), itablinks(ptr,len,cap)`
                     let word = |k: usize| -> u64 {
-                        let p = off + k * ptr;
-                        if ptr == 8 {
-                            u64::from_le_bytes(sec.data[p..p + 8].try_into().unwrap())
-                        } else {
-                            u32::from_le_bytes(sec.data[p..p + 4].try_into().unwrap()) as u64
-                        }
+                        crate::util::bytes::ptr_le(&sec.data, off + k * ptr, ptr).unwrap_or(0)
                     };
                     for i in 24..44 {
                         let types = word(i);
@@ -967,8 +920,8 @@ pub fn runtime_types(obj: &Obj) -> Option<GoRuntimeTypes> {
     }
     let varint = register_abi(obj)
         || matches!(
-            u32::from_le_bytes(pcln_data[0..4].try_into().unwrap()),
-            0xffff_fff0 | 0xffff_fff1
+            crate::util::bytes::u32_le(pcln_data, 0),
+            Some(0xffff_fff0 | 0xffff_fff1)
         );
     let (types_base, types_end, tl_ptr, tl_len, it_ptr, it_len) =
         locate_type_tables(obj, pcln_at, pcln_data, ptr)?;
@@ -1056,4 +1009,197 @@ pub fn runtime_types(obj: &Obj) -> Option<GoRuntimeTypes> {
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Arch, Obj, Section};
+    use std::borrow::Cow;
+    use std::sync::{Mutex, OnceLock};
+
+    fn make_section<'a>(name: &str, vma: u64, code: bool, data: Vec<u8>) -> Section<'a> {
+        let len = data.len() as u64;
+        Section {
+            index: None,
+            name: name.into(),
+            size: len,
+            header_size: len,
+            vma,
+            lma: vma,
+            file_off: 0,
+            align_pow: 4,
+            flags: Vec::new(),
+            contents: true,
+            alloc: true,
+            code,
+            data: Cow::Owned(data),
+        }
+    }
+
+    fn make_obj<'a>(arch: Arch, sections: Vec<Section<'a>>) -> Obj<'a> {
+        Obj {
+            path: "synthetic".into(),
+            data: &[],
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections,
+            bits64: true,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(true),
+            pdata: OnceLock::new(),
+            dotnet: OnceLock::new(),
+            jvm: OnceLock::new(),
+            lua: OnceLock::new(),
+            wasm: OnceLock::new(),
+            pyc: OnceLock::new(),
+            mips_got_calls: OnceLock::new(),
+            arm_code: Mutex::new(None),
+            machine: None,
+            format_name: "elf64-x86-64".into(),
+            arch_name: "i386:x86-64".into(),
+            arch,
+            relocatable: false,
+        }
+    }
+
+    /// Build a minimal Go 1.20+ (`0xffff_fff1`) `.gopclntab` with two functions.
+    fn build_go120_pclntab(text_vma: u64) -> Vec<u8> {
+        // Header: 8 bytes + 8 * 8-byte words = 72 bytes.
+        let funcnames_off: usize = 72;
+        let mut funcnames = Vec::new();
+        let name0_off = funcnames.len() as u32;
+        funcnames.extend_from_slice(b"main.main\0");
+        let name1_off = funcnames.len() as u32;
+        funcnames.extend_from_slice(b"main.helper\0");
+
+        let filetab_off = funcnames_off + funcnames.len();
+        let filetab = b"main.go\0".to_vec();
+
+        let cutab_off = (filetab_off + filetab.len() + 3) & !3;
+        let mut cutab = Vec::new();
+        cutab.extend_from_slice(&0u32.to_le_bytes()); // file 0 -> offset 0 in filetab
+
+        let pctab_off = cutab_off + cutab.len();
+        // pctab: byte 0 unused;
+        // off 1: pcfile delta -> +1 -> value 0 (uvarint zigzag: +1 -> 2)
+        // off 2: pcln delta   -> +43 -> value 42 (uvarint zigzag: +43 -> 86)
+        let pctab = vec![0u8, 2u8, 86u8];
+
+        let funcdata_off = (pctab_off + pctab.len() + 3) & !3;
+        // functab at start of funcdata: (2 * nfunc + 1) * 4 bytes = 5 * 4 = 20 bytes
+        let func0_rel = 20u32;
+        let func1_rel = func0_rel + 40;
+        let mut funcdata = Vec::new();
+        // functab entries: (entry_off, func_off)
+        funcdata.extend_from_slice(&0u32.to_le_bytes());
+        funcdata.extend_from_slice(&func0_rel.to_le_bytes());
+        funcdata.extend_from_slice(&0x40u32.to_le_bytes());
+        funcdata.extend_from_slice(&func1_rel.to_le_bytes());
+        funcdata.extend_from_slice(&0x80u32.to_le_bytes()); // sentinel end
+
+        // _func struct (entryOff + 9 u32 fields = 40 bytes):
+        // field 1: nameOff, 2: args, 3: deferreturn, 4: pcsp, 5: pcfile, 6: pcln, 7: npcdata, 8: cuOffset
+        let push_func = |buf: &mut Vec<u8>, entry_off: u32, name_off: u32, args: u32| {
+            buf.extend_from_slice(&entry_off.to_le_bytes());
+            buf.extend_from_slice(&name_off.to_le_bytes()); // field 1
+            buf.extend_from_slice(&args.to_le_bytes());     // field 2
+            buf.extend_from_slice(&0u32.to_le_bytes());     // field 3
+            buf.extend_from_slice(&0u32.to_le_bytes());     // field 4
+            buf.extend_from_slice(&1u32.to_le_bytes());     // field 5: pcfile
+            buf.extend_from_slice(&2u32.to_le_bytes());     // field 6: pcln
+            buf.extend_from_slice(&0u32.to_le_bytes());     // field 7
+            buf.extend_from_slice(&0u32.to_le_bytes());     // field 8: cuOffset
+            buf.extend_from_slice(&0u32.to_le_bytes());     // pad
+        };
+        push_func(&mut funcdata, 0, name0_off, 16);
+        push_func(&mut funcdata, 0x40, name1_off, 8);
+
+        let mut d = Vec::new();
+        d.extend_from_slice(&0xffff_fff1u32.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 1, 8]); // pad, pad, minLC=1, ptrSize=8
+        for w in [
+            2u64,                // nfunc
+            1u64,                // nfiles
+            text_vma,            // textStart
+            funcnames_off as u64,
+            cutab_off as u64,
+            filetab_off as u64,
+            pctab_off as u64,
+            funcdata_off as u64,
+        ] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+        d.extend_from_slice(&funcnames);
+        d.extend_from_slice(&filetab);
+        d.resize(cutab_off, 0);
+        d.extend_from_slice(&cutab);
+        d.extend_from_slice(&pctab);
+        d.resize(funcdata_off, 0);
+        d.extend_from_slice(&funcdata);
+        d
+    }
+
+    #[test]
+    fn parses_synthetic_go120_pclntab_and_buildinfo() {
+        let text_vma = 0x401000;
+        let pclntab = build_go120_pclntab(text_vma);
+
+        // Synthetic Go 1.18+ `.go.buildinfo` with inline version + module info.
+        let mut bi = Vec::new();
+        bi.extend_from_slice(BUILDINFO_MAGIC);
+        bi.push(8); // ptr size
+        bi.push(2); // flags: inline strings
+        bi.resize(32, 0);
+        let ver = b"go1.22.1";
+        bi.push(ver.len() as u8);
+        bi.extend_from_slice(ver);
+        let mod_body = "path\texample.com/app\nmod\texample.com/app\t(devel)\ndep\tgolang.org/x/sys\tv0.18.0\nbuild\tGOOS=linux\n";
+        let full_mod = format!("{}{}{}", "0123456789abcdef", mod_body, "fedcba9876543210");
+        // encode uvarint length
+        let mut rem = full_mod.len();
+        loop {
+            let mut b = (rem & 0x7f) as u8;
+            rem >>= 7;
+            if rem != 0 {
+                b |= 0x80;
+            }
+            bi.push(b);
+            if rem == 0 {
+                break;
+            }
+        }
+        bi.extend_from_slice(full_mod.as_bytes());
+
+        let obj = make_obj(
+            Arch::X86_64,
+            vec![
+                make_section(".text", text_vma, true, vec![0x90; 0x100]),
+                make_section(".gopclntab", 0x500000, false, pclntab.clone()),
+                make_section(".go.buildinfo", 0x600000, false, bi),
+            ],
+        );
+
+        let funcs = functions(&obj);
+        assert_eq!(funcs.len(), 2);
+        assert_eq!(funcs[0].name, "main.main");
+        assert_eq!(funcs[0].address, text_vma);
+        assert_eq!(funcs[0].size, 0x40);
+        assert_eq!(funcs[0].file.as_deref(), Some("main.go"));
+        assert_eq!(funcs[0].line, Some(42));
+        assert_eq!(funcs[0].args, Some(16));
+        assert_eq!(funcs[1].name, "main.helper");
+        assert_eq!(funcs[1].address, text_vma + 0x40);
+
+        let info = build_info(&obj).expect("buildinfo");
+        assert_eq!(info.version, "go1.22.1");
+        assert_eq!(info.path.as_deref(), Some("example.com/app"));
+        assert_eq!(info.deps, vec![("golang.org/x/sys".into(), "v0.18.0".into())]);
+        assert!(register_abi(&obj));
+
+        // Truncation sweep over the pclntab must never panic.
+        for cut in (0..pclntab.len()).step_by(7) {
+            let _ = parse(&obj, &pclntab[..cut], 0x500000);
+        }
+    }
 }
