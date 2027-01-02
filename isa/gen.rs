@@ -45,13 +45,23 @@ enum Format {
     Hex,
     Pre(String),
     Branch,
+    BranchByte,
     Jump,
+}
+
+#[derive(Clone)]
+struct Piece {
+    word_lo: u32,
+    val_lo: u32,
+    width: u32,
 }
 
 #[derive(Clone)]
 struct Field {
     name: String,
-    lo: u32,
+    pieces: Vec<Piece>,
+    /// Logical width of the field (for contiguous `name:w`, equals `w`; for
+    /// sliced fields `name[hi:lo]`, equals `max(hi) + 1`).
     width: u32,
 }
 
@@ -69,6 +79,8 @@ struct Insn {
     mask: u32,
     value: u32,
     level: usize,
+    /// `@=level`: match only this exact level (not `level >= N`).
+    exact_level: bool,
     fields: Vec<Field>,
     cond: Option<String>,
     /// `@delay`: a branch or jump with a delay slot.
@@ -78,6 +90,11 @@ struct Insn {
 }
 
 struct Desc {
+    width: u32,
+    dispatch_hi: u32,
+    dispatch_lo: u32,
+    pc_bias: u64,
+    module: String,
     levels: Vec<String>,
     names: HashMap<String, Vec<String>>,
     formats: HashMap<String, Format>,
@@ -252,6 +269,11 @@ fn template(
 
 fn parse(src: &str) -> Result<Desc, String> {
     let mut d = Desc {
+        width: 32,
+        dispatch_hi: 31,
+        dispatch_lo: 26,
+        pc_bias: 4,
+        module: "generated".to_string(),
         levels: Vec::new(),
         names: HashMap::new(),
         formats: HashMap::new(),
@@ -271,6 +293,50 @@ fn parse(src: &str) -> Result<Desc, String> {
         let first = words.next().unwrap();
         if !text.contains('|') {
             match first {
+                "width" => {
+                    let w: u32 = words
+                        .next()
+                        .ok_or_else(|| err(line, "`width 16` or `width 32`"))?
+                        .parse()
+                        .map_err(|_| err(line, "bad width"))?;
+                    if w != 16 && w != 32 {
+                        return Err(err(line, "width must be 16 or 32"));
+                    }
+                    d.width = w;
+                    if w == 16 && d.dispatch_hi >= 16 {
+                        d.dispatch_hi = 1;
+                        d.dispatch_lo = 0;
+                    }
+                }
+                "dispatch" => {
+                    let spec = words
+                        .next()
+                        .ok_or_else(|| err(line, "`dispatch HI:LO`"))?;
+                    let (h, l) = spec
+                        .split_once(':')
+                        .ok_or_else(|| err(line, "`dispatch HI:LO`"))?;
+                    let hi: u32 = h.parse().map_err(|_| err(line, "bad dispatch hi"))?;
+                    let lo: u32 = l.parse().map_err(|_| err(line, "bad dispatch lo"))?;
+                    if hi < lo || hi >= d.width || hi - lo + 1 > 8 {
+                        return Err(err(line, "invalid dispatch range"));
+                    }
+                    d.dispatch_hi = hi;
+                    d.dispatch_lo = lo;
+                }
+                "pc_bias" => {
+                    d.pc_bias = words
+                        .next()
+                        .ok_or_else(|| err(line, "`pc_bias N`"))?
+                        .parse()
+                        .map_err(|_| err(line, "bad pc_bias"))?;
+                }
+                "module" => {
+                    let m = words.next().ok_or_else(|| err(line, "`module NAME`"))?;
+                    if !is_ident(m) {
+                        return Err(err(line, format!("invalid module `{m}`")));
+                    }
+                    d.module = m.to_string();
+                }
                 "levels" => d.levels = words.map(str::to_string).collect(),
                 "names" => {
                     let name = words
@@ -278,7 +344,11 @@ fn parse(src: &str) -> Result<Desc, String> {
                         .ok_or_else(|| err(line, "names without a name"))?;
                     let mut v = Vec::new();
                     for w in words {
-                        v.extend(expand(w, line)?);
+                        for item in expand(w, line)? {
+                            // `s0/fp` prints as `s0` (matching `isa_asm.rs` aliases).
+                            let primary = item.split('/').next().unwrap_or(&item);
+                            v.push(primary.to_string());
+                        }
                     }
                     if d.names.insert(name.to_string(), v).is_some() {
                         return Err(err(line, format!("names `{name}` twice")));
@@ -293,6 +363,7 @@ fn parse(src: &str) -> Result<Desc, String> {
                         "sdec" => Format::Sdec,
                         "hex" => Format::Hex,
                         "branch" => Format::Branch,
+                        "branch_byte" => Format::BranchByte,
                         "jump" => Format::Jump,
                         _ => match f.split_once(':') {
                             Some(("names", t)) => {
@@ -325,11 +396,21 @@ fn parse(src: &str) -> Result<Desc, String> {
         let (mut mask, mut value) = (0u32, 0u32);
         let mut fields: Vec<Field> = Vec::new();
         let mut level = 0;
+        let mut exact_level = false;
         let mut delay = false;
         let mut pieces = Vec::new();
         for tok in pat.split_whitespace() {
             if tok == "@delay" {
                 delay = true;
+                continue;
+            }
+            if let Some(l) = tok.strip_prefix("@=") {
+                level = d
+                    .levels
+                    .iter()
+                    .position(|x| x == l)
+                    .ok_or_else(|| err(line, format!("no level `{l}`")))?;
+                exact_level = true;
                 continue;
             }
             if let Some(l) = tok.strip_prefix('@') {
@@ -343,30 +424,71 @@ fn parse(src: &str) -> Result<Desc, String> {
             pieces.push(tok);
         }
         for tok in &pieces {
-            if let Some((name, w)) = tok.split_once(':') {
+            if let Some(brack) = tok.find('[')
+                && tok.ends_with(']')
+            {
+                let name = &tok[..brack];
+                let range = &tok[brack + 1..tok.len() - 1];
+                let (hi, lo): (u32, u32) = if let Some((h, l)) = range.split_once(':') {
+                    (
+                        h.parse().map_err(|_| err(line, format!("`{tok}`")))?,
+                        l.parse().map_err(|_| err(line, format!("`{tok}`")))?,
+                    )
+                } else {
+                    let b: u32 = range.parse().map_err(|_| err(line, format!("`{tok}`")))?;
+                    (b, b)
+                };
+                if !is_ident(name) || hi < lo || hi >= 32 {
+                    return Err(err(line, format!("`{tok}`")));
+                }
+                let w = hi - lo + 1;
+                bits += w;
+                if bits > d.width {
+                    return Err(err(line, format!("more than {} bits", d.width)));
+                }
+                let piece = Piece {
+                    word_lo: d.width - bits,
+                    val_lo: lo,
+                    width: w,
+                };
+                if let Some(existing) = fields.iter_mut().find(|f| f.name == name) {
+                    existing.pieces.push(piece);
+                    existing.width = existing.width.max(hi + 1);
+                } else {
+                    fields.push(Field {
+                        name: name.to_string(),
+                        pieces: vec![piece],
+                        width: hi + 1,
+                    });
+                }
+            } else if let Some((name, w)) = tok.split_once(':') {
                 let w: u32 = w.parse().map_err(|_| err(line, format!("`{tok}`")))?;
                 if !is_ident(name) || w == 0 {
                     return Err(err(line, format!("`{tok}`")));
                 }
                 bits += w;
-                if bits > 32 {
-                    return Err(err(line, "more than 32 bits"));
+                if bits > d.width {
+                    return Err(err(line, format!("more than {} bits", d.width)));
                 }
                 if fields.iter().any(|f| f.name == name) {
                     return Err(err(line, format!("field `{name}` twice")));
                 }
                 fields.push(Field {
                     name: name.to_string(),
-                    lo: 32 - bits,
+                    pieces: vec![Piece {
+                        word_lo: d.width - bits,
+                        val_lo: 0,
+                        width: w,
+                    }],
                     width: w,
                 });
             } else if tok.chars().all(|c| matches!(c, '0' | '1' | 'x')) {
                 for c in tok.chars() {
                     bits += 1;
-                    if bits > 32 {
-                        return Err(err(line, "more than 32 bits"));
+                    if bits > d.width {
+                        return Err(err(line, format!("more than {} bits", d.width)));
                     }
-                    let bit = 1u32 << (32 - bits);
+                    let bit = 1u32 << (d.width - bits);
                     if c != 'x' {
                         mask |= bit;
                     }
@@ -378,8 +500,11 @@ fn parse(src: &str) -> Result<Desc, String> {
                 return Err(err(line, format!("`{tok}` in the pattern")));
             }
         }
-        if bits != 32 {
-            return Err(err(line, format!("the pattern has {bits} bits, not 32")));
+        if bits != d.width {
+            return Err(err(
+                line,
+                format!("the pattern has {bits} bits, not {}", d.width),
+            ));
         }
         let cond = match cond {
             Some(c) => Some(expr(c, &fields, line)?),
@@ -394,6 +519,7 @@ fn parse(src: &str) -> Result<Desc, String> {
             mask,
             value,
             level,
+            exact_level,
             fields,
             cond,
             delay,
@@ -411,6 +537,7 @@ fn parse(src: &str) -> Result<Desc, String> {
             if a.mask == b.mask
                 && a.value == b.value
                 && a.level == b.level
+                && a.exact_level == b.exact_level
                 && a.cond.is_none()
                 && b.cond.is_none()
                 && a.fields
@@ -451,11 +578,18 @@ fn emit_segs(out: &mut String, segs: &[Seg], d: &Desc, ins: &Insn) {
                     ),
                     Format::Pre(p) => format!("let _ = write!(out, \"{p}{{}}\", {v});"),
                     Format::Branch => format!(
-                        "target(out, pc.wrapping_add(4).wrapping_add(((((({v} << {s}) as i32) >> {s}) as i64) << 2) as u64));",
+                        "target(out, pc.wrapping_add({}).wrapping_add(((((({v} << {s}) as i32) >> {s}) as i64) << 2) as u64));",
+                        d.pc_bias,
+                        s = 32 - f.width
+                    ),
+                    Format::BranchByte => format!(
+                        "target(out, pc.wrapping_add({}).wrapping_add((((({v} << {s}) as i32) >> {s}) as i64) as u64));",
+                        d.pc_bias,
                         s = 32 - f.width
                     ),
                     Format::Jump => format!(
-                        "target(out, (pc.wrapping_add(4) & !0x0fff_ffff) | (({v} as u64) << 2));"
+                        "target(out, (pc.wrapping_add({}) & !0x0fff_ffff) | (({v} as u64) << 2));",
+                        d.pc_bias
                     ),
                 };
                 let _ = writeln!(out, "        {line}");
@@ -484,20 +618,37 @@ fn emit_segs(out: &mut String, segs: &[Seg], d: &Desc, ins: &Insn) {
 
 fn field_lets(out: &mut String, ins: &Insn, indent: &str) {
     for f in &ins.fields {
-        let m = if f.width == 32 {
-            u32::MAX
-        } else {
-            (1u32 << f.width) - 1
-        };
-        let _ = writeln!(out, "{indent}let f_{} = (w >> {}) & 0x{m:x};", f.name, f.lo);
+        let mut parts = Vec::with_capacity(f.pieces.len());
+        for p in &f.pieces {
+            let m = if p.width == 32 {
+                u32::MAX
+            } else {
+                (1u32 << p.width) - 1
+            };
+            let base = if p.word_lo == 0 {
+                format!("(w & 0x{m:x})")
+            } else {
+                format!("((w >> {}) & 0x{m:x})", p.word_lo)
+            };
+            if p.val_lo == 0 {
+                parts.push(base);
+            } else {
+                parts.push(format!("({base} << {})", p.val_lo));
+            }
+        }
+        let _ = writeln!(out, "{indent}let f_{} = {};", f.name, parts.join(" | "));
     }
 }
 
 fn emit(d: &Desc) -> String {
     let mut out = String::new();
     out.push_str("// Written by build.rs from the description; not to be edited.\n");
-    out.push_str("#[allow(unused_variables, unused_parens, dead_code, clippy::all)]\n");
-    out.push_str("pub mod generated {\nuse std::fmt::Write as _;\nuse super::target;\n\n");
+    out.push_str("#[allow(unused_variables, unused_parens, unused_imports, dead_code, clippy::all)]\n");
+    let _ = writeln!(
+        out,
+        "pub mod {} {{\nuse std::fmt::Write as _;\nuse super::target;\n",
+        d.module
+    );
     let mut names: Vec<_> = d.names.iter().collect();
     names.sort_by_key(|n| n.0.clone());
     for (n, v) in names {
@@ -526,17 +677,32 @@ fn emit(d: &Desc) -> String {
         d.levels
     );
     let _ = writeln!(out, "pub const COUNT: usize = {};\n", d.insns.len());
-    // Decoding: by the major opcode (the top six bits), the candidates in
-    // the description's order.
+    // Decoding: by the configured dispatch bitfield (default: top 6 bits for
+    // MIPS; low 7 bits for RISC-V), candidates in description order.
+    let d_shift = d.dispatch_lo;
+    let d_bits = d.dispatch_hi - d.dispatch_lo + 1;
+    let d_count = 1u32 << d_bits;
+    let d_val_mask = d_count - 1;
+    let d_word_mask = d_val_mask << d_shift;
+    let d_expr = if d_shift == 0 {
+        format!("w & 0x{d_val_mask:x}")
+    } else if d.dispatch_hi + 1 == d.width && d.width == 32 {
+        format!("w >> {d_shift}")
+    } else {
+        format!("(w >> {d_shift}) & 0x{d_val_mask:x}")
+    };
     out.push_str("/// The instruction `w` is (its line's index), at ISA level `level`.\n");
-    out.push_str("pub fn find(w: u32, level: usize) -> Option<usize> {\n    match w >> 26 {\n");
-    for g in 0..64u32 {
-        let top = g << 26;
+    let _ = writeln!(
+        out,
+        "pub fn find(w: u32, level: usize) -> Option<usize> {{\n    match {d_expr} {{"
+    );
+    for g in 0..d_count {
+        let disp_val = g << d_shift;
         let cands: Vec<(usize, &Insn)> = d
             .insns
             .iter()
             .enumerate()
-            .filter(|(_, i)| (top ^ i.value) & i.mask & 0xfc00_0000 == 0)
+            .filter(|(_, i)| (disp_val ^ i.value) & i.mask & d_word_mask == 0)
             .collect();
         if cands.is_empty() {
             continue;
@@ -544,7 +710,9 @@ fn emit(d: &Desc) -> String {
         let _ = writeln!(out, "        {g} => {{");
         for (k, ins) in cands {
             let mut checks = vec![format!("w & 0x{:08x} == 0x{:08x}", ins.mask, ins.value)];
-            if ins.level > 0 {
+            if ins.exact_level {
+                checks.push(format!("level == {}", ins.level));
+            } else if ins.level > 0 {
                 checks.push(format!("level >= {}", ins.level));
             }
             let _ = writeln!(out, "            // line {}", ins.line);
@@ -771,10 +939,18 @@ impl Sem<'_> {
         Ok(match self.d.formats.get(name) {
             Some(Format::Sdec) => format!("((({v} << {s}) as i32) >> {s}) as i64"),
             Some(Format::Branch) => format!(
-                "(pc.wrapping_add(4).wrapping_add(((((({v} << {s}) as i32) >> {s}) as i64) << 2) as u64) & 0xffff_ffff) as i64"
+                "(pc.wrapping_add({}).wrapping_add(((((({v} << {s}) as i32) >> {s}) as i64) << 2) as u64) & 0xffff_ffff) as i64",
+                self.d.pc_bias
+            ),
+            Some(Format::BranchByte) => format!(
+                "pc.wrapping_add({}).wrapping_add((((({v} << {s}) as i32) >> {s}) as i64) as u64) as i64",
+                self.d.pc_bias
             ),
             Some(Format::Jump) => {
-                format!("((pc.wrapping_add(4) & !0x0fff_ffff) | (({v} as u64) << 2)) as i64")
+                format!(
+                    "((pc.wrapping_add({}) & !0x0fff_ffff) | (({v} as u64) << 2)) as i64",
+                    self.d.pc_bias
+                )
             }
             _ => format!("{v} as i64"),
         })

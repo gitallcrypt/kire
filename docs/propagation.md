@@ -6,7 +6,7 @@ decompiler.
 
 ## Inside a function
 
-The lifted statements are rewritten in place (`decompile/passes.rs`).
+The lifted statements are rewritten in place (`decompile/passes/propagate.rs`).
 `ssa.rs` gives each use of a variable (a register, the flags, a stack
 slot whose address is never taken, memory) the definition it reads,
 whatever path led there, with φs where paths with different values

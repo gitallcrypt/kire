@@ -649,7 +649,7 @@ fn globals_aarch64(
     let mut taken: crate::hmap::HashSet<u64> = Default::default();
     for s in obj.sections.iter().filter(|s| s.code && s.contents) {
         let n = s.data.len() / 4;
-        let w_at = |k: usize| u32::from_le_bytes(s.data[k * 4..k * 4 + 4].try_into().unwrap());
+        let w_at = |k: usize| crate::util::bytes::u32_le(&s.data, k * 4).unwrap_or(0);
         // What registers hold: a constant (an address), or an import slot's
         // function (loaded from the slot).
         let mut consts: HashMap<u32, u64> = HashMap::default();

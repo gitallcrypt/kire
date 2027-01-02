@@ -48,6 +48,27 @@ fn fact(
 /// its functions, for guessing the optimization level (none: no guess).
 pub fn detect(obj: &Obj, debug: Option<(&Path, bool)>, functions: &[u64]) -> Vec<Fact> {
     let mut out = Vec::new();
+    if let Some(dex) = obj.dex() {
+        out.push(fact(
+            "compiler",
+            format!("Android Dalvik DEX v{}", dex.version),
+            true,
+            ".dex header",
+        ));
+        out.push(fact("language", "Java / Kotlin (Dalvik)", true, ".dex header"));
+        out.push(fact(
+            "build settings",
+            format!(
+                "{} classes, {} methods, {} strings",
+                dex.classes.len(),
+                dex.total_code_methods(),
+                dex.strings.len()
+            ),
+            true,
+            ".dex header",
+        ));
+        return out;
+    }
     if let Some(pyc) = obj.pyc() {
         out.push(fact(
             "compiler",

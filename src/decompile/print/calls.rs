@@ -196,6 +196,15 @@ impl Printer<'_> {
         if name.starts_with("_Z") && !self.ctx.demangled {
             return None;
         }
+        // (libstdc++'s own name for a string's copy. Change 1086,
+        // `KIRE_STRING_COPY_AS_CALL`.)
+        if let [to, from] = args
+            && name.starts_with("std::__cxx11::basic_string<")
+            && name.ends_with("::_M_assign")
+            && !crate::switches::on("KIRE_STRING_COPY_AS_CALL")
+        {
+            return Some(format!("{} = {}", self.object(to)?.0, given(from)?));
+        }
         if let [to] = args
             && (name.starts_with("_ZNSo5flushEv") || name == "std::ostream::flush")
         {
@@ -266,7 +275,7 @@ impl Printer<'_> {
         if let Some(v) = self.struct_args_through_ptr(c, args) {
             return self.call_text(c, &v);
         }
-        if let Some(t) = self.virtual_call(c, args) {
+        if let Some(t) = self.caught_method(c, args).or_else(|| self.virtual_call(c, args)) {
             return t;
         }
         // (An object's first member made or freed, its address the object's
@@ -615,6 +624,15 @@ impl Printer<'_> {
             let load = self.expr(&Expr::Load(Box::new(a.clone()), v.width(), false), 2);
             let addr = match load.strip_prefix('*') {
                 Some(x) => x.to_string(),
+                // (The low part of a wider member, `(int32_t)r14->f_8`: its
+                // address as one to that. Change 1107,
+                // `KIRE_ATOMIC_OF_A_CAST`.)
+                None if let ty = int_type(v.width(), true)
+                    && let Some(x) = load.strip_prefix(&format!("({ty})"))
+                    && !crate::switches::on("KIRE_ATOMIC_OF_A_CAST") =>
+                {
+                    format!("({ty}*)&{x}")
+                }
                 None => format!("&{load}"),
             };
             let mut text = vec![addr, self.expr(v, 16)];
@@ -1235,6 +1253,8 @@ impl Printer<'_> {
                     crate::decompile::consts::symbolic(&name, i, v, w, self.ctx.platform)
                 {
                     text[i] = t;
+                } else if let Some(t) = self.enum_arg(c, i, v, w) {
+                    text[i] = t;
                 } else if let Some(t) = self.resource_arg(&name, i, v) {
                     // A resource by its id: what it is.
                     text[i] = format!("{} /* {t} */", text[i]);
@@ -1244,7 +1264,292 @@ impl Printer<'_> {
         if self.go_mode() {
             text = self.collapse_go_call_args(args, text);
         }
+        let refs = self.references(c, args, &mut text);
+        if let Some((o, rest)) = text.split_first()
+            && let Some(t) = self.method_call(c, args, &name, o, rest, &refs)
+        {
+            return t;
+        }
         format!("{name}({})", text.join(", "))
+    }
+
+    /// What is given for a reference, as C++ writes it, readable view: the
+    /// object, `p.fail(why)`, not its address. Which were. Change 1093,
+    /// `KIRE_REFERENCES_AS_ADDRESSES`.
+    fn references(&self, c: &Callee, args: &[Expr], text: &mut [String]) -> Vec<bool> {
+        let mut out = vec![false; text.len()];
+        if self.ctx.compilable.get()
+            || self.rust_mode()
+            || self.go_mode()
+            || crate::switches::on("KIRE_REFERENCES_AS_ADDRESSES")
+        {
+            return out;
+        }
+        let Some(p) = self.ctx.callee_proto(c).filter(|p| !p.returns_in_memory(self.f.conv)) else { return out };
+        for (i, (e, t)) in args.iter().zip(text.iter_mut()).enumerate() {
+            if p.params.get(i).is_some_and(|q| q.ty.text.trim_end().ends_with('&'))
+                && let Some(x) = self.referred(e, t)
+            {
+                *t = x;
+                out[i] = true;
+            }
+        }
+        out
+    }
+
+    /// The object at the address `e`, said as `x`.
+    fn referred(&self, e: &Expr, x: &str) -> Option<String> {
+        // (One made there: `f(x = A(1))`.)
+        if let Some(y) = x.strip_prefix("&(").and_then(|y| y.strip_suffix(')'))
+            && y.split_once(" = ").is_some_and(|(o, _)| after_dot(o))
+        {
+            return Some(y.to_string());
+        }
+        match x.strip_prefix('&') {
+            Some(y) => after_dot(y).then(|| y.to_string()),
+            None if !after_dot(x) => None,
+            None if self.c_type(e).is_some_and(|t| t.text.trim_end().ends_with('&')) => Some(x.to_string()),
+            None => Some(format!("*{x}")),
+        }
+    }
+
+    /// A method called at its address, as C++ writes it, readable view:
+    /// `this->m_pState->ForceFlow`, `tokens.empty`, for
+    /// `YAML::EmitterState::ForceFlow` given the object as `o`. Where debug
+    /// information says it is a method (its first parameter is `this`) and
+    /// the object is known to be of its class or one derived from it, whose
+    /// own method of the name it isn't: otherwise the full name says what a
+    /// reader can't see. Constructors stay functions (an object isn't made
+    /// by a call of its method). Change 1086, `KIRE_METHODS_AS_FUNCTIONS`.
+    /// An operator is written as one (`scanner_->skip(n)`, `last_ = why`).
+    fn method_call(&self, c: &Callee, args: &[Expr], name: &str, o: &str, rest: &[String], refs: &[bool]) -> Option<String> {
+        if self.ctx.compilable.get()
+            || self.rust_mode()
+            || self.go_mode()
+            || !name.contains("::")
+            || crate::switches::on("KIRE_METHODS_AS_FUNCTIONS")
+        {
+            return None;
+        }
+        // (A constructor's first parameter is `this` by any name: GCC's copy
+        // of `std::string`'s from text has what its code says, `a1`,
+        // `basic_string_2cc70(&msg, "...")`. Change 1096.)
+        let bare = |n: &str| n.split('<').next().unwrap_or(n).to_string();
+        let makes = |name: &str| {
+            crate::decompile::names::last_scope(name).is_some_and(|(class, method)| {
+                let own = bare(crate::decompile::names::last_scope(class).map_or(class, |x| x.1));
+                bare(method).strip_prefix(&own).is_some_and(|x| {
+                    x.is_empty() || x.strip_prefix('_').is_some_and(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))
+                })
+            })
+        };
+        // (A library's, imported without a prototype: where the object is
+        // exactly of the class whose function it is.)
+        let proto = self.ctx.callee_proto(c);
+        if let Some(p) = &proto
+            && (p.params.first()?.name.as_deref() != Some("this") && !makes(name) || p.returns_in_memory(self.f.conv))
+        {
+            return None;
+        }
+        let (params, proto) = (proto.as_ref().map(|p| p.params.clone()).unwrap_or_default(), proto.is_some());
+        // (Another's imported, where its symbol says it is no static
+        // function: a `const` one.)
+        let constant = || match c {
+            Callee::Addr(a) => self.ctx.import_names.get(a).is_some_and(|m| m.starts_with("_ZNK")),
+            _ => false,
+        };
+        if !proto && !name.starts_with("std::") && !constant() {
+            return None;
+        }
+        let (class, method) = crate::decompile::names::last_scope(name)?;
+        // (A constructor with its address, one of several: `RegEx_20070`.)
+        let constructor = makes(name);
+        // (A string's from text or another string is `s = "text"`, as
+        // those the library's inlined code makes, 1088; any other class's
+        // is `token = YAML::Token(type, mark)`, of an object that is here:
+        // not through a pointer, which may be memory just allocated, nor a
+        // base's part of one. Change 1093, `KIRE_CONSTRUCTORS_AS_FUNCTIONS`.)
+        let text_at = |k: usize| params.get(k).is_some_and(|p| {
+            let t = p.ty.text.trim_end();
+            (t.ends_with('*') || t.ends_with('&')) && t.contains("char") && !t.starts_with("const std::allocator") && !t.starts_with("std::allocator")
+        });
+        let alone = match rest.len() {
+            1 => true,
+            2 => params.get(2).is_some_and(|p| p.ty.text.contains("std::allocator") && !p.ty.text.contains("basic_string")),
+            _ => false,
+        };
+        // (Or, without a prototype, given text.)
+        let text = alone && (text_at(1) || params.is_empty() && rest[0].starts_with('"'));
+        if constructor && (!o.starts_with('&') || !text && (!proto || crate::switches::on("KIRE_CONSTRUCTORS_AS_FUNCTIONS"))) {
+            return None;
+        }
+        // (Whether to make the virtual bases too is the compiler's: 1091.)
+        let rest = match params.last() {
+            Some(p) if constructor && p.name.as_deref() == Some("initVBases") && rest.len() + 1 == params.len() => &rest[..rest.len() - 1],
+            _ => rest,
+        };
+        // What the object is.
+        let e = args.first()?;
+        // (A string made from text in a place nothing is known of, a piece
+        // of a function's frame, `arg_10`: what is made says what it is.)
+        if text
+            && rest[0].starts_with('"')
+            && let Some(x) = o.strip_prefix('&').filter(|x| after_dot(x))
+            && let Expr::StackAddr(at) = e
+            && crate::decompile::typing::stack_addr(self, *at).is_none_or(|p| p.ty.kind != crate::decompile::proto::TKind::Aggregate)
+            && name.starts_with("std::")
+            && name.contains("basic_string<char")
+        {
+            return Some(format!("{x} = {}", rest[0]));
+        }
+        let (t, referred) = match o.strip_prefix('&') {
+            Some(_) => {
+                let p = match e {
+                    Expr::StackAddr(o) => crate::decompile::typing::stack_addr(self, *o),
+                    e => crate::decompile::typing::addr_of(self, e),
+                }?;
+                (p.ty, false)
+            }
+            None => {
+                let t = self.c_type(e).or_else(|| crate::decompile::typing::expr_type(self, e))?;
+                let referred = t.text.trim_end().ends_with('&');
+                (*t.pointee?, referred)
+            }
+        };
+        let plain = |t: &str| {
+            let t = t.trim().trim_start_matches("const ").trim_end_matches(" const");
+            // (MSVC's function names have `class std::deque<struct T, ...>`
+            // where its types have `std::deque<T,...>`.)
+            let t = t.replace("struct ", "").replace("class ", "").replace("enum ", "").replace("union ", "");
+            let t: String = t.chars().filter(|c| *c != ' ').collect();
+            match t.as_str() {
+                "std::__cxx11::basic_string<char,std::char_traits<char>,std::allocator<char>>"
+                | "std::basic_string<char,std::char_traits<char>,std::allocator<char>>"
+                | "std::__cxx11::string" => "std::string".to_string(),
+                _ => t,
+            }
+        };
+        let class = plain(class);
+        let text = text && class == "std::string";
+        if constructor && !text && class == "std::string" && !rest.is_empty() {
+            return None;
+        }
+        let rest = if constructor && text { &rest[..1] } else { rest };
+        // Or a base of it, or its first member, whose address is the
+        // object's: `this->INPUT.peek()` in yaml-cpp's `Scanner`, not
+        // `YAML::Stream::peek(this)`.
+        let (mut ty, mut inside, mut of_base) = (t, String::new(), false);
+        for depth in 0.. {
+            let r = self.env.record_of(&ty);
+            if plain(&ty.text) == class || r.is_some_and(|r| plain(&r.name) == class) {
+                break;
+            }
+            let first = || Some(r?.fields.iter().filter(|f| f.offset == 0));
+            let base = first()?.find(|f| f.name == "base" || f.name.starts_with("base_"));
+            let f = base.or_else(|| first()?.next())?;
+            if depth > 16 || f.ty.kind != crate::decompile::proto::TKind::Aggregate || f.ty.text.contains('[') || f.bits.is_some() {
+                return None;
+            }
+            of_base = base.is_some();
+            if !of_base {
+                inside.push('.');
+                inside.push_str(&f.name);
+            }
+            ty = f.ty.clone();
+        }
+        // (A destructor's template arguments, its class's again, and those
+        // of a library's own inner function, which the source doesn't have:
+        // `~deque()`, `_M_realloc_insert(...)`.)
+        let method = match method.find('<') {
+            Some(i) if method.starts_with(['~', '_']) && method.ends_with('>') => &method[..i],
+            _ => method,
+        };
+        // (A base's own, of a method the derived class has too.)
+        let method = if of_base && self.env.virtuals.values().any(|m| m.values().any(|x| x.0 == method)) {
+            format!("{}::{method}", crate::decompile::names::last_scope(&class).map_or(class.as_str(), |x| x.1))
+        } else {
+            method.to_string()
+        };
+        // The object, and what its members come after.
+        let (object, before) = if let Some(x) = o.strip_prefix('&') {
+            if !after_dot(x) {
+                return None;
+            }
+            (format!("{x}{inside}"), format!("{x}{inside}."))
+        } else {
+            if !after_dot(o) {
+                return None;
+            }
+            // (A smart pointer's `->` is its `get()`'s.)
+            let p = [".get()", ".operator->()"].iter().find_map(|x| o.strip_suffix(x));
+            let p = p.filter(|_| !crate::switches::on("KIRE_SMART_POINTERS_OFF")).unwrap_or(o);
+            let arrow = if referred { "." } else { "->" };
+            match inside.strip_prefix('.') {
+                Some(x) => (format!("{p}{arrow}{x}"), format!("{p}{arrow}{x}.")),
+                None => (if referred { o.to_string() } else { format!("*{o}") }, format!("{p}{arrow}")),
+            }
+        };
+        // (With its address where the class has several: an operator's
+        // arguments say which.)
+        let op = method.strip_prefix("operator").map(|x| match x.rsplit_once('_') {
+            Some((x, a)) if !a.is_empty() && a.bytes().all(|c| c.is_ascii_hexdigit()) => x,
+            _ => x,
+        });
+        // (Where its result is used, as MSVC's and 32-bit ARM's give the
+        // object's address: the assignment's.)
+        let made = |t: String| if constructor && self.result_used.get() { format!("&({t})") } else { t };
+        if constructor && !text {
+            // (A part of another, its base or first member: as it was.)
+            if of_base || !inside.is_empty() {
+                return None;
+            }
+            let class = ty.text.trim().trim_start_matches("class ").trim_start_matches("struct ");
+            return Some(made(format!("{object} = {class}({})", rest.join(", "))));
+        }
+        let op = if constructor { Some("=") } else { op };
+        match (op, rest) {
+            (Some("()"), _) => return Some(format!("{object}({})", rest.join(", "))),
+            (Some("->"), []) => return Some(format!("{before}operator->()")),
+            (Some(op @ ("=" | "+=" | "-=" | "==" | "!=" | "<" | "[]")), [x]) => {
+                // What is given: by reference, the object it is the
+                // address of.
+                let e = args.get(1)?;
+                let by_reference = match params.get(1) {
+                    Some(p) => p.ty.text.trim_end().ends_with('&'),
+                    None if x.starts_with('"') => false,
+                    // (A library's without a prototype: by what is given,
+                    // another of the class or text.)
+                    None => {
+                        let t = match e {
+                            Expr::StackAddr(o) => crate::decompile::typing::stack_addr(self, *o).map(|p| p.ty),
+                            e => self.c_type(e).and_then(|t| t.pointee.map(|t| *t)),
+                        }?;
+                        match plain(&t.text) {
+                            t if t == class => true,
+                            t if t == "char" => false,
+                            _ => return None,
+                        }
+                    }
+                };
+                let x = match by_reference {
+                    // (Said so already, `references`.)
+                    true if params.get(1).is_some() => x.clone(),
+                    true => self.referred(e, x)?,
+                    false => x.clone(),
+                };
+                if by_reference && params.get(1).is_some() && refs.get(1) != Some(&true) {
+                    return None;
+                }
+                let paren = |t: &str| if t.starts_with('*') { format!("({t})") } else { t.to_string() };
+                return Some(match op {
+                    "[]" => format!("{}[{x}]", paren(&object)),
+                    "=" | "+=" | "-=" => made(format!("{object} {op} {x}")),
+                    op => format!("({object} {op} {x})"),
+                });
+            }
+            _ => {}
+        }
+        Some(format!("{before}{method}({})", rest.join(", ")))
     }
 
     /// Format a Go `(ptr, len)` string argument pair as a string literal,
@@ -1673,8 +1978,8 @@ impl Printer<'_> {
         let file_ptr = super::super::read_ptr_endian(&b[..full], full as u64, be);
         let file_len = super::super::read_ptr_endian(&b[full..full * 2], full as u64, be);
         let u32_at = |off: usize| -> u32 {
-            let arr: [u8; 4] = b[off..off + 4].try_into().unwrap();
-            if be { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
+            use crate::util::bytes::{u32_be, u32_le};
+            if be { u32_be(&b, off) } else { u32_le(&b, off) }.unwrap_or(0)
         };
         let line = u32_at(full * 2);
         let col = u32_at(full * 2 + 4);
@@ -2330,11 +2635,17 @@ impl Printer<'_> {
         if sig.ends_with(" delete") {
             return Some(format!("delete {}", self.expr(obj, 14)));
         }
-        Some(format!(
-            "{}->{name}({})",
-            self.expr(obj, 16),
-            rest.join(", ")
-        ))
+        Some(format!("{}->{name}({})", self.whole_object(obj), rest.join(", ")))
+    }
+
+    /// The object a method is called on, `f` where it is called on a base's
+    /// part of it: `f->flush(1)` for `(&f->base_Writer)->flush(1)`.
+    fn whole_object(&self, obj: &Expr) -> String {
+        let bare = self.expr(obj, 0);
+        match crate::decompile::print::of_base(&bare) {
+            Some(whole) if !crate::switches::on("KIRE_BASES_METHODS_UNNAMED") => whole.to_string(),
+            _ => self.expr(obj, 16),
+        }
     }
 
     /// The function in slot `k` of the vtable a global object holds, when
@@ -2968,4 +3279,18 @@ fn scalar_c(t: &crate::decompile::proto::CType) -> Option<&'static str> {
         (TKind::Float, 8) => "double",
         _ => return None,
     })
+}
+
+/// A place, or a call's result: what `.` and `->` go after.
+fn after_dot(x: &str) -> bool {
+    let mut depth = 0i32;
+    x.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && x.replace("->", ".").chars().all(|c| {
+            match c {
+                '(' | '[' | '<' => depth += 1,
+                ')' | ']' | '>' => depth -= 1,
+                _ => {}
+            }
+            depth > 0 || c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | ')' | ']' | '>' | '~')
+        })
 }

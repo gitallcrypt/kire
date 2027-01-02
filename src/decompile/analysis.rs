@@ -71,6 +71,10 @@ pub struct Facts {
     pub pairs: Vec<u64>,
     /// Functions taken to return nothing whose result it reads.
     pub needs: Vec<u64>,
+    /// It was worked out as one whose result its callers read (`needs`):
+    /// once it has that result, its callers no longer say so, and worked
+    /// out again it lost it (see `needs_of`).
+    pub given: bool,
     /// What it reads and writes through its pointers, and where they go.
     pub ptrs: super::structs::PtrFacts,
     /// Function pointers it keeps at fixed addresses: (slot, function).
@@ -295,6 +299,9 @@ impl Facts {
         if !self.needs.is_empty() {
             v["needs"] = json!(self.needs);
         }
+        if self.given {
+            v["given"] = json!(true);
+        }
         if !self.ptrs.is_empty() {
             v["ptrs"] = self.ptrs.to_json();
         }
@@ -407,6 +414,7 @@ impl Facts {
             passes_on: Vec::new(),
             hints,
             voided: v.get("voided").and_then(Value::as_bool).unwrap_or(false),
+            given: v.get("given").and_then(Value::as_bool).unwrap_or(false),
             sets: v
                 .get("sets")
                 .and_then(Value::as_array)
@@ -928,6 +936,8 @@ fn finish(
         voided: was_voided,
         pairs: out.pairs,
         needs: out.needs,
+        given: ctx.needs.read().unwrap_or_else(|e| e.into_inner()).contains(&t)
+            && !crate::switches::on("KIRE_RESULTS_READ_FORGOTTEN"),
         ptrs: out.ptrs,
         stores: out.slots.0,
         slot_calls: out.slots.1,
@@ -1214,6 +1224,7 @@ fn ret_regs_of(obj: &Obj) -> (u8, u8) {
         Arch::Aarch64 => (0, arm64::V0),
         Arch::Arm => (0, super::arm32::D0),
         Arch::Mips => (2, super::mips::D0),
+        Arch::RiscV32 | Arch::RiscV64 => (super::riscv::A0, super::riscv::FA0),
         Arch::X86 if !obj.bits64 && !crate::switches::on("KIRE_X87_ANALYSIS_XMM0") => (x86::RAX, x86::FPU0),
         _ => (x86::RAX, x86::XMM0),
     }
@@ -1497,7 +1508,7 @@ pub fn analyze(obj: &Obj, ctx: &Ctx, funcs: &[(u64, u64)], keep: &HashSet<u64>) 
             changed
         };
         // Results callers read of functions that seemed to have none.
-        let needed = needs_of(cur.values().map(|x| &x.1));
+        let needed = needs_of(cur.iter().map(|(k, x)| (*k, &x.1)));
         // ... among them functions whose prototype says `void` (a PDB's
         // for code written in assembly, or a definition that doesn't say
         // what its callers' declaration does) while their code sets the
@@ -3149,8 +3160,16 @@ pub(crate) fn passed_on<'f>(
     (out, fewer)
 }
 
-fn needs_of<'f>(facts: impl Iterator<Item = &'f Facts>) -> HashSet<u64> {
-    facts.flat_map(|f| f.needs.iter().copied()).collect()
+/// The functions some caller reads a result of they seemed not to have,
+/// and those given one for that before (their callers' calls give a result
+/// then, and say nothing more: the functions worked out again after the
+/// rounds, for what their callers pass them, were `void` again, and the
+/// callers read what nothing set. Change 1102,
+/// `KIRE_RESULTS_READ_FORGOTTEN`).
+fn needs_of<'f>(facts: impl Iterator<Item = (u64, &'f Facts)>) -> HashSet<u64> {
+    facts
+        .flat_map(|(t, f)| f.needs.iter().copied().chain(f.given.then_some(t)))
+        .collect()
 }
 
 fn most_callers<'f>(
@@ -3365,7 +3384,7 @@ fn worklist<'a>(
         .collect();
     *ctx.known_mut() = a.summaries.clone();
     *ctx.pairs.write().unwrap_or_else(|e| e.into_inner()) = pairs_of(a.facts.values());
-    *ctx.needs.write().unwrap_or_else(|e| e.into_inner()) = needs_of(a.facts.values());
+    *ctx.needs.write().unwrap_or_else(|e| e.into_inner()) = needs_of(a.facts.iter().map(|(k, f)| (*k, f)));
     ctx.keep_lifted.set(true);
     let mut n = 0;
     // How often each function was worked out: one that keeps changing
@@ -3944,6 +3963,7 @@ mod tests {
             voided: true,
             pairs: vec![0x2000],
             needs: vec![0x1000],
+            given: true,
             stores: vec![(0x5000, 0x1000)],
             slot_calls: vec![0x5008],
             globals: vec![(0x9000, "struct stat".into())],

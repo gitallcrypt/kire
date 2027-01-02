@@ -510,6 +510,43 @@ fn unit_types(
         nodes.push(n);
         stack.push((depth, Some(idx)));
     }
+    // (A lambda's class, which has no name: one by its line. Not a
+    // template's, `std::call_once<...>`'s: each of those is another class
+    // of that line. Change 1075.)
+    let closures: Vec<(usize, String)> = {
+        let cx = Cx { nodes: &nodes, index: &index, anon_named: Default::default(), aliases: Default::default(), functions: &functions };
+        let of_template = |i: usize| {
+            let mut at = Some(i);
+            while let Some(c) = at {
+                let n = &nodes[c];
+                if n.function.is_some_and(|f| cx.function_name(f).is_none_or(|n| n.contains('<')))
+                    || n.name.as_deref().is_some_and(|n| n.contains('<'))
+                {
+                    return true;
+                }
+                at = n.parent;
+            }
+            false
+        };
+        nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.name.is_none() && is_aggregate(n.tag))
+            .filter(|(_, n)| n.children.iter().any(|&c| is_call_operator(nodes[c].tag, nodes[c].name.as_deref())))
+            .filter(|(i, _)| !of_template(*i))
+            .filter_map(|(i, n)| Some((i, n.decl_line.and_then(closure_name)?)))
+            .collect()
+    };
+    for (i, name) in closures {
+        for c in nodes[i].children.clone() {
+            if nodes[c].tag == dw::DW_TAG_member
+                && let Some(m) = nodes[c].name.as_deref().and_then(captured)
+            {
+                nodes[c].name = Some(m);
+            }
+        }
+        nodes[i].name = Some(name);
+    }
 
     // The unit's own source file.
     let own_file = own_file(unit);
@@ -666,8 +703,21 @@ fn unit_types(
         aliases: Default::default(),
         functions: &functions,
     };
-    let aliases = several_types(&cx);
-    let cx = Cx { aliases: aliases.clone(), ..cx };
+    // (Again with those known, for the ones that stand for another such:
+    // `std::__ptr_rebind` for `pointer_traits<T*>::rebind`, both of them
+    // `T*` and `T**`, and a `deque` of RE2's stepped by 6 for 1. Change
+    // 1074, `KIRE_ALIASES_ONE_DEEP`.)
+    let mut cx = cx;
+    let deep = if crate::switches::on("KIRE_ALIASES_ONE_DEEP") { 1 } else { 5 };
+    for _ in 0..deep {
+        let found = several_types(&cx);
+        if found == cx.aliases {
+            break;
+        }
+        cx.aliases = found;
+    }
+    let cx = cx;
+    let aliases = cx.aliases.clone();
     for (i, n) in nodes.iter().enumerate() {
         let Some(address) = n.addr.filter(|a| *a != 0) else {
             continue;
@@ -805,7 +855,6 @@ fn unit_types(
                 dw::DW_TAG_member
                     if m.name.is_none()
                         && !m.declaration
-                        && m.bit_size.is_none()
                         && anonymous_record(cx, m.ty).is_some() =>
                 {
                     // A struct or union with neither a name nor a member
@@ -963,6 +1012,27 @@ struct Cx<'a> {
     aliases: std::collections::HashSet<usize>,
     /// The functions not among the nodes: `unit_types`.
     functions: &'a Functions,
+}
+
+/// The name a lambda's class is given: `lambda_880`, declared at line 880.
+/// Its captures had been read by offsets, `*(int64_t*)(__closure + 8)`.
+/// Change 1075, `KIRE_LAMBDAS_UNNAMED`.
+fn closure_name(line: u64) -> Option<String> {
+    (!crate::switches::on("KIRE_LAMBDAS_UNNAMED")).then(|| format!("lambda_{line}"))
+}
+
+/// Is an entry of a class what makes it a lambda's, where the class has no
+/// name: `operator()`?
+fn is_call_operator(tag: DwTag, name: Option<&str>) -> bool {
+    tag == dw::DW_TAG_subprogram && name.is_some_and(|n| n.starts_with("operator()"))
+}
+
+/// What a lambda captures, as its source names it: GCC's `__colors` is
+/// `colors`. (Not `__this`: C++ has that word.)
+fn captured(name: &str) -> Option<String> {
+    let n = name.strip_prefix("__").filter(|n| !n.is_empty() && *n != "this")?;
+    // (A pack's, `__args#0`.)
+    Some(n.replace('#', "_"))
 }
 
 /// The typedefs in namespaces and classes whose name another of the unit
@@ -1302,6 +1372,8 @@ struct PDie {
     ty: Option<usize>,
     byte_size: Option<u64>,
     encoding: Option<u8>,
+    /// DW_AT_decl_line, a class's.
+    line: Option<u64>,
     low_pc: Option<u64>,
     /// DW_AT_abstract_origin or DW_AT_specification.
     origin: Option<usize>,
@@ -1487,6 +1559,50 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
             unit_of.push((n, own_file(&unit)));
         }
     }
+    let several = several_in_namespaces(&dies, ptr);
+    // (A lambda's class: as `unit_types` names it. Change 1075.)
+    let empty = HashMap::default();
+    let cx = PCx { dies: &dies, ptr, int_regs: &[], whole: &HashMap::default(), sizes: &HashMap::default(), own: &empty, several: &several };
+    let of_template = |o: usize| {
+        let mut at = Some(o);
+        for _ in 0..32 {
+            let Some(d) = at.and_then(|o| dies.get(&o)) else { return false };
+            if d.tag == dw::DW_TAG_subprogram.0 {
+                // (An instance's name is its origin's.)
+                let name = at.map(|o| cx.chain(o)).into_iter().flatten().find_map(|x| x.name.clone());
+                return name.is_none_or(|n| n.contains('<'))
+                    || at.is_some_and(|o| cx.qualified(cx.dies[&o].origin.unwrap_or(o), "").contains('<'));
+            }
+            if d.name.as_deref().is_some_and(|n| n.contains('<')) {
+                return true;
+            }
+            at = d.parent;
+        }
+        false
+    };
+    let closures: Vec<(usize, String, Vec<usize>)> = dies
+        .iter()
+        .filter(|(_, d)| d.name.is_none() && is_aggregate(DwTag(d.tag)))
+        .filter(|(_, d)| {
+            let of = |c: &usize| dies.get(c).is_some_and(|m| is_call_operator(DwTag(m.tag), m.name.as_deref()));
+            d.children.iter().any(of)
+        })
+        .filter(|(o, _)| !of_template(**o))
+        .filter_map(|(&o, d)| Some((o, d.line.and_then(closure_name)?, d.children.clone())))
+        .collect();
+    for (o, name, children) in closures {
+        if let Some(d) = dies.get_mut(&o) {
+            d.name = Some(name);
+        }
+        for c in children {
+            if let Some(m) = dies.get_mut(&c)
+                && m.tag == dw::DW_TAG_member.0
+                && let Some(n) = m.name.as_deref().and_then(captured)
+            {
+                m.name = Some(n);
+            }
+        }
+    }
     // (Unix's; Windows x64 has its own order.)
     let int_regs: &[u16] = match arch {
         object::Architecture::X86_64 if !matches!(file.format(), object::BinaryFormat::Pe) => {
@@ -1510,13 +1626,14 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
         whole: &HashMap::default(),
         sizes: &HashMap::default(),
         own: &HashMap::default(),
+        several: &several,
     }
     .own_types();
     if !crate::switches::on("KIRE_DECLARED_CLASS_SIZE_OFF") {
         let class = |d: &PDie| {
             matches!(gimli::DwTag(d.tag), dw::DW_TAG_class_type | dw::DW_TAG_structure_type) && d.name.is_some()
         };
-        let named = PCx { dies: &dies, ptr, int_regs, whole: &HashMap::default(), sizes: &HashMap::default(), own: &own };
+        let named = PCx { dies: &dies, ptr, int_regs, whole: &HashMap::default(), sizes: &HashMap::default(), own: &own, several: &several };
         for (&o, d) in dies.iter().filter(|(_, d)| class(d) && d.byte_size.is_none()) {
             sizes.insert(named.qualified(o, d.name.as_deref().unwrap_or("")), None);
         }
@@ -1540,7 +1657,7 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
             }
         }
     }
-    let cx = PCx { dies: &dies, ptr, int_regs, whole: &whole, sizes: &sizes, own: &own };
+    let cx = PCx { dies: &dies, ptr, int_regs, whole: &whole, sizes: &sizes, own: &own, several: &several };
     let mut out = Vec::new();
     for (i, (f, rust)) in funcs.into_iter().enumerate() {
         if let Some(mut p) = cx.proto(f) {
@@ -1566,9 +1683,38 @@ pub fn protos(file: &object::File<'_>) -> Vec<(u64, Proto)> {
             if !rust && arch == object::Architecture::I386 && Proto::small_structs32() {
                 cx.i386_abi(f, &mut p, in_memory);
             }
+            // (A class of no size known returned through memory: C can't
+            // say that, but it can say the pointer.)
+            if p.ret_memory
+                && p.ret.kind == TKind::Aggregate
+                && p.ret.size == 0
+                && matches!(arch, object::Architecture::X86_64 | object::Architecture::Arm)
+                && !crate::switches::on("KIRE_DECLARED_CLASS_RETURNED_WHOLE")
+            {
+                p.ret_memory = false;
+                p.ret = crate::decompile::proto::pointer_to(p.ret.clone(), ptr);
+                p.params.insert(
+                    0,
+                    ProtoParam {
+                        name: Some("result".into()),
+                        ty: p.ret.clone(),
+                        ..Default::default()
+                    },
+                );
+                if !p.param_parts.is_empty() {
+                    p.param_parts.insert(0, Vec::new());
+                }
+            }
             p.locals = cx.locals(f, frame);
+            // (GCC's names for a parameter pack's, `__args#1`.)
+            for l in &mut p.locals {
+                l.name = l.name.replace('#', "_");
+            }
             if !rust {
                 p.regs = cx.in_registers(f, arch);
+                for r in &mut p.regs {
+                    r.name = r.name.replace('#', "_");
+                }
             }
             out.push((dies[&f].low_pc.unwrap_or(0), p));
         }
@@ -1727,6 +1873,7 @@ fn unit_dies(
                 dw::DW_AT_name => d.name = string(v).map(template_numbers),
                 dw::DW_AT_linkage_name => d.thunk = string(v).is_some_and(|n| n.starts_with("_ZT")),
                 dw::DW_AT_type => d.ty = target(&v),
+                dw::DW_AT_decl_line if is_aggregate(tag) => d.line = v.udata_value(),
                 dw::DW_AT_byte_size => d.byte_size = v.udata_value(),
                 dw::DW_AT_encoding => {
                     if let AttributeValue::Encoding(x) = v {
@@ -1927,6 +2074,47 @@ pub(super) fn win64_abi(p: &mut Proto) {
     }
 }
 
+/// The typedefs of a namespace that are an alias template's, one for each
+/// of what it was given (`std::__tuple_element_t`, 67 in RE2 at -O0, where
+/// nothing is put inline): of one name and for different types. Written by
+/// the name alone they were no type, `std::__tuple_element_t* f(...)`.
+/// Change 1094, `KIRE_NAMESPACE_ALIASES_BY_NAME`.
+fn several_in_namespaces(dies: &HashMap<usize, PDie>, ptr: u32) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    if crate::switches::on("KIRE_NAMESPACE_ALIASES_BY_NAME") {
+        return out;
+    }
+    let none = std::collections::HashSet::new();
+    let (whole, sizes, own) = (HashMap::default(), HashMap::default(), HashMap::default());
+    let cx = PCx { dies, ptr, int_regs: &[], whole: &whole, sizes: &sizes, own: &own, several: &none };
+    // By name: each typedef, and the type it is for.
+    type Typedef = (usize, usize);
+    let mut of: HashMap<&str, Vec<Typedef>> = HashMap::default();
+    for (&o, d) in dies {
+        if d.tag == dw::DW_TAG_typedef.0
+            && let (Some(n), Some(t), Some(p)) = (d.name.as_deref(), d.ty, d.parent)
+            && dies.get(&p).is_some_and(|p| p.tag == dw::DW_TAG_namespace.0)
+        {
+            of.entry(n).or_default().push((o, t));
+        }
+    }
+    for (n, v) in of.into_iter().filter(|v| v.1.len() > 1) {
+        // (A unit has each type once: one with two of the name in one
+        // namespace, or two units that differ on what it is, as written.)
+        let mut by_scope: HashMap<String, Vec<Typedef>> = HashMap::default();
+        for &(o, t) in &v {
+            by_scope.entry(cx.qualified(o, n)).or_default().push((o, t));
+        }
+        for v in by_scope.into_values() {
+            let first = cx.ctype(v[0].1, 0).text;
+            if v[1..].iter().any(|x| x.1 != v[0].1 && cx.ctype(x.1, 0).text != first) {
+                out.extend(v.iter().map(|x| x.0));
+            }
+        }
+    }
+    out
+}
+
 struct PCx<'a> {
     dies: &'a HashMap<usize, PDie>,
     ptr: u32,
@@ -1940,6 +2128,8 @@ struct PCx<'a> {
     /// Functions' own classes named by their function (`own_types`): that
     /// one's name, by the class's entry.
     own: &'a HashMap<usize, String>,
+    /// Alias templates' typedefs in a namespace (`several_in_namespaces`).
+    several: &'a std::collections::HashSet<usize>,
 }
 
 impl PCx<'_> {
@@ -1957,6 +2147,22 @@ impl PCx<'_> {
             return Vec::new();
         }
         let rest: Vec<usize> = formal.iter().copied().filter(|c| !gone.contains(c)).collect();
+        // (GCC lists what it left out of a clone after what it passes: a
+        // parameter after one the source has behind it. RE2's
+        // `Compiler::PostVisit.part.0(this, re, child_frags,
+        // nchild_frags)` was passed the two structs between them too.
+        // Change 1074, `KIRE_DROPPED_BY_ORDER_OFF`.)
+        let source = |c: &usize| self.dies[c].origin;
+        let behind = |c: &usize| {
+            let before = formal.iter().take_while(|x| *x != c);
+            source(c).is_some() && before.clone().any(|x| self.dies[x].located && source(x) > source(c))
+        };
+        if gone.iter().all(behind)
+            && matches!(self.fits(f, &rest), Some((1.., true)))
+            && !crate::switches::on("KIRE_DROPPED_BY_ORDER_OFF")
+        {
+            return gone;
+        }
         match (self.fits(f, &formal), self.fits(f, &rest)) {
             (Some((_, false)), Some((1.., true))) => gone,
             _ => Vec::new(),
@@ -2223,7 +2429,7 @@ impl PCx<'_> {
                     return self
                         .whole
                         .get(&self.qualified(t, name))
-                        .is_some_and(|&w| w != t && self.by_reference(w, depth + 1));
+                        .map_or_else(|| self.only_declared(t), |&w| w != t && self.by_reference(w, depth + 1));
                 }
                 // (A template's constructors are named without its
                 // arguments.)
@@ -2248,6 +2454,19 @@ impl PCx<'_> {
         }
     }
 
+    /// A class no unit describes, though this one passes or returns it
+    /// whole: GCC leaves the description to the unit that has its vtable,
+    /// and for the library's that is the library (`std::system_error`). So
+    /// it has virtual functions. Change 1104,
+    /// `KIRE_DECLARED_CLASS_RETURNED_WHOLE`.
+    fn only_declared(&self, t: usize) -> bool {
+        self.dies.get(&t).is_some_and(|d| {
+            matches!(gimli::DwTag(d.tag), dw::DW_TAG_class_type | dw::DW_TAG_structure_type)
+                && d.byte_size.is_none()
+                && d.name.as_deref().is_some_and(|n| matches!(self.sizes.get(&self.qualified(t, n)), Some(None)))
+        }) && !crate::switches::on("KIRE_DECLARED_CLASS_RETURNED_WHOLE")
+    }
+
     /// Is a type a class without members of its own or its bases'?
     fn empty_class(&self, t: usize, depth: u32) -> bool {
         let Some(d) = self.dies.get(&t).filter(|_| depth < 8) else {
@@ -2260,7 +2479,15 @@ impl PCx<'_> {
                     && d.children.iter().filter_map(|c| self.dies.get(c)).all(|m| match gimli::DwTag(m.tag) {
                         dw::DW_TAG_inheritance => m.ty.is_some_and(|x| self.empty_class(x, depth + 1)),
                         // (A static one has no place in it.)
-                        dw::DW_TAG_member => m.member_offset.is_none(),
+                        // (Nor one of such a class: the comparator that holds
+                        // a lambda without captures, `_Iter_comp_iter<...>`,
+                        // is as empty to gcc and clang. Change 1074,
+                        // `KIRE_EMPTY_MEMBERS_PASSED`.)
+                        dw::DW_TAG_member => {
+                            m.member_offset.is_none()
+                                || !crate::switches::on("KIRE_EMPTY_MEMBERS_PASSED")
+                                    && m.ty.is_some_and(|x| self.empty_class(x, depth + 1))
+                        }
                         _ => true,
                     })
             }
@@ -2301,6 +2528,8 @@ impl PCx<'_> {
                 return self.arm32_abi(f, p);
             }
             object::Architecture::Aarch64 => true,
+            object::Architecture::Riscv64 => return self.riscv_abi(f, p, true),
+            object::Architecture::Riscv32 => return self.riscv_abi(f, p, false),
             _ => return,
         };
         let chain = self.chain(f);
@@ -2456,6 +2685,134 @@ impl PCx<'_> {
             p.ret_parts = v;
             p.ret_struct = true;
         }
+    }
+
+    /// RISC-V hardware floating-point ABI (LP64D / ILP32D): structs containing
+    /// one float, two floats, or one integer + one float (with no unions) are
+    /// split across GPR/FPR argument and return registers; other structs up to
+    /// `2 * XLEN` bytes use up to two integer registers.
+    fn riscv_abi(&self, f: usize, p: &mut Proto, bits64: bool) {
+        let xlen: u32 = if bits64 { 8 } else { 4 };
+        let flen: u32 = 8;
+        let max_agg: u32 = 2 * xlen.max(flen);
+        let chain = self.chain(f);
+        let types: Vec<Option<usize>> = chain
+            .iter()
+            .map(|d| {
+                d.children
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        self.dies
+                            .get(c)
+                            .is_some_and(|x| x.tag == dw::DW_TAG_formal_parameter.0)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .find(|l| !l.is_empty())
+            .unwrap_or_default()
+            .iter()
+            .map(|&c| self.chain(c).iter().find_map(|x| x.ty))
+            .collect();
+        if types.len() == p.params.len() {
+            let parts: Vec<Vec<CType>> = p
+                .params
+                .iter()
+                .zip(&types)
+                .map(|(q, t)| match t {
+                    Some(t) if q.ty.kind == TKind::Aggregate && (1..=max_agg).contains(&q.ty.size) => {
+                        self.riscv_parts(*t, q.ty.size, xlen, flen).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            if parts.iter().any(|v| !v.is_empty()) {
+                p.param_parts = parts;
+            }
+        }
+        if p.ret.kind == TKind::Aggregate
+            && !p.ret_memory
+            && (1..=max_agg).contains(&p.ret.size)
+            && let Some(rt) = chain.iter().find_map(|d| d.ty)
+            && let Some(v) = self.riscv_parts(rt, p.ret.size, xlen, flen)
+            && (v.len() >= 2
+                || (v.len() == 1 && v[0].is_float() && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF")))
+        {
+            p.ret_parts = v;
+            p.ret_struct = true;
+        }
+    }
+
+    fn has_union(&self, t: usize, depth: u32) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        let Some(d) = self.dies.get(&t) else {
+            return false;
+        };
+        match gimli::DwTag(d.tag) {
+            dw::DW_TAG_union_type => true,
+            dw::DW_TAG_typedef
+            | dw::DW_TAG_const_type
+            | dw::DW_TAG_volatile_type
+            | dw::DW_TAG_restrict_type
+            | dw::DW_TAG_atomic_type => d.ty.is_some_and(|x| self.has_union(x, depth + 1)),
+            dw::DW_TAG_structure_type => {
+                if d.byte_size.is_none()
+                    && let Some(&w) = d
+                        .name
+                        .as_deref()
+                        .and_then(|n| self.whole.get(&self.qualified(t, n)))
+                    && w != t
+                {
+                    return self.has_union(w, depth + 1);
+                }
+                d.children.iter().any(|c| {
+                    self.dies
+                        .get(c)
+                        .filter(|x| x.tag == dw::DW_TAG_member.0)
+                        .and_then(|x| x.ty)
+                        .is_some_and(|ty| self.has_union(ty, depth + 1))
+                })
+            }
+            dw::DW_TAG_array_type => d.ty.is_some_and(|x| self.has_union(x, depth + 1)),
+            _ => false,
+        }
+    }
+
+    fn riscv_parts(&self, t: usize, size: u32, xlen: u32, flen: u32) -> Option<Vec<CType>> {
+        let mut sc: Vec<(u64, CType)> = Vec::new();
+        let known = self.c_scalars(t, 0, 0, 2 * xlen.max(flen) as u64, &mut sc);
+        if known && !self.has_union(t, 0) && !crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF") {
+            match sc.as_slice() {
+                [(0, f0)] if f0.is_float() && f0.size <= flen => {
+                    return Some(vec![f0.clone()]);
+                }
+                [(0, t0), (o1, t1)] => {
+                    let align = u64::from(t1.size.clamp(1, 8));
+                    let expected = u64::from(t0.size).div_ceil(align) * align;
+                    if *o1 == expected {
+                        let both_float =
+                            t0.is_float() && t1.is_float() && t0.size <= flen && t1.size <= flen;
+                        let mixed = (t0.is_float() && !t1.is_float() && t0.size <= flen && t1.size <= xlen)
+                            || (!t0.is_float() && t1.is_float() && t0.size <= xlen && t1.size <= flen);
+                        if both_float || mixed {
+                            return Some(vec![t0.clone(), t1.clone()]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if size > xlen && size <= 2 * xlen {
+            let word = if xlen == 8 {
+                super::super::decompile::proto::base_type("uint64_t", 8)
+            } else {
+                super::super::decompile::proto::base_type("uint32_t", 4)
+            };
+            return Some(vec![word.clone(), word]);
+        }
+        None
     }
 
     /// The registers a struct of `size` bytes is passed in: each eight
@@ -3209,10 +3566,33 @@ impl PCx<'_> {
                     && self.dies.get(&c).is_some_and(|x| {
                         x.tag == dw::DW_TAG_typedef.0 && x.name.as_deref() == Some(name) && x.ty != d.ty
                     })
-            }),
+            })
+                // (A template's `type`, what it makes of its arguments:
+                // `std::remove_reference<re2::Prog&>::type`. Change 1094.)
+                || name == "type"
+                    && p.name.as_deref().is_some_and(|n| n.contains('<'))
+                    && !crate::switches::on("KIRE_NAMESPACE_ALIASES_BY_NAME"),
+            dw::DW_TAG_namespace => self.several.contains(&off),
             dw::DW_TAG_subprogram | dw::DW_TAG_lexical_block => {
-                p.name.as_deref().is_some_and(|n| n.contains('<'))
-                    || p.origin.and_then(|o| self.dies.get(&o)).and_then(|o| o.name.as_deref()).is_some_and(|n| n.contains('<'))
+                // (Or in a lambda of a template's function, `using iterator =
+                // ...; [=](iterator it) {...}` in {fmt}: the function around
+                // it. Change 1104, `KIRE_LAMBDA_ALIASES_BY_NAME`.)
+                let up = !crate::switches::on("KIRE_LAMBDA_ALIASES_BY_NAME");
+                let mut at = Some(p);
+                for _ in 0..12 {
+                    let Some(q) = at else { break };
+                    let named = |x: &PDie| x.name.as_deref().is_some_and(|n| n.contains('<'));
+                    if matches!(gimli::DwTag(q.tag), dw::DW_TAG_subprogram | dw::DW_TAG_lexical_block)
+                        && (named(q) || q.origin.and_then(|o| self.dies.get(&o)).is_some_and(named))
+                    {
+                        return true;
+                    }
+                    if !up {
+                        break;
+                    }
+                    at = q.parent.and_then(|u| self.dies.get(&u));
+                }
+                false
             }
             _ => false,
         }

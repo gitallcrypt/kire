@@ -217,6 +217,76 @@ pub fn extract(obj: &Obj, path: &str, name: &str, opts: &ExtractOpts) -> Facts {
         protos: Default::default(),
         consts: Vec::new(),
     };
+    // For ELF shared libraries exporting `JNI_OnLoad`, scan `.data.rel.ro`/`.data`
+    // for `JNINativeMethod` tables (`RegisterNatives`) before function discovery so
+    // hidden/static JNI target functions are discovered and analyzed cleanly.
+    // If static scanning finds nothing (e.g. stack-built or runtime-decrypted tables),
+    // run `JNI_OnLoad(vm, NULL)` under Kire's synthetic `JavaVM`/`JNIEnv` emulator.
+    let mut dynamic_jni: Vec<(Option<String>, crate::dex::DynamicJniBinding)> = Vec::new();
+    let mut local_hints;
+    let effective_hints = if functions
+        && let Some(file) = file
+        && obj.is_elf()
+        && let Some(onload_sym) = file
+            .dynamic_symbols()
+            .chain(file.symbols())
+            .find(|s| s.name() == Ok("JNI_OnLoad") && s.address() != 0)
+    {
+        for b in crate::dex::scan_elf_register_natives(obj) {
+            dynamic_jni.push((None, b));
+        }
+        if dynamic_jni.is_empty() {
+            let ctx = crate::decompile::context_with(obj, Box::new(|_| None), Vec::new());
+            if let Ok(mut m) = crate::decompile::emulate::Machine::with_libraries(obj, &ctx, Vec::new()) {
+                m.max_steps = 100_000;
+                m.unset_flags_clear = true;
+                if m.link(&Default::default()).is_ok() {
+                    m.map_segments();
+                    if let Ok((vm_ptr, _)) = m.setup_jni() {
+                        let _ = m.call(
+                            onload_sym.address(),
+                            &[
+                                crate::decompile::emulate::Arg::Int(vm_ptr as i64),
+                                crate::decompile::emulate::Arg::Int(0),
+                            ],
+                        );
+                        for rn in m.jni_registered_natives() {
+                            let cls_opt = (!rn.class_name.is_empty()
+                                && !rn.class_name.starts_with("jclass_0x"))
+                            .then(|| rn.class_name.clone());
+                            dynamic_jni.push((
+                                cls_opt,
+                                crate::dex::DynamicJniBinding {
+                                    name: rn.name.clone(),
+                                    signature: rn.signature.clone(),
+                                    fn_va: rn.fn_va,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !dynamic_jni.is_empty() {
+            local_hints = hints.clone();
+            for (_, b) in &dynamic_jni {
+                let clean = if obj.arch == crate::model::Arch::Arm {
+                    b.fn_va & !1
+                } else {
+                    b.fn_va
+                };
+                if !local_hints.functions.contains(&clean) {
+                    local_hints.functions.push(clean);
+                }
+            }
+            &local_hints
+        } else {
+            hints
+        }
+    } else {
+        hints
+    };
+
     if functions && let Some(file) = file {
         // Names and source positions from the debug file, or from the
         // binary's own DWARF.
@@ -230,7 +300,7 @@ pub fn extract(obj: &Obj, path: &str, name: &str, opts: &ExtractOpts) -> Facts {
         };
         let fx = {
             let _s = crate::progress::step(format!("{name}: functions found"));
-            crate::functions::find_with(obj, true, info.as_ref(), hints)
+            crate::functions::find_with(obj, true, info.as_ref(), effective_hints)
         };
         crate::progress::say(&format!("{name}: {} functions", fx.list.len()));
         if types {
@@ -474,6 +544,157 @@ pub fn extract(obj: &Obj, path: &str, name: &str, opts: &ExtractOpts) -> Facts {
             });
         }
         f.functions = Some(fx);
+    } else if functions && let Some(dex) = obj.dex() {
+        let _s = crate::progress::step(format!("{name}: Dalvik DEX methods found"));
+        let fx = crate::functions::find_with(obj, true, None, hints);
+        crate::progress::say(&format!(
+            "{name}: {} classes, {} methods",
+            dex.classes.len(),
+            fx.list.len()
+        ));
+        if types {
+            let _s = crate::progress::step(format!("{name}: types"));
+            f.types = Some(crate::types::find(obj, None));
+        }
+        for cls in &dex.classes {
+            let (_, simple) = cls.package_and_simple_name();
+            let fqn = cls.full_java_name();
+            for m in cls.all_methods() {
+                let Some(code) = &m.code else { continue };
+                let mname = dex
+                    .method_id(m)
+                    .map(|mid| mid.name.as_str())
+                    .unwrap_or("unknown");
+                f.symbols.push(SymRow {
+                    name: format!("{simple}.{mname}"),
+                    version: Some(fqn.clone()),
+                    address: code.code_offset,
+                    size: (code.insns.len() * 2).max(2) as u64,
+                    kind: "func",
+                    binding: "global",
+                    section: Some(".dex".into()),
+                    exported: (m.access_flags & crate::dex::ACC_PRIVATE) == 0,
+                    ordinal: None,
+                    forwarder: None,
+                });
+            }
+        }
+        let mut seen_deps: std::collections::HashSet<String> = Default::default();
+        let mut seen_imps: std::collections::HashSet<(Option<String>, String)> = Default::default();
+        // Record `System.loadLibrary("foo")` -> `libfoo.so` dependencies for JNI cross-linking.
+        for lib_so in crate::dex::collect_load_library_names(dex) {
+            if seen_deps.insert(lib_so.clone()) {
+                f.deps.push(DepRow {
+                    library: lib_so,
+                    kind: "needed",
+                });
+            }
+        }
+        // Record `Java_pkg_Class_method` JNI imports for every `native` method declared in DEX,
+        // storing `<name><signature>` in `version` so `db link` can also match dynamic
+        // `JNI_OnLoad` / `RegisterNatives` bindings when no static `Java_*` export exists.
+        for (_label, jni_sym, sig_key) in crate::dex::native_method_jni_imports_with_sigs(dex) {
+            if seen_imps.insert((None, jni_sym.clone())) {
+                f.imports.push(ImportRow {
+                    library: None,
+                    name: jni_sym,
+                    ordinal: None,
+                    version: sig_key,
+                    weak: true,
+                    delay: false,
+                });
+            }
+        }
+        for c in &fx.calls {
+            let Some(imp) = &c.import else { continue };
+            if seen_imps.insert((imp.library.clone(), imp.name.clone())) {
+                f.imports.push(ImportRow {
+                    library: imp.library.clone(),
+                    name: imp.name.clone(),
+                    ordinal: None,
+                    version: None,
+                    weak: true,
+                    delay: false,
+                });
+            }
+        }
+        for (idx, text, xrefs) in crate::dex::collect_referenced_strings(dex) {
+            let xref_s = xrefs
+                .iter()
+                .map(|a| format!("{a:#x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            f.strings.push(StringRow {
+                address: Some(idx as u64),
+                file_offset: None,
+                encoding: "utf8",
+                origin: "dex-const".into(),
+                section: ".dex".into(),
+                text,
+                xrefs: xref_s,
+            });
+        }
+        // Index decoded APK XML resources (`AndroidManifest.xml` and `res/**/*.xml` layouts)
+        // under `.rsrc` on the primary `classes.dex` so they appear in Kire's Resources tab.
+        if name.eq_ignore_ascii_case("classes.dex")
+            && let Some(dir) = std::path::Path::new(path).parent()
+        {
+            if let Ok(manifest_xml) = std::fs::read_to_string(dir.join("AndroidManifest.xml"))
+                && !manifest_xml.trim().is_empty()
+            {
+                f.strings.push(StringRow {
+                    address: None,
+                    file_offset: Some(0),
+                    encoding: "utf8",
+                    origin: "AndroidManifest.xml".into(),
+                    section: ".rsrc".into(),
+                    text: manifest_xml,
+                    xrefs: String::new(),
+                });
+            }
+            if let Ok(index_txt) = std::fs::read_to_string(dir.join("res_xml_index.txt")) {
+                for (i, line) in index_txt.lines().enumerate() {
+                    let (rel, rname) = line.split_once('\t').unwrap_or((line, ""));
+                    if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+                        continue;
+                    }
+                    if let Ok(xml) = std::fs::read_to_string(dir.join(rel))
+                        && !xml.trim().is_empty()
+                    {
+                        let origin = if rname.is_empty() {
+                            rel.to_string()
+                        } else {
+                            format!("{rname} ({rel})")
+                        };
+                        f.strings.push(StringRow {
+                            address: None,
+                            file_offset: Some((i + 1) as u64),
+                            encoding: "utf8",
+                            origin,
+                            section: ".rsrc".into(),
+                            text: xml,
+                            xrefs: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+        // Record polymorphic DEX virtual/interface dispatch edges in `vcalls`.
+        let resolver = crate::dex::bytecode::DexCallResolver::new(dex);
+        for vc in resolver.collect_all_vcalls() {
+            f.analysis
+                .structs
+                .resolved_calls
+                .push(crate::decompile::structs::ResolvedCall {
+                    caller: vc.caller,
+                    site: vc.site,
+                    callee: vc.callee,
+                    tail: false,
+                    via_class: Some(vc.via),
+                    slot: None,
+                });
+        }
+        f.functions = Some(fx);
     } else if functions && obj.is_16bit() {
         let _s = crate::progress::step(format!("{name}: 16-bit functions found"));
         let fx = crate::functions::find_with(obj, true, None, hints);
@@ -503,6 +724,7 @@ pub fn extract(obj: &Obj, path: &str, name: &str, opts: &ExtractOpts) -> Facts {
     };
 
     f.kind = match file.map(|f| f.kind()) {
+        None if obj.dex().is_some() => "dex",
         None if obj.format_name == "msdos" => "executable",
         None if obj.format_name == "ne-i8086" => {
             if crate::ne::parse(obj.data).is_some_and(|n| n.is_dll) {
@@ -578,6 +800,53 @@ pub fn extract(obj: &Obj, path: &str, name: &str, opts: &ExtractOpts) -> Facts {
             }
             object::File::MachO32(_) | object::File::MachO64(_) => macho_facts(file, &mut f),
             _ => generic_symbols(file, &mut f, false),
+        }
+        // Surface dynamically registered `JNI_OnLoad` / `RegisterNatives` targets as
+        // exported symbols (and name stripped functions) so DEX `native` methods link cleanly.
+        if !dynamic_jni.is_empty() && f.kind == "shared-library" {
+            for (cls_hint, b) in &dynamic_jni {
+                let clean = if obj.arch == crate::model::Arch::Arm {
+                    b.fn_va & !1
+                } else {
+                    b.fn_va
+                };
+                let sec_name = obj
+                    .sections
+                    .iter()
+                    .find(|s| s.code && s.contains(clean))
+                    .map(|s| s.name.clone());
+                let mut sym_names = vec![format!("JNI_RegisterNatives::{}{}", b.name, b.signature)];
+                if let Some(cls) = cls_hint {
+                    let desc = format!("L{cls};");
+                    sym_names.push(crate::dex::jni_export_name(&desc, &b.name, None));
+                }
+                for sym_name in sym_names {
+                    if !f
+                        .symbols
+                        .iter()
+                        .any(|s| s.name == sym_name && s.address == b.fn_va)
+                    {
+                        f.symbols.push(SymRow {
+                            name: sym_name,
+                            version: None,
+                            address: b.fn_va,
+                            size: 0,
+                            kind: "func",
+                            binding: "global",
+                            section: sec_name.clone(),
+                            exported: true,
+                            ordinal: None,
+                            forwarder: None,
+                        });
+                    }
+                }
+                if let Some(fx) = f.functions.as_mut()
+                    && let Some(func) = fx.list.iter_mut().find(|x| x.address == clean)
+                    && func.name.is_none()
+                {
+                    func.name = Some(format!("jni_{}", b.name));
+                }
+            }
         }
         // Linux kernel module (`.ko`) metadata: wire `.modinfo` `depends=` into
         // project dependencies, mark `__ksymtab_strings` symbols as exported,
@@ -932,6 +1201,7 @@ fn generic_symbols(file: &object::File, f: &mut Facts, skip_names: bool) {
     // (An object file laid out as a program is one still: what it uses
     // from elsewhere in the places made for it.)
     let laid_out = crate::objlink::is_laid_out(file);
+    let sizes = crate::cofflink::sizes(file);
     let relocatable = laid_out || file.kind() == ObjectKind::Relocatable;
     let elsewhere = |s: &object::Symbol| {
         s.is_undefined()
@@ -951,6 +1221,13 @@ fn generic_symbols(file: &object::File, f: &mut Facts, skip_names: bool) {
             _ => continue,
         };
         if matches!(s.kind(), SymbolKind::Section | SymbolKind::File) {
+            continue;
+        }
+        // (RISC-V's local labels, kept for the linker: change 1110.)
+        if name.starts_with(".L")
+            && matches!(file.architecture(), object::Architecture::Riscv32 | object::Architecture::Riscv64)
+            && !crate::switches::on("KIRE_RISCV_LOCAL_LABELS")
+        {
             continue;
         }
         if elsewhere(&s) {
@@ -980,7 +1257,7 @@ fn generic_symbols(file: &object::File, f: &mut Facts, skip_names: bool) {
             name,
             version: None,
             address: s.address(),
-            size: s.size(),
+            size: sizes.get(&s.address()).copied().unwrap_or(s.size()),
             kind: sym_kind(s.kind()),
             binding,
             section: section_name(file, s.section()),
@@ -1009,7 +1286,9 @@ fn elf_facts<Elf: FileHeader<Endian = Endianness>>(obj: &Obj, e: &ElfFile<'_, El
         }
     }
     let mut flags_1 = 0u64;
+    let mut got_dynamic = false;
     if let Ok(dynamic) = e.elf_dynamic_table() {
+        got_dynamic = true;
         for d in dynamic.dynamics() {
             let tag = d.d_tag(endian);
             if tag == elf::DT_NULL {
@@ -1040,6 +1319,31 @@ fn elf_facts<Elf: FileHeader<Endian = Endianness>>(obj: &Obj, e: &ElfFile<'_, El
             }
         }
     }
+    let dyn_fallback = (!got_dynamic || f.deps.is_empty() && f.soname.is_none())
+        .then(|| crate::model::elf_dynamic_info(data))
+        .flatten();
+    if let Some(di) = &dyn_fallback {
+        if f.deps.is_empty() {
+            for lib in &di.needed {
+                f.deps.push(DepRow {
+                    library: lib.clone(),
+                    kind: "needed",
+                });
+            }
+        }
+        if f.soname.is_none() {
+            f.soname = di.soname.clone();
+        }
+        if f.rpath.is_empty() {
+            f.rpath = di.rpath.clone();
+        }
+        if f.runpath.is_empty() {
+            f.runpath = di.runpath.clone();
+        }
+        if flags_1 == 0 {
+            flags_1 = di.flags_1;
+        }
+    }
     // A position-independent executable is ET_DYN too: DF_1_PIE says so,
     // or an interpreter without a soname (libc.so.6 has both an interpreter
     // and a soname: it is a library that can also be run).
@@ -1062,7 +1366,9 @@ fn elf_facts<Elf: FileHeader<Endian = Endianness>>(obj: &Obj, e: &ElfFile<'_, El
     let Some(file) = obj.file.as_ref() else {
         return;
     };
+    let mut had_dyn_syms = false;
     for s in file.dynamic_symbols() {
+        had_dyn_syms = true;
         let name = match s.name() {
             Ok(n) if !n.is_empty() => n.to_string(),
             _ => continue,
@@ -1110,6 +1416,53 @@ fn elf_facts<Elf: FileHeader<Endian = Endianness>>(obj: &Obj, e: &ElfFile<'_, El
             forwarder: None,
         });
     }
+    // Segment-only (`sstrip`) ELF fallback: extract imports & exports from PT_DYNAMIC.
+    if !had_dyn_syms
+        && let Some(di) = dyn_fallback.or_else(|| crate::model::elf_dynamic_info(data))
+    {
+        for s in di.symbols.iter().skip(1) {
+            if s.name.is_empty() {
+                continue;
+            }
+            let bind = s.st_info >> 4;
+            let st_type = s.st_info & 0xf;
+            if s.shndx == 0 {
+                f.imports.push(ImportRow {
+                    library: None,
+                    name: s.name.clone(),
+                    ordinal: None,
+                    version: None,
+                    weak: bind == elf::STB_WEAK.0,
+                    delay: false,
+                });
+                continue;
+            }
+            let visible = matches!(s.st_other & 3, 0 | 3);
+            let binding = match bind {
+                1 => "global",
+                2 => "weak",
+                10 => "unique",
+                _ => "local",
+            };
+            let kind = match st_type {
+                2 | 10 => "func",
+                1 | 6 => "data",
+                _ => "other",
+            };
+            f.symbols.push(SymRow {
+                name: s.name.clone(),
+                version: None,
+                address: s.addr,
+                size: s.size,
+                kind,
+                binding,
+                section: None,
+                exported: binding != "local" && visible,
+                ordinal: None,
+                forwarder: None,
+            });
+        }
+    }
     // The static symbol table adds non-exported definitions.
     generic_symbols(file, f, true);
 }
@@ -1125,6 +1478,8 @@ fn pe_facts<Pe: ImageNtHeaders>(p: &PeFile<'_, Pe>, f: &mut Facts) {
     let characteristics = p.nt_headers().file_header().characteristics.get(LE).0;
     f.kind = if characteristics & object::pe::IMAGE_FILE_DLL.0 != 0 {
         "shared-library"
+    } else if p.section_by_name(".kire.stubs").is_some() {
+        "object"
     } else {
         "executable"
     };

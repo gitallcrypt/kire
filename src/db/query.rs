@@ -1199,6 +1199,40 @@ pub fn calls(
         }
         let _ = writeln!(out, "  {:>16}  {who}", hex(c.site));
     }
+    let vcalls = funcs::vcallees(conn, f.id, i64::MAX).map_err(e)?;
+    if !vcalls.is_empty() {
+        let _ = writeln!(out, "\nVirtual / interface calls ({}):", vcalls.len());
+        for v in &vcalls {
+            let via = v
+                .via_label()
+                .map(|l| format!("  (via {l})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {:>16}  {} @ {}{via}",
+                hex(v.site),
+                v.function.label,
+                hex(v.function.address)
+            );
+        }
+    }
+    let vcallers = funcs::vcallers(conn, f.id, i64::MAX).map_err(e)?;
+    if !vcallers.is_empty() {
+        let _ = writeln!(out, "\nCalled virtually by ({}):", vcallers.len());
+        for v in &vcallers {
+            let via = v
+                .via_label()
+                .map(|l| format!("  (via {l})"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {:>16}  {} @ {}{via}",
+                hex(v.site),
+                v.function.label,
+                hex(v.function.address)
+            );
+        }
+    }
     // Addresses taken: callbacks passed on, tables of functions.
     let taken = funcs::refs_from(conn, f.id, i64::MAX).map_err(e)?;
     if !taken.is_empty() {

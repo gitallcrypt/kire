@@ -16,6 +16,7 @@ const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
+const SHF_COMPRESSED: u64 = 0x800;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
@@ -96,16 +97,23 @@ pub fn laid_out(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if wanted && let Ok(d) = place(data, BASE, &|_| None, true) {
         return std::borrow::Cow::Owned(d);
     }
+    // (A Windows one: `cofflink`, change 1099.)
+    if crate::cofflink::wanted(data)
+        && !crate::switches::on("KIRE_OBJECTS_AS_THEY_ARE")
+        && let Ok(d) = crate::cofflink::laid_out(data)
+    {
+        return std::borrow::Cow::Owned(d);
+    }
     std::borrow::Cow::Borrowed(data)
 }
 
 /// Is this an object file `laid_out` (or `link`) made a program of?
 pub fn is_laid_out(file: &object::File) -> bool {
     use object::Object;
-    matches!(file.format(), object::BinaryFormat::Elf) && file.section_by_name(".kire.stubs").is_some()
+    matches!(file.format(), object::BinaryFormat::Elf | object::BinaryFormat::Pe) && file.section_by_name(".kire.stubs").is_some()
 }
 
-fn rd(d: &[u8], o: usize, n: usize) -> Option<u64> {
+pub(crate) fn rd(d: &[u8], o: usize, n: usize) -> Option<u64> {
     let b = d.get(o..o + n)?;
     let mut v = 0u64;
     for (i, x) in b.iter().enumerate() {
@@ -114,7 +122,7 @@ fn rd(d: &[u8], o: usize, n: usize) -> Option<u64> {
     Some(v)
 }
 
-fn wr(d: &mut [u8], o: usize, n: usize, v: u64) -> Option<()> {
+pub(crate) fn wr(d: &mut [u8], o: usize, n: usize, v: u64) -> Option<()> {
     let b = d.get_mut(o..o + n)?;
     for (i, x) in b.iter_mut().enumerate() {
         *x = (v >> (8 * i)) as u8;
@@ -396,7 +404,15 @@ fn place(data: &[u8], base: u64, resolve: &dyn Fn(&str) -> Option<u64>, view: bo
             continue;
         }
         let Some(target) = shs.get(s.info as usize) else { continue };
-        if target.typ == SHT_NOBITS || target.flags & SHF_ALLOC == 0 {
+        // (To be read, the debug information too, whose addresses are as
+        // the symbols': an object built with `-g` had lost its prototypes
+        // and types since 1055. Not a compressed one's, whose relocations
+        // are of what it holds. Change 1101, `KIRE_OBJECT_DEBUG_AS_IT_IS`.)
+        let debug = view
+            && target.flags & (SHF_ALLOC | SHF_COMPRESSED) == 0
+            && shs.get(shstrndx).is_some_and(|n| cstr(n.off, target.name).starts_with(".debug_"))
+            && !crate::switches::on("KIRE_OBJECT_DEBUG_AS_IT_IS");
+        if target.typ == SHT_NOBITS || target.flags & SHF_ALLOC == 0 && !debug {
             continue;
         }
         for k in 0..s.size / rel_ent(s) {
@@ -414,7 +430,7 @@ fn place(data: &[u8], base: u64, resolve: &dyn Fn(&str) -> Option<u64>, view: bo
                     sv = to.wrapping_add(t - from).wrapping_sub(a as u64);
                 }
             }
-            if view && relax(&mut out, machine, typ, at_file, p, sv, got_at, addend) {
+            if view && !debug && relax(&mut out, machine, typ, at_file, p, sv, got_at, addend) {
                 continue;
             }
             let g = got_entry(sym).unwrap_or(0);
@@ -571,7 +587,7 @@ fn place(data: &[u8], base: u64, resolve: &dyn Fn(&str) -> Option<u64>, view: bo
 /// [rip+x]`, `ldr x0, [x0, :got_lo12:x]` an `add`), so the code reads as in
 /// one. False: not such a relocation or instruction.
 #[allow(clippy::too_many_arguments)]
-fn relax(out: &mut [u8], machine: u16, typ: u32, o: usize, p: u64, s: u64, got: u64, addend: Option<i64>) -> bool {
+pub(crate) fn relax(out: &mut [u8], machine: u16, typ: u32, o: usize, p: u64, s: u64, got: u64, addend: Option<i64>) -> bool {
     let (s, p, got) = (s as i64, p as i64, got as i64);
     let op = |out: &[u8], n: usize| o.checked_sub(n).and_then(|k| out.get(k)).copied().unwrap_or(0);
     match (machine, typ) {

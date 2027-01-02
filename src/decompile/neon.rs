@@ -2238,6 +2238,10 @@ int main(void) {
             n += 1;
         }
         assert!(n > 80);
+        // (The fused multiply-add the unit has beside them.)
+        let c = format!(
+            "double __fused_madd(double a, double b, double c);\nfloat __fused_maddf(float a, float b, float c);\n{c}"
+        );
         let dir = std::env::temp_dir().join(format!("rso-neon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("h.c");

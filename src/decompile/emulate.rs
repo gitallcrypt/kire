@@ -210,6 +210,95 @@ pub struct MmioRange {
     pub kind: MmioKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElfOs {
+    Linux,
+    FreeBsd,
+    OpenBsd,
+    NetBsd,
+}
+
+impl ElfOs {
+    fn is_bsd(self) -> bool {
+        matches!(self, ElfOs::FreeBsd | ElfOs::OpenBsd | ElfOs::NetBsd)
+    }
+}
+
+/// Identify the target operating system of an ELF binary from its `EI_OSABI` byte,
+/// `.note*` sections (`FreeBSD`, `OpenBSD`, `NetBSD`, `DragonFly`, `GNU` ABI tag),
+/// or `.interp` dynamic linker path. Defaults to `ElfOs::Linux`.
+fn detect_elf_os(obj: &Obj) -> ElfOs {
+    if !obj.is_elf() {
+        return ElfOs::Linux;
+    }
+    match obj.data.get(7).copied().unwrap_or(0) {
+        9 => return ElfOs::FreeBsd,
+        12 => return ElfOs::OpenBsd,
+        2 => return ElfOs::NetBsd,
+        3 => return ElfOs::Linux,
+        _ => {}
+    }
+    let big = obj.data.get(5) == Some(&2);
+    let read_u32 = |b: &[u8]| -> u32 {
+        let a: [u8; 4] = b[..4].try_into().unwrap_or([0; 4]);
+        if big {
+            u32::from_be_bytes(a)
+        } else {
+            u32::from_le_bytes(a)
+        }
+    };
+    for s in obj.sections.iter().filter(|s| s.name.starts_with(".note")) {
+        let mut p = 0usize;
+        while p + 12 <= s.data.len() {
+            let namesz = read_u32(&s.data[p..p + 4]) as usize;
+            let descsz = read_u32(&s.data[p + 4..p + 8]) as usize;
+            let ntype = read_u32(&s.data[p + 8..p + 12]);
+            p += 12;
+            let name_end = match p.checked_add(namesz) {
+                Some(e) if e <= s.data.len() => e,
+                _ => break,
+            };
+            let name = &s.data[p..name_end];
+            let name = name.strip_suffix(&[0]).unwrap_or(name);
+            let p_desc = match p.checked_add((namesz + 3) & !3) {
+                Some(e) if e <= s.data.len() => e,
+                _ => break,
+            };
+            let desc_end = match p_desc.checked_add(descsz) {
+                Some(e) if e <= s.data.len() => e,
+                _ => break,
+            };
+            let desc = &s.data[p_desc..desc_end];
+            p = match p_desc.checked_add((descsz + 3) & !3) {
+                Some(e) => e,
+                None => break,
+            };
+            match (name, ntype) {
+                (b"FreeBSD" | b"DragonFly", 1) => return ElfOs::FreeBsd,
+                (b"OpenBSD", 1) => return ElfOs::OpenBsd,
+                (b"NetBSD", 1) => return ElfOs::NetBsd,
+                (b"GNU", 1) if desc.len() >= 16 && read_u32(&desc[..4]) == 3 => {
+                    return ElfOs::FreeBsd;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(interp) = obj.sections.iter().find(|s| s.name == ".interp") {
+        let txt = String::from_utf8_lossy(&interp.data);
+        if txt.contains("ld-elf.so") || txt.contains("ld-elf32.so") {
+            return ElfOs::FreeBsd;
+        }
+        if txt.contains("/usr/libexec/ld.elf_so") {
+            return ElfOs::NetBsd;
+        }
+        if txt.contains("/usr/libexec/ld.so") {
+            return ElfOs::OpenBsd;
+        }
+    }
+    ElfOs::Linux
+}
+
 pub struct Machine<'a> {
     obj: &'a Obj<'a>,
     ctx: &'a Ctx<'a>,
@@ -259,6 +348,12 @@ pub struct Machine<'a> {
     /// 32-bit MIPS (o32): what its lifter needs (the GOT, `$gp`), and
     /// its byte order (big-endian memory).
     mips: Option<super::mips::Info>,
+    /// RISC-V (RV32 / RV64 IMAFDC + Zicsr + Zba + Zbb).
+    riscv: Option<super::riscv::Info>,
+    /// RISC-V floating-point control/status register (`fcsr`).
+    riscv_fcsr: u32,
+    /// RISC-V `lr.w`/`lr.d` reservation address for `sc.w`/`sc.d`.
+    riscv_lr: Option<u64>,
     big: bool,
     /// The stand-in running returns a `float` (MIPS: in $f0 alone).
     stub_single: bool,
@@ -416,6 +511,28 @@ pub struct Machine<'a> {
     /// The programs it started (`CreateProcessA`, `WinExec`,
     /// `ShellExecuteA`): their command lines.
     pub launched: Vec<String>,
+    /// Synthetic Android `JavaVM` / `JNIEnv` runtime (`setup_jni`), when active.
+    pub jni: Option<super::jni::JniState>,
+    /// Synchronous POSIX `pthread_*` state (thread return values, thread IDs,
+    /// thread-specific keys, and `pthread_exit` unwinding).
+    pthread_results: HashMap<u64, u64>,
+    pthread_next_tid: u64,
+    pthread_current_tid: u64,
+    pthread_exited: Option<u64>,
+    pthread_keys: HashMap<u32, u64>,
+    pthread_next_key: u32,
+    /// Detected ELF target OS (Linux, FreeBSD, OpenBSD, NetBSD) for syscall
+    /// numbering, carry-flag error conventions, struct layouts, and libc stubs.
+    elf_os: ElfOs,
+    /// Lazily allocated 4-byte `errno` cell returned by `__error` / `__errno` /
+    /// `__errno_location` / `_errno`.
+    errno_addr: u64,
+    /// Lazily allocated program name pointer returned by `getprogname`.
+    progname_addr: u64,
+    /// Deterministic PRNG state for `arc4random*`, `getentropy`, `getrandom`, `KERN_ARND`.
+    rng_state: u64,
+    /// Per-module dynamic TLS blocks for ELF `__tls_get_addr`.
+    tls_blocks: HashMap<u64, u64>,
 }
 
 const STUBS: &[&str] = &[
@@ -523,6 +640,7 @@ const STUBS: &[&str] = &[
     "__vsnprintf_chk",
     "exit",
     "_exit",
+    "__libc_start_main",
     "abort",
     "__builtin_trap",
     "__stack_chk_fail",
@@ -580,6 +698,75 @@ const STUBS: &[&str] = &[
     "_ZNSs7reserveEm",
     "_ZNKSs7compareEPKc",
     "_ZNSs4_Rep10_M_destroyERKSaIcE",
+    "pthread_create",
+    "pthread_join",
+    "pthread_exit",
+    "pthread_detach",
+    "pthread_self",
+    "pthread_equal",
+    "pthread_once",
+    "pthread_mutex_init",
+    "pthread_mutex_lock",
+    "pthread_mutex_trylock",
+    "pthread_mutex_unlock",
+    "pthread_mutex_destroy",
+    "pthread_mutexattr_init",
+    "pthread_mutexattr_destroy",
+    "pthread_mutexattr_settype",
+    "pthread_mutexattr_gettype",
+    "pthread_rwlock_init",
+    "pthread_rwlock_rdlock",
+    "pthread_rwlock_wrlock",
+    "pthread_rwlock_tryrdlock",
+    "pthread_rwlock_trywrlock",
+    "pthread_rwlock_unlock",
+    "pthread_rwlock_destroy",
+    "pthread_attr_init",
+    "pthread_attr_destroy",
+    "pthread_attr_setdetachstate",
+    "pthread_attr_setstacksize",
+    "pthread_attr_getstacksize",
+    "pthread_cond_init",
+    "pthread_cond_destroy",
+    "pthread_cond_signal",
+    "pthread_cond_broadcast",
+    "pthread_cond_wait",
+    "pthread_cond_timedwait",
+    "pthread_key_create",
+    "pthread_key_delete",
+    "pthread_getspecific",
+    "pthread_setspecific",
+    "__error",
+    "__errno",
+    "__errno_location",
+    "_errno",
+    "arc4random",
+    "arc4random_buf",
+    "arc4random_uniform",
+    "getentropy",
+    "getrandom",
+    "strlcpy",
+    "strlcat",
+    "reallocarray",
+    "recallocarray",
+    "explicit_bzero",
+    "timingsafe_bcmp",
+    "timingsafe_memcmp",
+    "getprogname",
+    "setprogname",
+    "issetugid",
+    "pledge",
+    "unveil",
+    "sysctl",
+    "sysctlbyname",
+    "getuid",
+    "geteuid",
+    "getgid",
+    "getegid",
+    "getppid",
+    "__tls_get_addr",
+    "strcasecmp",
+    "strncasecmp",
 ];
 
 /// The name a stand-in knows a function by (`sqrt` for `__imp_sqrt`,
@@ -597,6 +784,9 @@ fn stub_name(name: &str) -> Option<&'static str> {
         "??3" | "??_V" => "free",
         _ => n,
     };
+    if let Some(j) = super::jni::jni_stub_name(name) {
+        return Some(j);
+    }
     let found = |n: &str| STUBS.iter().find(|s| **s == n).copied();
     found(n)
         .or_else(|| {
@@ -1280,10 +1470,11 @@ pub(crate) fn pe_tls_callbacks(obj: &crate::model::Obj) -> (u64, Vec<u64>) {
             return (base, Vec::new());
         };
         let cb_table_va = if is_64 {
-            u64::from_le_bytes(tls_bytes[cb_field_off..cb_field_off + 8].try_into().unwrap())
+            crate::util::bytes::u64_le(tls_bytes, cb_field_off)
         } else {
-            u32::from_le_bytes(tls_bytes[cb_field_off..cb_field_off + 4].try_into().unwrap()) as u64
-        };
+            crate::util::bytes::u32_le(tls_bytes, cb_field_off).map(u64::from)
+        }
+        .unwrap_or(0);
         if cb_table_va == 0 {
             return (base, Vec::new());
         }
@@ -1294,10 +1485,11 @@ pub(crate) fn pe_tls_callbacks(obj: &crate::model::Obj) -> (u64, Vec<u64>) {
                 break;
             };
             let cb_va = if is_64 {
-                u64::from_le_bytes(eb.try_into().unwrap())
+                crate::util::bytes::u64_le(eb, 0)
             } else {
-                u32::from_le_bytes(eb.try_into().unwrap()) as u64
-            };
+                crate::util::bytes::u32_le(eb, 0).map(u64::from)
+            }
+            .unwrap_or(0);
             if cb_va == 0 {
                 break;
             }
@@ -1364,12 +1556,14 @@ impl<'a> Machine<'a> {
                         .into(),
                 );
             }
+            crate::model::Arch::RiscV64 => 64,
+            crate::model::Arch::RiscV32 => 32,
             _ if crate::switches::on("KIRE_EMU_ARM32_OFF") => {
                 return Err("only x86 (32-bit and 64-bit) and AArch64 functions run so far".into());
             }
             _ => {
                 return Err(
-                    "only x86 (32-bit and 64-bit), AArch64, 32-bit ARM and MIPS functions run so far"
+                    "only x86 (32-bit and 64-bit), AArch64, 32-bit ARM, MIPS and RISC-V functions run so far"
                         .into(),
                 );
             }
@@ -1380,6 +1574,11 @@ impl<'a> Machine<'a> {
         } else {
             None
         };
+        let riscv_info = matches!(
+            obj.arch,
+            crate::model::Arch::RiscV32 | crate::model::Arch::RiscV64
+        )
+        .then(|| super::riscv::info(obj));
         if conv == Conv::GoAmd64 {
             return Err("Go's register calling convention isn't one this runs".into());
         }
@@ -1561,6 +1760,9 @@ impl<'a> Machine<'a> {
             arm: obj.arch == crate::model::Arch::Aarch64,
             arm32: obj.arch == crate::model::Arch::Arm,
             mips: mips_info.clone(),
+            riscv: riscv_info,
+            riscv_fcsr: 0,
+            riscv_lr: None,
             big: mips_info.as_ref().is_some_and(|i| i.big),
             stub_single: false,
             thumb: false,
@@ -1646,6 +1848,18 @@ impl<'a> Machine<'a> {
             tls: Vec::new(),
             resources: Vec::new(),
             launched: Vec::new(),
+            jni: None,
+            pthread_results: HashMap::default(),
+            pthread_next_tid: 1001,
+            pthread_current_tid: 1,
+            pthread_exited: None,
+            pthread_keys: HashMap::default(),
+            pthread_next_key: 1,
+            elf_os: detect_elf_os(obj),
+            errno_addr: 0,
+            progname_addr: 0,
+            rng_state: 0x243f_6a88_85a3_08d3,
+            tls_blocks: HashMap::default(),
             capture_pre_error: false,
             restored_pre_error: false,
             pre_error_snap: None,
@@ -1940,11 +2154,11 @@ impl<'a> Machine<'a> {
             let off = a - self.mmio[idx].start;
             match &self.mmio[idx].kind {
                 MmioKind::Uart { tx_offset, .. } => {
-                    if off == *tx_offset && !bytes.is_empty() {
-                        let ch = if self.big { *bytes.last().unwrap() } else { bytes[0] };
-                        if ch != 0 {
-                            self.output.push(ch as char);
-                        }
+                    if off == *tx_offset
+                        && let Some(&ch) = if self.big { bytes.last() } else { bytes.first() }
+                        && ch != 0
+                    {
+                        self.output.push(ch as char);
                     }
                     return Ok(());
                 }
@@ -2170,6 +2384,24 @@ impl<'a> Machine<'a> {
                     let a = addr.wrapping_add(*d);
                     self.exports.entry(n.clone()).or_insert(a);
                     self.lib_names.entry(a).or_insert(n);
+                    found_exports = true;
+                }
+            }
+            if !found_exports
+                && o.is_elf()
+                && let Some(di) = crate::model::elf_dynamic_info(o.data)
+            {
+                for s in di.symbols.iter().skip(1) {
+                    if s.shndx == 0 || s.addr == 0 || s.name.is_empty() {
+                        continue;
+                    }
+                    let a = s.addr.wrapping_add(*d);
+                    if (s.st_info >> 4) != 0 && matches!(s.st_other & 3, 0 | 3) {
+                        self.exports.entry(s.name.clone()).or_insert(a);
+                    }
+                    if (s.st_info & 0xf) == 2 || (s.st_info & 0xf) == 10 {
+                        self.lib_names.entry(a).or_insert_with(|| s.name.clone());
+                    }
                 }
             }
             for s in file.dynamic_symbols() {
@@ -2192,20 +2424,63 @@ impl<'a> Machine<'a> {
                 }
             }
         }
+        // For an ELF shared library compiled with `-fPIC`, internal calls can go
+        // through `@plt` to the library's own exported functions (e.g. Android `.so`
+        // interposition thunks): index module 0's defined dynamic exports too so
+        // `resolve_name` routes them to module 0 instead of an unimplemented thunk.
+        if let Some((o0, d0, _)) = modules.first()
+            && o0.is_elf()
+            && let Some(file0) = o0.file.as_ref()
+        {
+            let mut had0 = false;
+            for s in file0.dynamic_symbols() {
+                had0 = true;
+                if s.is_definition()
+                    && s.address() != 0
+                    && let Ok(n) = s.name()
+                    && !n.is_empty()
+                {
+                    let a = s.address().wrapping_add(*d0);
+                    self.exports.entry(n.to_string()).or_insert(a);
+                }
+            }
+            if !had0 && let Some(di) = crate::model::elf_dynamic_info(o0.data) {
+                for s in di.symbols.iter().skip(1) {
+                    if s.shndx != 0 && s.addr != 0 && !s.name.is_empty() {
+                        let a = s.addr.wrapping_add(*d0);
+                        self.exports.entry(s.name.clone()).or_insert(a);
+                    }
+                }
+            }
+        }
         let w = self.ptr();
-        // The thread's blocks.
+        // The thread's blocks. On RISC-V (TLS Variant I), `tp` points past the
+        // TCB/`struct __pthread` (musl reads negative offsets like `tp - 0x98`),
+        // so place `fs_base` in the middle of the 8 KB allocation.
         for k in 0..2 {
             let b = self.alloc(0x2000)?;
-            self.poke(b, b, w)?;
+            let tp = if k == 0 && self.riscv.is_some() {
+                b + 0x1000
+            } else {
+                b
+            };
+            self.poke(tp, tp, w)?;
             self.poke(
-                b + if w == 8 { 0x28 } else { 0x14 },
+                tp + if w == 8 { 0x28 } else { 0x14 },
                 CANARY & if w == 8 { u64::MAX } else { 0xffff_ffff },
                 w,
             )?;
+            if k == 0 && self.riscv.is_some() {
+                self.poke(
+                    tp - if w == 8 { 0x28 } else { 0x14 },
+                    CANARY & if w == 8 { u64::MAX } else { 0xffff_ffff },
+                    w,
+                )?;
+            }
             if k == 0 {
-                self.fs_base = b;
+                self.fs_base = tp;
             } else {
-                self.gs_base = b;
+                self.gs_base = tp;
             }
         }
         let mut copies: Vec<(u64, String, u64)> = Vec::new();
@@ -2284,6 +2559,10 @@ impl<'a> Machine<'a> {
                         // with a symbol, the base's without), none, JUMP_SLOT,
                         // 32, COPY, none.
                         (3, u32::MAX, 127, 2, 126, u32::MAX)
+                    } else if self.riscv.is_some() {
+                        // R_RISCV_RELATIVE, none, JUMP_SLOT, R_RISCV_64/32,
+                        // COPY, IRELATIVE.
+                        (3, u32::MAX, 5, if x64 { 2 } else { 1 }, 4, 58)
                     } else if x64 {
                         (8, 6, 7, 1, 5, 37)
                     } else {
@@ -2838,6 +3117,27 @@ impl<'a> Machine<'a> {
             }
         };
         self.set_reg(self.sp_reg(), V::I(sp));
+        // FreeBSD `_start(char **ap, void (*cleanup)(void))` receives the
+        // initial stack pointer (`&argc`) in the first argument register.
+        if self.elf_os == ElfOs::FreeBsd {
+            if self.arm || self.arm32 {
+                self.set_reg(0, V::I(sp));
+                self.set_reg(1, V::I(0));
+            } else if self.riscv.is_some() {
+                self.set_reg(super::riscv::A0, V::I(sp));
+                self.set_reg(super::riscv::A1, V::I(0));
+            } else if self.bits == 64 {
+                self.set_reg(super::x86::RDI, V::I(sp));
+                self.set_reg(super::x86::RSI, V::I(0));
+            }
+        }
+        if let Some(rv) = &self.riscv {
+            let gp = rv.gp;
+            if let Some(gp) = gp {
+                self.set_reg(super::riscv::GP, V::I(gp));
+            }
+            self.set_reg(super::riscv::TP, V::I(self.fs_base));
+        }
         for (i, w) in words.iter().enumerate() {
             if let Err(e) = self.poke(sp + p * i as u64, *w, p as u8) {
                 return CallResult {
@@ -6482,6 +6782,9 @@ impl<'a> Machine<'a> {
         if self.mips.is_some() {
             return self.mips_reg(r);
         }
+        if self.riscv.is_some() && r == 0 {
+            return V::I(0);
+        }
         self.regs.get(&r).copied().unwrap_or(V::I(0))
     }
 
@@ -6537,6 +6840,17 @@ impl<'a> Machine<'a> {
             self.regs.insert(r, v);
             return;
         }
+        if self.riscv.is_some() {
+            if r == 0 {
+                return;
+            }
+            let v = match v {
+                V::I(x) if self.bits == 32 && r < 32 => V::I(mask(x, 4)),
+                v => v,
+            };
+            self.regs.insert(r, v);
+            return;
+        }
         let v = match v {
             // (32-bit x86: its registers hold 32 bits.)
             V::I(x) if self.bits == 32 && r < 16 => V::I(mask(x, 4)),
@@ -6550,7 +6864,18 @@ impl<'a> Machine<'a> {
         self.obj.format_name.starts_with("pe")
     }
 
-    /// The stack pointer's register: rsp (x86), sp (AArch64).
+    /// The integer result register: rax/eax (x86), x0/r0 (ARM), v0 (MIPS), a0 (RISC-V).
+    fn int_ret_reg(&self) -> u8 {
+        if self.riscv.is_some() {
+            super::riscv::A0
+        } else if self.mips.is_some() {
+            2
+        } else {
+            x86_rax()
+        }
+    }
+
+    /// The stack pointer's register: rsp (x86), sp (AArch64/ARM/MIPS/RISC-V).
     fn sp_reg(&self) -> u8 {
         if self.arm {
             super::arm64::SP
@@ -6558,12 +6883,14 @@ impl<'a> Machine<'a> {
             super::arm32::SP
         } else if self.mips.is_some() {
             super::mips::SP
+        } else if self.riscv.is_some() {
+            super::riscv::SP
         } else {
             4
         }
     }
 
-    /// The register a float comes back in: xmm0, v0, d0.
+    /// The register a float comes back in: xmm0, v0, d0, fa0.
     fn fret_reg(&self) -> u8 {
         if self.arm {
             super::arm64::V0
@@ -6571,6 +6898,8 @@ impl<'a> Machine<'a> {
             super::arm32::D0
         } else if self.mips.is_some() {
             super::mips::D0
+        } else if self.riscv.is_some() {
+            super::riscv::FA0
         } else {
             super::x86::XMM0
         }
@@ -6639,6 +6968,13 @@ impl<'a> Machine<'a> {
                 self.set_reg(super::mips::GP, V::I(gp));
             }
         }
+        if let Some(rv) = &self.riscv {
+            let gp = rv.gp;
+            if let Some(gp) = gp {
+                self.set_reg(super::riscv::GP, V::I(gp));
+            }
+            self.set_reg(super::riscv::TP, V::I(self.fs_base));
+        }
         for (name, val) in regs {
             self.set_named(name, *val);
         }
@@ -6661,6 +6997,15 @@ impl<'a> Machine<'a> {
         let mut a32 = self.arm32.then(|| super::arm32::Lifter::new(self.ctx));
         let mips_info = self.mips.clone();
         let mut mips = mips_info.as_ref().map(|i| super::mips::Lifter::new(self.ctx, i));
+        // (RISC-V: pass `gp: None` so the lifter reads live `x3` instead of a
+        // static symbol constant, and `pie: true` so `lui` stays an integer.)
+        let riscv_info = self.riscv.as_ref().map(|i| super::riscv::Info {
+            bits64: i.bits64,
+            pie: true,
+            exts: i.exts,
+            gp: None,
+        });
+        let mut riscv = riscv_info.as_ref().map(|i| super::riscv::Lifter::new(self.ctx, i));
         // (32-bit ARM: an odd address is Thumb code.)
         if self.arm32 && pc & 1 == 1 {
             self.thumb = true;
@@ -6765,14 +7110,19 @@ impl<'a> Machine<'a> {
             self.step_no = res.steps;
             self.cur_pc = pc;
             prev = Some(pc);
-            let r = match (a64.as_mut(), a32.as_mut(), mips.as_mut()) {
-                (Some(l), _, _) => self.step_a64(l, pc),
-                (_, Some(l), _) => self.step_a32(l, pc),
-                (_, _, Some(l)) => self.step_mips(l, pc),
+            let r = match (a64.as_mut(), a32.as_mut(), mips.as_mut(), riscv.as_mut()) {
+                (Some(l), _, _, _) => self.step_a64(l, pc),
+                (_, Some(l), _, _) => self.step_a32(l, pc),
+                (_, _, Some(l), _) => self.step_mips(l, pc),
+                (_, _, _, Some(l)) => self.step_riscv(l, pc),
                 _ => self.step(&mut lifter, pc),
             };
             match r {
                 Ok(next) => pc = next,
+                Err(_) if self.pthread_exited.is_some() => {
+                    res.ret_int = self.pthread_exited.take().unwrap_or(0);
+                    return res;
+                }
                 Err(_) if self.exited.is_some() => {
                     res.exit = self.exited.take();
                     break;
@@ -6784,7 +7134,21 @@ impl<'a> Machine<'a> {
                 }
             }
         }
-        res.ret_int = as_u(self.reg(x86_rax()), 8);
+        res.ret_int = as_u(self.reg(self.int_ret_reg()), 8);
+        // (RISC-V: a0, and a1 with it for 64 bits on RV32; a float in fa0.)
+        if self.riscv.is_some() {
+            if self.bits == 32 {
+                let lo = mask(res.ret_int, 4);
+                let hi = mask(as_u(self.reg(super::riscv::A1), 8), 4);
+                res.ret_int = lo;
+                res.ret_lo = Some(lo);
+                res.ret_hi = Some(hi);
+            }
+            if let V::F(f) = self.reg(super::riscv::FA0) {
+                res.ret_float = Some(f);
+            }
+            return res;
+        }
         // (MIPS: v0, and v1 with it for 64 bits, the high word first on a
         // big-endian machine; a float in $f0.)
         if self.mips.is_some() {
@@ -6877,6 +7241,16 @@ impl<'a> Machine<'a> {
                 .map(|k| k as u8)
                 .or_else(|| name.strip_prefix('$').and_then(|k| k.parse().ok()).filter(|k: &u8| *k < 32))
                 .filter(|&k| k != 0)
+        } else if self.riscv.is_some() {
+            match name {
+                "fp" => Some(8),
+                _ => RISCV_GPRS
+                    .iter()
+                    .position(|n| *n == name)
+                    .map(|k| k as u8)
+                    .or_else(|| name.strip_prefix('x').and_then(|k| k.parse().ok()).filter(|k: &u8| *k < 32))
+                    .filter(|&k| k != 0),
+            }
         } else {
             let names64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
             let names32 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
@@ -6934,6 +7308,8 @@ impl<'a> Machine<'a> {
             (0..13).map(|i| format!("r{i}")).chain(["sp", "lr", "pc"].map(String::from)).collect()
         } else if self.mips.is_some() {
             MIPS_GPRS.iter().map(|s| s.to_string()).chain(["hi", "lo"].map(String::from)).collect()
+        } else if self.riscv.is_some() {
+            RISCV_GPRS.iter().map(|s| s.to_string()).collect()
         } else if self.bits == 64 {
             ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"]
                 .iter()
@@ -6950,11 +7326,15 @@ impl<'a> Machine<'a> {
             let v = if self.arm32 && r == 15 { pc } else { mask(as_u(self.reg(r as u8), 8), w) };
             regs.push(json!({ "name": name, "hex": format!("{v:x}"), "value": v }));
         }
-        // (MIPS has none: its comparisons set registers.)
-        let flags = self.flags.as_ref().filter(|_| self.mips.is_none()).map(|f| {
-            let (cf, zf, sf, of, _) = Self::flag_bits(f);
-            json!({ "c": cf, "z": zf, "s": sf, "o": of })
-        });
+        // (MIPS and RISC-V have none: their comparisons set registers.)
+        let flags = self
+            .flags
+            .as_ref()
+            .filter(|_| self.mips.is_none() && self.riscv.is_none())
+            .map(|f| {
+                let (cf, zf, sf, of, _) = Self::flag_bits(f);
+                json!({ "c": cf, "z": zf, "s": sf, "o": of })
+            });
         // The vector and floating-point registers holding something.
         let (base, n, prefix) = if self.arm {
             (super::arm64::V0, 32, "v")
@@ -6963,6 +7343,8 @@ impl<'a> Machine<'a> {
         } else if self.mips.is_some() {
             // (MIPS: the even/odd pairs, $f0 the first: shown as doubles.)
             (super::mips::D0, 16, "f")
+        } else if self.riscv.is_some() {
+            (super::riscv::F0, 32, "f")
         } else {
             (super::x86::XMM0, if self.bits == 64 { 16 } else { 8 }, "xmm")
         };
@@ -6974,8 +7356,13 @@ impl<'a> Machine<'a> {
                     V::X(x) => (format!("{x:x}"), None),
                     V::F(f) => (format!("{:x}", f.to_bits()), Some(*f)),
                 };
-                let k = if self.mips.is_some() { 2 * k } else { k };
-                vecs.push(json!({ "name": format!("{prefix}{k}"), "hex": hex, "float": float }));
+                let name = if self.riscv.is_some() {
+                    RISCV_FPRS.get(k).copied().unwrap_or("f?").to_string()
+                } else {
+                    let k = if self.mips.is_some() { 2 * k } else { k };
+                    format!("{prefix}{k}")
+                };
+                vecs.push(json!({ "name": name, "hex": hex, "float": float }));
             }
         }
         // The top of the stack: 16 words.
@@ -7000,7 +7387,16 @@ impl<'a> Machine<'a> {
         let thumb = self.arm32 && (self.thumb || (pc & 1) != 0);
         let base_pc = if self.arm32 { pc & !1 } else { pc };
         let mut next = Vec::new();
-        if let (Ok(bytes), Some(mut d)) = (self.read(base_pc, 128), crate::disasm::code_decoder(self.obj.arch, self.big, thumb)) {
+        let decoder = match self.obj.arch {
+            crate::model::Arch::RiscV32 | crate::model::Arch::RiscV64 => {
+                Some(Box::new(crate::disasm::riscv::RiscvDecoder::with_exts(
+                    self.obj.arch == crate::model::Arch::RiscV64,
+                    self.obj.riscv_exts(),
+                )) as Box<dyn crate::disasm::InsnDecoder>)
+            }
+            _ => crate::disasm::code_decoder(self.obj.arch, self.big, thumb),
+        };
+        if let (Ok(bytes), Some(mut d)) = (self.read(base_pc, 128), decoder) {
             let names = |a: u64| self.name_of(a);
             let mut off = 0usize;
             while next.len() < 10 && off + 16 <= bytes.len() {
@@ -7042,7 +7438,7 @@ impl<'a> Machine<'a> {
 
     /// The integer result register as it is (after a call, paused).
     pub fn int_result(&mut self) -> u64 {
-        let v = as_u(self.reg(x86_rax()), 8);
+        let v = as_u(self.reg(self.int_ret_reg()), 8);
         if self.bits == 32 { mask(v, 4) } else { v }
     }
 
@@ -7058,14 +7454,15 @@ impl<'a> Machine<'a> {
                     out.push(self.read_uint(sp + 4 * i as u64, 4)?);
                 }
             }
-            Conv::SysV | Conv::Win64 | Conv::Aapcs64 => {
+            Conv::SysV | Conv::Win64 | Conv::Aapcs64 | Conv::RiscV64 | Conv::RiscV32 => {
                 let (ints, _) = super::arg_reg_lists(self.conv);
                 let home = if self.conv == Conv::Win64 { 32 } else { 0 };
+                let w = self.ptr();
                 for i in 0..n {
                     let v = if i < ints.len() {
-                        as_u(self.reg(ints[i]), 8)
+                        mask(as_u(self.reg(ints[i]), 8), w)
                     } else {
-                        self.read_uint(sp + home + 8 * (i - ints.len()) as u64, 8)?
+                        self.read_uint(sp + home + (w as u64) * (i - ints.len()) as u64, w)?
                     };
                     out.push(v);
                 }
@@ -7097,9 +7494,9 @@ impl<'a> Machine<'a> {
                     self.push(*w as u64)?;
                 }
             }
-            // (AAPCS64 as System V: x0-x7 and v0-v7 counted apart, the
-            // rest on the stack from sp up, kept 16-byte aligned.)
-            Conv::SysV | Conv::Win64 | Conv::Aapcs64 => {
+            // (AAPCS64 and RV64 as System V: a0-a7/x0-x7 and fa0-fa7/v0-v7
+            // counted apart, the rest on the stack from sp up, 16-byte aligned.)
+            Conv::SysV | Conv::Win64 | Conv::Aapcs64 | Conv::RiscV64 => {
                 let (ints, floats) = super::arg_reg_lists(self.conv);
                 let win = self.conv == Conv::Win64;
                 let (mut i, mut f) = (0usize, 0usize);
@@ -7187,6 +7584,44 @@ impl<'a> Machine<'a> {
                 }
                 if stack.len() % 2 == 1 {
                     self.push(0)?;
+                }
+                for w in stack.iter().rev() {
+                    self.push(*w as u64)?;
+                }
+            }
+            // (RV32 ILP32D: a0-a7 for ints, fa0-fa7 for floats/doubles,
+            // overflow on the stack 4-byte aligned, 16-byte aligned overall.)
+            Conv::RiscV32 => {
+                let (mut ni, mut nf) = (0u8, 0u8);
+                let mut stack: Vec<u32> = Vec::new();
+                for a in args {
+                    match a {
+                        Arg::Int(x) if ni < 8 => {
+                            self.set_reg(super::riscv::A0 + ni, V::I(*x as u32 as u64));
+                            ni += 1;
+                        }
+                        Arg::Int(x) => stack.push(*x as u32),
+                        Arg::Float(f) if nf < 8 => {
+                            self.set_reg(super::riscv::FA0 + nf, V::F(*f as f64));
+                            nf += 1;
+                        }
+                        Arg::Float(f) => stack.push(f.to_bits()),
+                        Arg::Double(d) if nf < 8 => {
+                            self.set_reg(super::riscv::FA0 + nf, V::F(*d));
+                            nf += 1;
+                        }
+                        Arg::Double(d) => {
+                            if stack.len() % 2 == 1 {
+                                stack.push(0);
+                            }
+                            let b = d.to_bits();
+                            stack.push(b as u32);
+                            stack.push((b >> 32) as u32);
+                        }
+                    }
+                }
+                while !stack.len().is_multiple_of(4) {
+                    stack.push(0);
                 }
                 for w in stack.iter().rev() {
                     self.push(*w as u64)?;
@@ -7358,6 +7793,28 @@ impl<'a> Machine<'a> {
         // The x87 control word and the conversions it rounds: here, not
         // as the decompiler writes them (a C cast).
         match ins.mnemonic() {
+            M::Wrfsbase | M::Wrgsbase => {
+                let reg = ins.op0_register();
+                let v = as_u(self.reg(super::x86::reg_no(reg.full_register())), 8);
+                let v = if reg.size() == 4 { mask(v, 4) } else { v };
+                if ins.mnemonic() == M::Wrfsbase {
+                    self.fs_base = v;
+                } else {
+                    self.gs_base = v;
+                }
+                return Ok(next);
+            }
+            M::Rdfsbase | M::Rdgsbase => {
+                let reg = ins.op0_register();
+                let v = if ins.mnemonic() == M::Rdfsbase {
+                    self.fs_base
+                } else {
+                    self.gs_base
+                };
+                let v = if reg.size() == 4 { mask(v, 4) } else { v };
+                self.set_reg(super::x86::reg_no(reg.full_register()), V::I(v));
+                return Ok(next);
+            }
             M::Fnstcw | M::Fstcw => {
                 let a = self.mem_addr(&ins)?;
                 self.write_uint(a, self.cw as u64, 2)?;
@@ -7530,7 +7987,8 @@ impl<'a> Machine<'a> {
                     // (The register's other bytes as they were, for a narrow
                     // one; a 32-bit write on x86-64 clears the upper half.)
                     let full = self.ptr();
-                    let x86_zext32 = w == 4 && !self.arm && !self.arm32 && self.mips.is_none();
+                    let x86_zext32 =
+                        w == 4 && !self.arm && !self.arm32 && self.mips.is_none() && self.riscv.is_none();
                     let v = if w >= full || x86_zext32 || matches!(ret, Loc::Temp(_)) {
                         old
                     } else {
@@ -7663,6 +8121,9 @@ impl<'a> Machine<'a> {
         if self.mips.is_some() {
             return Ok(mask(as_u(self.reg(super::mips::RA), 8), 4));
         }
+        if self.riscv.is_some() {
+            return Ok(mask(as_u(self.reg(super::riscv::RA), 8), self.ptr()));
+        }
         // (32-bit ARM: lr, its low bit the state to go back to.)
         if self.arm32 {
             return Ok(mask(as_u(self.reg(super::arm32::LR), 8), 4));
@@ -7675,7 +8136,7 @@ impl<'a> Machine<'a> {
     }
 
     /// A call's return address kept where the callee finds it (x86:
-    /// pushed; AArch64: x30).
+    /// pushed; AArch64: x30; MIPS/RISC-V: ra).
     fn link_return(&mut self, ret: u64) -> Result<(), String> {
         if self.arm {
             self.set_reg(super::arm64::LR, V::I(ret));
@@ -7683,6 +8144,10 @@ impl<'a> Machine<'a> {
         }
         if self.mips.is_some() {
             self.set_reg(super::mips::RA, V::I(ret));
+            return Ok(());
+        }
+        if self.riscv.is_some() {
+            self.set_reg(super::riscv::RA, V::I(ret));
             return Ok(());
         }
         if self.arm32 {
@@ -7779,10 +8244,13 @@ impl<'a> Machine<'a> {
                 return Err(format!("makes a system call (svc) at 0x{pc:x}, which 32-bit ARM code doesn't run here yet"));
             }
             let imm = if self.thumb { w & 0xff } else { w & 0x00ff_ffff };
-            if imm >= 0x90_0000 {
+            if imm >= 0x90_0000 && !self.elf_os.is_bsd() {
                 self.set_reg(7, V::I((imm - 0x90_0000) as u64));
             }
-            self.syscall(pc)?;
+            self.syscall_with_imm(pc, imm as u64)?;
+            if self.elf_os.is_bsd() {
+                lifter.reset_flags_by();
+            }
             return Ok(next | self.thumb as u64);
         }
         // A return through the stack (`pop {.., pc}`, `ldmia sp!, {.., pc}`,
@@ -7963,6 +8431,273 @@ impl<'a> Machine<'a> {
         Ok(to)
     }
 
+    /// One RISC-V instruction (RV32 / RV64 IMAFDC + Zicsr + Zba + Zbb).
+    fn step_riscv(&mut self, lifter: &mut super::riscv::Lifter, pc: u64) -> Result<u64, String> {
+        use super::riscv::Ctl;
+        if self.trace {
+            eprintln!("emulated {pc:#x}");
+        }
+        if let Some(n) = self.thunk_name(pc) {
+            *self.calls.entry(n.clone()).or_default() += 1;
+            if self.trace {
+                eprintln!("call {n} (through its slot)");
+            } else if self.trace_calls {
+                eprintln!("call {n} after {} instructions", self.step_no);
+            }
+            let Some(stub) = stub_name(&n) else {
+                return Err(format!(
+                    "calls {n}, which isn't in the binary or a library loaded with it, and has no stand-in here"
+                ));
+            };
+            self.stub(stub, true)?;
+            return self.pop_return(0);
+        }
+        let lo16 = self
+            .read_uint(pc, 2)
+            .map(|w| w as u16)
+            .map_err(|_| format!("runs into 0x{pc:x}, which isn't set up"))?;
+        let (bytes, len, w32) = if lo16 & 3 != 3 {
+            let b = lo16.to_le_bytes();
+            ([b[0], b[1], 0, 0], 2usize, lo16 as u32)
+        } else {
+            let w = self
+                .read_uint(pc, 4)
+                .map(|w| w as u32)
+                .map_err(|_| format!("runs into 0x{pc:x}, which isn't set up"))?;
+            (w.to_le_bytes(), 4usize, w)
+        };
+        let next = pc + len as u64;
+        let ptr = self.ptr();
+        // `ecall`: Linux / BSD RISC-V syscall (number in a7, args in a0..a5, result in a0).
+        if len == 4 && w32 == 0x0000_0073 {
+            self.syscall(pc)?;
+            return Ok(next);
+        }
+        // `ebreak` / `c.ebreak`
+        if (len == 4 && w32 == 0x0010_0073) || (len == 2 && lo16 == 0x9002) {
+            return Err(format!("stops at 0x{pc:x} (ebreak)"));
+        }
+        // Atomic memory operations (`lr`, `sc`, `amo*`): read old value before
+        // storing so `rd` always receives the pre-store memory value even if
+        // `rd == rs1` or `rd == rs2`.
+        if len == 4 && (w32 & 0x7f) == 0x2f {
+            let funct5 = (w32 >> 27) & 0x1f;
+            let rs2 = ((w32 >> 20) & 0x1f) as u8;
+            let rs1 = ((w32 >> 15) & 0x1f) as u8;
+            let funct3 = (w32 >> 12) & 7;
+            let rd = ((w32 >> 7) & 0x1f) as u8;
+            let w: u8 = if funct3 == 3 { 8 } else { 4 };
+            let addr = mask(as_u(self.reg(rs1), 8), ptr);
+            let ext = |v: u64, w: u8, bits: u32| -> u64 {
+                if w == 4 && bits == 64 {
+                    sext(v, 4) as u64
+                } else {
+                    mask(v, w)
+                }
+            };
+            match funct5 {
+                0b00010 => {
+                    // lr.w / lr.d
+                    let old = self.read_uint(addr, w)?;
+                    self.riscv_lr = Some(addr);
+                    self.set_reg(rd, V::I(ext(old, w, self.bits)));
+                    return Ok(next);
+                }
+                0b00011 => {
+                    // sc.w / sc.d
+                    let ok = self.riscv_lr == Some(addr);
+                    self.riscv_lr = None;
+                    if ok {
+                        let rhs = mask(as_u(self.reg(rs2), w), w);
+                        self.write_uint(addr, rhs, w)?;
+                        self.set_reg(rd, V::I(0));
+                    } else {
+                        self.set_reg(rd, V::I(1));
+                    }
+                    return Ok(next);
+                }
+                _ => {
+                    let old = self.read_uint(addr, w)?;
+                    let rhs = mask(as_u(self.reg(rs2), w), w);
+                    let new = match funct5 {
+                        0b00001 => rhs, // amoswap
+                        0b00000 => mask(old.wrapping_add(rhs), w), // amoadd
+                        0b00100 => mask(old ^ rhs, w), // amoxor
+                        0b01100 => mask(old & rhs, w), // amoand
+                        0b01000 => mask(old | rhs, w), // amoor
+                        0b10000 => {
+                            if sext(old, w) < sext(rhs, w) { old } else { rhs }
+                        }
+                        0b10100 => {
+                            if sext(old, w) > sext(rhs, w) { old } else { rhs }
+                        }
+                        0b11000 => old.min(rhs),
+                        0b11100 => old.max(rhs),
+                        _ => return Err(format!("runs an unknown atomic at 0x{pc:x} (0x{w32:08x})")),
+                    };
+                    self.write_uint(addr, new, w)?;
+                    self.set_reg(rd, V::I(ext(old, w, self.bits)));
+                    return Ok(next);
+                }
+            }
+        }
+        // M-extension division / remainder never trap on zero or INT_MIN/-1 in RISC-V.
+        if len == 4
+            && matches!(w32 & 0x7f, 0x33 | 0x3b)
+            && (w32 >> 25) == 1
+            && ((w32 >> 12) & 4) != 0
+        {
+            let is_w = (w32 & 0x7f) == 0x3b || self.bits == 32;
+            let rs2 = ((w32 >> 20) & 0x1f) as u8;
+            let rs1 = ((w32 >> 15) & 0x1f) as u8;
+            let funct3 = (w32 >> 12) & 7;
+            let rd = ((w32 >> 7) & 0x1f) as u8;
+            let res: u64 = if is_w {
+                let a = as_u(self.reg(rs1), 4) as u32;
+                let b = as_u(self.reg(rs2), 4) as u32;
+                let r32 = match funct3 {
+                    4 => {
+                        let (sa, sb) = (a as i32, b as i32);
+                        if sb == 0 {
+                            u32::MAX
+                        } else if sa == i32::MIN && sb == -1 {
+                            i32::MIN as u32
+                        } else {
+                            sa.wrapping_div(sb) as u32
+                        }
+                    }
+                    5 => a.checked_div(b).unwrap_or(u32::MAX),
+                    6 => {
+                        let (sa, sb) = (a as i32, b as i32);
+                        if sb == 0 {
+                            a
+                        } else if sa == i32::MIN && sb == -1 {
+                            0
+                        } else {
+                            sa.wrapping_rem(sb) as u32
+                        }
+                    }
+                    _ => a.checked_rem(b).unwrap_or(a),
+                };
+                if self.bits == 64 {
+                    (r32 as i32) as i64 as u64
+                } else {
+                    r32 as u64
+                }
+            } else {
+                let a = as_u(self.reg(rs1), 8);
+                let b = as_u(self.reg(rs2), 8);
+                match funct3 {
+                    4 => {
+                        let (sa, sb) = (a as i64, b as i64);
+                        if sb == 0 {
+                            u64::MAX
+                        } else if sa == i64::MIN && sb == -1 {
+                            i64::MIN as u64
+                        } else {
+                            sa.wrapping_div(sb) as u64
+                        }
+                    }
+                    5 => a.checked_div(b).unwrap_or(u64::MAX),
+                    6 => {
+                        let (sa, sb) = (a as i64, b as i64);
+                        if sb == 0 {
+                            a
+                        } else if sa == i64::MIN && sb == -1 {
+                            0
+                        } else {
+                            sa.wrapping_rem(sb) as u64
+                        }
+                    }
+                    _ => a.checked_rem(b).unwrap_or(a),
+                }
+            };
+            self.set_reg(rd, V::I(res));
+            return Ok(next);
+        }
+        // Unsigned float <-> int conversions (`fcvt.{wu,lu}.{s,d}` and `fcvt.{s,d}.lu`).
+        if len == 4 && (w32 & 0x7f) == 0x53 {
+            let funct7 = w32 >> 25;
+            let rs2 = (w32 >> 20) & 0x1f;
+            let rs1 = ((w32 >> 15) & 0x1f) as u8;
+            let rd = ((w32 >> 7) & 0x1f) as u8;
+            if matches!(funct7, 0b1100000 | 0b1100001) && (rs2 == 1 || rs2 == 3) {
+                let fw = if funct7 == 0b1100000 { 4 } else { 8 };
+                let f = as_f(self.reg(super::riscv::F0 + rs1), fw).trunc();
+                let v = if rs2 == 1 {
+                    let u: u32 = if f.is_nan() || f >= 4294967296.0 {
+                        u32::MAX
+                    } else if f <= 0.0 {
+                        0
+                    } else {
+                        f as u32
+                    };
+                    if self.bits == 64 { (u as i32) as i64 as u64 } else { u as u64 }
+                } else if f.is_nan() || f >= 18446744073709551616.0 {
+                    u64::MAX
+                } else if f <= 0.0 {
+                    0
+                } else {
+                    f as u64
+                };
+                self.set_reg(rd, V::I(v));
+                return Ok(next);
+            }
+            if matches!(funct7, 0b1101000 | 0b1101001) && rs2 == 3 {
+                let u = as_u(self.reg(rs1), 8);
+                let f = if funct7 == 0b1101000 { (u as f32) as f64 } else { u as f64 };
+                self.set_reg(super::riscv::F0 + rd, V::F(f));
+                return Ok(next);
+            }
+        }
+        lifter.forget();
+        let (_, kinds, ctl) = lifter.lift(&bytes[..len], pc).ok_or_else(|| {
+            format!("runs an instruction at 0x{pc:x} (0x{w32:08x}) this doesn't run")
+        })?;
+        let stmts: Vec<Stmt> = kinds.into_iter().map(|k| Stmt::new(k, pc)).collect();
+        self.exec(&stmts, pc, next, 0)?;
+        let Some(ctl) = ctl else {
+            return Ok(next);
+        };
+        let to = match &ctl {
+            Ctl::Jump(t) => mask(*t, ptr),
+            Ctl::Call(t, rd) => {
+                if *rd != 0 {
+                    self.set_reg(*rd, V::I(next));
+                }
+                mask(*t, ptr)
+            }
+            Ctl::Branch(c, t) => {
+                if as_u(self.eval(c)?, 8) & 1 != 0 {
+                    mask(*t, ptr)
+                } else {
+                    next
+                }
+            }
+            Ctl::Ret => mask(as_u(self.reg(super::riscv::RA), 8), ptr),
+            Ctl::JumpReg(r, off) => {
+                mask(as_u(self.reg(*r), 8).wrapping_add(*off as u64) & !1, ptr)
+            }
+            Ctl::CallReg(r, off, rd) => {
+                let t = mask(as_u(self.reg(*r), 8).wrapping_add(*off as u64) & !1, ptr);
+                if *rd != 0 {
+                    self.set_reg(*rd, V::I(next));
+                }
+                t
+            }
+            Ctl::Stop => return Err(format!("stops at 0x{pc:x} (ebreak)")),
+        };
+        let call = matches!(ctl, Ctl::Call(_, rd) | Ctl::CallReg(_, _, rd) if rd == super::riscv::RA);
+        if call && self.thunk_name(to).is_none() {
+            let label = self.name_of(to).unwrap_or_else(|| format!("sub_{to:x}"));
+            if self.trace_calls && !label.starts_with("sub_") && !label.contains("+0x") {
+                eprintln!("call {label} after {} instructions", self.step_no);
+            }
+            *self.calls.entry(label).or_default() += 1;
+        }
+        Ok(to)
+    }
+
     /// MIPS's unaligned word instructions: `__lwl(old, addr)` and
     /// `__lwr(old, addr)` the register merged with the bytes they load;
     /// `__swl(addr, v)` and `__swr(addr, v)` the bytes they store (0
@@ -8083,9 +8818,14 @@ impl<'a> Machine<'a> {
             }
             lifter.look_after_fccmp(&ins, &after);
         }
-        // Linux's system calls, as on x86 (`syscall_as`).
+        // System calls (Linux or BSD), as on x86 (`syscall_as`).
         if ins.opcode == Opcode::SVC {
-            self.syscall(pc)?;
+            let w = u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
+            let imm = ((w >> 5) & 0xffff) as u64;
+            self.syscall_with_imm(pc, imm)?;
+            if self.elf_os.is_bsd() {
+                lifter.reset_flags_by();
+            }
             return Ok(next);
         }
         // (`ret x1`: to another register than x30.)
@@ -9437,8 +10177,13 @@ impl<'a> Machine<'a> {
         ArgReader {
             conv: self.conv,
             // (A tail jump to it on x86: past the return address. AArch64
-            // keeps it in x30, MIPS in ra.)
-            sp: self.sp() + if tail && !self.arm && self.mips.is_none() { p } else { 0 },
+            // keeps it in x30, MIPS and RISC-V in ra.)
+            sp: self.sp()
+                + if tail && !self.arm && self.mips.is_none() && self.riscv.is_none() {
+                    p
+                } else {
+                    0
+                },
             stack_off: 0,
             int_k: 0,
             float_k: 0,
@@ -9549,6 +10294,18 @@ impl<'a> Machine<'a> {
                 }
                 self.read_uint(r.sp + 4 * k as u64, 4)
             }
+            // (RV32: a0-a7, then 4-byte words on the stack.)
+            Conv::RiscV32 => {
+                let k = r.int_k;
+                r.int_k += 1;
+                r.k += 1;
+                if k < 8 {
+                    return Ok(mask(as_u(self.reg(super::riscv::A0 + k as u8), 8), 4));
+                }
+                let v = self.read_uint(r.sp + r.stack_off, 4)?;
+                r.stack_off += 4;
+                Ok(v)
+            }
             // (r0-r3, then 4-byte words on the stack.)
             Conv::Aapcs32 => {
                 let k = r.int_k;
@@ -9586,7 +10343,7 @@ impl<'a> Machine<'a> {
         if self.ptr() == 8 {
             return self.arg_int(r);
         }
-        let aligned = matches!(r.conv, Conv::Aapcs32 | Conv::O32);
+        let aligned = matches!(r.conv, Conv::Aapcs32 | Conv::O32 | Conv::RiscV32);
         if let Some(at) = r.va_list {
             if aligned && r.conv != Conv::Aapcs64 {
                 let p = r.va.unwrap_or(at);
@@ -9597,10 +10354,14 @@ impl<'a> Machine<'a> {
             return Ok(mask(hi, 4) << 32 | mask(lo, 4));
         }
         if aligned {
-            if r.conv == Conv::O32 || r.int_k < 4 {
+            let max_i = if r.conv == Conv::RiscV32 { 8 } else { 4 };
+            if r.conv == Conv::O32 || r.int_k < max_i {
                 r.int_k += r.int_k % 2;
             }
-            if r.conv == Conv::Aapcs32 && r.int_k >= 4 && r.stack_off % 8 == 4 {
+            if matches!(r.conv, Conv::Aapcs32 | Conv::RiscV32)
+                && r.int_k >= max_i
+                && r.stack_off % 8 == 4
+            {
                 r.stack_off += 4;
             }
         }
@@ -9682,6 +10443,23 @@ impl<'a> Machine<'a> {
                 r.k += 1;
                 Ok(f64::from_bits(hi << 32 | lo))
             }
+            // RISC-V variadic floats arrive in integer registers (`a0..a7`).
+            Conv::RiscV64 if r.core_floats => Ok(f64::from_bits(self.arg_int(r)?)),
+            Conv::RiscV32 if r.core_floats => Ok(f64::from_bits(self.arg_int64(r)?)),
+            Conv::RiscV32 => {
+                let k = r.float_k;
+                r.float_k += 1;
+                r.k += 1;
+                if k < 8 {
+                    return Ok(as_f(self.reg(super::riscv::FA0 + k as u8), w));
+                }
+                if w == 8 && r.stack_off % 8 == 4 {
+                    r.stack_off += 4;
+                }
+                let v = self.read_uint(r.sp + r.stack_off, w)?;
+                r.stack_off += w as u64;
+                Ok(as_f(V::I(v), w))
+            }
             // (Hard float: d0-d7 for doubles, the singles for floats.)
             Conv::Aapcs32 => {
                 let k = r.float_k;
@@ -9717,11 +10495,15 @@ impl<'a> Machine<'a> {
     }
 
     fn ret_int(&mut self, v: u64) {
-        let r = if self.mips.is_some() { 2 } else { x86_rax() };
+        let r = self.int_ret_reg();
         self.set_reg(r, V::I(v));
     }
 
     fn ret_float(&mut self, f: f64) -> Result<(), String> {
+        if self.riscv.is_some() {
+            self.set_reg(super::riscv::FA0, V::F(f));
+            return Ok(());
+        }
         // (MIPS: $f0, a double in the pair, a float in $f0 alone.)
         if self.mips.is_some() {
             if self.stub_single {
@@ -9786,6 +10568,797 @@ impl<'a> Machine<'a> {
         Err(format!("a string at 0x{a:x} without an end"))
     }
 
+    /// Allocate and populate synthetic Android `JavaVM` (`JNIInvokeInterface`) and
+    /// `JNIEnv` (`JNINativeInterface`) function-pointer tables in guest memory so
+    /// native `.so` JNI methods and `JNI_OnLoad` can execute without Android OS.
+    /// Returns `(vm_ptr, env_ptr)`.
+    pub fn setup_jni(&mut self) -> Result<(u64, u64), String> {
+        if let Some(j) = &self.jni {
+            return Ok((j.vm_ptr, j.env_ptr));
+        }
+        let p = self.ptr();
+        let p64 = p as u64;
+        // Allocate JNIInvokeInterface vtable + JavaVM*
+        let vm_table = self.alloc(super::jni::JNI_VM_SLOT_COUNT as u64 * p64)?;
+        for &(slot, name) in super::jni::JNI_VM_SLOTS {
+            let t = self.thunk(name);
+            self.write_uint(vm_table + slot as u64 * p64, t, p)?;
+        }
+        let vm_ptr = self.alloc(p64)?;
+        self.write_uint(vm_ptr, vm_table, p)?;
+
+        // Allocate JNINativeInterface vtable + JNIEnv*
+        let env_table = self.alloc(super::jni::JNI_ENV_SLOT_COUNT as u64 * p64)?;
+        for &(slot, name) in super::jni::JNI_ENV_SLOTS {
+            let t = self.thunk(name);
+            self.write_uint(env_table + slot as u64 * p64, t, p)?;
+        }
+        let env_ptr = self.alloc(p64)?;
+        self.write_uint(env_ptr, env_table, p)?;
+
+        self.jni = Some(super::jni::JniState::new(vm_ptr, env_ptr));
+        Ok((vm_ptr, env_ptr))
+    }
+
+    pub fn jni_new_string(&mut self, text: &str) -> Result<u64, String> {
+        self.setup_jni()?;
+        Ok(self
+            .jni
+            .as_mut()
+            .map(|j| j.alloc_obj(super::jni::JniObj::String(text.to_string())))
+            .unwrap_or(0))
+    }
+
+    pub fn jni_new_byte_array(&mut self, data: Vec<u8>) -> Result<u64, String> {
+        self.setup_jni()?;
+        Ok(self
+            .jni
+            .as_mut()
+            .map(|j| j.alloc_obj(super::jni::JniObj::ByteArray(data)))
+            .unwrap_or(0))
+    }
+
+    pub fn jni_new_int_array(&mut self, data: Vec<i32>) -> Result<u64, String> {
+        self.setup_jni()?;
+        Ok(self
+            .jni
+            .as_mut()
+            .map(|j| j.alloc_obj(super::jni::JniObj::IntArray(data)))
+            .unwrap_or(0))
+    }
+
+    pub fn jni_intern_class(&mut self, name: &str) -> Result<u64, String> {
+        self.setup_jni()?;
+        Ok(self.jni.as_mut().map(|j| j.intern_class(name)).unwrap_or(0))
+    }
+
+    pub fn jni_object(&self, handle: u64) -> Option<&super::jni::JniObj> {
+        self.jni.as_ref()?.objects.get(&handle)
+    }
+
+    pub fn jni_registered_natives(&self) -> &[super::jni::JniRegisteredNative] {
+        self.jni
+            .as_ref()
+            .map(|j| j.registered_natives.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn jni_stub(&mut self, name: &str, r: &mut ArgReader) -> Result<(), String> {
+        use super::jni::{JniObj, JniRegisteredNative};
+        let p = self.ptr();
+        let env_ptr = self.jni.as_ref().map(|j| j.env_ptr).unwrap_or(0);
+        match name {
+            // --- JavaVM (JNIInvokeInterface) ---
+            "jni_vm::DestroyJavaVM" | "jni_vm::DetachCurrentThread" => {
+                self.ret_int(0);
+                Ok(())
+            }
+            "jni_vm::GetEnv" | "jni_vm::AttachCurrentThread" | "jni_vm::AttachCurrentThreadAsDaemon" => {
+                let _vm = self.arg_int(r)?;
+                let penv = self.arg_int(r)?;
+                let _ver = self.arg_int(r)?;
+                if penv != 0 {
+                    self.write_uint(penv, env_ptr, p)?;
+                }
+                self.ret_int(0); // JNI_OK
+                Ok(())
+            }
+            // --- JNIEnv (JNINativeInterface) ---
+            "jni_env::GetVersion" => {
+                self.ret_int(0x0001_0006); // JNI_VERSION_1_6
+                Ok(())
+            }
+            "jni_env::FindClass" => {
+                let _env = self.arg_int(r)?;
+                let name_ptr = self.arg_int(r)?;
+                let cname = if name_ptr != 0 {
+                    String::from_utf8_lossy(&self.cstr(name_ptr)?).into_owned()
+                } else {
+                    String::new()
+                };
+                let h = self.jni.as_mut().map(|j| j.intern_class(&cname)).unwrap_or(0);
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::ThrowNew" => {
+                let _env = self.arg_int(r)?;
+                let clazz = self.arg_int(r)?;
+                let msg_ptr = self.arg_int(r)?;
+                let msg = if msg_ptr != 0 {
+                    String::from_utf8_lossy(&self.cstr(msg_ptr)?).into_owned()
+                } else {
+                    String::new()
+                };
+                if let Some(j) = self.jni.as_mut() {
+                    let cname = j.class_name(clazz);
+                    j.exception = Some((cname, msg));
+                }
+                self.ret_int(0);
+                Ok(())
+            }
+            "jni_env::ExceptionOccurred" => {
+                let has = self.jni.as_ref().is_some_and(|j| j.exception.is_some());
+                let h = if has {
+                    self.jni
+                        .as_mut()
+                        .map(|j| j.alloc_obj(JniObj::Object("java/lang/Throwable".into())))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::ExceptionCheck" => {
+                let has = self.jni.as_ref().is_some_and(|j| j.exception.is_some());
+                self.ret_int(u64::from(has));
+                Ok(())
+            }
+            "jni_env::ExceptionDescribe" => Ok(()),
+            "jni_env::ExceptionClear" => {
+                if let Some(j) = self.jni.as_mut() {
+                    j.exception = None;
+                }
+                Ok(())
+            }
+            "jni_env::NewGlobalRef" | "jni_env::NewLocalRef" => {
+                let _env = self.arg_int(r)?;
+                let obj = self.arg_int(r)?;
+                self.ret_int(obj);
+                Ok(())
+            }
+            "jni_env::DeleteGlobalRef" | "jni_env::DeleteLocalRef" => Ok(()),
+            "jni_env::GetObjectClass" => {
+                let _env = self.arg_int(r)?;
+                let obj = self.arg_int(r)?;
+                let h = if let Some(j) = self.jni.as_mut() {
+                    let cname = j.class_name(obj);
+                    j.intern_class(&cname)
+                } else {
+                    0
+                };
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::GetMethodID"
+            | "jni_env::GetStaticMethodID"
+            | "jni_env::GetFieldID"
+            | "jni_env::GetStaticFieldID" => {
+                let _env = self.arg_int(r)?;
+                let clazz = self.arg_int(r)?;
+                let name_ptr = self.arg_int(r)?;
+                let sig_ptr = self.arg_int(r)?;
+                let mname = if name_ptr != 0 {
+                    String::from_utf8_lossy(&self.cstr(name_ptr)?).into_owned()
+                } else {
+                    String::new()
+                };
+                let sig = if sig_ptr != 0 {
+                    String::from_utf8_lossy(&self.cstr(sig_ptr)?).into_owned()
+                } else {
+                    String::new()
+                };
+                let h = if let Some(j) = self.jni.as_mut() {
+                    let cname = j.class_name(clazz);
+                    j.intern_member(cname, mname, sig)
+                } else {
+                    0
+                };
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::NewString" => {
+                let _env = self.arg_int(r)?;
+                let ptr = self.arg_int(r)?;
+                let len = (self.arg_int(r)? as i32).clamp(0, 1 << 20) as usize;
+                let mut units = Vec::with_capacity(len);
+                if ptr != 0 && len > 0 {
+                    let raw = self.read(ptr, len * 2)?;
+                    for &ch in raw.as_chunks::<2>().0 {
+                        units.push(u16::from_le_bytes(ch));
+                    }
+                }
+                let s = String::from_utf16_lossy(&units);
+                let h = self.jni.as_mut().map(|j| j.alloc_obj(JniObj::String(s))).unwrap_or(0);
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::GetStringLength" => {
+                let _env = self.arg_int(r)?;
+                let s = self.arg_int(r)?;
+                let len = match self.jni.as_ref().and_then(|j| j.objects.get(&s)) {
+                    Some(JniObj::String(t)) => t.encode_utf16().count() as u64,
+                    _ => 0,
+                };
+                self.ret_int(len);
+                Ok(())
+            }
+            "jni_env::NewStringUTF" => {
+                let _env = self.arg_int(r)?;
+                let ptr = self.arg_int(r)?;
+                let text = if ptr != 0 {
+                    String::from_utf8_lossy(&self.cstr(ptr)?).into_owned()
+                } else {
+                    String::new()
+                };
+                let h = self.jni.as_mut().map(|j| j.alloc_obj(JniObj::String(text))).unwrap_or(0);
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::GetStringUTFLength" => {
+                let _env = self.arg_int(r)?;
+                let s = self.arg_int(r)?;
+                let len = match self.jni.as_ref().and_then(|j| j.objects.get(&s)) {
+                    Some(JniObj::String(t)) => t.len() as u64,
+                    _ => 0,
+                };
+                self.ret_int(len);
+                Ok(())
+            }
+            "jni_env::GetStringUTFChars" => {
+                let _env = self.arg_int(r)?;
+                let s = self.arg_int(r)?;
+                let is_copy = self.arg_int(r)?;
+                let text = match self.jni.as_ref().and_then(|j| j.objects.get(&s)) {
+                    Some(JniObj::String(t)) => t.clone(),
+                    _ => {
+                        self.ret_int(0);
+                        return Ok(());
+                    }
+                };
+                let mut bytes = text.into_bytes();
+                bytes.push(0);
+                let buf = self.alloc(bytes.len() as u64)?;
+                self.write(buf, &bytes)?;
+                if is_copy != 0 {
+                    self.write(is_copy, &[1])?;
+                }
+                self.ret_int(buf);
+                Ok(())
+            }
+            "jni_env::ReleaseStringUTFChars" => Ok(()),
+            "jni_env::GetArrayLength" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let len = match self.jni.as_ref().and_then(|j| j.objects.get(&arr)) {
+                    Some(JniObj::ByteArray(v)) => v.len() as u64,
+                    Some(JniObj::IntArray(v)) => v.len() as u64,
+                    _ => 0,
+                };
+                self.ret_int(len);
+                Ok(())
+            }
+            "jni_env::NewByteArray" => {
+                let _env = self.arg_int(r)?;
+                let len = (self.arg_int(r)? as i32).clamp(0, 16 << 20) as usize;
+                let h = self
+                    .jni
+                    .as_mut()
+                    .map(|j| j.alloc_obj(JniObj::ByteArray(vec![0u8; len])))
+                    .unwrap_or(0);
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::NewIntArray" => {
+                let _env = self.arg_int(r)?;
+                let len = (self.arg_int(r)? as i32).clamp(0, 4 << 20) as usize;
+                let h = self
+                    .jni
+                    .as_mut()
+                    .map(|j| j.alloc_obj(JniObj::IntArray(vec![0i32; len])))
+                    .unwrap_or(0);
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::GetByteArrayElements" | "jni_env::GetPrimitiveArrayCritical" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let is_copy = self.arg_int(r)?;
+                let bytes: Option<(Vec<u8>, usize)> =
+                    match self.jni.as_ref().and_then(|j| j.objects.get(&arr)) {
+                        Some(JniObj::ByteArray(v)) => Some((v.clone(), v.len())),
+                        Some(JniObj::IntArray(v)) => Some((
+                            v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                            v.len(),
+                        )),
+                        _ => None,
+                    };
+                let Some((raw, count)) = bytes else {
+                    self.ret_int(0);
+                    return Ok(());
+                };
+                let ptr = self.alloc((raw.len() as u64).max(1))?;
+                if !raw.is_empty() {
+                    self.write(ptr, &raw)?;
+                }
+                if let Some(j) = self.jni.as_mut() {
+                    j.pinned_arrays.insert((arr, ptr), count);
+                }
+                if is_copy != 0 {
+                    self.write(is_copy, &[1])?;
+                }
+                self.ret_int(ptr);
+                Ok(())
+            }
+            "jni_env::GetIntArrayElements" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let is_copy = self.arg_int(r)?;
+                let data = match self.jni.as_ref().and_then(|j| j.objects.get(&arr)) {
+                    Some(JniObj::IntArray(v)) => v.clone(),
+                    _ => {
+                        self.ret_int(0);
+                        return Ok(());
+                    }
+                };
+                let raw: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let ptr = self.alloc((raw.len() as u64).max(1))?;
+                if !raw.is_empty() {
+                    self.write(ptr, &raw)?;
+                }
+                if let Some(j) = self.jni.as_mut() {
+                    j.pinned_arrays.insert((arr, ptr), data.len());
+                }
+                if is_copy != 0 {
+                    self.write(is_copy, &[1])?;
+                }
+                self.ret_int(ptr);
+                Ok(())
+            }
+            "jni_env::ReleaseByteArrayElements"
+            | "jni_env::ReleaseIntArrayElements"
+            | "jni_env::ReleasePrimitiveArrayCritical" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let elems = self.arg_int(r)?;
+                let mode = self.arg_int(r)? as i32; // 0=copy&free, 1=JNI_COMMIT, 2=JNI_ABORT
+                let count = self
+                    .jni
+                    .as_ref()
+                    .and_then(|j| j.pinned_arrays.get(&(arr, elems)).copied());
+                if let Some(n) = count
+                    && elems != 0
+                {
+                    if mode != 2 {
+                        let is_int = matches!(
+                            self.jni.as_ref().and_then(|j| j.objects.get(&arr)),
+                            Some(JniObj::IntArray(_))
+                        );
+                        if is_int {
+                            let raw = self.read(elems, n * 4)?;
+                            let vals: Vec<i32> = raw
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|&c| i32::from_le_bytes(c))
+                                .collect();
+                            if let Some(j) = self.jni.as_mut() {
+                                j.objects.insert(arr, JniObj::IntArray(vals));
+                            }
+                        } else {
+                            let raw = self.read(elems, n)?;
+                            if let Some(j) = self.jni.as_mut() {
+                                j.objects.insert(arr, JniObj::ByteArray(raw));
+                            }
+                        }
+                    }
+                    if mode != 1
+                        && let Some(j) = self.jni.as_mut()
+                    {
+                        j.pinned_arrays.remove(&(arr, elems));
+                    }
+                }
+                Ok(())
+            }
+            "jni_env::GetByteArrayRegion" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let start = (self.arg_int(r)? as i32).max(0) as usize;
+                let len = (self.arg_int(r)? as i32).max(0) as usize;
+                let buf = self.arg_int(r)?;
+                let slice = match self.jni.as_ref().and_then(|j| j.objects.get(&arr)) {
+                    Some(JniObj::ByteArray(v)) => {
+                        let end = start.saturating_add(len).min(v.len());
+                        v.get(start..end).map(|s| s.to_vec())
+                    }
+                    _ => None,
+                };
+                if let Some(s) = slice
+                    && buf != 0
+                    && !s.is_empty()
+                {
+                    self.write(buf, &s)?;
+                }
+                Ok(())
+            }
+            "jni_env::GetIntArrayRegion" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let start = (self.arg_int(r)? as i32).max(0) as usize;
+                let len = (self.arg_int(r)? as i32).max(0) as usize;
+                let buf = self.arg_int(r)?;
+                let slice = match self.jni.as_ref().and_then(|j| j.objects.get(&arr)) {
+                    Some(JniObj::IntArray(v)) => {
+                        let end = start.saturating_add(len).min(v.len());
+                        v.get(start..end).map(|s| {
+                            s.iter()
+                                .flat_map(|x| x.to_le_bytes())
+                                .collect::<Vec<u8>>()
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(s) = slice
+                    && buf != 0
+                    && !s.is_empty()
+                {
+                    self.write(buf, &s)?;
+                }
+                Ok(())
+            }
+            "jni_env::SetByteArrayRegion" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let start = (self.arg_int(r)? as i32).max(0) as usize;
+                let len = (self.arg_int(r)? as i32).clamp(0, 16 << 20) as usize;
+                let buf = self.arg_int(r)?;
+                if buf != 0 && len > 0 {
+                    let raw = self.read(buf, len)?;
+                    if let Some(JniObj::ByteArray(v)) =
+                        self.jni.as_mut().and_then(|j| j.objects.get_mut(&arr))
+                    {
+                        let end = start.saturating_add(raw.len()).min(v.len());
+                        if start < end {
+                            v[start..end].copy_from_slice(&raw[..end - start]);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "jni_env::SetIntArrayRegion" => {
+                let _env = self.arg_int(r)?;
+                let arr = self.arg_int(r)?;
+                let start = (self.arg_int(r)? as i32).max(0) as usize;
+                let len = (self.arg_int(r)? as i32).clamp(0, 4 << 20) as usize;
+                let buf = self.arg_int(r)?;
+                if buf != 0 && len > 0 {
+                    let raw = self.read(buf, len * 4)?;
+                    let vals: Vec<i32> = raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| i32::from_le_bytes(c))
+                        .collect();
+                    if let Some(JniObj::IntArray(v)) =
+                        self.jni.as_mut().and_then(|j| j.objects.get_mut(&arr))
+                    {
+                        let end = start.saturating_add(vals.len()).min(v.len());
+                        if start < end {
+                            v[start..end].copy_from_slice(&vals[..end - start]);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "jni_env::RegisterNatives" => {
+                let _env = self.arg_int(r)?;
+                let clazz = self.arg_int(r)?;
+                let methods_ptr = self.arg_int(r)?;
+                let n_methods = (self.arg_int(r)? as i32).clamp(0, 1024) as usize;
+                let class_name = self
+                    .jni
+                    .as_ref()
+                    .map(|j| j.class_name(clazz))
+                    .unwrap_or_default();
+                let stride = (p as u64) * 3;
+                let mut found = Vec::new();
+                if methods_ptr != 0 {
+                    for i in 0..n_methods {
+                        let base = methods_ptr + (i as u64) * stride;
+                        let name_ptr = self.read_uint(base, p)?;
+                        let sig_ptr = self.read_uint(base + p as u64, p)?;
+                        let fn_va = self.read_uint(base + (p as u64) * 2, p)?;
+                        let mname = if name_ptr != 0 {
+                            String::from_utf8_lossy(&self.cstr(name_ptr)?).into_owned()
+                        } else {
+                            String::new()
+                        };
+                        let sig = if sig_ptr != 0 {
+                            String::from_utf8_lossy(&self.cstr(sig_ptr)?).into_owned()
+                        } else {
+                            String::new()
+                        };
+                        if !mname.is_empty() && fn_va != 0 {
+                            found.push(JniRegisteredNative {
+                                class_name: class_name.clone(),
+                                name: mname,
+                                signature: sig,
+                                fn_va,
+                            });
+                        }
+                    }
+                }
+                if let Some(j) = self.jni.as_mut() {
+                    j.registered_natives.extend(found);
+                }
+                self.ret_int(0); // JNI_OK
+                Ok(())
+            }
+            "jni_env::UnregisterNatives" => {
+                self.ret_int(0);
+                Ok(())
+            }
+            "jni_env::NewDirectByteBuffer" => {
+                let _env = self.arg_int(r)?;
+                let addr = self.arg_int(r)?;
+                let cap = self.arg_int64(r)?;
+                let h = self
+                    .jni
+                    .as_mut()
+                    .map(|j| {
+                        j.alloc_obj(JniObj::DirectBuffer {
+                            addr,
+                            capacity: cap,
+                        })
+                    })
+                    .unwrap_or(0);
+                self.ret_int(h);
+                Ok(())
+            }
+            "jni_env::GetDirectBufferAddress" => {
+                let _env = self.arg_int(r)?;
+                let buf = self.arg_int(r)?;
+                let addr = match self.jni.as_ref().and_then(|j| j.objects.get(&buf)) {
+                    Some(JniObj::DirectBuffer { addr, .. }) => *addr,
+                    _ => 0,
+                };
+                self.ret_int(addr);
+                Ok(())
+            }
+            "jni_env::GetDirectBufferCapacity" => {
+                let _env = self.arg_int(r)?;
+                let buf = self.arg_int(r)?;
+                let cap = match self.jni.as_ref().and_then(|j| j.objects.get(&buf)) {
+                    Some(JniObj::DirectBuffer { capacity, .. }) => *capacity,
+                    _ => u64::MAX, // -1
+                };
+                self.ret_int(cap);
+                Ok(())
+            }
+            _ => Err(format!("unimplemented JNI stub {name}")),
+        }
+    }
+
+    /// Synchronously execute a nested function (such as a `pthread_create` worker
+    /// or `pthread_once` initializer) on stack space below the caller's current SP,
+    /// preserving all caller CPU state while sharing memory and heap mutations.
+    fn call_nested(
+        &mut self,
+        func: u64,
+        args: &[Arg],
+        tid: Option<u64>,
+    ) -> Result<CallResult, String> {
+        let cur_sp = self.sp();
+        let nested_frame = cur_sp.saturating_sub(0x400);
+        if nested_frame <= self.stack_lo + 0x4000 {
+            return Err("nested thread call stack overflow".into());
+        }
+        let saved_regs = std::mem::take(&mut self.regs);
+        let saved_flags = self.flags.take();
+        let saved_temps = std::mem::take(&mut self.temps);
+        let saved_thumb = self.thumb;
+        let saved_it = std::mem::take(&mut self.it_queue);
+        let saved_cur_pc = self.cur_pc;
+        let saved_in_standin = self.in_standin;
+        let saved_depth = self.depth;
+        let saved_cw = self.cw;
+        let saved_init_frame_sp = self.init_frame_sp;
+        let saved_stub_single = self.stub_single;
+        let saved_step_no = self.step_no;
+        let saved_max_steps = self.max_steps;
+        let saved_unset_flags_clear = self.unset_flags_clear;
+        let saved_tid = self.pthread_current_tid;
+        let saved_pthread_exited = self.pthread_exited.take();
+
+        self.init_frame_sp = Some(nested_frame);
+        self.in_standin = false;
+        if let Some(t) = tid {
+            self.pthread_current_tid = t;
+        }
+        self.max_steps = saved_max_steps.saturating_sub(self.total_steps).max(1);
+
+        // Preserve live RISC-V `gp` (which `_start` may have computed via auipc
+        // on `sstrip` binaries without a `__global_pointer$` symbol).
+        let extra_regs: Vec<(String, u64)> = if self.riscv.is_some()
+            && let Some(gp) = saved_regs.get(&super::riscv::GP).copied()
+            && as_u(gp, 8) != 0
+        {
+            vec![("gp".into(), as_u(gp, 8))]
+        } else {
+            Vec::new()
+        };
+        let res = self.call_with_regs(func, args, &extra_regs);
+
+        self.regs = saved_regs;
+        self.flags = saved_flags;
+        self.temps = saved_temps;
+        self.thumb = saved_thumb;
+        self.it_queue = saved_it;
+        self.cur_pc = saved_cur_pc;
+        self.in_standin = saved_in_standin;
+        self.depth = saved_depth;
+        self.cw = saved_cw;
+        self.init_frame_sp = saved_init_frame_sp;
+        self.stub_single = saved_stub_single;
+        self.step_no = saved_step_no;
+        self.max_steps = saved_max_steps;
+        self.unset_flags_clear = saved_unset_flags_clear;
+        self.pthread_current_tid = saved_tid;
+        self.pthread_exited = saved_pthread_exited;
+
+        if let Some(stop) = res.stop {
+            return Err(stop);
+        }
+        Ok(res)
+    }
+
+    /// Synchronous single-threaded POSIX `pthread_*` stubs (Linux, BSD, macOS,
+    /// and Android NDK / Bionic). `pthread_create` executes `start_routine(arg)`
+    /// synchronously and records its return value for `pthread_join`.
+    fn pthread_stub(&mut self, name: &str, r: &mut ArgReader) -> Result<(), String> {
+        let p = self.ptr();
+        match name {
+            "pthread_create" => {
+                let thread_out = self.arg_int(r)?;
+                let _attr = self.arg_int(r)?;
+                let start_routine = self.arg_int(r)?;
+                let arg = self.arg_int(r)?;
+                if start_routine == 0 {
+                    self.ret_int(22); // EINVAL
+                    return Ok(());
+                }
+                let tid = self.pthread_next_tid;
+                self.pthread_next_tid = self.pthread_next_tid.wrapping_add(1).max(2);
+                if thread_out != 0 {
+                    self.write_uint(thread_out, tid, p)?;
+                }
+                let res = self.call_nested(start_routine, &[Arg::Int(arg as i64)], Some(tid))?;
+                self.pthread_results.insert(tid, res.ret_int);
+                self.ret_int(0);
+                Ok(())
+            }
+            "pthread_join" => {
+                let tid = self.arg_int(r)?;
+                let retval_out = self.arg_int(r)?;
+                let retval = self.pthread_results.remove(&tid).unwrap_or(0);
+                if retval_out != 0 {
+                    self.write_uint(retval_out, retval, p)?;
+                }
+                self.ret_int(0);
+                Ok(())
+            }
+            "pthread_exit" => {
+                let retval = self.arg_int(r)?;
+                self.pthread_exited = Some(retval);
+                Err(String::new())
+            }
+            "pthread_detach" => {
+                let tid = self.arg_int(r)?;
+                self.pthread_results.remove(&tid);
+                self.ret_int(0);
+                Ok(())
+            }
+            "pthread_self" => {
+                self.ret_int(self.pthread_current_tid);
+                Ok(())
+            }
+            "pthread_equal" => {
+                let t1 = self.arg_int(r)?;
+                let t2 = self.arg_int(r)?;
+                self.ret_int(u64::from(t1 == t2));
+                Ok(())
+            }
+            "pthread_once" => {
+                let once_ctrl = self.arg_int(r)?;
+                let init_fn = self.arg_int(r)?;
+                if once_ctrl != 0 && self.read_uint(once_ctrl, 4)? == 0 {
+                    self.write_uint(once_ctrl, 1, 4)?;
+                    if init_fn != 0 {
+                        let _ = self.call_nested(init_fn, &[], None)?;
+                    }
+                }
+                self.ret_int(0);
+                Ok(())
+            }
+            "pthread_key_create" => {
+                let key_out = self.arg_int(r)?;
+                let _dtor = self.arg_int(r)?;
+                let key = self.pthread_next_key;
+                self.pthread_next_key = self.pthread_next_key.wrapping_add(1).max(1);
+                let is_macho = self
+                    .obj
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.format() == object::BinaryFormat::MachO);
+                let kw = if is_macho { p } else { 4 };
+                if key_out != 0 {
+                    self.write_uint(key_out, key as u64, kw)?;
+                }
+                self.ret_int(0);
+                Ok(())
+            }
+            "pthread_key_delete" => {
+                let key = self.arg_int(r)? as u32;
+                self.pthread_keys.remove(&key);
+                self.ret_int(0);
+                Ok(())
+            }
+            "pthread_getspecific" => {
+                let key = self.arg_int(r)? as u32;
+                self.ret_int(self.pthread_keys.get(&key).copied().unwrap_or(0));
+                Ok(())
+            }
+            "pthread_setspecific" => {
+                let key = self.arg_int(r)? as u32;
+                let val = self.arg_int(r)?;
+                self.pthread_keys.insert(key, val);
+                self.ret_int(0);
+                Ok(())
+            }
+            "pthread_mutex_init"
+            | "pthread_mutex_lock"
+            | "pthread_mutex_trylock"
+            | "pthread_mutex_unlock"
+            | "pthread_mutex_destroy"
+            | "pthread_mutexattr_init"
+            | "pthread_mutexattr_destroy"
+            | "pthread_mutexattr_settype"
+            | "pthread_mutexattr_gettype"
+            | "pthread_rwlock_init"
+            | "pthread_rwlock_rdlock"
+            | "pthread_rwlock_wrlock"
+            | "pthread_rwlock_tryrdlock"
+            | "pthread_rwlock_trywrlock"
+            | "pthread_rwlock_unlock"
+            | "pthread_rwlock_destroy"
+            | "pthread_attr_init"
+            | "pthread_attr_destroy"
+            | "pthread_attr_setdetachstate"
+            | "pthread_attr_setstacksize"
+            | "pthread_attr_getstacksize"
+            | "pthread_cond_init"
+            | "pthread_cond_destroy"
+            | "pthread_cond_signal"
+            | "pthread_cond_broadcast"
+            | "pthread_cond_wait"
+            | "pthread_cond_timedwait" => {
+                self.ret_int(0);
+                Ok(())
+            }
+            _ => Err(format!("unimplemented pthread stub {name}")),
+        }
+    }
+
     /// A C library function, here.
     /// (`stub_inner`, with what it writes put in the register trace, as
     /// `win_api`.)
@@ -9798,6 +11371,12 @@ impl<'a> Machine<'a> {
 
     fn stub_inner(&mut self, name: &str, tail: bool) -> Result<(), String> {
         let mut r = self.arg_reader(tail);
+        if name.starts_with("jni_vm::") || name.starts_with("jni_env::") {
+            return self.jni_stub(name, &mut r);
+        }
+        if name.starts_with("pthread_") {
+            return self.pthread_stub(name, &mut r);
+        }
         let single = name.ends_with('f') && !matches!(name, "printf" | "atof" | "puts");
         self.stub_single = single;
         let fw = if single { 4 } else { 8 };
@@ -9844,7 +11423,7 @@ impl<'a> Machine<'a> {
                 // system call.)
                 let rcx = self.reg(x86_rcx());
                 self.set_reg(10, rcx);
-                return self.syscall_as(0, Some(f));
+                return self.syscall_as(0, Some(f), 0);
             }
         }
         // `dladdr(address, info)`: the program's own file (by the name it
@@ -9864,14 +11443,39 @@ impl<'a> Machine<'a> {
             return Ok(());
         }
         // `sysconf(name)`: the page size (4096), one processor, 100 clock
-        // ticks a second; anything else not known (-1).
-        if name == "sysconf" || name == "getpagesize" {
-            let k = if name == "sysconf" { self.arg_int(&mut r)? } else { 30 };
-            let v: i64 = match k {
-                30 => 4096,           // _SC_PAGESIZE
-                83 | 84 => 1,         // _SC_NPROCESSORS_CONF, _ONLN
-                2 => 100,             // _SC_CLK_TCK
-                _ => -1,
+        // ticks a second; anything else not known (-1). Constants follow the
+        // binary's OS ABI (Linux vs FreeBSD vs OpenBSD vs NetBSD).
+        if name == "getpagesize" {
+            self.ret_int(4096);
+            return Ok(());
+        }
+        if name == "sysconf" {
+            let k = self.arg_int(&mut r)?;
+            let v: i64 = match self.elf_os {
+                ElfOs::FreeBsd => match k {
+                    47 => 4096,     // _SC_PAGESIZE
+                    57 | 58 => 1,   // _SC_NPROCESSORS_CONF, _ONLN
+                    3 => 100,       // _SC_CLK_TCK
+                    _ => -1,
+                },
+                ElfOs::OpenBsd => match k {
+                    28 => 4096,       // _SC_PAGESIZE
+                    502 | 503 => 1,   // _SC_NPROCESSORS_CONF, _ONLN
+                    2 => 100,         // _SC_CLK_TCK
+                    _ => -1,
+                },
+                ElfOs::NetBsd => match k {
+                    28 => 4096,         // _SC_PAGESIZE
+                    1001 | 1002 => 1,   // _SC_NPROCESSORS_CONF, _ONLN
+                    39 => 100,          // _SC_CLK_TCK
+                    _ => -1,
+                },
+                ElfOs::Linux => match k {
+                    30 => 4096,     // _SC_PAGESIZE
+                    83 | 84 => 1,   // _SC_NPROCESSORS_CONF, _ONLN
+                    2 => 100,       // _SC_CLK_TCK
+                    _ => -1,
+                },
             };
             self.ret_int(v as u64);
             return Ok(());
@@ -10306,27 +11910,230 @@ impl<'a> Machine<'a> {
             }
             "uname" => {
                 let b = self.arg_int(&mut r)?;
-                if b != 0 {
-                    let mut u = vec![0u8; 65 * 6];
-                    let arch = if self.arm {
-                        "aarch64"
-                    } else if self.arm32 {
-                        "armv7l"
-                    } else if self.mips.is_some() {
-                        "mips"
-                    } else if self.bits == 64 {
-                        "x86_64"
-                    } else {
-                        "i686"
-                    };
-                    for (k, f) in ["Linux", "kire", "6.0.0", "#1", arch].iter().enumerate() {
-                        u[k * 65..k * 65 + f.len()].copy_from_slice(f.as_bytes());
-                    }
-                    self.write(b, &u)?;
-                }
+                self.write_utsname(b)?;
                 self.ret_int(0);
             }
-            "getpid" => self.ret_int(1000),
+            "__error" | "__errno" | "__errno_location" | "_errno" => {
+                let a = self.ensure_errno_addr()?;
+                self.ret_int(a);
+            }
+            "arc4random" => {
+                let v = self.next_rng_u64() as u32;
+                self.ret_int(v as u64);
+            }
+            "arc4random_buf" => {
+                let buf = self.arg_int(&mut r)?;
+                let len = (mask(self.arg_int(&mut r)?, p) as usize).min(1 << 20);
+                self.fill_random(buf, len)?;
+            }
+            "arc4random_uniform" => {
+                let bound = self.arg_int(&mut r)? as u32;
+                let v = if bound < 2 {
+                    0
+                } else {
+                    (self.next_rng_u64() as u32) % bound
+                };
+                self.ret_int(v as u64);
+            }
+            "getentropy" => {
+                let buf = self.arg_int(&mut r)?;
+                let len = mask(self.arg_int(&mut r)?, p);
+                if len > 256 {
+                    self.set_errno(5); // EIO
+                    self.ret_int(u64::MAX);
+                } else {
+                    self.fill_random(buf, len as usize)?;
+                    self.ret_int(0);
+                }
+            }
+            "getrandom" => {
+                let buf = self.arg_int(&mut r)?;
+                let len = (mask(self.arg_int(&mut r)?, p) as usize).min(1 << 20);
+                let _flags = self.arg_int(&mut r)?;
+                self.fill_random(buf, len)?;
+                self.ret_int(len as u64);
+            }
+            "strlcpy" => {
+                let dst = self.arg_int(&mut r)?;
+                let src = self.arg_int(&mut r)?;
+                let size = mask(self.arg_int(&mut r)?, p) as usize;
+                let s = self.cstr(src)?;
+                if size > 0 && dst != 0 {
+                    let n = s.len().min(size - 1);
+                    let mut out = Vec::with_capacity(n + 1);
+                    out.extend_from_slice(&s[..n]);
+                    out.push(0);
+                    self.write(dst, &out)?;
+                }
+                self.ret_int(s.len() as u64);
+            }
+            "strlcat" => {
+                let dst = self.arg_int(&mut r)?;
+                let src = self.arg_int(&mut r)?;
+                let size = mask(self.arg_int(&mut r)?, p) as usize;
+                let s = self.cstr(src)?;
+                let mut dlen = 0usize;
+                if dst != 0 {
+                    while dlen < size && self.read_uint(dst + dlen as u64, 1)? != 0 {
+                        dlen += 1;
+                    }
+                }
+                if dlen < size && dst != 0 {
+                    let n = s.len().min(size - dlen - 1);
+                    let mut out = Vec::with_capacity(n + 1);
+                    out.extend_from_slice(&s[..n]);
+                    out.push(0);
+                    self.write(dst + dlen as u64, &out)?;
+                }
+                self.ret_int((dlen + s.len()) as u64);
+            }
+            "reallocarray" | "recallocarray" => {
+                let ptr = self.arg_int(&mut r)?;
+                let oldnmemb = if name == "recallocarray" {
+                    Some(mask(self.arg_int(&mut r)?, p))
+                } else {
+                    None
+                };
+                let nmemb = mask(self.arg_int(&mut r)?, p);
+                let size = mask(self.arg_int(&mut r)?, p);
+                let Some(total) = nmemb.checked_mul(size) else {
+                    self.set_errno(12); // ENOMEM
+                    self.ret_int(0);
+                    return Ok(());
+                };
+                let new_ptr = self.alloc(total)?;
+                if ptr != 0 && total > 0 {
+                    let prev_sz = oldnmemb
+                        .and_then(|o| o.checked_mul(size))
+                        .or_else(|| self.allocs.get(&ptr).copied())
+                        .unwrap_or(0);
+                    let copy_n = prev_sz.min(total).min(1 << 24) as usize;
+                    if copy_n > 0 {
+                        let data = self.read(ptr, copy_n)?;
+                        self.write(new_ptr, &data)?;
+                    }
+                }
+                self.ret_int(new_ptr);
+            }
+            "explicit_bzero" => {
+                let buf = self.arg_int(&mut r)?;
+                let len = (mask(self.arg_int(&mut r)?, p) as usize).min(1 << 24);
+                if buf != 0 && len > 0 {
+                    self.write(buf, &vec![0u8; len])?;
+                }
+            }
+            "timingsafe_bcmp" => {
+                let a = self.arg_int(&mut r)?;
+                let b = self.arg_int(&mut r)?;
+                let len = (mask(self.arg_int(&mut r)?, p) as usize).min(1 << 24);
+                let ba = self.read(a, len)?;
+                let bb = self.read(b, len)?;
+                self.ret_int(u64::from(ba != bb));
+            }
+            "timingsafe_memcmp" => {
+                let a = self.arg_int(&mut r)?;
+                let b = self.arg_int(&mut r)?;
+                let len = (mask(self.arg_int(&mut r)?, p) as usize).min(1 << 24);
+                let ba = self.read(a, len)?;
+                let bb = self.read(b, len)?;
+                let cmp: i64 = match ba.cmp(&bb) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                self.ret_int(cmp as u64);
+            }
+            "getprogname" => {
+                if self.progname_addr == 0 {
+                    let a = self.alloc(16)?;
+                    self.write(a, b"program\0")?;
+                    self.progname_addr = a;
+                }
+                self.ret_int(self.progname_addr);
+            }
+            "setprogname" => {
+                let name_ptr = self.arg_int(&mut r)?;
+                if name_ptr != 0 {
+                    self.progname_addr = name_ptr;
+                }
+            }
+            "sysctl" => {
+                let mib_ptr = self.arg_int(&mut r)?;
+                let mib_len = (self.arg_int(&mut r)? as usize).min(16);
+                let oldp = self.arg_int(&mut r)?;
+                let oldlenp = self.arg_int(&mut r)?;
+                let mut mib = Vec::with_capacity(mib_len);
+                for k in 0..mib_len {
+                    mib.push(self.read_uint(mib_ptr + (k as u64) * 4, 4)? as i32);
+                }
+                let rc = self.bsd_sysctl_mib(&mib, oldp, oldlenp)?;
+                let is_err = (rc as i64) < 0 && (rc as i64) > -4096;
+                if is_err {
+                    self.set_errno(rc.wrapping_neg() as u32);
+                    self.ret_int(u64::MAX);
+                } else {
+                    self.ret_int(rc);
+                }
+            }
+            "sysctlbyname" => {
+                let name_ptr = self.arg_int(&mut r)?;
+                let oldp = self.arg_int(&mut r)?;
+                let oldlenp = self.arg_int(&mut r)?;
+                let s = String::from_utf8_lossy(&self.cstr(name_ptr)?).into_owned();
+                let rc = self.bsd_sysctl_by_name(&s, oldp, oldlenp)?;
+                let is_err = (rc as i64) < 0 && (rc as i64) > -4096;
+                if is_err {
+                    self.set_errno(rc.wrapping_neg() as u32);
+                    self.ret_int(u64::MAX);
+                } else {
+                    self.ret_int(rc);
+                }
+            }
+            "getpid" | "getuid" | "geteuid" | "getgid" | "getegid" => self.ret_int(1000),
+            "getppid" => self.ret_int(1),
+            "issetugid" | "pledge" | "unveil" => self.ret_int(0),
+            "__tls_get_addr" => {
+                let ti = self.arg_int(&mut r)?;
+                let (mod_id, off) = if ti != 0 {
+                    (self.read_uint(ti, p)?, self.read_uint(ti + p as u64, p)?)
+                } else {
+                    (0, 0)
+                };
+                let base = if let Some(&b) = self.tls_blocks.get(&mod_id) {
+                    b
+                } else {
+                    let b = self.alloc(0x1_0000)?;
+                    if mod_id <= 1
+                        && let Some(tdata) = self.obj.sections.iter().find(|s| s.name == ".tdata")
+                    {
+                        let n = tdata.data.len().min(0x1_0000);
+                        self.write(b, &tdata.data[..n])?;
+                    }
+                    self.tls_blocks.insert(mod_id, b);
+                    b
+                };
+                self.ret_int(base.wrapping_add(off));
+            }
+            "strcasecmp" | "strncasecmp" => {
+                let a = self.arg_int(&mut r)?;
+                let b = self.arg_int(&mut r)?;
+                let lim = if name == "strncasecmp" {
+                    mask(self.arg_int(&mut r)?, p) as usize
+                } else {
+                    usize::MAX
+                };
+                let (sa, sb) = (self.cstr(a)?, self.cstr(b)?);
+                let mut diff: i64 = 0;
+                for i in 0..lim {
+                    let ca = sa.get(i).copied().unwrap_or(0).to_ascii_lowercase();
+                    let cb = sb.get(i).copied().unwrap_or(0).to_ascii_lowercase();
+                    if ca != cb || ca == 0 {
+                        diff = (ca as i64) - (cb as i64);
+                        break;
+                    }
+                }
+                self.ret_int(diff as u64);
+            }
             "rand" => self.ret_int(1),
             "prctl" | "sleep" | "usleep" | "poll" | "fclose" | "closedir" | "endmntent"
             | "__cxa_finalize" | "_ZNSs4_Rep10_M_destroyERKSaIcE" | "_ZNSs7reserveEm" => {
@@ -10478,6 +12285,32 @@ impl<'a> Machine<'a> {
                 self.exited = Some(sext(c, 4));
                 return Err(String::new());
             }
+            "__libc_start_main" => {
+                let main_fn = self.arg_int(&mut r)?;
+                let mut argc = self.arg_int(&mut r)?;
+                let mut argv = self.arg_int(&mut r)?;
+                let p = self.ptr();
+                if argc == 0 || argc > 1024 || argv == 0 {
+                    // Direct call to `_start` without an ELF argc/argv stack frame:
+                    // synthesize `argv = ["program", NULL]`.
+                    let arg0 = self.alloc(16)?;
+                    self.write(arg0, b"program\0")?;
+                    let arr = self.alloc((p as u64) * 2)?;
+                    self.write_uint(arr, arg0, p)?;
+                    self.write_uint(arr + p as u64, 0, p)?;
+                    argc = 1;
+                    argv = arr;
+                }
+                let envp = self.alloc(p as u64)?;
+                self.write_uint(envp, 0, p)?;
+                let res = self.call_nested(
+                    main_fn,
+                    &[Arg::Int(argc as i64), Arg::Int(argv as i64), Arg::Int(envp as i64)],
+                    None,
+                )?;
+                self.exited = Some(res.exit.unwrap_or_else(|| sext(res.ret_int, 4)));
+                return Err(String::new());
+            }
             "abort" => return Err("calls abort()".into()),
             // (x86's `ud2`, AArch64's `brk #1` and `brk #0x3e8`; change 949.)
             "__builtin_trap" => return Err("traps (`__builtin_trap()`)".into()),
@@ -10498,9 +12331,9 @@ impl<'a> Machine<'a> {
         if self.arm && self.obj.format_name.starts_with("mach-o") && r.va_list.is_none() {
             r.apple_va = true;
         }
-        // (32-bit ARM and MIPS: its doubles in core registers or on the
-        // stack.)
-        if self.arm32 || self.mips.is_some() {
+        // (32-bit ARM, MIPS, and RISC-V: variadic doubles in core registers
+        // or on the stack.)
+        if self.arm32 || self.mips.is_some() || self.riscv.is_some() {
             r.core_floats = true;
         }
         let mut out = String::new();
@@ -10990,6 +12823,10 @@ impl<'a> Machine<'a> {
                 sext(mask(as_u(self.eval(a)?, *from), *from), *from) as u64,
                 *to,
             )),
+            Expr::IntToFloat(a, 8, to) if matches!(&**a, Expr::Call(c, _) if matches!(&**c, Callee::Named(n) if n == "__u64")) => {
+                let x = as_u(self.eval(a)?, 8);
+                V::F(if *to == 4 { f64::from(x as f32) } else { x as f64 })
+            }
             Expr::IntToFloat(a, from, to) => {
                 let x = sext(mask(as_u(self.eval(a)?, *from), *from), *from) as f64;
                 V::F(if *to == 4 { x as f32 as f64 } else { x })
@@ -11090,6 +12927,41 @@ impl<'a> Machine<'a> {
                     // root, rounded as a float.)
                     "sqrtf" if vals.len() == 1 => V::F((as_f(vals[0], 4) as f32).sqrt() as f64),
                     "fabs" => V::F(f(0).abs()),
+                    "fabsf" if vals.len() == 1 => V::F((as_f(vals[0], 4) as f32).abs() as f64),
+                    "copysign" if vals.len() == 2 => V::F(f(0).copysign(f(1))),
+                    "copysignf" if vals.len() == 2 => {
+                        V::F((as_f(vals[0], 4) as f32).copysign(as_f(vals[1], 4) as f32) as f64)
+                    }
+                    "__fsgnjx_s" if vals.len() == 2 => {
+                        let a = (as_f(vals[0], 4) as f32).to_bits();
+                        let b = (as_f(vals[1], 4) as f32).to_bits();
+                        V::F(f32::from_bits(a ^ (b & 0x8000_0000)) as f64)
+                    }
+                    "__fsgnjx_d" if vals.len() == 2 => {
+                        let a = f(0).to_bits();
+                        let b = f(1).to_bits();
+                        V::F(f64::from_bits(a ^ (b & 0x8000_0000_0000_0000)))
+                    }
+                    "__fclass_s" if vals.len() == 1 => {
+                        let u = (as_f(vals[0], 4) as f32).to_bits();
+                        let (s, e, m) = (u >> 31, (u >> 23) & 0xff, u & 0x7f_ffff);
+                        let c: u64 = if e == 0xff {
+                            if m != 0 { if (m & 0x40_0000) != 0 { 512 } else { 256 } } else if s != 0 { 1 } else { 128 }
+                        } else if e == 0 {
+                            if m != 0 { if s != 0 { 4 } else { 32 } } else if s != 0 { 8 } else { 16 }
+                        } else if s != 0 { 2 } else { 64 };
+                        V::I(c)
+                    }
+                    "__fclass_d" if vals.len() == 1 => {
+                        let u = f(0).to_bits();
+                        let (s, e, m) = (u >> 63, (u >> 52) & 0x7ff, u & 0xf_ffff_ffff_ffff);
+                        let c: u64 = if e == 0x7ff {
+                            if m != 0 { if (m & 0x8_0000_0000_0000) != 0 { 512 } else { 256 } } else if s != 0 { 1 } else { 128 }
+                        } else if e == 0 {
+                            if m != 0 { if s != 0 { 4 } else { 32 } } else if s != 0 { 8 } else { 16 }
+                        } else if s != 0 { 2 } else { 64 };
+                        V::I(c)
+                    }
                     // (The preamble's roundings, change 489: by the mode
                     // given, or the control register's, kept as round to
                     // nearest here.)
@@ -11110,14 +12982,18 @@ impl<'a> Machine<'a> {
                         };
                         V::F(if single { r as f32 as f64 } else { r })
                     }
-                    // (AArch64's `fmaxnm`, `fminnm`: a number before a NaN.)
-                    "__builtin_fmax" | "__builtin_fmaxf" | "__builtin_fmin" | "__builtin_fminf" if vals.len() == 2 => {
+                    // (AArch64's `fmaxnm`, `fminnm` and RISC-V `fmax`, `fmin`: a number before a NaN.)
+                    "__builtin_fmax" | "__builtin_fmaxf" | "__builtin_fmin" | "__builtin_fminf"
+                    | "fmax" | "fmaxf" | "fmin" | "fminf"
+                        if vals.len() == 2 =>
+                    {
                         let of = |v: V| if name.ends_with('f') { as_f(v, 4) as f32 as f64 } else { as_f(v, 8) };
                         let (x, y) = (of(vals[0]), of(vals[1]));
-                        V::F(if name.starts_with("__builtin_fmax") { x.max(y) } else { x.min(y) })
+                        V::F(if name.contains("fmax") { x.max(y) } else { x.min(y) })
                     }
                     // (The preamble's fused multiply-add, change 490.)
                     "__fused_madd" if vals.len() == 3 => V::F(f(0).mul_add(f(1), f(2))),
+                    "__u64" if vals.len() == 1 => V::I(as_u(vals[0], 8)),
                     "__f2u32" if vals.len() == 1 => V::I(u64::from(as_f(vals[0], args[0].width()) as u32)),
                     "__f2u64" if vals.len() == 1 => V::I(as_f(vals[0], args[0].width()) as u64),
                     "__rsqrtss" if vals.len() == 1 => V::F((1.0 / as_f(vals[0], 4).sqrt()) as f32 as f64),
@@ -11182,7 +13058,50 @@ impl<'a> Machine<'a> {
                     "__rbit" => V::I(u64::from((as_u(vals[0], 4) as u32).reverse_bits())),
                     "__rbit64" => V::I(as_u(vals[0], 8).reverse_bits()),
                     "__clz" => V::I(u64::from((as_u(vals[0], 4) as u32).leading_zeros())),
+                    "__clz64" => V::I(u64::from(as_u(vals[0], 8).leading_zeros())),
+                    "__ctz" => V::I(u64::from((as_u(vals[0], 4) as u32).trailing_zeros())),
+                    "__ctz64" => V::I(u64::from(as_u(vals[0], 8).trailing_zeros())),
                     "__clo" => V::I(u64::from((as_u(vals[0], 4) as u32).leading_ones())),
+                    "__orc_b" => {
+                        let x = as_u(vals[0], 8);
+                        let mut r = 0u64;
+                        for i in (0..64).step_by(8) {
+                            if (x >> i) & 0xff != 0 {
+                                r |= 0xffu64 << i;
+                            }
+                        }
+                        V::I(r)
+                    }
+                    n if self.riscv.is_some() && n.starts_with("__csrr_") => {
+                        let csr = u32::from_str_radix(
+                            n.strip_prefix("__csrr_").unwrap_or("0").trim_start_matches("0x"),
+                            16,
+                        )
+                        .unwrap_or(0);
+                        let v = match csr {
+                            0x001 => (self.riscv_fcsr & 0x1f) as u64,
+                            0x002 => ((self.riscv_fcsr >> 5) & 0x7) as u64,
+                            0x003 => (self.riscv_fcsr & 0xff) as u64,
+                            0xc00..=0xc02 => self.total_steps,
+                            _ => 0,
+                        };
+                        V::I(v)
+                    }
+                    n if self.riscv.is_some() && n.starts_with("__csrw_") => {
+                        let csr = u32::from_str_radix(
+                            n.strip_prefix("__csrw_").unwrap_or("0").trim_start_matches("0x"),
+                            16,
+                        )
+                        .unwrap_or(0);
+                        let v = vals.first().map_or(0, |x| as_u(*x, 4) as u32);
+                        match csr {
+                            0x001 => self.riscv_fcsr = (self.riscv_fcsr & !0x1f) | (v & 0x1f),
+                            0x002 => self.riscv_fcsr = (self.riscv_fcsr & !0xe0) | ((v & 7) << 5),
+                            0x003 => self.riscv_fcsr = v & 0xff,
+                            _ => {}
+                        }
+                        V::I(0)
+                    }
                     // Bit scans and counts (`bsf`, `bsr`, `tzcnt`, `lzcnt`,
                     // `popcnt`): of the value as wide as its name says.
                     "__builtin_ctz" => V::I(u64::from((as_u(vals[0], 4) as u32).trailing_zeros())),
@@ -11413,13 +13332,25 @@ impl<'a> Machine<'a> {
                     // (`mul`'s and `imul`'s high half: edx of edx:eax.)
                     // (32-bit x86: eax is all of its register, its width
                     // read as 8; no operand there is wider than 4.)
-                    "__umulh" | "__mulh" if vals.len() == 2 => {
+                    "__clmul" | "__clmulr" | "__clmulh" if vals.len() == 2 => {
+                        let (a, b) = (as_u(vals[0], 8) as u128, as_u(vals[1], 8));
+                        let whole = (0..64).filter(|i| b >> i & 1 != 0).fold(0u128, |r, i| r ^ a << i);
+                        let from = match name.as_str() {
+                            "__clmul" => 0,
+                            "__clmulr" => 63,
+                            _ => 64,
+                        };
+                        V::I((whole >> from) as u64)
+                    }
+                    "__umulh" | "__mulh" | "__mulhsu" if vals.len() == 2 => {
                         let w = args[0].width().clamp(1, 8);
                         let w = if self.bits == 32 { w.min(4) } else { w };
                         let (a, b) = (as_u(vals[0], w), as_u(vals[1], w));
                         let bits = w as u32 * 8;
                         V::I(if name == "__umulh" {
                             mask(((a as u128 * b as u128) >> bits) as u64, w)
+                        } else if name == "__mulhsu" {
+                            mask(((sext(a, w) as i128 * b as i128) >> bits) as u64, w)
                         } else {
                             mask(
                                 ((sext(a, w) as i128 * sext(b, w) as i128) >> bits) as u64,
@@ -11492,26 +13423,425 @@ impl<'a> Machine<'a> {
     }
 }
 
+fn freebsd_syscall_name(n: u64) -> &'static str {
+    match n {
+        1 => "exit",
+        3 => "read",
+        4 => "write",
+        5 => "open",
+        6 => "close",
+        17 => "brk",
+        20 => "getpid",
+        24 => "getuid",
+        25 => "geteuid",
+        26 => "ptrace",
+        33 => "access",
+        39 => "getppid",
+        43 => "getegid",
+        47 => "getgid",
+        53 => "sigaltstack",
+        54 => "ioctl",
+        58 => "readlink",
+        60 => "umask",
+        73 => "munmap",
+        74 => "mprotect",
+        75 => "madvise",
+        92 => "fcntl",
+        116 => "gettimeofday",
+        121 => "writev",
+        165 => "sysarch",
+        194 => "getrlimit",
+        195 => "setrlimit",
+        202 => "__sysctl",
+        232 => "clock_gettime",
+        234 => "clock_getres",
+        250 => "minherit",
+        253 => "issetugid",
+        327..=331 => "sched_noop",
+        332 => "sched_get_priority_max",
+        333 => "sched_get_priority_min",
+        340 => "rt_sigprocmask",
+        416 => "rt_sigaction",
+        421 => "getcontext",
+        432 => "thr_self",
+        433 => "thr_kill",
+        442 => "thr_suspend",
+        443 => "thr_wake",
+        454 => "_umtx_op",
+        464 => "thr_set_name",
+        466 => "rtprio_thread",
+        475 => "pread64",
+        477 => "mmap",
+        478 => "lseek",
+        487 => "cpuset_getaffinity",
+        488 => "cpuset_setaffinity",
+        499 => "openat",
+        500 => "readlinkat",
+        517 => "cap_getmode",
+        544 => "procctl",
+        551 => "fstat",
+        552 => "newfstatat",
+        563 => "getrandom",
+        570 => "__sysctlbyname",
+        573 => "sigfastblock",
+        _ => "",
+    }
+}
+
+fn openbsd_syscall_name(n: u64) -> &'static str {
+    match n {
+        1 => "exit",
+        3 => "read",
+        4 => "write",
+        5 => "open",
+        6 => "close",
+        7 => "getentropy",
+        20 => "getpid",
+        24 => "getuid",
+        25 => "geteuid",
+        26 => "ptrace",
+        33 => "access",
+        39 => "getppid",
+        42 => "newfstatat",
+        43 => "getegid",
+        46 => "rt_sigaction",
+        47 => "getgid",
+        48 => "rt_sigprocmask",
+        49 => "mmap",
+        53 => "fstat",
+        54 => "ioctl",
+        58 => "readlink",
+        67 => "gettimeofday",
+        73 => "munmap",
+        74 => "mprotect",
+        75 => "madvise",
+        87 => "clock_gettime",
+        108 => "pledge",
+        114 => "unveil",
+        121 => "writev",
+        165 => "sysarch",
+        166 => "lseek",
+        169 => "pread64",
+        173 => "pread_pad",
+        194 => "getrlimit",
+        195 => "setrlimit",
+        197 => "mmap_pad",
+        199 => "lseek_pad",
+        202 => "__sysctl",
+        250 => "minherit",
+        253 => "issetugid",
+        299 => "gettid",
+        321 => "openat",
+        322 => "readlinkat",
+        329 => "__set_tcb",
+        330 => "__get_tcb",
+        _ => "",
+    }
+}
+
+fn netbsd_syscall_name(n: u64) -> &'static str {
+    match n {
+        1 => "exit",
+        3 => "read",
+        4 => "write",
+        5 => "open",
+        6 => "close",
+        17 => "brk",
+        20 => "getpid",
+        24 => "getuid",
+        25 => "geteuid",
+        26 => "ptrace",
+        33 => "access",
+        39 => "getppid",
+        43 => "getegid",
+        47 => "getgid",
+        53 => "sigaltstack",
+        54 => "ioctl",
+        58 => "readlink",
+        60 => "umask",
+        73 => "munmap",
+        74 => "mprotect",
+        75 => "madvise",
+        91 => "getrandom",
+        121 => "writev",
+        165 => "sysarch",
+        173 => "pread_pad",
+        194 => "getrlimit",
+        195 => "setrlimit",
+        197 => "mmap_pad",
+        199 => "lseek_pad",
+        202 => "__sysctl",
+        273 => "minherit",
+        293 => "rt_sigprocmask",
+        305 => "issetugid",
+        311 => "gettid",
+        316 => "_lwp_getprivate",
+        317 => "_lwp_setprivate",
+        340 => "rt_sigaction",
+        418 => "gettimeofday",
+        427 => "clock_gettime",
+        440 => "fstat",
+        466 => "newfstatat",
+        468 => "openat",
+        469 => "readlinkat",
+        _ => "",
+    }
+}
+
 impl Machine<'_> {
-    /// A Linux system call: `write` and `writev` to standard output or
-    /// error (the output), `read` from standard input (`stdin`), `exit`
-    /// and `exit_group`, `brk` and anonymous `mmap` from the heap, and
-    /// harmless answers for what start-up code asks (`getpid`, `ioctl`'s
-    /// "not a terminal", `uname`, signal masks); any other stops, named.
+    fn next_rng_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if x == 0 {
+            x = 0x9e37_79b9_7f4a_7c15;
+        }
+        self.rng_state = x;
+        x
+    }
+
+    fn fill_random(&mut self, buf: u64, len: usize) -> Result<(), String> {
+        if buf == 0 || len == 0 {
+            return Ok(());
+        }
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let v = self.next_rng_u64().to_le_bytes();
+            let take = (len - out.len()).min(8);
+            out.extend_from_slice(&v[..take]);
+        }
+        self.write(buf, &out)
+    }
+
+    fn ensure_errno_addr(&mut self) -> Result<u64, String> {
+        if self.errno_addr == 0 {
+            self.errno_addr = self.alloc(8)?;
+            self.write_uint(self.errno_addr, 0, 4)?;
+        }
+        Ok(self.errno_addr)
+    }
+
+    fn set_errno(&mut self, err: u32) {
+        if let Ok(a) = self.ensure_errno_addr() {
+            let _ = self.write_uint(a, err as u64, 4);
+        }
+    }
+
+    fn write_utsname(&mut self, b: u64) -> Result<(), String> {
+        if b == 0 {
+            return Ok(());
+        }
+        if self.elf_os.is_bsd() {
+            // FreeBSD / OpenBSD / NetBSD `struct utsname`: 5 fields x 256 bytes.
+            let (sysname, release) = match self.elf_os {
+                ElfOs::FreeBsd => ("FreeBSD", "14.0-RELEASE"),
+                ElfOs::OpenBsd => ("OpenBSD", "7.6"),
+                ElfOs::NetBsd => ("NetBSD", "10.0"),
+                ElfOs::Linux => ("Linux", "6.0.0"),
+            };
+            let machine = if self.arm {
+                "arm64"
+            } else if self.arm32 {
+                "arm"
+            } else if self.mips.is_some() {
+                "mips"
+            } else if self.riscv.is_some() {
+                if self.bits == 64 { "riscv64" } else { "riscv32" }
+            } else if self.bits == 64 {
+                "amd64"
+            } else {
+                "i386"
+            };
+            let mut u = vec![0u8; 256 * 5];
+            for (k, f) in [sysname, "kire", release, "#1", machine].iter().enumerate() {
+                u[k * 256..k * 256 + f.len()].copy_from_slice(f.as_bytes());
+            }
+            self.write(b, &u)
+        } else {
+            let machine = if self.arm {
+                "aarch64"
+            } else if self.arm32 {
+                "armv7l"
+            } else if self.mips.is_some() {
+                "mips"
+            } else if self.riscv.is_some() {
+                if self.bits == 64 { "riscv64" } else { "riscv32" }
+            } else if self.bits == 64 {
+                "x86_64"
+            } else {
+                "i686"
+            };
+            let mut u = vec![0u8; 65 * 6];
+            for (k, f) in ["Linux", "kire", "6.0.0", "#1", machine].iter().enumerate() {
+                u[k * 65..k * 65 + f.len()].copy_from_slice(f.as_bytes());
+            }
+            self.write(b, &u)
+        }
+    }
+
+    fn write_sysctl_bytes(&mut self, oldp: u64, oldlenp: u64, data: &[u8]) -> Result<u64, String> {
+        let w = self.ptr();
+        if oldp == 0 {
+            if oldlenp != 0 {
+                self.write_uint(oldlenp, data.len() as u64, w)?;
+            }
+            return Ok(0);
+        }
+        let avail = if oldlenp != 0 {
+            (self.read_uint(oldlenp, w)? as usize).min(1 << 20)
+        } else {
+            data.len()
+        };
+        let n = avail.min(data.len());
+        self.write(oldp, &data[..n])?;
+        if oldlenp != 0 {
+            self.write_uint(oldlenp, n as u64, w)?;
+        }
+        Ok(0)
+    }
+
+    fn bsd_sysctl_random(&mut self, oldp: u64, oldlenp: u64) -> Result<u64, String> {
+        let w = self.ptr();
+        let want = if oldlenp != 0 {
+            (self.read_uint(oldlenp, w)? as usize).min(1 << 20)
+        } else {
+            32
+        };
+        if oldp != 0 && want > 0 {
+            self.fill_random(oldp, want)?;
+        }
+        if oldlenp != 0 {
+            self.write_uint(oldlenp, want as u64, w)?;
+        }
+        Ok(0)
+    }
+
+    fn bsd_sysctl_mib(&mut self, mib: &[i32], oldp: u64, oldlenp: u64) -> Result<u64, String> {
+        let (ostype, osrel) = match self.elf_os {
+            ElfOs::FreeBsd => ("FreeBSD\0", "14.0-RELEASE\0"),
+            ElfOs::OpenBsd => ("OpenBSD\0", "7.6\0"),
+            ElfOs::NetBsd => ("NetBSD\0", "10.0\0"),
+            ElfOs::Linux => ("Linux\0", "6.0.0\0"),
+        };
+        let machine: &[u8] = if self.arm {
+            b"arm64\0"
+        } else if self.arm32 {
+            b"arm\0"
+        } else if self.mips.is_some() {
+            b"mips\0"
+        } else if self.riscv.is_some() {
+            if self.bits == 64 { b"riscv64\0" } else { b"riscv32\0" }
+        } else if self.bits == 64 {
+            b"amd64\0"
+        } else {
+            b"i386\0"
+        };
+        match mib {
+            // CTL_KERN (1)
+            [1, 1] => self.write_sysctl_bytes(oldp, oldlenp, ostype.as_bytes()),
+            [1, 2] => self.write_sysctl_bytes(oldp, oldlenp, osrel.as_bytes()),
+            [1, 4] => self.write_sysctl_bytes(oldp, oldlenp, b"#1\0"),
+            [1, 8] => self.write_sysctl_bytes(oldp, oldlenp, &524_288u32.to_le_bytes()),
+            [1, 10] => self.write_sysctl_bytes(oldp, oldlenp, b"kire\0"),
+            [1, 24] => self.write_sysctl_bytes(oldp, oldlenp, &1_402_000u32.to_le_bytes()),
+            // FreeBSD KERN_PS_STRINGS (32) & KERN_USRSTACK (33)
+            [1, 32] => {
+                let ps = self.stack_top.saturating_sub(32);
+                if self.bits == 64 {
+                    self.write_sysctl_bytes(oldp, oldlenp, &ps.to_le_bytes())
+                } else {
+                    self.write_sysctl_bytes(oldp, oldlenp, &(ps as u32).to_le_bytes())
+                }
+            }
+            [1, 33] => {
+                let top = self.stack_top;
+                if self.bits == 64 {
+                    self.write_sysctl_bytes(oldp, oldlenp, &top.to_le_bytes())
+                } else {
+                    self.write_sysctl_bytes(oldp, oldlenp, &(top as u32).to_le_bytes())
+                }
+            }
+            // FreeBSD KERN_ARND (37) / OpenBSD & NetBSD KERN_ARND (81)
+            [1, 37] | [1, 81] => self.bsd_sysctl_random(oldp, oldlenp),
+            // FreeBSD CTL_KERN, KERN_PROC (14), KERN_PROC_PATHNAME (12), pid
+            [1, 14, 12, ..] => self.write_sysctl_bytes(oldp, oldlenp, b"/program\0"),
+            // CTL_HW (6)
+            [6, 1] => self.write_sysctl_bytes(oldp, oldlenp, machine),
+            [6, 3] => self.write_sysctl_bytes(oldp, oldlenp, &1u32.to_le_bytes()),
+            [6, 7] => self.write_sysctl_bytes(oldp, oldlenp, &4096u32.to_le_bytes()),
+            _ => Ok((-2i64) as u64), // ENOENT
+        }
+    }
+
+    fn bsd_sysctl_by_name(&mut self, name: &str, oldp: u64, oldlenp: u64) -> Result<u64, String> {
+        match name {
+            "kern.ostype" => self.bsd_sysctl_mib(&[1, 1], oldp, oldlenp),
+            "kern.osrelease" => self.bsd_sysctl_mib(&[1, 2], oldp, oldlenp),
+            "kern.osreldate" => self.write_sysctl_bytes(oldp, oldlenp, &1402000u32.to_le_bytes()),
+            "kern.version" => self.bsd_sysctl_mib(&[1, 4], oldp, oldlenp),
+            "kern.hostname" => self.bsd_sysctl_mib(&[1, 10], oldp, oldlenp),
+            "kern.ps_strings" => self.bsd_sysctl_mib(&[1, 32], oldp, oldlenp),
+            "kern.usrstack" => self.bsd_sysctl_mib(&[1, 33], oldp, oldlenp),
+            "kern.arnd" => self.bsd_sysctl_random(oldp, oldlenp),
+            "kern.proc.pathname" => self.write_sysctl_bytes(oldp, oldlenp, b"/program\0"),
+            "kern.smp.cpus" => self.bsd_sysctl_mib(&[6, 3], oldp, oldlenp),
+            "hw.machine" => self.bsd_sysctl_mib(&[6, 1], oldp, oldlenp),
+            "hw.ncpu" | "hw.ncpuonline" => self.bsd_sysctl_mib(&[6, 3], oldp, oldlenp),
+            "hw.pagesize" => self.bsd_sysctl_mib(&[6, 7], oldp, oldlenp),
+            "hw.pagesizes" => {
+                if self.bits == 64 {
+                    let mut b = [0u8; 16];
+                    b[..8].copy_from_slice(&4096u64.to_le_bytes());
+                    self.write_sysctl_bytes(oldp, oldlenp, &b)
+                } else {
+                    let mut b = [0u8; 8];
+                    b[..4].copy_from_slice(&4096u32.to_le_bytes());
+                    self.write_sysctl_bytes(oldp, oldlenp, &b)
+                }
+            }
+            "hw.physmem" | "hw.usermem" => {
+                if self.bits == 64 {
+                    self.write_sysctl_bytes(oldp, oldlenp, &(256u64 << 20).to_le_bytes())
+                } else {
+                    self.write_sysctl_bytes(oldp, oldlenp, &(256u32 << 20).to_le_bytes())
+                }
+            }
+            "security.bsd.map_at_zero" | "vm.overcommit" => {
+                self.write_sysctl_bytes(oldp, oldlenp, &0u32.to_le_bytes())
+            }
+            _ => Ok((-2i64) as u64), // ENOENT
+        }
+    }
+
+    /// A Linux or BSD (FreeBSD, OpenBSD, NetBSD) system call: `write` and
+    /// `writev` to standard output or error (the output), `read` from standard
+    /// input (`stdin`), `exit` and `exit_group`, `brk` and `mmap`, TLS setup,
+    /// `sysctl`, `getentropy`/`getrandom`, and harmless answers for start-up
+    /// queries; any other stops, named.
     fn syscall(&mut self, pc: u64) -> Result<(), String> {
-        self.syscall_as(pc, None)
+        self.syscall_as(pc, None, 0)
+    }
+
+    fn syscall_with_imm(&mut self, pc: u64, svc_imm: u64) -> Result<(), String> {
+        self.syscall_as(pc, None, svc_imm)
     }
 
     /// A system call, or (`forced`) the C library's function of the same
     /// name and arguments run as it (x86-64: `open`, `read`, `lseek`,
     /// `close` take theirs in the same registers but the fourth).
-    fn syscall_as(&mut self, pc: u64, forced: Option<&'static str>) -> Result<(), String> {
-        let linux = self
+    fn syscall_as(
+        &mut self,
+        pc: u64,
+        forced: Option<&'static str>,
+        svc_imm: u64,
+    ) -> Result<(), String> {
+        let is_elf = self
             .obj
             .file
             .as_ref()
             .is_some_and(|f| matches!(f, object::File::Elf32(_) | object::File::Elf64(_)));
-        if !linux {
+        if !is_elf {
             if forced.is_none() && self.bits == 64 && !self.win_syscalls.is_empty() {
                 let ssn = as_u(self.reg(x86_rax()), 4) as u32;
                 if let Some(target) = self.win_syscalls.get(&ssn).cloned() {
@@ -11535,34 +13865,121 @@ impl Machine<'_> {
         }
         let x64 = self.bits == 64;
         let mips = self.mips.is_some();
-        // (AArch64: the arguments in x0-x5, the number in x8, the result
-        // in x0. MIPS o32: a0-a3, then the stack from sp + 16; the number
-        // in v0.)
-        let regs: [u8; 6] = if self.arm || self.arm32 {
-            [0, 1, 2, 3, 4, 5]
-        } else if mips {
-            [4, 5, 6, 7, 0, 0]
-        } else if x64 {
-            [7, 6, 2, 10, 8, 9]
+        let riscv = self.riscv.is_some();
+        let bsd = self.elf_os.is_bsd();
+        let i386_bsd_stack =
+            bsd && forced.is_none() && !x64 && !self.arm && !self.arm32 && !mips && !riscv;
+
+        let mut a7 = [0u64; 7];
+        let mut n: u64;
+        if i386_bsd_stack {
+            // 32-bit i386 FreeBSD/OpenBSD/NetBSD pass syscall arguments on the
+            // stack starting at `[esp + 4]`, with the syscall number in `eax`.
+            n = mask(as_u(self.reg(x86_rax()), 8), 4);
+            let sp = self.sp();
+            let mut base_off = 4u64;
+            if n == 0 {
+                // SYS_syscall(num, a0, a1, ...)
+                n = self.read_uint(sp + 4, 4).unwrap_or(0);
+                base_off = 8;
+            } else if n == 198 {
+                // SYS___syscall(quad_t num, a0, a1, ...)
+                n = self.read_uint(sp + 4, 4).unwrap_or(0);
+                base_off = 12;
+            }
+            for (k, a) in a7.iter_mut().enumerate() {
+                *a = self.read_uint(sp + base_off + 4 * k as u64, 4).unwrap_or(0);
+            }
         } else {
-            [3, 1, 2, 6, 7, 5]
-        };
-        let mut a6 = [0u64; 6];
-        for (k, a) in a6.iter_mut().enumerate() {
-            let v = if mips && k >= 4 {
-                let sp = self.sp();
-                self.read_uint(sp + 16 + 4 * (k as u64 - 4), 4).unwrap_or(0)
+            let regs: [u8; 6] = if self.arm || self.arm32 {
+                [0, 1, 2, 3, 4, 5]
+            } else if riscv {
+                [10, 11, 12, 13, 14, 15]
+            } else if mips {
+                [4, 5, 6, 7, 0, 0]
+            } else if x64 {
+                [7, 6, 2, 10, 8, 9]
             } else {
-                as_u(self.reg(regs[k]), 8)
+                [3, 1, 2, 6, 7, 5]
             };
-            *a = if x64 { v } else { mask(v, 4) };
+            let arm32_stack_hi = self.arm32 && matches!(self.elf_os, ElfOs::OpenBsd | ElfOs::NetBsd);
+            for (k, a) in a7.iter_mut().enumerate() {
+                let v = if self.arm && k == 6 {
+                    as_u(self.reg(6), 8)
+                } else if x64 && k == 6 {
+                    let sp = self.sp();
+                    self.read_uint(sp + 8, 8).unwrap_or(0)
+                } else if mips && k >= 4 {
+                    let sp = self.sp();
+                    self.read_uint(sp + 16 + 4 * (k as u64 - 4), 4).unwrap_or(0)
+                } else if arm32_stack_hi && k >= 4 {
+                    let sp = self.sp();
+                    self.read_uint(sp + 4 * (k as u64 - 4), 4).unwrap_or(0)
+                } else if k < 6 {
+                    as_u(self.reg(regs[k]), 8)
+                } else {
+                    0
+                };
+                *a = if x64 { v } else { mask(v, 4) };
+            }
+            n = if self.arm {
+                if self.elf_os == ElfOs::NetBsd {
+                    if svc_imm != 0 {
+                        svc_imm
+                    } else {
+                        let x16 = as_u(self.reg(16), 8);
+                        if x16 != 0 { x16 } else { as_u(self.reg(8), 8) }
+                    }
+                } else {
+                    as_u(self.reg(8), 8)
+                }
+            } else if self.arm32 {
+                if self.elf_os == ElfOs::NetBsd && svc_imm != 0 {
+                    svc_imm
+                } else if matches!(self.elf_os, ElfOs::OpenBsd | ElfOs::NetBsd) {
+                    mask(as_u(self.reg(12), 8), 4)
+                } else {
+                    mask(as_u(self.reg(7), 8), 4)
+                }
+            } else if riscv {
+                as_u(self.reg(17), 8)
+            } else if mips {
+                mask(as_u(self.reg(2), 8), 4)
+            } else {
+                as_u(self.reg(x86_rax()), 8)
+            };
+            if !x64 {
+                n = mask(n, 4);
+            }
+            // BSD indirect syscall (`SYS_syscall` = 0 or `SYS___syscall` = 198):
+            // real syscall number is in `a7[0]`, remaining args shift left by 1.
+            if bsd && forced.is_none() && (n == 0 || n == 198) {
+                n = a7[0];
+                for k in 0..6 {
+                    a7[k] = a7[k + 1];
+                }
+                a7[6] = if self.arm {
+                    as_u(self.reg(7), 8)
+                } else if x64 {
+                    let sp = self.sp();
+                    self.read_uint(sp + 16, 8).unwrap_or(0)
+                } else {
+                    0
+                };
+            }
         }
-        let arg = |_: &Self, k: usize| -> u64 { a6[k] };
-        let n = as_u(self.reg(if self.arm { 8 } else if self.arm32 { 7 } else if mips { 2 } else { x86_rax() }), 8);
-        let n = if x64 { n } else { mask(n, 4) };
-        // The call by name, from its number on either.
-        let name = if self.arm {
-            // (AArch64's numbers: Linux's generic table.)
+        let arg = |_: &Self, k: usize| -> u64 { a7[k] };
+        // The call by name, from the binary's OS and architecture table.
+        let name = if forced.is_some() {
+            ""
+        } else if self.elf_os == ElfOs::FreeBsd {
+            freebsd_syscall_name(n)
+        } else if self.elf_os == ElfOs::OpenBsd {
+            openbsd_syscall_name(n)
+        } else if self.elf_os == ElfOs::NetBsd {
+            netbsd_syscall_name(n)
+        } else if self.arm || riscv {
+            // (AArch64 and RISC-V: Linux's asm-generic syscall table.)
             match n {
                 63 => "read",
                 64 => "write",
@@ -11783,8 +14200,10 @@ impl Machine<'_> {
                     neg(9)
                 }
             }
-            "pread64" => {
-                let (fd, buf, len, off) = (arg(self, 0), arg(self, 1), arg(self, 2), arg(self, 3));
+            "pread64" | "pread_pad" => {
+                // OpenBSD/NetBSD padded `pread(fd, buf, nbyte, pad, offset)` puts offset at arg 4.
+                let off_idx = if name == "pread_pad" { 4 } else { 3 };
+                let (fd, buf, len, off) = (arg(self, 0), arg(self, 1), arg(self, 2), arg(self, off_idx));
                 if let Some(&(k, _)) = self.open_files.get(&fd) {
                     let f = &self.vfiles[k].data;
                     let s = (off as usize).min(f.len());
@@ -11811,17 +14230,21 @@ impl Machine<'_> {
                 }
                 self.brk
             }
-            "mmap" | "mmap2" => {
+            "mmap" | "mmap2" | "mmap_pad" => {
+                // Legacy OpenBSD/NetBSD `mmap` (#197) has a padding word at arg 5 and offset at arg 6.
+                let off_idx = if name == "mmap_pad" { 6 } else { 5 };
                 let (addr, len, flags, fd, off) = (
                     arg(self, 0),
                     arg(self, 1),
                     arg(self, 3),
                     arg(self, 4),
-                    arg(self, 5),
+                    arg(self, off_idx),
                 );
                 // (mmap2's offset is in pages of 4096 bytes.)
                 let off = if name == "mmap2" { off << 12 } else { off };
                 let file = self.open_files.get(&fd).copied();
+                // Linux MAP_ANONYMOUS = 0x20; FreeBSD/OpenBSD/NetBSD MAP_ANON = 0x1000.
+                let anon_bit = if bsd { 0x1000 } else { 0x20 };
                 // At an address of its own (MAP_FIXED, 0x10, when
                 // unpacking): memory there, zeros or the file's bytes.
                 if flags & 0x10 != 0 && self.mapped_code {
@@ -11838,8 +14261,7 @@ impl Machine<'_> {
                         self.write(addr, &data[s..e])?;
                     }
                     addr
-                } else if flags & 0x20 != 0 || mask(fd, 4) == 0xffff_ffff {
-                    // Anonymous (MAP_ANONYMOUS, 0x20).
+                } else if flags & anon_bit != 0 || mask(fd, 4) == 0xffff_ffff {
                     let a = (self.heap + 0xfff) & !0xfff;
                     self.heap = a;
                     self.alloc(len)?
@@ -11856,8 +14278,13 @@ impl Machine<'_> {
                     neg(19)
                 }
             }
-            "lseek" => {
-                let (fd, off, how) = (arg(self, 0), arg(self, 1) as i64, arg(self, 2));
+            "lseek" | "lseek_pad" => {
+                // Legacy OpenBSD/NetBSD `lseek` (#199) has a pad word at arg 1: `(fd, pad, off, whence)`.
+                let (fd, off, how) = if name == "lseek_pad" {
+                    (arg(self, 0), arg(self, 2) as i64, arg(self, 3))
+                } else {
+                    (arg(self, 0), arg(self, 1) as i64, arg(self, 2))
+                };
                 match self.open_files.get(&fd).copied() {
                     Some((k, pos)) => {
                         let base = match how {
@@ -11893,6 +14320,141 @@ impl Machine<'_> {
                 }
                 0
             }
+            "sysarch" => {
+                // FreeBSD / NetBSD / OpenBSD `sysarch(op, void *args)` for FS/GS base.
+                // Note: FreeBSD passes a pointer (`void **addrp`) to the base value.
+                let (op, ptr) = (arg(self, 0), arg(self, 1));
+                let w = self.ptr();
+                match op {
+                    128 | 7 => {
+                        // AMD64_GET_FSBASE (128) / I386_GET_FSBASE (7)
+                        if ptr != 0 {
+                            self.write_uint(ptr, self.fs_base, w)?;
+                        }
+                        0
+                    }
+                    129 | 8 => {
+                        // AMD64_SET_FSBASE (129) / I386_SET_FSBASE (8)
+                        if ptr != 0 {
+                            self.fs_base = self.read_uint(ptr, w)?;
+                        }
+                        0
+                    }
+                    130 | 9 => {
+                        // AMD64_GET_GSBASE (130) / I386_GET_GSBASE (9)
+                        if ptr != 0 {
+                            self.write_uint(ptr, self.gs_base, w)?;
+                        }
+                        0
+                    }
+                    131 | 10 => {
+                        // AMD64_SET_GSBASE (131) / I386_SET_GSBASE (10)
+                        if ptr != 0 {
+                            self.gs_base = self.read_uint(ptr, w)?;
+                        }
+                        0
+                    }
+                    _ => 0,
+                }
+            }
+            "__set_tcb" | "_lwp_setprivate" => {
+                self.fs_base = arg(self, 0);
+                0
+            }
+            "__get_tcb" | "_lwp_getprivate" => self.fs_base,
+            "thr_self" => {
+                let idp = arg(self, 0);
+                if idp != 0 {
+                    let w = self.ptr();
+                    self.write_uint(idp, 1000, w)?;
+                }
+                0
+            }
+            "thr_kill" => {
+                if arg(self, 1) == 6 {
+                    return Err("calls thr_kill(SIGABRT)".into());
+                }
+                0
+            }
+            "cap_getmode" => {
+                let modep = arg(self, 0);
+                if modep != 0 {
+                    self.write_uint(modep, 0, 4)?;
+                }
+                0
+            }
+            "_umtx_op" | "thr_set_name" | "thr_suspend" | "thr_wake" | "sigfastblock"
+            | "sigaltstack" | "procctl" | "getcontext" | "fcntl" | "sched_noop"
+            | "cpuset_setaffinity" => 0,
+            "umask" => 0o022,
+            "sched_get_priority_max" => 31,
+            "sched_get_priority_min" => 0,
+            "rtprio_thread" => {
+                // FreeBSD `rtprio_thread(func, lwpid, struct rtprio *rtp)`:
+                // RTP_LOOKUP (0) -> `{ type = RTP_PRIO_NORMAL (2), prio = 0 }`.
+                let (func, rtp) = (arg(self, 0), arg(self, 2));
+                if func == 0 && rtp != 0 {
+                    self.write_uint(rtp, 2, 2)?;
+                    self.write_uint(rtp + 2, 0, 2)?;
+                }
+                0
+            }
+            "cpuset_getaffinity" => {
+                let size = arg(self, 3).min(1024);
+                let mask_ptr = arg(self, 4);
+                if size > 0 && mask_ptr != 0 {
+                    let mut b = vec![0u8; size as usize];
+                    b[0] = 1;
+                    self.write(mask_ptr, &b)?;
+                }
+                0
+            }
+            "clock_getres" => {
+                let ts = arg(self, 1);
+                if ts != 0 {
+                    let w = self.ptr();
+                    self.write_uint(ts, 0, w)?;
+                    self.write_uint(ts + w as u64, 1, w)?;
+                }
+                0
+            }
+            "__sysctl" => {
+                let (mib_ptr, mib_len, oldp, oldlenp) =
+                    (arg(self, 0), arg(self, 1).min(16), arg(self, 2), arg(self, 3));
+                let mut mib = Vec::with_capacity(mib_len as usize);
+                for k in 0..mib_len {
+                    mib.push(self.read_uint(mib_ptr + k * 4, 4)? as i32);
+                }
+                self.bsd_sysctl_mib(&mib, oldp, oldlenp)?
+            }
+            "__sysctlbyname" => {
+                let (name_ptr, name_len, oldp, oldlenp) =
+                    (arg(self, 0), arg(self, 1).min(256), arg(self, 2), arg(self, 3));
+                let raw = self.read(name_ptr, name_len as usize)?;
+                let name_str = String::from_utf8_lossy(&raw)
+                    .trim_end_matches('\0')
+                    .to_string();
+                self.bsd_sysctl_by_name(&name_str, oldp, oldlenp)?
+            }
+            "getentropy" => {
+                let (buf, len) = (arg(self, 0), arg(self, 1));
+                if len > 256 {
+                    neg(5) // EIO (OpenBSD/FreeBSD/POSIX cap: 256 bytes)
+                } else {
+                    self.fill_random(buf, len as usize)?;
+                    0
+                }
+            }
+            "getrlimit" => {
+                let rlp = arg(self, 1);
+                if rlp != 0 {
+                    // BSD `struct rlimit`: `{ rlim_t rlim_cur (i64), rlim_t rlim_max (i64) }`.
+                    self.write_uint(rlp, 8 * 1024 * 1024, 8)?;
+                    self.write_uint(rlp + 8, 64 * 1024 * 1024, 8)?;
+                }
+                0
+            }
+            "pledge" | "unveil" | "issetugid" | "madvise" | "minherit" | "setrlimit" => 0,
             "munmap" => {
                 // A block `mmap` gave (a file's bytes it read through it):
                 // gone, its bytes cleared (not taken for a program
@@ -11928,12 +14490,7 @@ impl Machine<'_> {
             }
             "getrandom" => {
                 let (buf, len) = (arg(self, 0), arg(self, 1).min(1 << 20));
-                let b: Vec<u8> = (0..len)
-                    .map(|i| (i.wrapping_mul(73).wrapping_add(19)) as u8)
-                    .collect();
-                if buf != 0 && !b.is_empty() {
-                    self.write(buf, &b)?;
-                }
+                self.fill_random(buf, len as usize)?;
                 len
             }
             "access" => {
@@ -11959,7 +14516,8 @@ impl Machine<'_> {
                 0
             }
             "getpid" | "gettid" | "set_tid_address" => 1000,
-            "getuid" => 1000,
+            "getppid" => 1,
+            "getuid" | "geteuid" | "getgid" | "getegid" => 1000,
             "ioctl" => neg(25),
             "open" | "openat" => {
                 let path = if name == "openat" {
@@ -11989,6 +14547,7 @@ impl Machine<'_> {
                             .map(|i| (i.wrapping_mul(73).wrapping_add(19)) as u8)
                             .collect(),
                     ),
+                    "/dev/null" | "dev/null" => Some(Vec::new()),
                     _ => None,
                 };
                 if let Some(data) = vdata {
@@ -12020,9 +14579,34 @@ impl Machine<'_> {
                     && x64
                 {
                     let len = self.vfiles[k].data.len() as u64;
-                    self.write(st, &[0u8; 144])?;
-                    self.write_uint(st + 24, 0o100644, 4)?;
-                    self.write_uint(st + 48, len, 8)?;
+                    match self.elf_os {
+                        ElfOs::FreeBsd => {
+                            // FreeBSD 12+ 64-bit `struct stat` (224 bytes):
+                            // `st_mode` (u16) @ +24, `st_size` (i64) @ +112.
+                            self.write(st, &[0u8; 224])?;
+                            self.write_uint(st + 24, 0o100644, 2)?;
+                            self.write_uint(st + 112, len, 8)?;
+                        }
+                        ElfOs::OpenBsd => {
+                            // OpenBSD 64-bit `struct stat` (128 bytes):
+                            // `st_mode` (u32) @ +0, `st_size` (i64) @ +48.
+                            self.write(st, &[0u8; 128])?;
+                            self.write_uint(st, 0o100644, 4)?;
+                            self.write_uint(st + 48, len, 8)?;
+                        }
+                        ElfOs::NetBsd => {
+                            // NetBSD 64-bit `struct stat` (`__fstat50`, 152 bytes):
+                            // `st_mode` (u32) @ +8, `st_size` (i64) @ +48.
+                            self.write(st, &[0u8; 152])?;
+                            self.write_uint(st + 8, 0o100644, 4)?;
+                            self.write_uint(st + 48, len, 8)?;
+                        }
+                        ElfOs::Linux => {
+                            self.write(st, &[0u8; 144])?;
+                            self.write_uint(st + 24, 0o100644, 4)?;
+                            self.write_uint(st + 48, len, 8)?;
+                        }
+                    }
                     0
                 } else {
                     neg(9)
@@ -12049,34 +14633,18 @@ impl Machine<'_> {
             }
             "sched_setaffinity" => 0,
             "uname" => {
-                let b = arg(self, 0);
-                let mut u = vec![0u8; 65 * 6];
-                for (k, f) in [
-                    "Linux",
-                    "kire",
-                    "6.0.0",
-                    "#1",
-                    if self.arm32 {
-                        "armv7l"
-                    } else if mips {
-                        "mips"
-                    } else if x64 {
-                        "x86_64"
-                    } else {
-                        "i686"
-                    },
-                ]
-                .iter()
-                .enumerate()
-                {
-                    u[k * 65..k * 65 + f.len()].copy_from_slice(f.as_bytes());
-                }
-                self.write(b, &u)?;
+                self.write_utsname(arg(self, 0))?;
                 0
             }
             _ => {
+                let os_label = match self.elf_os {
+                    ElfOs::FreeBsd => "FreeBSD ",
+                    ElfOs::OpenBsd => "OpenBSD ",
+                    ElfOs::NetBsd => "NetBSD ",
+                    ElfOs::Linux => "",
+                };
                 return Err(format!(
-                    "makes system call {n}{} at 0x{pc:x}, which this doesn't run",
+                    "makes {os_label}system call {n}{} at 0x{pc:x}, which this doesn't run",
                     if name.is_empty() {
                         String::new()
                     } else {
@@ -12085,23 +14653,38 @@ impl Machine<'_> {
                 ));
             }
         };
-        // (The C library's: -1 for an error.)
-        let r = if forced.is_some() && (r as i64) < 0 && (r as i64) > -4096 {
-            u64::MAX
-        } else {
-            r
-        };
-        if forced.is_none() {
-            *self.calls.entry(format!("system call {name}")).or_default() += 1;
-        }
-        // (MIPS: an error as its number, positive, with a3 set.)
-        if mips {
-            let e = (r as i64) < 0 && (r as i64) > -4096;
-            self.set_reg(2, V::I(mask(if e { r.wrapping_neg() } else { r }, 4)));
-            self.set_reg(7, V::I(e as u64));
+        let is_err = (r as i64) < 0 && (r as i64) > -4096;
+        let ret_r = self.int_ret_reg();
+        // (The C library's: -1 for an error, with `errno` set.)
+        if forced.is_some() {
+            if is_err {
+                self.set_errno(r.wrapping_neg() as u32);
+            }
+            let out = if is_err { u64::MAX } else { r };
+            self.set_reg(ret_r, V::I(if x64 { out } else { mask(out, 4) }));
             return Ok(());
         }
-        self.set_reg(x86_rax(), V::I(if x64 { r } else { mask(r, 4) }));
+        *self.calls.entry(format!("system call {name}")).or_default() += 1;
+        // (MIPS: an error as its number, positive, with a3 set.)
+        if mips {
+            self.set_reg(2, V::I(mask(if is_err { r.wrapping_neg() } else { r }, 4)));
+            self.set_reg(7, V::I(is_err as u64));
+            return Ok(());
+        }
+        // FreeBSD / OpenBSD / NetBSD syscall return ABI (x86-64, i386, AArch64, ARM32):
+        // carry flag `CF = 1` with positive `errno` on error; `CF = 0` with result on success.
+        if bsd {
+            let out = if is_err { r.wrapping_neg() } else { r };
+            self.set_reg(ret_r, V::I(if x64 { out } else { mask(out, 4) }));
+            self.flags = Some(FlagRec {
+                op: FlagOp::Fixed,
+                a: V::I(u64::from(is_err)),
+                b: V::I(0),
+                w: 8,
+            });
+            return Ok(());
+        }
+        self.set_reg(ret_r, V::I(if x64 { r } else { mask(r, 4) }));
         Ok(())
     }
 
@@ -12497,6 +15080,20 @@ fn pe_base_relocs(file: &object::File) -> Vec<u64> {
 const MIPS_GPRS: [&str; 32] = [
     "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2",
     "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "s8", "ra",
+];
+
+/// RISC-V integer registers by their psABI names.
+const RISCV_GPRS: [&str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4",
+    "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+    "t5", "t6",
+];
+
+/// RISC-V floating-point registers by their psABI names.
+const RISCV_FPRS: [&str; 32] = [
+    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1", "fa0", "fa1", "fa2",
+    "fa3", "fa4", "fa5", "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9",
+    "fs10", "fs11", "ft8", "ft9", "ft10", "ft11",
 ];
 
 struct ArgReader {
@@ -13199,5 +15796,811 @@ mod tests {
         m.map_headers();
         m.vm_ensure_vmp_init(&obj);
         assert_eq!(m.vm_read_uint(image_base + 0x2080, 4).unwrap(), 0x1337_cafe);
+    }
+
+    /// Build a minimal valid ELF64 binary with `.text` @ `0x40_1000`, `.data` @ `0x40_2000`,
+    /// and an optional `.note.<os>.ident` section for testing Linux/FreeBSD/OpenBSD/NetBSD.
+    fn build_minimal_elf64(
+        e_machine: u16,
+        osabi: u8,
+        note_name: Option<&[u8]>,
+        text: &[u8],
+        data: &[u8],
+    ) -> Vec<u8> {
+        const TEXT_VMA: u64 = 0x40_1000;
+        const DATA_VMA: u64 = 0x40_2000;
+        const TEXT_OFF: usize = 0x1000;
+        const DATA_OFF: usize = 0x2000;
+
+        let mut note = Vec::new();
+        if let Some(nn) = note_name {
+            let mut nbytes = nn.to_vec();
+            nbytes.push(0);
+            note.extend_from_slice(&(nbytes.len() as u32).to_le_bytes());
+            note.extend_from_slice(&4u32.to_le_bytes());
+            note.extend_from_slice(&1u32.to_le_bytes());
+            note.extend_from_slice(&nbytes);
+            while !note.len().is_multiple_of(4) {
+                note.push(0);
+            }
+            note.extend_from_slice(&1u32.to_le_bytes());
+        }
+
+        let mut shstrtab = vec![0u8];
+        let mut add_sh = |s: &str| -> u32 {
+            let o = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(s.as_bytes());
+            shstrtab.push(0);
+            o
+        };
+        let sh_text = add_sh(".text");
+        let sh_data = add_sh(".data");
+        let sh_note = add_sh(".note.ident");
+        let sh_shstrtab = add_sh(".shstrtab");
+
+        let mut buf = vec![0u8; 0x3000];
+        buf[TEXT_OFF..TEXT_OFF + text.len()].copy_from_slice(text);
+        buf[DATA_OFF..DATA_OFF + data.len()].copy_from_slice(data);
+
+        let note_off = buf.len() as u64;
+        buf.extend_from_slice(&note);
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let shstr_off = buf.len() as u64;
+        buf.extend_from_slice(&shstrtab);
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let shoff = buf.len() as u64;
+        let has_note = !note.is_empty();
+        let shnum: u16 = if has_note { 5 } else { 4 };
+        let shstrndx: u16 = shnum - 1;
+
+        let push_sh = |b: &mut Vec<u8>, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64| {
+            b.extend_from_slice(&name.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&addr.to_le_bytes());
+            b.extend_from_slice(&off.to_le_bytes());
+            b.extend_from_slice(&sz.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&16u64.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+        };
+        push_sh(&mut buf, 0, 0, 0, 0, 0, 0);
+        push_sh(&mut buf, sh_text, 1, 0x6, TEXT_VMA, TEXT_OFF as u64, text.len().max(16) as u64);
+        push_sh(&mut buf, sh_data, 1, 0x3, DATA_VMA, DATA_OFF as u64, data.len().max(64) as u64);
+        if has_note {
+            push_sh(&mut buf, sh_note, 7, 0x2, 0x40_3000, note_off, note.len() as u64);
+        }
+        push_sh(&mut buf, sh_shstrtab, 3, 0, 0, shstr_off, shstrtab.len() as u64);
+
+        // ELF64 header
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[7] = osabi;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&TEXT_VMA.to_le_bytes());
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&shnum.to_le_bytes());
+        buf[62..64].copy_from_slice(&shstrndx.to_le_bytes());
+        buf
+    }
+
+    /// Build a minimal valid ELF32 i386 binary with `.text` @ `0x0804_9000` and `.data` @ `0x0804_a000`.
+    fn build_minimal_elf32_i386(osabi: u8, text: &[u8], data: &[u8]) -> Vec<u8> {
+        const TEXT_VMA: u32 = 0x0804_9000;
+        const DATA_VMA: u32 = 0x0804_a000;
+        const TEXT_OFF: usize = 0x1000;
+        const DATA_OFF: usize = 0x2000;
+
+        let mut shstrtab = vec![0u8];
+        let mut add_sh = |s: &str| -> u32 {
+            let o = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(s.as_bytes());
+            shstrtab.push(0);
+            o
+        };
+        let sh_text = add_sh(".text");
+        let sh_data = add_sh(".data");
+        let sh_shstrtab = add_sh(".shstrtab");
+
+        let mut buf = vec![0u8; 0x3000];
+        buf[TEXT_OFF..TEXT_OFF + text.len()].copy_from_slice(text);
+        buf[DATA_OFF..DATA_OFF + data.len()].copy_from_slice(data);
+        let shstr_off = buf.len() as u32;
+        buf.extend_from_slice(&shstrtab);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        let shoff = buf.len() as u32;
+
+        let push_sh = |b: &mut Vec<u8>, name: u32, ty: u32, flags: u32, addr: u32, off: u32, sz: u32| {
+            b.extend_from_slice(&name.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&addr.to_le_bytes());
+            b.extend_from_slice(&off.to_le_bytes());
+            b.extend_from_slice(&sz.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&16u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+        };
+        push_sh(&mut buf, 0, 0, 0, 0, 0, 0);
+        push_sh(&mut buf, sh_text, 1, 0x6, TEXT_VMA, TEXT_OFF as u32, text.len().max(16) as u32);
+        push_sh(&mut buf, sh_data, 1, 0x3, DATA_VMA, DATA_OFF as u32, data.len().max(64) as u32);
+        push_sh(&mut buf, sh_shstrtab, 3, 0, 0, shstr_off, shstrtab.len() as u32);
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 1; // ELFCLASS32
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[7] = osabi;
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&3u16.to_le_bytes()); // EM_386
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&TEXT_VMA.to_le_bytes());
+        buf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        buf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        buf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        buf[48..50].copy_from_slice(&4u16.to_le_bytes());
+        buf[50..52].copy_from_slice(&3u16.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn freebsd_x86_64_syscalls_carry_flag_sysctl_and_start() {
+        use iced_x86::{Code, Instruction, MemoryOperand, Register};
+
+        const TEXT_VMA: u64 = 0x40_1000;
+        const DATA_VMA: u64 = 0x40_2000;
+        // .data layout:
+        //   +0x00: "hi" (2 bytes)
+        //   +0x10: "kern.ostype\0" (12 bytes)
+        //   +0x40: fsbase storage (u64 = 0xdead_beef_0000)
+        //   +0x48: fsbase readback (u64)
+        //   +0x50: sysctl oldlen (u64 = 32)
+        //   +0x60: sysctl output buffer (32 bytes)
+        let mut data = vec![0u8; 0x100];
+        data[0..2].copy_from_slice(b"hi");
+        data[0x10..0x1c].copy_from_slice(b"kern.ostype\0");
+        data[0x40..0x48].copy_from_slice(&0xdead_beef_0000u64.to_le_bytes());
+        data[0x50..0x58].copy_from_slice(&32u64.to_le_bytes());
+
+        // Assemble a FreeBSD _start program that exercises:
+        // 1. FreeBSD `_start` ABI: `[rdi]` == argc == 1 (else exit(1))
+        // 2. Clashing SYS_write (#4): write(1, "hi", 2) + CF must be 0
+        // 3. Clashing SYS_getpid (#20): must return 1000
+        // 4. Failing SYS_close (#6, fd=99): must set CF=1 and eax=9 (EBADF)
+        // 5. SYS_mmap (#477) with MAP_ANON=0x1000 and fd=0: returns non-zero ptr, CF=0
+        // 6. SYS_sysarch (#165) AMD64_SET_FSBASE(129) & AMD64_GET_FSBASE(128)
+        // 7. SYS___sysctlbyname (#570) "kern.ostype" -> "FreeBSD\0"
+        // 8. Clashing SYS_exit (#1): exit(77)
+        let fail_ip = TEXT_VMA + 0x200;
+        let insns = [
+            // 1. Check FreeBSD _start rdi -> argc == 1
+            Instruction::with2(Code::Cmp_rm64_imm8, MemoryOperand::with_base(Register::RDI), 1i32).unwrap(),
+            Instruction::with_branch(Code::Jne_rel32_64, fail_ip).unwrap(),
+            // 2. SYS_write (4): write(1, DATA_VMA, 2)
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 4u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 1u32).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::RSI, DATA_VMA).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDX, 2u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with_branch(Code::Jb_rel32_64, fail_ip).unwrap(),
+            // 3. SYS_getpid (20) -> 1000
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 20u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with_branch(Code::Jb_rel32_64, fail_ip).unwrap(),
+            Instruction::with2(Code::Cmp_rm32_imm32, Register::EAX, 1000u32).unwrap(),
+            Instruction::with_branch(Code::Jne_rel32_64, fail_ip).unwrap(),
+            // 4. Failing SYS_write (4, fd=99) -> CF=1, eax=9 (EBADF)
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 4u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 99u32).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::ESI, Register::ESI).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::EDX, Register::EDX).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with_branch(Code::Jae_rel32_64, fail_ip).unwrap(),
+            Instruction::with2(Code::Cmp_rm32_imm8, Register::EAX, 9i32).unwrap(),
+            Instruction::with_branch(Code::Jne_rel32_64, fail_ip).unwrap(),
+            // 5. SYS_mmap (477) with MAP_ANON (0x1000), fd=0 -> succeeds with CF=0
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 477u32).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::EDI, Register::EDI).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::ESI, 4096u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDX, 3u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::R10D, 0x1000u32).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::R8D, Register::R8D).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::R9D, Register::R9D).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with_branch(Code::Jb_rel32_64, fail_ip).unwrap(),
+            Instruction::with2(Code::Test_rm64_r64, Register::RAX, Register::RAX).unwrap(),
+            Instruction::with_branch(Code::Je_rel32_64, fail_ip).unwrap(),
+            // 6. SYS_sysarch (165) AMD64_SET_FSBASE(129, &0xdead_beef_0000), then GET(128)
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 165u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 129u32).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::RSI, DATA_VMA + 0x40).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with_branch(Code::Jb_rel32_64, fail_ip).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 165u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 128u32).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::RSI, DATA_VMA + 0x48).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with_branch(Code::Jb_rel32_64, fail_ip).unwrap(),
+            // 7. SYS___sysctlbyname (570) "kern.ostype"
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 570u32).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::RDI, DATA_VMA + 0x10).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::ESI, 11u32).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::RDX, DATA_VMA + 0x60).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::R10, DATA_VMA + 0x50).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::R8D, Register::R8D).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::R9D, Register::R9D).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with_branch(Code::Jb_rel32_64, fail_ip).unwrap(),
+            // 8. SYS_exit (1): exit(77)
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 1u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 77u32).unwrap(),
+            Instruction::with(Code::Syscall),
+        ];
+        let fail_insns = [
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 1u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 99u32).unwrap(),
+            Instruction::with(Code::Syscall),
+        ];
+        let main_bytes = encode_insns(TEXT_VMA, &insns);
+        let fail_bytes = encode_insns(fail_ip, &fail_insns);
+        let mut text = vec![0x90u8; 0x240];
+        text[..main_bytes.len()].copy_from_slice(&main_bytes);
+        text[0x200..0x200 + fail_bytes.len()].copy_from_slice(&fail_bytes);
+
+        let elf = build_minimal_elf64(62, 9, None, &text, &data);
+        let obj = crate::model::Obj::parse("fbsd64", &elf).expect("parse FreeBSD ELF64");
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("create machine");
+        assert_eq!(m.elf_os, ElfOs::FreeBsd);
+
+        let argv0 = m.stack_text("/program");
+        let res = m.start(TEXT_VMA, &[1, argv0, 0, 0]);
+        assert_eq!(res.exit, Some(77), "FreeBSD _start/syscalls failed: {res:?}");
+        assert_eq!(m.output, "hi");
+        assert_eq!(m.vm_read_uint(DATA_VMA + 0x48, 8).unwrap(), 0xdead_beef_0000);
+        let ostype = m.read(DATA_VMA + 0x60, 8).unwrap();
+        assert_eq!(&ostype, b"FreeBSD\0");
+    }
+
+    #[test]
+    fn freebsd_aarch64_svc_carry_flag_after_cmp() {
+        const TEXT_VMA: u64 = 0x40_1000;
+        // Function 1 @ 0x40_1000: `cmp x1, #0` (sets FlagsBy::Sub!), then failing
+        // `close(99)` via `svc #0` -> must set CF=1 so `b.cs +8` is taken -> returns 109.
+        // Function 2 @ 0x40_1040: `cmp x1, #0` (with x1=0 sets C=1!), then `getpid()`
+        // via `svc #0` -> must clear CF=0 so `b.cs +8` is NOT taken -> returns 1000.
+        let mut text = vec![0u8; 0x80];
+        let put_a64 = |buf: &mut [u8], off: usize, words: &[u32]| {
+            for (i, w) in words.iter().enumerate() {
+                buf[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        put_a64(
+            &mut text,
+            0x00,
+            &[
+                0xf100_003f, // cmp x1, #0  (sets FlagsBy::Sub)
+                0xd280_0088, // mov x8, #4  (FreeBSD SYS_write)
+                0xd280_0c60, // mov x0, #99 (bad fd -> EBADF = 9)
+                0xd400_0001, // svc #0
+                0x5400_0062, // b.cs +12 -> err label (+3 insns)
+                0xd280_0000, // mov x0, #0  (wrong fallthrough)
+                0xd65f_03c0, // ret
+                // err:
+                0x9101_9000, // add x0, x0, #100 -> 109
+                0xd65f_03c0, // ret
+            ],
+        );
+        put_a64(
+            &mut text,
+            0x40,
+            &[
+                0xf100_003f, // cmp x1, #0 (C=1 on equal!)
+                0xd280_0288, // mov x8, #20 (FreeBSD SYS_getpid)
+                0xd400_0001, // svc #0      (success -> CF=0, x0=1000)
+                0x5400_0042, // b.cs +8 -> err label (+2 insns)
+                0xd65f_03c0, // ret (expected: 1000)
+                // err:
+                0xd280_0020, // mov x0, #1 (wrong!)
+                0xd65f_03c0, // ret
+            ],
+        );
+
+        let elf = build_minimal_elf64(183, 9, None, &text, &[]);
+        let obj = crate::model::Obj::parse("fbsd_arm64", &elf).expect("parse FreeBSD AArch64");
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("create machine");
+        assert_eq!(m.elf_os, ElfOs::FreeBsd);
+
+        let r1 = m.call(TEXT_VMA, &[Arg::Int(0), Arg::Int(0)]);
+        assert_eq!(r1.stop, None, "AArch64 failing syscall stopped: {r1:?}");
+        assert_eq!(r1.ret_int, 109, "b.cs after svc #0 should take error branch with EBADF+100");
+
+        let r2 = m.call(TEXT_VMA + 0x40, &[Arg::Int(0), Arg::Int(0)]);
+        assert_eq!(r2.stop, None, "AArch64 getpid syscall stopped: {r2:?}");
+        assert_eq!(r2.ret_int, 1000, "b.cs after successful svc #0 must not be taken");
+    }
+
+    #[test]
+    fn freebsd_i386_stack_arg_syscalls() {
+        const TEXT_VMA: u32 = 0x0804_9000;
+        const DATA_VMA: u32 = 0x0804_a000;
+        let mut data = vec![0u8; 64];
+        data[0..3].copy_from_slice(b"bsd");
+
+        // i386 FreeBSD stack-arg syscalls:
+        //   push 3; push DATA_VMA; push 1; push 0; mov eax, 4 (write); int 0x80
+        //   push 55; push 0; mov eax, 1 (exit); int 0x80
+        let mut text = Vec::new();
+        text.extend_from_slice(&[0x6a, 0x03]); // push 3
+        text.push(0x68);
+        text.extend_from_slice(&DATA_VMA.to_le_bytes()); // push DATA_VMA
+        text.extend_from_slice(&[0x6a, 0x01]); // push 1
+        text.extend_from_slice(&[0x6a, 0x00]); // push 0 (dummy retaddr)
+        text.extend_from_slice(&[0xb8, 0x04, 0x00, 0x00, 0x00]); // mov eax, 4 (SYS_write)
+        text.extend_from_slice(&[0xcd, 0x80]); // int 0x80
+        text.extend_from_slice(&[0x6a, 55]); // push 55
+        text.extend_from_slice(&[0x6a, 0x00]); // push 0
+        text.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (SYS_exit)
+        text.extend_from_slice(&[0xcd, 0x80]); // int 0x80
+
+        let elf = build_minimal_elf32_i386(9, &text, &data);
+        let obj = crate::model::Obj::parse("fbsd32", &elf).expect("parse FreeBSD i386");
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("create machine");
+        assert_eq!(m.elf_os, ElfOs::FreeBsd);
+
+        let res = m.start(TEXT_VMA as u64, &[0]);
+        assert_eq!(res.exit, Some(55), "FreeBSD i386 stack-arg syscalls failed: {res:?}");
+        assert_eq!(m.output, "bsd");
+    }
+
+    #[test]
+    fn openbsd_and_netbsd_note_detection_and_syscalls() {
+        use iced_x86::{Code, Instruction, Register};
+
+        const TEXT_VMA: u64 = 0x40_1000;
+        const DATA_VMA: u64 = 0x40_2000;
+
+        // --- OpenBSD (EI_OSABI=0 + .note.ident "OpenBSD") ---
+        let obsd_insns = [
+            // pledge (#108) -> 0
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 108u32).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::EDI, Register::EDI).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::ESI, Register::ESI).unwrap(),
+            Instruction::with(Code::Syscall),
+            // unveil (#114) -> 0
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 114u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            // getentropy (#7, DATA_VMA, 16) -> 0
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 7u32).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::RDI, DATA_VMA).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::ESI, 16u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            // __set_tcb (#329, 0x1234_5678), __get_tcb (#330) -> returns 0x1234_5678
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 329u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 0x1234_5678u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 330u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with(Code::Retnq),
+        ];
+        let obsd_text = encode_insns(TEXT_VMA, &obsd_insns);
+        let obsd_elf = build_minimal_elf64(62, 0, Some(b"OpenBSD"), &obsd_text, &[0u8; 64]);
+        let obsd_obj = crate::model::Obj::parse("openbsd64", &obsd_elf).expect("parse OpenBSD");
+        let obsd_ctx = super::super::context_with(&obsd_obj, Box::new(|_| None), Vec::new());
+        let mut om = Machine::with_libraries(&obsd_obj, &obsd_ctx, Vec::new()).expect("machine");
+        assert_eq!(om.elf_os, ElfOs::OpenBsd);
+        let ores = om.call(TEXT_VMA, &[]);
+        assert_eq!(ores.stop, None, "OpenBSD syscalls failed: {ores:?}");
+        assert_eq!(ores.ret_int, 0x1234_5678);
+        let ent = om.read(DATA_VMA, 16).unwrap();
+        assert!(ent.iter().any(|&b| b != 0), "getentropy should fill non-zero bytes");
+
+        // --- NetBSD (EI_OSABI=0 + .note.ident "NetBSD") ---
+        let nbsd_insns = [
+            // _lwp_setprivate (#317, 0x2222_3333)
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 317u32).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::EDI, 0x2222_3333u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            // getrandom (#91, DATA_VMA, 16, 0)
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 91u32).unwrap(),
+            Instruction::with2(Code::Mov_r64_imm64, Register::RDI, DATA_VMA).unwrap(),
+            Instruction::with2(Code::Mov_r32_imm32, Register::ESI, 16u32).unwrap(),
+            Instruction::with2(Code::Xor_r32_rm32, Register::EDX, Register::EDX).unwrap(),
+            Instruction::with(Code::Syscall),
+            // _lwp_getprivate (#316) -> 0x2222_3333
+            Instruction::with2(Code::Mov_r32_imm32, Register::EAX, 316u32).unwrap(),
+            Instruction::with(Code::Syscall),
+            Instruction::with(Code::Retnq),
+        ];
+        let nbsd_text = encode_insns(TEXT_VMA, &nbsd_insns);
+        let nbsd_elf = build_minimal_elf64(62, 0, Some(b"NetBSD"), &nbsd_text, &[0u8; 64]);
+        let nbsd_obj = crate::model::Obj::parse("netbsd64", &nbsd_elf).expect("parse NetBSD");
+        let nbsd_ctx = super::super::context_with(&nbsd_obj, Box::new(|_| None), Vec::new());
+        let mut nm = Machine::with_libraries(&nbsd_obj, &nbsd_ctx, Vec::new()).expect("machine");
+        assert_eq!(nm.elf_os, ElfOs::NetBsd);
+        let nres = nm.call(TEXT_VMA, &[]);
+        assert_eq!(nres.stop, None, "NetBSD syscalls failed: {nres:?}");
+        assert_eq!(nres.ret_int, 0x2222_3333);
+        let rnd = nm.read(DATA_VMA, 16).unwrap();
+        assert!(rnd.iter().any(|&b| b != 0), "NetBSD getrandom should fill non-zero bytes");
+    }
+
+    #[test]
+    fn bsd_libc_stubs_sysconf_uname_errno_and_string_helpers() {
+        let elf = build_minimal_elf64(62, 9, None, &[0xc3], &[0u8; 64]);
+        let obj = crate::model::Obj::parse("fbsd_libc", &elf).expect("parse FreeBSD ELF64");
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("machine");
+
+        // sysconf(_SC_PAGESIZE = 47 on FreeBSD) -> 4096
+        let t_sysconf = m.thunk("sysconf");
+        assert_eq!(m.call(t_sysconf, &[Arg::Int(47)]).ret_int, 4096);
+        assert_eq!(m.call(t_sysconf, &[Arg::Int(58)]).ret_int, 1);
+
+        // uname(buf) -> FreeBSD 5x256 layout: sysname @ +0, machine @ +1024
+        let uname_buf = m.alloc(1280).unwrap();
+        let t_uname = m.thunk("uname");
+        assert_eq!(m.call(t_uname, &[Arg::Int(uname_buf as i64)]).ret_int, 0);
+        assert_eq!(&m.read(uname_buf, 8).unwrap(), b"FreeBSD\0");
+        assert_eq!(&m.read(uname_buf + 1024, 6).unwrap(), b"amd64\0");
+
+        // strlcpy + strlcat
+        let dst = m.alloc(16).unwrap();
+        let src1 = m.alloc(16).unwrap();
+        let src2 = m.alloc(16).unwrap();
+        m.write(src1, b"Free\0").unwrap();
+        m.write(src2, b"BSD!\0").unwrap();
+        let t_strlcpy = m.thunk("strlcpy");
+        let t_strlcat = m.thunk("strlcat");
+        assert_eq!(m.call(t_strlcpy, &[Arg::Int(dst as i64), Arg::Int(src1 as i64), Arg::Int(16)]).ret_int, 4);
+        assert_eq!(m.call(t_strlcat, &[Arg::Int(dst as i64), Arg::Int(src2 as i64), Arg::Int(16)]).ret_int, 8);
+        assert_eq!(&m.read(dst, 9).unwrap(), b"FreeBSD!\0");
+
+        // explicit_bzero + timingsafe_memcmp + arc4random_uniform + __error
+        let t_bzero = m.thunk("explicit_bzero");
+        m.call(t_bzero, &[Arg::Int(dst as i64), Arg::Int(9)]);
+        assert_eq!(m.read(dst, 9).unwrap(), vec![0u8; 9]);
+
+        let t_ts = m.thunk("timingsafe_memcmp");
+        assert_eq!(m.call(t_ts, &[Arg::Int(src1 as i64), Arg::Int(src1 as i64), Arg::Int(4)]).ret_int, 0);
+        assert_ne!(m.call(t_ts, &[Arg::Int(src1 as i64), Arg::Int(src2 as i64), Arg::Int(4)]).ret_int, 0);
+
+        let t_rand = m.thunk("arc4random_uniform");
+        assert!(m.call(t_rand, &[Arg::Int(50)]).ret_int < 50);
+
+        let t_err = m.thunk("__error");
+        let eptr = m.call(t_err, &[]).ret_int;
+        assert_ne!(eptr, 0);
+        assert_eq!(m.read_uint(eptr, 4).unwrap(), 0);
+
+        // strcasecmp / strncasecmp + sysctlbyname("hw.pagesizes" / "kern.usrstack") + __tls_get_addr
+        let t_sc = m.thunk("strcasecmp");
+        let t_snc = m.thunk("strncasecmp");
+        let s_lo = m.alloc(16).unwrap();
+        let s_hi = m.alloc(16).unwrap();
+        m.write(s_lo, b"freebsd\0").unwrap();
+        m.write(s_hi, b"FREEBSD!\0").unwrap();
+        assert_eq!(m.call(t_snc, &[Arg::Int(s_lo as i64), Arg::Int(s_hi as i64), Arg::Int(7)]).ret_int, 0);
+        assert_ne!(m.call(t_sc, &[Arg::Int(s_lo as i64), Arg::Int(s_hi as i64)]).ret_int, 0);
+
+        let t_sbn = m.thunk("sysctlbyname");
+        let name_ps = m.alloc(32).unwrap();
+        let old_buf = m.alloc(32).unwrap();
+        let old_len = m.alloc(8).unwrap();
+        m.write(name_ps, b"hw.pagesizes\0").unwrap();
+        m.write_uint(old_len, 16, 8).unwrap();
+        assert_eq!(
+            m.call(t_sbn, &[Arg::Int(name_ps as i64), Arg::Int(old_buf as i64), Arg::Int(old_len as i64), Arg::Int(0), Arg::Int(0)]).ret_int,
+            0
+        );
+        assert_eq!(m.read_uint(old_buf, 8).unwrap(), 4096);
+
+        let t_tls = m.thunk("__tls_get_addr");
+        let ti = m.alloc(16).unwrap();
+        m.write_uint(ti, 1, 8).unwrap();
+        m.write_uint(ti + 8, 0x20, 8).unwrap();
+        let tls_a = m.call(t_tls, &[Arg::Int(ti as i64)]).ret_int;
+        let tls_b = m.call(t_tls, &[Arg::Int(ti as i64)]).ret_int;
+        assert_ne!(tls_a, 0);
+        assert_eq!(tls_a, tls_b);
+    }
+
+    #[test]
+    fn x86_64_wrfsbase_and_rdfsbase_update_fs_base() {
+        // wrfsbase rdi (f3 48 0f ae d7); rdfsbase rax (f3 48 0f ae c0); ret (c3)
+        let text: &[u8] = &[
+            0xf3, 0x48, 0x0f, 0xae, 0xd7, // wrfsbase rdi
+            0xf3, 0x48, 0x0f, 0xae, 0xc0, // rdfsbase rax
+            0xc3,                         // ret
+        ];
+        let elf = build_minimal_elf64(62, 9, None, text, &[0u8; 16]);
+        let obj = crate::model::Obj::parse("fsgsbase", &elf).expect("parse ELF");
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("machine");
+        let r = m.call(0x40_1000, &[Arg::Int(0x1234_5678_9abc)]);
+        assert_eq!(r.stop, None, "FSGSBASE failed: {r:?}");
+        assert_eq!(r.ret_int, 0x1234_5678_9abc);
+        assert_eq!(m.fs_base, 0x1234_5678_9abc);
+    }
+
+    #[test]
+    fn riscv64_emulates_rvc_m_a_d_and_linux_syscalls() {
+        let mut text = Vec::new();
+        // Function 1 at 0x40_1000: sum_rvc(int n) -> 1+2+...+n using RVC
+        //   c.mv a1, a0     (0x85aa)
+        //   c.li a0, 0      (0x4501)
+        // loop (0x40_1004):
+        //   c.beqz a1, +8   (0xc581 -> 0x40_100c)
+        //   c.add a0, a1    (0x952e)
+        //   c.addi a1, -1   (0x15fd)
+        //   c.j -6          (0xbfed -> 0x40_1004)
+        // done (0x40_100c):
+        //   c.ret           (0x8082)
+        text.extend_from_slice(&0x85aau16.to_le_bytes());
+        text.extend_from_slice(&0x4501u16.to_le_bytes());
+        text.extend_from_slice(&0xc581u16.to_le_bytes());
+        text.extend_from_slice(&0x952eu16.to_le_bytes());
+        text.extend_from_slice(&0x15fdu16.to_le_bytes());
+        text.extend_from_slice(&0xbfedu16.to_le_bytes());
+        text.extend_from_slice(&0x8082u16.to_le_bytes());
+        while text.len() < 0x20 {
+            text.extend_from_slice(&0x0001u16.to_le_bytes());
+        }
+
+        // Function 2 at 0x40_1020: amoadd.w a0, a1, (a0); c.ret
+        //   amoadd.w rd=a0(10), rs2=a1(11), (rs1=a0(10)):
+        //   funct5=0, aq=0, rl=0, rs2=11, rs1=10, funct3=2, rd=10, op=0x2f
+        let amoadd_w: u32 = (11 << 20) | (10 << 15) | (2 << 12) | (10 << 7) | 0x2f;
+        text.extend_from_slice(&amoadd_w.to_le_bytes());
+        text.extend_from_slice(&0x8082u16.to_le_bytes());
+        while text.len() < 0x30 {
+            text.extend_from_slice(&0x0001u16.to_le_bytes());
+        }
+
+        // Function 3 at 0x40_1030: fmul.d fa0, fa0, fa1; fadd.d fa0, fa0, fa1; c.ret
+        let fmul_d: u32 = (0x09 << 25) | (11 << 20) | (10 << 15) | (7 << 12) | (10 << 7) | 0x53;
+        let fadd_d: u32 = (0x01 << 25) | (11 << 20) | (10 << 15) | (7 << 12) | (10 << 7) | 0x53;
+        text.extend_from_slice(&fmul_d.to_le_bytes());
+        text.extend_from_slice(&fadd_d.to_le_bytes());
+        text.extend_from_slice(&0x8082u16.to_le_bytes());
+        while text.len() < 0x40 {
+            text.extend_from_slice(&0x0001u16.to_le_bytes());
+        }
+
+        // Function 4 at 0x40_1040: div a2, a0, a1; rem a3, a0, a1; add a0, a2, a3; c.ret
+        //   When a1 == 0: div -> -1, rem -> a0, sum -> a0 - 1.
+        let div_ins: u32 = (1 << 25) | (11 << 20) | (10 << 15) | (4 << 12) | (12 << 7) | 0x33;
+        let rem_ins: u32 = (1 << 25) | (11 << 20) | (10 << 15) | (6 << 12) | (13 << 7) | 0x33;
+        let add_ins: u32 = (13 << 20) | (12 << 15) | (10 << 7) | 0x33;
+        text.extend_from_slice(&div_ins.to_le_bytes());
+        text.extend_from_slice(&rem_ins.to_le_bytes());
+        text.extend_from_slice(&add_ins.to_le_bytes());
+        text.extend_from_slice(&0x8082u16.to_le_bytes());
+        while text.len() < 0x60 {
+            text.extend_from_slice(&0x0001u16.to_le_bytes());
+        }
+
+        // Function 5 at 0x40_1060: Linux write(1, a0, 6) + exit_group(42)
+        //   mv a1, a0        (0x85aa)
+        //   li a0, 1         (0x4505)
+        //   li a2, 6         (0x4619)
+        //   addi a7, zero, 64 (0x0400_0893)
+        //   ecall            (0x0000_0073)
+        //   addi a0, zero, 42 (0x02a0_0513)
+        //   addi a7, zero, 94 (0x05e0_0893)
+        //   ecall            (0x0000_0073)
+        text.extend_from_slice(&0x85aau16.to_le_bytes());
+        text.extend_from_slice(&0x4505u16.to_le_bytes());
+        text.extend_from_slice(&0x4619u16.to_le_bytes());
+        text.extend_from_slice(&0x0400_0893u32.to_le_bytes());
+        text.extend_from_slice(&0x0000_0073u32.to_le_bytes());
+        text.extend_from_slice(&0x02a0_0513u32.to_le_bytes());
+        text.extend_from_slice(&0x05e0_0893u32.to_le_bytes());
+        text.extend_from_slice(&0x0000_0073u32.to_le_bytes());
+
+        let elf = build_minimal_elf64(243, 0, None, &text, b"hi_rv\n\0\0\0\0\0\0\0\0\0\0");
+        let obj = crate::model::Obj::parse("rv64_emu", &elf).expect("parse rv64 ELF");
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("machine");
+
+        let r1 = m.call(0x40_1000, &[Arg::Int(10)]);
+        assert_eq!(r1.stop, None, "sum_rvc failed: {r1:?}");
+        assert_eq!(r1.ret_int, 55);
+
+        let slot = m.alloc(8).unwrap();
+        m.write_uint(slot, 100, 4).unwrap();
+        let r2 = m.call(0x40_1020, &[Arg::Int(slot as i64), Arg::Int(23)]);
+        assert_eq!(r2.stop, None, "amoadd.w failed: {r2:?}");
+        assert_eq!(r2.ret_int, 100, "amoadd.w must return pre-store value");
+        assert_eq!(m.read_uint(slot, 4).unwrap(), 123);
+
+        let r3 = m.call(0x40_1030, &[Arg::Double(3.5), Arg::Double(2.0)]);
+        assert_eq!(r3.stop, None, "fadd/fmul failed: {r3:?}");
+        assert_eq!(r3.ret_float, Some(9.0));
+
+        let r4 = m.call(0x40_1040, &[Arg::Int(50), Arg::Int(0)]);
+        assert_eq!(r4.stop, None, "div/rem by zero must not trap: {r4:?}");
+        assert_eq!(r4.ret_int, 49);
+
+        let msg = m.alloc(16).unwrap();
+        m.write(msg, b"hi_rv\n").unwrap();
+        let r5 = m.call(0x40_1060, &[Arg::Int(msg as i64)]);
+        assert_eq!(r5.stop, None, "syscalls failed: {r5:?}");
+        assert_eq!(r5.exit, Some(42));
+        assert_eq!(m.output, "hi_rv\n");
+
+        // State/register inspection and set_named
+        assert!(m.set_named("a3", 0xdeadbeef));
+        assert!(!m.set_named("zero", 99));
+        let st = m.state(0x40_1000);
+        assert!(st["flags"].is_null());
+        assert_eq!(st["registers"][0]["name"], "zero");
+        assert_eq!(st["registers"][13]["value"], 0xdeadbeefu64);
+    }
+
+    #[test]
+    fn riscv32_emulates_args_floats_and_64bit_return() {
+        // Minimal 32-bit EM_RISCV ELF with two functions:
+        // 0x40_1000: add a0, a0, a1; addi a1, a1, 1; c.ret  (returns 64-bit pair a0:a1)
+        // 0x40_1010: fadd.s fa0, fa0, fa1; c.ret
+        let mut text = Vec::new();
+        let add_ins: u32 = (11 << 20) | (10 << 15) | (10 << 7) | 0x33;
+        let addi_ins: u32 = (1 << 20) | (11 << 15) | (11 << 7) | 0x13;
+        text.extend_from_slice(&add_ins.to_le_bytes());
+        text.extend_from_slice(&addi_ins.to_le_bytes());
+        text.extend_from_slice(&0x8082u16.to_le_bytes());
+        while text.len() < 0x10 {
+            text.extend_from_slice(&0x0001u16.to_le_bytes());
+        }
+        let fadd_s: u32 = (11 << 20) | (10 << 15) | (7 << 12) | (10 << 7) | 0x53;
+        text.extend_from_slice(&fadd_s.to_le_bytes());
+        text.extend_from_slice(&0x8082u16.to_le_bytes());
+
+        let shstrtab: &[u8] = b"\0.text\0.shstrtab\0";
+        let text_off = 52u32;
+        let shstr_off = (text_off + text.len() as u32 + 3) & !3;
+        let shdr_off = (shstr_off + shstrtab.len() as u32 + 3) & !3;
+        let mut elf = vec![0u8; shdr_off as usize + 3 * 40];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..28].copy_from_slice(&0x40_1000u32.to_le_bytes());
+        elf[32..36].copy_from_slice(&shdr_off.to_le_bytes());
+        elf[36..40].copy_from_slice(&5u32.to_le_bytes()); // RVC | double-float ABI
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        elf[48..50].copy_from_slice(&3u16.to_le_bytes());
+        elf[50..52].copy_from_slice(&2u16.to_le_bytes());
+        elf[text_off as usize..text_off as usize + text.len()].copy_from_slice(&text);
+        elf[shstr_off as usize..shstr_off as usize + shstrtab.len()].copy_from_slice(shstrtab);
+        let s1 = shdr_off as usize + 40;
+        elf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 8..s1 + 12].copy_from_slice(&6u32.to_le_bytes());
+        elf[s1 + 12..s1 + 16].copy_from_slice(&0x40_1000u32.to_le_bytes());
+        elf[s1 + 16..s1 + 20].copy_from_slice(&text_off.to_le_bytes());
+        elf[s1 + 20..s1 + 24].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        elf[s1 + 32..s1 + 36].copy_from_slice(&2u32.to_le_bytes());
+        let s2 = shdr_off as usize + 80;
+        elf[s2..s2 + 4].copy_from_slice(&7u32.to_le_bytes());
+        elf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        elf[s2 + 16..s2 + 20].copy_from_slice(&shstr_off.to_le_bytes());
+        elf[s2 + 20..s2 + 24].copy_from_slice(&(shstrtab.len() as u32).to_le_bytes());
+        elf[s2 + 32..s2 + 36].copy_from_slice(&1u32.to_le_bytes());
+
+        let obj = crate::model::Obj::parse("rv32_emu", &elf).expect("parse rv32 ELF");
+        let ctx = super::super::context_with(&obj, Box::new(|_| None), Vec::new());
+        let mut m = Machine::with_libraries(&obj, &ctx, Vec::new()).expect("machine");
+
+        let r1 = m.call(0x40_1000, &[Arg::Int(10), Arg::Int(20)]);
+        assert_eq!(r1.stop, None, "rv32 int failed: {r1:?}");
+        assert_eq!(r1.ret_int, 30);
+        assert_eq!(r1.ret_hi, Some(21));
+
+        let r2 = m.call(0x40_1010, &[Arg::Float(1.25), Arg::Float(2.5)]);
+        assert_eq!(r2.stop, None, "rv32 float failed: {r2:?}");
+        assert_eq!(r2.ret_float, Some(3.75));
+    }
+
+    #[test]
+    fn riscv_emulates_hazard3_and_xthead_vendor_extensions() {
+        // RV32 raw binary with Hazard3 `h3.bextmi` + `h3.bextm`:
+        // 0x1000: h3.bextmi a0, a0, 8, 5  -> (a0 >> 8) & 0x1f; c.ret
+        // 0x1008: h3.bextm  a0, a0, a1, 4 -> (a0 >> a1) & 0xf; c.ret
+        let mut h3_code = Vec::new();
+        let bextmi: u32 = (4 << 26) | (8 << 20) | (10 << 15) | (4 << 12) | (10 << 7) | 0x0b;
+        let bextm: u32 = (3 << 26) | (11 << 20) | (10 << 15) | (10 << 7) | 0x0b;
+        h3_code.extend_from_slice(&bextmi.to_le_bytes());
+        h3_code.extend_from_slice(&0x8082u16.to_le_bytes());
+        h3_code.extend_from_slice(&0x0001u16.to_le_bytes());
+        h3_code.extend_from_slice(&bextm.to_le_bytes());
+        h3_code.extend_from_slice(&0x8082u16.to_le_bytes());
+
+        let mut h3_obj = crate::model::Obj::raw_binary(
+            "h3_raw",
+            &h3_code,
+            crate::model::Arch::RiscV32,
+            "riscv:rv32",
+            0x1000,
+        );
+        h3_obj.sections[0].code = true;
+        h3_obj.apply_riscv_ext_options(&["xh3bextm".into()]);
+        let h3_ctx = super::super::context_with(&h3_obj, Box::new(|_| None), Vec::new());
+        let mut h3_m = Machine::with_libraries(&h3_obj, &h3_ctx, Vec::new()).expect("h3 machine");
+        let r1 = h3_m.call(0x1000, &[Arg::Int(0x1234_5678)]);
+        assert_eq!(r1.stop, None, "{r1:?}");
+        assert_eq!(r1.ret_int, (0x1234_5678u64 >> 8) & 0x1f);
+        let r2 = h3_m.call(0x1008, &[Arg::Int(0xdead_beef), Arg::Int(12)]);
+        assert_eq!(r2.stop, None, "{r2:?}");
+        assert_eq!(r2.ret_int, (0xdead_beefu64 >> 12) & 0xf);
+
+        // RV64 raw binary with T-Head `th.addsl`, `th.extu`, `th.ext`, `th.mveqz`, `th.mula`:
+        // 0x2000: th.addsl a0, a0, a1, 3 -> a0 + (a1 << 3); th.extu a0, a0, 11, 4; ret
+        // 0x2010: th.mveqz a0, a1, a2    -> (a2 == 0) ? a1 : a0; ret
+        // 0x2018: th.mula  a0, a1, a2    -> a0 + a1 * a2; ret
+        let mut th_code = Vec::new();
+        let th_addsl: u32 = (3 << 25) | (11 << 20) | (10 << 15) | (1 << 12) | (10 << 7) | 0x0b;
+        let th_extu: u32 = (11 << 26) | (4 << 20) | (10 << 15) | (3 << 12) | (10 << 7) | 0x0b;
+        let th_mveqz: u32 = (0x20 << 25) | (12 << 20) | (11 << 15) | (1 << 12) | (10 << 7) | 0x0b;
+        let th_mula: u32 = (0x10 << 25) | (12 << 20) | (11 << 15) | (1 << 12) | (10 << 7) | 0x0b;
+        th_code.extend_from_slice(&th_addsl.to_le_bytes());
+        th_code.extend_from_slice(&th_extu.to_le_bytes());
+        th_code.extend_from_slice(&0x8082u16.to_le_bytes());
+        while th_code.len() < 0x10 {
+            th_code.extend_from_slice(&0x0001u16.to_le_bytes());
+        }
+        th_code.extend_from_slice(&th_mveqz.to_le_bytes());
+        th_code.extend_from_slice(&0x8082u16.to_le_bytes());
+        th_code.extend_from_slice(&0x0001u16.to_le_bytes());
+        th_code.extend_from_slice(&th_mula.to_le_bytes());
+        th_code.extend_from_slice(&0x8082u16.to_le_bytes());
+
+        let mut th_obj = crate::model::Obj::raw_binary(
+            "th_raw",
+            &th_code,
+            crate::model::Arch::RiscV64,
+            "riscv:rv64",
+            0x2000,
+        );
+        th_obj.sections[0].code = true;
+        th_obj.apply_riscv_ext_options(&["xthead".into()]);
+        let th_ctx = super::super::context_with(&th_obj, Box::new(|_| None), Vec::new());
+        let mut th_m = Machine::with_libraries(&th_obj, &th_ctx, Vec::new()).expect("th machine");
+
+        let t1 = th_m.call(0x2000, &[Arg::Int(0x120), Arg::Int(0x45)]);
+        assert_eq!(t1.stop, None, "{t1:?}");
+        assert_eq!(t1.ret_int, ((0x120u64 + (0x45u64 << 3)) >> 4) & 0xff);
+
+        let t2 = th_m.call(0x2010, &[Arg::Int(111), Arg::Int(222), Arg::Int(0)]);
+        assert_eq!(t2.stop, None, "{t2:?}");
+        assert_eq!(t2.ret_int, 222);
+
+        let t3 = th_m.call(0x2010, &[Arg::Int(111), Arg::Int(222), Arg::Int(1)]);
+        assert_eq!(t3.stop, None, "{t3:?}");
+        assert_eq!(t3.ret_int, 111);
+
+        let t4 = th_m.call(0x2018, &[Arg::Int(10), Arg::Int(6), Arg::Int(7)]);
+        assert_eq!(t4.stop, None, "{t4:?}");
+        assert_eq!(t4.ret_int, 52);
     }
 }

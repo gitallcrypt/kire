@@ -722,8 +722,9 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                         .is_some_and(|x| x.name.as_deref() == Some("this")),
                 );
                 // `this` may be listed with them.
-                if skip == 1 && names.first().is_some_and(|n| n == "this") {
-                    names.remove(0);
+                // (Twice, in a constructor with virtual bases, 1091.)
+                if skip == 1 {
+                    names.retain(|n| n != "this");
                 }
                 if names.len() >= p.params.len() - skip {
                     // (Each once: MSVC names every unnamed parameter
@@ -738,7 +739,9 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                         unique_names(names)
                     };
                     for (q, n) in p.params.iter_mut().skip(skip).zip(names) {
-                        q.name = Some(n);
+                        if q.name.as_deref() != Some("initVBases") {
+                            q.name = Some(n);
+                        }
                     }
                 }
                 out.push((a, p));
@@ -793,11 +796,11 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                     };
                 }
                 Ok(pdb2::SymbolData::Local(l)) if cur.is_some() && l.flags.isparam => {
-                    local_params.push(l.name.to_string().into_owned());
+                    local_params.push(given_name(&l.name.to_string()));
                     pending = None;
                 }
                 Ok(pdb2::SymbolData::Local(l)) if cur.is_some() => {
-                    pending = Some((l.name.to_string().into_owned(), l.type_index));
+                    pending = Some((given_name(&l.name.to_string()), l.type_index));
                 }
                 Ok(
                     pdb2::SymbolData::DefRangeFramePointerRelative(
@@ -828,7 +831,7 @@ pub fn protos(path: &Path, base: u64, ptr: u32) -> Vec<(u64, Proto)> {
                     }
                 }
                 Ok(pdb2::SymbolData::RegisterRelative(r)) if cur.is_some() => {
-                    let name = r.name.to_string().into_owned();
+                    let name = given_name(&r.name.to_string());
                     // CV_REG_ESP, CV_AMD64_RSP; CV_REG_EBP.
                     let b = match (ptr, r.register.0) {
                         (4, 21) | (8, 335) => Some(Base::Sp),
@@ -1143,6 +1146,25 @@ impl Cx<'_, '_> {
                 p.ret_struct = true;
             }
         }
+        // A constructor of a class with virtual bases takes one argument
+        // more, which no type says: whether it is to make those too (a
+        // whole object's, not a base's). `basic_stringstream(&output, 1)`
+        // had been given none, and read what was there. Change 1091,
+        // `KIRE_VBASES_FLAG_UNSAID`.
+        if let (Some(_), Some(TypeData::MemberFunction(f))) = (this, self.parse(ty))
+            && f.attributes.is_constructor_with_virtual_bases()
+            && !p.variadic
+            && !crate::switches::on("KIRE_VBASES_FLAG_UNSAID")
+        {
+            p.params.push(ProtoParam {
+                name: Some("initVBases".into()),
+                ty: crate::decompile::proto::base_type("int", ptr),
+                ..Default::default()
+            });
+            if !p.param_parts.is_empty() {
+                p.param_parts.push(Vec::new());
+            }
+        }
         Some(p)
     }
 
@@ -1439,6 +1461,17 @@ fn data_typed(path: &Path, base: u64, ptr: u32) -> Vec<(u64, u64, String, Option
     v
 }
 
+/// A parameter's or local's name as the source has it: MSVC gives an
+/// unnamed one of a parameter pack, or of a range `for`'s, signs no C name
+/// has, `<_Vals_0>`, `<begin>$L0`. Change 1087, `KIRE_PDB_SIGNS_KEPT`.
+fn given_name(n: &str) -> String {
+    if !n.starts_with(['<', '$']) || crate::switches::on("KIRE_PDB_SIGNS_KEPT") {
+        return n.to_string();
+    }
+    let x: String = n.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    if x.is_empty() || x.starts_with(|c: char| c.is_ascii_digit()) { n.to_string() } else { x }
+}
+
 /// A data public's name as C would write it: `??_8Bird@zoo@@7B@` (const
 /// zoo::Bird::`vbtable') is `zoo::Bird::vbtable`; `??_7Dog@zoo@@6BNamed@1@@`
 /// is `zoo::Dog::vftable_for_Named`. Strings (`??_C@`), import slots and
@@ -1460,6 +1493,10 @@ pub(crate) fn public_data_name(n: &str) -> Option<String> {
                 .strip_prefix("{for `")
                 .map(|f| f.trim_end_matches('}').trim_end_matches('\''))
                 .unwrap_or("");
+            // (A template's without its arguments: `basic_istream`, not the
+            // `char_traits<char> >` at the end of them, which is no C.
+            // Change 1087.)
+            let base = base.split('<').next().unwrap_or(base);
             let short = base.rsplit("::").next().unwrap_or(base);
             return Some(
                 if short.is_empty() || short.contains(['`', '\'', '{', '}']) {
@@ -1517,6 +1554,16 @@ mod tests {
     use super::public_data_name;
 
     #[test]
+    fn names_the_source_does_not_give() {
+        // (A parameter pack's and a range `for`'s. Change 1087.)
+        let n = super::given_name;
+        assert_eq!(n("<_Vals_0>"), "_Vals_0");
+        assert_eq!(n("<begin>$L0"), "beginL0");
+        assert_eq!(n("$initVBases"), "initVBases");
+        assert_eq!(n("count"), "count");
+    }
+
+    #[test]
     fn unnamed_parameters_named_once_each() {
         // (MSVC's `__formal` for each unnamed parameter: one parameter
         // twice in C. Change 927.)
@@ -1541,6 +1588,10 @@ mod tests {
         assert_eq!(
             public_data_name("??_7Dog@zoo@@6B@").as_deref(),
             Some("zoo::Dog::vftable")
+        );
+        assert_eq!(
+            public_data_name("??_8?$basic_iostream@DU?$char_traits@D@std@@@std@@7B?$basic_istream@DU?$char_traits@D@std@@@1@@").as_deref(),
+            Some("std::basic_iostream<char, struct std::char_traits<char> >::vbtable_for_basic_istream")
         );
         assert_eq!(public_data_name("?sink@@3HC").as_deref(), Some("sink"));
         assert_eq!(public_data_name("??_C@_03ABC@dog@").as_deref(), None);

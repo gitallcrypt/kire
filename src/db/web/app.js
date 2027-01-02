@@ -174,7 +174,7 @@ function size(n) {
 }
 const hex = (a) => (a == null ? "" : "0x" + a);
 const plural = (n, one, many) => `${num(n)} ${n === 1 ? one : (many || one + "s")}`;
-const kindName = (k) => ({ executable: "program", "shared-library": "library", object: "object file", core: "core dump" }[k] || k);
+const kindName = (k) => ({ executable: "program", "shared-library": "library", object: "object file", core: "core dump", dex: "Dalvik DEX" }[k] || k);
 const baseName = (p) => String(p).split(/[\\/]/).pop();
 const enc = encodeURIComponent;
 
@@ -371,7 +371,9 @@ const menuBtn = document.getElementById("menu");
 function jarNameFromPath(path) {
   if (!path) return null;
   for (const seg of path.replace(/\\/g, "/").split("/")) {
-    if (seg.endsWith(".jar.extracted")) return seg.slice(0, -".extracted".length);
+    if (seg.endsWith(".jar.extracted") || seg.endsWith(".apk.extracted")) {
+      return seg.slice(0, -".extracted".length);
+    }
   }
   return null;
 }
@@ -379,9 +381,13 @@ function jarNameFromPath(path) {
 function jarPackageFromPath(path) {
   if (!path) return [];
   const segs = path.replace(/\\/g, "/").split("/");
-  const idx = segs.findIndex((s) => s.endsWith(".jar.extracted"));
+  const idx = segs.findIndex((s) => s.endsWith(".jar.extracted") || s.endsWith(".apk.extracted"));
   if (idx < 0 || idx + 2 >= segs.length) return [];
   return segs.slice(idx + 1, segs.length - 1).filter(Boolean);
+}
+
+function isApkName(name) {
+  return Boolean(name && /\.apk$/i.test(name));
 }
 
 const sideOpen = new Map();
@@ -429,7 +435,10 @@ function renderSidebar() {
     const missing = b.deps - b.deps_linked;
     const note = missing > 0
       ? h("span", { class: "bin-note missing", title: `${missing} of its libraries are not in the project` }, `${missing} missing`)
-      : h("span", { class: "bin-note" }, b.format === "jvm-class" ? "class" : kindName(b.kind));
+      : h("span", { class: "bin-note" },
+          b.format === "jvm-class" ? "class"
+            : String(b.format || "").startsWith("dalvik-dex") ? "dex"
+            : kindName(b.kind));
     return h("li", {}, h("a", { href: `#/b/${b.id}`, "data-id": b.id, title: b.path },
       h("span", { class: "bin-name" }, b.name), note));
   };
@@ -474,7 +483,7 @@ function renderSidebar() {
   for (const [jar, items] of byJar) {
     const dl = h("a", {
       href: `/api/export-java?jar=${enc(jar)}`,
-      download: `${jar.replace(/\.jar$/i, "")}-src.zip`,
+      download: `${jar.replace(/\.(jar|apk)$/i, "")}-src.zip`,
       class: "bin-note",
       title: `Download all decompiled Java sources from ${jar} as a .zip`,
     }, "↓ .zip");
@@ -578,7 +587,15 @@ async function renderOverview(page) {
 function drawGraph(g) {
   const W = 210, H = 40, GAPX = 76, GAPY = 10, PAD = 20, TOP = 40;
   const nodes = new Map();
-  for (const n of g.nodes) nodes.set("b" + n.id, { key: "b" + n.id, id: n.id, name: n.name, kind: n.kind, root: !!n.explicit, missing: false });
+  const binMeta = new Map((state.binaries || []).map((b) => [b.id, b]));
+  for (const n of g.nodes) {
+    const m = binMeta.get(n.id);
+    nodes.set("b" + n.id, {
+      key: "b" + n.id, id: n.id, name: n.name, kind: n.kind,
+      path: m ? m.path : "", format: m ? m.format : "",
+      root: !!n.explicit, missing: false,
+    });
+  }
   const edges = [];
   const seen = new Set();
   for (const e of g.edges) {
@@ -666,7 +683,11 @@ function drawGraph(g) {
     const { x, y } = xy(k);
     const maxChars = 27;
     const label = n.name.length > maxChars ? n.name.slice(0, maxChars - 1) + "…" : n.name;
-    const sub = n.missing ? "not found" : kindName(n.kind);
+    const apkSub = !n.missing && n.path ? jarPackageFromPath(n.path).join("/") : "";
+    const baseSub = n.missing ? "not found"
+      : String(n.format || "").startsWith("dalvik-dex") ? "dex"
+      : kindName(n.kind);
+    const sub = apkSub && /^lib\//.test(apkSub) ? `${baseSub} · ${apkSub.slice(4)}` : baseSub;
     const g2 = s("g", {
       class: "node" + (n.root ? " root" : "") + (n.missing ? " missing" : ""),
       transform: `translate(${x},${y})`, tabindex: 0, role: "link",
@@ -722,11 +743,13 @@ async function renderBinary(page, id, tab, params, seq) {
   const b = d.binary, c = d.counts;
   title(b.name);
   const facts = [];
-  if (b.format === "jvm-class") {
-    const jar = jarNameFromPath(b.path);
-    const pkg = jarPackageFromPath(b.path).join(".");
-    if (jar) facts.push(["JAR", jar]);
-    if (pkg) facts.push(["Package", pkg]);
+  const archive = jarNameFromPath(b.path);
+  const subParts = jarPackageFromPath(b.path);
+  if (archive) {
+    facts.push([isApkName(archive) ? "APK" : "JAR", archive]);
+    if (subParts.length) {
+      facts.push([isApkName(archive) ? "In APK" : "Package", isApkName(archive) ? subParts.join("/") : subParts.join(".")]);
+    }
   }
   facts.push(
     ["Kind", kindName(b.kind)], ["Format", b.format], ["Architecture", `${b.arch}, ${b.bits}-bit, ${b.endian}-endian`],
@@ -774,11 +797,11 @@ async function renderBinary(page, id, tab, params, seq) {
   }
   head.append(h("a", { class: "button quiet", href: `/api/binary/${id}/download`, download: b.name,
     title: "Download the raw binary file (from the copy kept in the project, or from disk)" }, "Download binary"));
-  // Export source: Java `.zip` tree for JVM classes, or compilable C for native binaries.
-  if (b.format === "jvm-class") {
+  // Export source: Java `.zip` tree for JVM classes & Dalvik DEX, or compilable C for native binaries.
+  if (b.format === "jvm-class" || String(b.format || "").startsWith("dalvik-dex")) {
     const jar = jarNameFromPath(b.path);
     const href = jar ? `/api/export-java?jar=${enc(jar)}` : "/api/export-java";
-    const fname = jar ? `${jar.replace(/\.jar$/i, "")}-src.zip` : "java-src.zip";
+    const fname = jar ? `${jar.replace(/\.(jar|apk)$/i, "")}-src.zip` : "java-src.zip";
     head.append(h("a", { class: "button quiet", href, download: fname,
       title: jar ? `Download all decompiled Java sources from ${jar} as a .zip` : "Download all decompiled Java sources in the project as a .zip" }, "Download Java (.zip)"));
   } else {
@@ -1619,8 +1642,16 @@ async function renderFunctions(page, params) {
 }
 
 function fnRefLink(f, here, call = false) {
-  const text = f.binary_id === here ? f.label : `${f.binary}!${f.label}`;
-  return h("a", { href: `#/f/${f.id}`, title: `${f.binary} at 0x${f.address}`, "data-call": call ? f.label : null }, text);
+  let binLabel = f.binary;
+  if (f.binary_id !== here && state.binaries) {
+    const dup = state.binaries.filter((b) => b.name === f.binary).length > 1;
+    if (dup) {
+      const meta = state.binaries.find((b) => b.id === f.binary_id);
+      if (meta && meta.arch) binLabel = `${f.binary} (${meta.arch})`;
+    }
+  }
+  const text = f.binary_id === here ? f.label : `${binLabel}!${f.label}`;
+  return h("a", { href: `#/f/${f.id}`, title: `${binLabel} at 0x${f.address}`, "data-call": call ? f.label : null }, text);
 }
 
 // What calls take: each `[data-call]` name in `root` gets its prototype
@@ -1674,7 +1705,7 @@ function sitesCell(g) {
 }
 
 function callsTable(calls, here) {
-  const groups = groupBy(calls, (c) => (c.function ? "f" + c.function.id : c.import ? "i" + c.import : "t" + c.target));
+  const groups = groupBy(calls, (c) => (c.function ? "f" + c.function.id : c.import ? ("i" + c.import + (c.remote ? ":" + c.remote.id : "")) : "t" + c.target));
   return table(["Calls", { label: "Times", num: true }, "Resolves to", "At"], groups.map((g) => {
     const c = g.first;
     const what = c.function ? fnRefLink(c.function, here)
@@ -1716,6 +1747,18 @@ function refsTable(refs, here, head) {
     sitesCell(g))));
 }
 
+function vcallsTable(vcalls, here, head) {
+  const groups = groupBy(vcalls, (v) => `${v.function.id}:${v.via || ""}`);
+  return table([head, { label: "Times", num: true }, "Via", "At"], groups.map((g) => {
+    const v = g.first;
+    return h("tr", {},
+      h("td", { class: "code" }, fnRefLink(v.function, here), g.tail ? [" ", h("span", { class: "tag" }, "tail call")] : null),
+      h("td", { class: "num" }, num(g.sites.length)),
+      h("td", { class: "code" }, v.via || h("span", { class: "note" }, "virtual")),
+      sitesCell(g));
+  }));
+}
+
 function syntaxPref(format) {
   let saved = null;
   try { saved = localStorage.getItem("rsobjdump-syntax"); } catch { /* storage unavailable */ }
@@ -1736,7 +1779,8 @@ async function renderFunction(page, fid, params, seq) {
   const h1 = h("h1", { class: "fn-name" }, f.demangled || f.label);
   const titleRow = h("div", { class: "title-row" }, h1);
   const fnJar = jarNameFromPath(f.path);
-  const fnPkg = jarPackageFromPath(f.path).join(".");
+  const fnSubParts = jarPackageFromPath(f.path);
+  const fnPkg = isApkName(fnJar) ? fnSubParts.join("/") : fnSubParts.join(".");
   const crumbParts = [];
   if (fnJar) crumbParts.push(fnJar, " › ");
   if (fnPkg) crumbParts.push(fnPkg, " › ");
@@ -1757,8 +1801,8 @@ async function renderFunction(page, fid, params, seq) {
   }
   const imp = importText(f.import_library, f.import_name);
   const facts = [];
-  if (fnJar) facts.push(["JAR", fnJar]);
-  if (fnPkg) facts.push(["Package", fnPkg]);
+  if (fnJar) facts.push([isApkName(fnJar) ? "APK" : "JAR", fnJar]);
+  if (fnPkg) facts.push([isApkName(fnJar) ? "In APK" : "Package", fnPkg]);
   facts.push(
     ["Address", "0x" + f.address], ["Size", f.size_known ? `${num(f.size)} bytes` : `About ${num(f.size)} bytes`],
     ["Section", f.section], ["Found by", sourceText(f.sources)],
@@ -1892,17 +1936,21 @@ async function renderFunction(page, fid, params, seq) {
   page.append(disasmBox);
   const ehBox = h("section", { class: "eh-box", hidden: true });
 
+  const vcalls = d.vcalls || [];
+  const vcallers = d.vcallers || [];
   const callTables = h("div", { class: "cols fn-cols" },
-    h("div", {}, h("h2", {}, `Calls (${num(d.calls_total)})`),
+    h("div", {}, h("h2", {}, `Calls (${num(d.calls_total)}${vcalls.length ? ` + ${num(vcalls.length)} virtual` : ""})`),
       partial(d.calls.length, d.calls_total),
-      d.calls.length ? callsTable(d.calls, f.binary_id) : h("p", { class: "note" }, imp ? "Import stubs only jump to the import." : "No calls found."),
+      d.calls.length ? callsTable(d.calls, f.binary_id) : (vcalls.length ? null : h("p", { class: "note" }, imp ? "Import stubs only jump to the import." : "No calls found.")),
+      vcalls.length ? [h("h3", {}, `Virtual / interface calls (${num(vcalls.length)})`), vcallsTable(vcalls, f.binary_id, "Calls")] : null,
       d.refs_from && d.refs_from.length ? [h("h3", {}, `Takes the address of (${num(d.refs_from.length)})`), refsTable(d.refs_from, f.binary_id, "Function")] : null),
-    h("div", {}, h("h2", {}, `Called by (${num(d.callers_total)})`),
+    h("div", {}, h("h2", {}, `Called by (${num(d.callers_total)}${vcallers.length ? ` + ${num(vcallers.length)} virtual` : ""})`),
       partial(d.callers.length, d.callers_total),
-      d.callers.length ? callersTable(d.callers, f.binary_id) : h("p", { class: "note" }, f.exported
-        ? "Nothing in the project calls it. It is exported, so programs outside the project may."
-        : d.refs_to && d.refs_to.length ? "No calls to it were found: it is called through a pointer (below)."
-        : "No calls to it were found. It may be called through a pointer."),
+      d.callers.length ? callersTable(d.callers, f.binary_id) : (vcallers.length ? null : h("p", { class: "note" }, f.exported
+        ? "Nothing in the project calls it directly. It is exported, so programs or the runtime outside the project may."
+        : d.refs_to && d.refs_to.length ? "No direct calls to it were found: it is called through a pointer (below)."
+        : "No direct calls to it were found. It may be called through a pointer or the runtime.")),
+      vcallers.length ? [h("h3", {}, `Called virtually by (${num(vcallers.length)})`), vcallsTable(vcallers, f.binary_id, "Called by")] : null,
       d.refs_to && d.refs_to.length ? [h("h3", {}, `Its address is taken by (${num(d.refs_to.length)})`), refsTable(d.refs_to, f.binary_id, "Function")] : null));
   page.append(callsSection(fid, f, params, callTables));
   page.append(ehBox);
@@ -3848,6 +3896,8 @@ function highlightC(text, links = null, vars = null, data = null) {
       ? h("a", { class: cls + " c-data", href: `#/b/${data.binary}/data?at=${a}`, title: `Show it in the data (0x${a})` }, t)
       : null;
   };
+  // A method called as the object's (links' `->name`: its id, whole name).
+  const method = (m) => links && /^\s*[(<]/.test(text.slice(m.index + m[0].length)) && links["->" + m[4].split(".").pop()];
   const re = /(\/\/.*$|\/\*.*?\*\/)|(L?"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|([A-Za-z_~][A-Za-z0-9_~.$@]*(?:::[A-Za-z_~][A-Za-z0-9_~.$@]*)*)/g;
   let last = 0;
   for (const m of text.matchAll(re)) {
@@ -3858,6 +3908,18 @@ function highlightC(text, links = null, vars = null, data = null) {
     else if (links && links[m[4]] != null) {
       const call = /^\s*\(/.test(text.slice(m.index + m[0].length));
       out.push(h("a", { class: "c-fn", href: `#/f/${links[m[4]]}`, title: "Go to this function", "data-call": call ? m[4] : null }, m[4]));
+    }
+    else if (method(m)) {
+      // (`x.size()`, `p->size()`: the method, by its own name; what is
+      // before it as it would be alone.)
+      const [id, full] = method(m);
+      const at = m[4].lastIndexOf(".") + 1;
+      if (at) {
+        const name = m[4].split(".")[0], v = vars && vars.get(name);
+        out.push(v ? h("span", { class: "c-var" + (v.given ? " given" : ""), "data-var": v.key, title: `${v.type ? v.type + " " : ""}${name}` }, name) : name);
+        out.push(m[4].slice(name.length, at));
+      }
+      out.push(h("a", { class: "c-fn", href: `#/f/${id}`, title: `Go to ${full}`, "data-call": full }, m[4].slice(at)));
     }
     else if (dataLink(m[4], "c-id")) out.push(dataLink(m[4], "c-id"));
     else if (vars && vars.has(m[4].split(".")[0])) {

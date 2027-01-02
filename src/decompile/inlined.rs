@@ -28,17 +28,43 @@ pub(super) const PUT: &str = "std::operator<<";
 /// itself: `std::string* arg`, a cast to it. Not in the names of functions
 /// and of other classes, which are looked up by them.
 pub(crate) fn named_strings(text: String) -> String {
-    const LONG: &str = "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >";
-    if !text.contains(LONG) || crate::switches::on("KIRE_INLINED_LIBRARY_KEPT") {
+    const LONG: [&str; 3] = [
+        "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >",
+        // (MSVC's, as its PDBs' types and its functions' names have it.)
+        "std::basic_string<char,std::char_traits<char>,std::allocator<char> >",
+        "std::basic_string<char, struct std::char_traits<char>, class std::allocator<char> >",
+    ];
+    if crate::switches::on("KIRE_INLINED_LIBRARY_KEPT") {
         return text;
     }
+    if !LONG.iter().any(|long| text.contains(long)) {
+        return text;
+    }
+    let t = LONG.iter().fold(text, |t, long| if t.contains(long) { named_string(&t, long) } else { t });
+    // (A variable's place beside the others', past the shorter type.)
+    let mut out = String::with_capacity(t.len());
+    for l in t.split_inclusive('\n') {
+        match l.split_once("; // [sp") {
+            Some((d, place)) if d.starts_with("    std::string ") && d.len() < 35 => {
+                out.push_str(&format!("{:<35} // [sp{place}", format!("{d};")));
+            }
+            _ => out.push_str(l),
+        }
+    }
+    out
+}
+
+fn named_string(text: &str, long: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for (i, _) in text.match_indices(LONG) {
+    for (i, _) in text.match_indices(long) {
         let before = &text[from..i];
-        let end = i + LONG.len();
+        let end = i + long.len();
         let bare = before.strip_suffix("class ").or_else(|| before.strip_suffix("struct "));
+        // (Nor an argument of another's name, `class std::allocator<class
+        // std::basic_string<...> >`.)
         let by_itself = text[end..].starts_with([' ', '*', '&', ')'])
+            && !text[end..].starts_with(" >")
             && (bare.is_some() || before.ends_with(['(', '\n']) || before.ends_with("    ") || before.ends_with("(const "));
         if by_itself {
             out.push_str(bare.unwrap_or(before));
@@ -1179,7 +1205,7 @@ fn passed_on(f: &mut Func, ctx: &Ctx) -> bool {
 }
 
 /// A call of the library that gives nothing.
-fn call(to: &str, args: Vec<Expr>) -> StmtKind {
+pub(super) fn call(to: &str, args: Vec<Expr>) -> StmtKind {
     StmtKind::Call {
         ret: None,
         ret2: None,

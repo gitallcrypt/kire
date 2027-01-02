@@ -137,12 +137,16 @@ pub fn declare_text(text: &str, name: &str) -> String {
         let params = &text[i + 3..];
         return declare_text(ret, &format!("(*{name}){params}"));
     }
-    // A pointer to one: `R (*)(P)*`.
-    if let Some(base) = text.strip_suffix('*')
+    // A pointer to one, `R (*)(P)*`, or to one of those (the map of a
+    // `std::deque` of them in a PDB, `R (*)(P)**`, which gave no C and with
+    // it nothing that uses the class. Change 1087).
+    // (Or a reference to one, `bool (*&f)(int)`. Change 1095.)
+    if let base = text.trim_end_matches(['*', '&'])
+        && base.len() < text.len()
         && base.trim_end().ends_with(')')
         && base.contains("(*)")
     {
-        return declare_text(base, &format!("*{name}"));
+        return declare_text(base, &format!("{}{name}", &text[base.len()..]));
     }
     // A pointer to an array: `int (*m)[3]`.
     if let Some(base) = text.strip_suffix('*')
@@ -296,7 +300,8 @@ impl CType {
     /// Is an access of `w` bytes one of a whole value of this type? (An
     /// 80-bit `long double` has 16 bytes, 10 of them its value's.)
     pub fn holds(&self, w: u32) -> bool {
-        self.size == w || w == u32::from(super::simplify::X87_W) && self.size == 16 && self.is_float()
+        // (Sixteen bytes of a vector are no `long double`: change 1108.)
+        self.size == w && !(w == 16 && self.text == "long double") || w == u32::from(super::simplify::X87_W) && self.size == 16 && self.is_float()
     }
 
     /// x86-64 System V's `long double`: 80 bits in 16 bytes, on the stack
@@ -308,6 +313,12 @@ impl CType {
             && self.size == 16
             && !self.text.contains("128")
             && !crate::switches::on("KIRE_LONG_DOUBLE_OFF")
+    }
+
+    /// AArch64's `long double` (`__float128` too): 128 bits in a vector
+    /// register. Change 1108, `KIRE_QUADS_OFF`.
+    pub fn is_quad(&self, conv: Conv) -> bool {
+        conv == Conv::Aapcs64 && self.is_float() && self.size == 16 && !crate::switches::on("KIRE_QUADS_OFF")
     }
 }
 
@@ -456,7 +467,6 @@ impl Proto {
     }
 
     /// The C declaration: `int f(const char* s, int n)`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn declaration(&self, name: &str) -> String {
         let mut params: Vec<String> = self
             .params
@@ -536,17 +546,20 @@ impl Proto {
             && !Self::is_rust_fat_ptr(t)
             && match conv {
                 Conv::Win64 => !matches!(t.size, 1 | 2 | 4 | 8),
-                Conv::Aapcs64 | Conv::GoArm64 => t.size > 16,
+                Conv::Aapcs64 | Conv::GoArm64 | Conv::RiscV64 => t.size > 16,
+                Conv::RiscV32 => t.size > 8,
                 _ => false,
             }
             && !crate::switches::on("KIRE_STRUCT_BY_ADDRESS_OFF")
     }
 
     /// Is parameter `i` passed by its address? (AArch64: not one of up to
-    /// four `double`s, in a vector register each. Change 1004.)
+    /// four `double`s, in a vector register each. Change 1004. RV32D: not two
+    /// `double`s in `fa0`/`fa1`.)
     pub fn param_by_address(&self, conv: Conv, i: usize) -> bool {
         self.params.get(i).is_some_and(|p| Self::by_address(conv, &p.ty))
-            && !(conv == Conv::Aapcs64 && self.param_parts.get(i).is_some_and(|v| !v.is_empty()))
+            && !(matches!(conv, Conv::Aapcs64 | Conv::RiscV32)
+                && self.param_parts.get(i).is_some_and(|v| !v.is_empty()))
     }
 
     /// Are the structs a call's registers have no room for followed where
@@ -575,7 +588,8 @@ impl Proto {
             && (self.ret_memory || match conv {
                 Conv::SysV => self.ret.size > 16,
                 Conv::Win64 => !matches!(self.ret.size, 1 | 2 | 4 | 8),
-                Conv::Aapcs64 => self.ret.size > 16,
+                Conv::Aapcs64 | Conv::RiscV64 => self.ret.size > 16,
+                Conv::RiscV32 => self.ret.size > 8,
                 Conv::Aapcs32 | Conv::O32 => self.ret.size > 4,
                 Conv::Cdecl32 => self.ret.size > 8,
                 // Go spreads results over registers, or the stack.
@@ -688,9 +702,30 @@ impl Proto {
         if parts.iter().any(CType::is_float) && crate::switches::on("KIRE_STRUCT_FLOAT_PARTS_OFF") {
             return Vec::new();
         }
+        // RISC-V hardware FP calling convention: 1 or 2 scalar fields (including
+        // mixed `{int, float}` or `{float, float}`) occupy their naturally
+        // aligned C struct offsets and exact scalar widths.
+        if matches!(conv, Conv::RiscV32 | Conv::RiscV64) && parts.iter().any(CType::is_float) {
+            let mut at = 0i64;
+            return parts
+                .iter()
+                .map(|t| {
+                    let sz = i64::from(t.size.max(1));
+                    let align = sz.min(8);
+                    at = (at + align - 1) / align * align;
+                    let p = (at, t.size as u8, t.is_float());
+                    at += sz;
+                    p
+                })
+                .collect();
+        }
         let packed = matches!(conv, Conv::Aapcs64 | Conv::Aapcs32) && parts.iter().all(CType::is_float);
-        // (32-bit ARM: a word in each.)
-        let word: u8 = if matches!(conv, Conv::Aapcs32 | Conv::Cdecl32) { 4 } else { 8 };
+        // (32-bit ARM / RV32: a word in each.)
+        let word: u8 = if matches!(conv, Conv::Aapcs32 | Conv::Cdecl32 | Conv::RiscV32) {
+            4
+        } else {
+            8
+        };
         let mut at = 0;
         parts
             .iter()
@@ -754,12 +789,12 @@ impl Proto {
             Conv::Cdecl32 if self.returns_in_memory(conv) && !crate::switches::on("KIRE_X86_RET_MEM_OFF") => 8,
             Conv::Cdecl32 => 4,
             Conv::SysV | Conv::GoAmd64 => 8,
-            Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 => 0,
+            Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 | Conv::RiscV32 | Conv::RiscV64 => 0,
             // (o32: what doesn't fit in a0-a3 goes where it would be if
             // they too were on the stack, from sp + 16.)
             Conv::O32 => 16,
         };
-        let word: i64 = if matches!(conv, Conv::Cdecl32 | Conv::Aapcs32 | Conv::O32) {
+        let word: i64 = if matches!(conv, Conv::Cdecl32 | Conv::Aapcs32 | Conv::O32 | Conv::RiscV32) {
             4
         } else {
             8
@@ -775,7 +810,7 @@ impl Proto {
         for (i, p) in self.params.iter().enumerate() {
             let size = p.ty.size.max(1) as i64;
             let on_stack = |stack: &mut i64| {
-                let w = if matches!(conv, Conv::Cdecl32 | Conv::Aapcs32 | Conv::O32) {
+                let w = if matches!(conv, Conv::Cdecl32 | Conv::Aapcs32 | Conv::O32 | Conv::RiscV32) {
                     (size + 3) / 4 * 4
                 } else {
                     word
@@ -1001,7 +1036,12 @@ impl Proto {
                         }
                     }
                 }
-                Conv::SysV | Conv::Aapcs64 | Conv::GoAmd64 | Conv::GoArm64 => {
+                Conv::SysV
+                | Conv::Aapcs64
+                | Conv::GoAmd64
+                | Conv::GoArm64
+                | Conv::RiscV32
+                | Conv::RiscV64 => {
                     let max_f = match conv {
                         Conv::GoAmd64 => 15,
                         Conv::GoArm64 => 16,
@@ -1019,22 +1059,27 @@ impl Proto {
                             on_stack(&mut stack)
                         }
                     } else if p.ty.kind == TKind::Aggregate
-                        && size > 16
-                        && !(conv == Conv::Aapcs64 && self.param_parts.get(i).is_some_and(|v| !v.is_empty()))
+                        && size > 2 * word
+                        && !(matches!(conv, Conv::Aapcs64 | Conv::RiscV32)
+                            && self.param_parts.get(i).is_some_and(|v| !v.is_empty()))
                     {
-                        if conv == Conv::Aapcs64 && ni < int_regs.len() {
+                        if matches!(conv, Conv::Aapcs64 | Conv::RiscV32 | Conv::RiscV64)
+                            && ni < int_regs.len()
+                        {
                             // Passed by reference.
                             ni += 1;
                             Some(Loc::Reg(int_regs[ni - 1]))
-                        } else if conv == Conv::Aapcs64 && Self::structs_on_stack(conv) {
+                        } else if matches!(conv, Conv::Aapcs64 | Conv::RiscV32 | Conv::RiscV64)
+                            && Self::structs_on_stack(conv)
+                        {
                             // (Its address on the stack.)
-                            stack += 8;
-                            Some(Loc::Stack(stack - 8, 8))
+                            stack += word;
+                            Some(Loc::Stack(stack - word, word as u8))
                         } else {
                             if conv == Conv::SysV {
                                 structs_out[i] = Some(stack);
                             }
-                            stack += (size + 7) / 8 * 8;
+                            stack += (size + word - 1) / word * word;
                             None
                         }
                     } else if p.ty.kind == TKind::Aggregate
@@ -1094,7 +1139,7 @@ impl Proto {
                             l
                         }
                     } else {
-                        let regs = if size > 8 { 2 } else { 1 };
+                        let regs = if size > word { 2 } else { 1 };
                         if ni + regs <= int_regs.len() {
                             ni += regs;
                             Some(Loc::Reg(int_regs[ni - regs]))
@@ -1614,6 +1659,16 @@ pub fn pointer_to(t: CType, ptr: u32) -> CType {
     }
 }
 
+/// AArch64's `long double`.
+pub fn long_double() -> CType {
+    CType {
+        text: "long double".into(),
+        size: 16,
+        kind: TKind::Float,
+        pointee: None,
+    }
+}
+
 /// A named base type or typedef from protos.txt (unknown names: a struct,
 /// only used through pointers there).
 /// (`wchar_t` as Windows has it, 2 bytes: `CType::wide_chars` for others.)
@@ -1825,6 +1880,7 @@ mod declare_tests {
             "void (*(*f)(int))()"
         );
         assert_eq!(declare_text("void (*)()*", "p"), "void (**p)()");
+        assert_eq!(declare_text("C* (*)()**", "map"), "C* (***map)()");
         assert_eq!(
             declare_text("const int (*)(sqlite3*)[2]", "e"),
             "const int (*e[2])(sqlite3*)"

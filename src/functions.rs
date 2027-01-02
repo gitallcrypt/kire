@@ -246,6 +246,9 @@ pub fn find_with(
     if let Some(pyc) = obj.pyc() {
         return pyc_functions(pyc);
     }
+    if let Some(dex) = obj.dex() {
+        return dex_functions(dex);
+    }
     let Some(file) = obj.file.as_ref() else {
         if obj.is_16bit() {
             return find_16bit(obj, hints);
@@ -317,7 +320,7 @@ pub fn find_with(
     }
     let can_decode = matches!(
         obj.arch,
-        Arch::X86 | Arch::X86_64 | Arch::Aarch64 | Arch::Arm | Arch::Mips
+        Arch::X86 | Arch::X86_64 | Arch::Aarch64 | Arch::Arm | Arch::Mips | Arch::RiscV32 | Arch::RiscV64
     );
     let mut sites = BTreeMap::new();
     if calls && can_decode {
@@ -576,6 +579,79 @@ fn lua_functions(chunk: &crate::lua::LuaChunk) -> Functions {
         calls,
         data: Vec::new(),
         refs: Vec::new(),
+    }
+}
+
+/// Build Kire's `Functions` list and call graph for an Android Dalvik `.dex` file.
+fn dex_functions(dex: &crate::dex::DexFile) -> Functions {
+    let mut list: Vec<Function> = Vec::new();
+    let mut idx_by_off: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for cls in &dex.classes {
+        let (_, simple) = cls.package_and_simple_name();
+        for m in cls.all_methods() {
+            let Some(code) = &m.code else { continue };
+            let va = code.code_offset;
+            if idx_by_off.contains_key(&va) {
+                continue;
+            }
+            let idx = list.len();
+            idx_by_off.insert(va, idx);
+            let mname = dex
+                .method_id(m)
+                .map(|mid| mid.name.as_str())
+                .unwrap_or("unknown");
+            let mut sources = FROM_META;
+            if matches!(mname, "main" | "onCreate") {
+                sources |= FROM_ENTRY;
+            }
+            list.push(Function {
+                section: Some(object::SectionIndex(0)),
+                section_name: ".dex".into(),
+                address: va,
+                size: (code.insns.len() * 2).max(2) as u64,
+                size_known: true,
+                size_measured: false,
+                name: Some(format!("{simple}.{mname}")),
+                name_rank: 3,
+                sources,
+                exported: (m.access_flags & crate::dex::ACC_PUBLIC) != 0,
+                import: None,
+                sig: None,
+                thumb: false,
+            });
+        }
+    }
+    let resolver = crate::dex::bytecode::DexCallResolver::new(dex);
+    let mut calls: Vec<Call> = Vec::new();
+    for cls in &dex.classes {
+        for m in cls.all_methods() {
+            let Some(code) = &m.code else { continue };
+            let Some(&caller) = idx_by_off.get(&code.code_offset) else {
+                continue;
+            };
+            let (direct, _) = resolver.resolve_method_calls(cls, m);
+            for c in direct {
+                let callee = c.target.and_then(|t| idx_by_off.get(&t).copied());
+                let import = c.import_name.map(|name| Import {
+                    library: c.import_lib,
+                    name,
+                });
+                calls.push(Call {
+                    caller,
+                    site: c.site,
+                    callee,
+                    target: c.target,
+                    import,
+                    tail: false,
+                });
+            }
+        }
+    }
+    Functions {
+        list,
+        calls,
+        refs: Vec::new(),
+        data: Vec::new(),
     }
 }
 
@@ -1005,6 +1081,9 @@ struct Finder<'o, 'a> {
     /// relocatable objects (whose sections all start at 0) and 0 otherwise.
     map: BTreeMap<(usize, u64), Function>,
     slots: HashMap<u64, Slot>,
+    /// ELF PLT stubs that jump to a symbol defined in this same binary
+    /// (`-fPIC` interposition thunks): `plt_addr -> local_func_addr`.
+    local_plt: HashMap<u64, u64>,
     /// What the user said about the code.
     hints: CodeHints,
     /// 32-bit ARM: data in code sections (literal pools), from the mapping
@@ -1028,6 +1107,7 @@ impl<'o, 'a> Finder<'o, 'a> {
             stored: Vec::new(),
             map: BTreeMap::new(),
             slots: HashMap::new(),
+            local_plt: HashMap::new(),
             hints: CodeHints::default(),
             arm_data: if obj.arch == Arch::Arm { arm_data_ranges(obj) } else { Vec::new() },
             added: Vec::new(),
@@ -1148,58 +1228,30 @@ impl<'o, 'a> Finder<'o, 'a> {
                 None,
             );
         }
-        // Segment-only ELF files (section headers stripped by packers/protectors):
+        // Segment-only ELF files (section headers stripped by `sstrip`/packers):
         // read exported dynamic function symbols directly from PT_DYNAMIC.
         if file.format() == object::BinaryFormat::Elf
             && file.dynamic_symbols().next().is_none()
-            && let Some((tags, loads)) = crate::decompile::emulate::elf_dynamic_tags(self.obj.data)
-            && let (Some(&symtab), Some(&strtab)) = (tags.get(&6), tags.get(&5))
-            && symtab < strtab
+            && let Some(di) = crate::model::elf_dynamic_info(self.obj.data)
         {
-            let d = self.obj.data;
-            let file_off = |va: u64| -> Option<usize> {
-                loads
-                    .iter()
-                    .find(|(v, _, n)| va >= *v && va < v + n)
-                    .map(|(v, off, _)| (off + (va - v)) as usize)
-            };
-            if let (Some(sym_off), Some(str_off)) = (file_off(symtab), file_off(strtab)) {
-                let count = ((strtab - symtab) / 24).min(65536) as usize;
-                for i in 1..count {
-                    let x = sym_off + i * 24;
-                    let Some(ent) = d.get(x..x + 24) else { break };
-                    let name_off = u32::from_le_bytes([ent[0], ent[1], ent[2], ent[3]]) as usize;
-                    let st_info = ent[4];
-                    let st_other = ent[5];
-                    let shndx = u16::from_le_bytes([ent[6], ent[7]]);
-                    let addr = u64::from_le_bytes(ent[8..16].try_into().unwrap_or([0; 8]));
-                    let size = u64::from_le_bytes(ent[16..24].try_into().unwrap_or([0; 8]));
-                    if shndx == 0 || addr == 0 || (st_info & 0xf) != elf::STT_FUNC.0 {
-                        continue;
-                    }
-                    let Some(rest) = d.get(str_off + name_off..) else {
-                        continue;
-                    };
-                    let Some(end) = rest.iter().position(|&c| c == 0) else {
-                        continue;
-                    };
-                    let Ok(name) = std::str::from_utf8(&rest[..end]) else {
-                        continue;
-                    };
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let exported = (st_info >> 4) != elf::STB_LOCAL.0 && matches!(st_other & 3, 0 | 3);
-                    self.add(
-                        None,
-                        addr,
-                        size,
-                        Some((name, if exported { 0 } else { 2 })),
-                        FROM_SYMBOL | if exported { FROM_EXPORT } else { 0 },
-                        exported,
-                        None,
-                    );
+            for s in di.symbols.iter().skip(1) {
+                if s.shndx == 0
+                    || s.addr == 0
+                    || (s.st_info & 0xf) != elf::STT_FUNC.0
+                    || s.name.is_empty()
+                {
+                    continue;
                 }
+                let exported = (s.st_info >> 4) != elf::STB_LOCAL.0 && matches!(s.st_other & 3, 0 | 3);
+                self.add(
+                    None,
+                    s.addr,
+                    s.size,
+                    Some((&s.name, if exported { 0 } else { 2 })),
+                    FROM_SYMBOL | if exported { FROM_EXPORT } else { 0 },
+                    exported,
+                    None,
+                );
             }
         }
         let is_kmod = self.obj.sections.iter().any(|s| s.name == ".modinfo");
@@ -1284,23 +1336,29 @@ impl<'o, 'a> Finder<'o, 'a> {
     /// `_init` and `_fini` where they are the C runtime's (crti.o's), at
     /// the start of `.init` and `.fini`.
     fn init_fini(&mut self) {
-        let Some(dynamic) = self.obj.sections.iter().find(|s| s.name == ".dynamic" && s.contents) else {
-            return;
-        };
-        let big = self.obj.file.as_ref().is_some_and(|f| !object::Object::is_little_endian(f));
-        let word = if self.obj.bits64 { 8 } else { 4 };
-        let num = |b: &[u8]| -> u64 {
-            b.iter().enumerate().fold(0, |v, (i, &x)| {
-                v | (x as u64) << (8 * if big { b.len() - 1 - i } else { i })
-            })
-        };
         let mut found = Vec::new();
-        for e in dynamic.data.chunks_exact(2 * word) {
-            match (num(&e[..word]), num(&e[word..])) {
-                (0, _) => break,
-                (12, a) if a != 0 => found.push((a, ".init", "_init")),
-                (13, a) if a != 0 => found.push((a, ".fini", "_fini")),
-                _ => {}
+        if let Some(dynamic) = self.obj.sections.iter().find(|s| s.name == ".dynamic" && s.contents) {
+            let big = self.obj.file.as_ref().is_some_and(|f| !object::Object::is_little_endian(f));
+            let word = if self.obj.bits64 { 8 } else { 4 };
+            let num = |b: &[u8]| -> u64 {
+                b.iter().enumerate().fold(0, |v, (i, &x)| {
+                    v | (x as u64) << (8 * if big { b.len() - 1 - i } else { i })
+                })
+            };
+            for e in dynamic.data.chunks_exact(2 * word) {
+                match (num(&e[..word]), num(&e[word..])) {
+                    (0, _) => break,
+                    (12, a) if a != 0 => found.push((a, ".init", "_init")),
+                    (13, a) if a != 0 => found.push((a, ".fini", "_fini")),
+                    _ => {}
+                }
+            }
+        } else if let Some(di) = crate::model::elf_dynamic_info(self.obj.data) {
+            if let Some(a) = di.init {
+                found.push((a, ".init", "_init"));
+            }
+            if let Some(a) = di.fini {
+                found.push((a, ".fini", "_fini"));
             }
         }
         for (a, section, name) in found {
@@ -1785,6 +1843,7 @@ impl<'o, 'a> Finder<'o, 'a> {
     fn elf_plt(&mut self) {
         let obj = self.obj;
         let got = crate::symbols::got_info(obj);
+        let mut local_by_name: HashMap<String, u64> = HashMap::new();
         for (addr, g) in &got.slots {
             let raw = got
                 .plt_names
@@ -1797,7 +1856,20 @@ impl<'o, 'a> Finder<'o, 'a> {
                     name: raw,
                 })
             } else {
-                Slot::Local(g.value)
+                let target = if obj.arch == Arch::Arm {
+                    g.value & !1
+                } else {
+                    g.value
+                };
+                if target != 0 {
+                    local_by_name.insert(g.name.clone(), target);
+                    if let Some(base) = raw.strip_suffix("@plt") {
+                        local_by_name.insert(base.to_string(), target);
+                    } else {
+                        local_by_name.insert(raw, target);
+                    }
+                }
+                Slot::Local(target)
             };
             self.slots.insert(*addr, slot);
         }
@@ -1821,11 +1893,19 @@ impl<'o, 'a> Finder<'o, 'a> {
             Arch::X86 | Arch::X86_64 => crate::disasm::x86::plt_symbols(obj, &got.plt_names),
             Arch::Aarch64 => crate::disasm::arm64::plt_symbols(obj, &got.plt_names),
             Arch::Arm => crate::disasm::arm32::plt_symbols(obj, &got.plt_names),
+            Arch::RiscV32 | Arch::RiscV64 => crate::disasm::riscv::plt_symbols(obj, &got.plt_names),
             Arch::Mips | Arch::Other => Vec::new(),
         };
+        let own_plt = !crate::switches::on("KIRE_OWN_IMPORTS_OFF");
         for s in plt {
             let import = s.name.strip_suffix("@plt").and_then(|n| {
-                (!n.starts_with("*ABS*")).then(|| Import {
+                if n.starts_with("*ABS*") {
+                    return None;
+                }
+                if own_plt && let Some(&local_va) = local_by_name.get(n) {
+                    self.local_plt.insert(s.addr, local_va);
+                }
+                Some(Import {
                     library: None,
                     name: n.to_string(),
                 })
@@ -3812,6 +3892,43 @@ impl<'o, 'a> Finder<'o, 'a> {
                     matches!(before(2), Some(0x03e0_0008)) || matches!(before(1), Some(0) | None);
                 decodes && w != 0 && (prologue || ended)
             }
+            Arch::RiscV32 | Arch::RiscV64 => {
+                if !off.is_multiple_of(2) || body.len() < 4 {
+                    return false;
+                }
+                let bits64 = self.obj.arch == Arch::RiscV64;
+                let exts = self.obj.riscv_exts();
+                // Check up to 4 instructions decode cleanly and aren't all zeros.
+                let mut pos = 0usize;
+                let mut count = 0usize;
+                while pos + 2 <= body.len() && count < 4 {
+                    let Some(len) = crate::disasm::riscv::decodes_with(&body[pos..], bits64, exts)
+                    else {
+                        return false;
+                    };
+                    pos += len;
+                    count += 1;
+                }
+                let lo16 = u16::from_le_bytes([body[0], body[1]]);
+                if count == 0 || lo16 == 0 {
+                    return false;
+                }
+                if !unsure {
+                    return true;
+                }
+                if lo16 & 3 != 3 {
+                    // c.addi16sp sp, -N (011 1 00010 ... 01), c.addi sp, -N (000 1 00010 ... 01),
+                    // or Zcmp `cm.push` (1011 1000 rlist[4..15] spimm 10)
+                    (lo16 & 0xff83 == 0x7101)
+                        || (lo16 & 0xff83 == 0x1101)
+                        || (lo16 & 0xff03 == 0xb802 && ((lo16 >> 4) & 0xf) >= 4)
+                } else {
+                    let w = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    // addi sp, sp, -N (imm < 0, rs1=2, funct3=0, rd=2, op=0x13)
+                    // or `-msave-restore` millicode call `jal t0, __riscv_save_N` (rd=5, op=0x6f)
+                    (w & 0x800f_ffff == 0x8001_0113) || (w & 0x0000_0fff == 0x0000_02ef)
+                }
+            }
             Arch::Other => false,
         }
     }
@@ -4098,14 +4215,16 @@ impl<'o, 'a> Finder<'o, 'a> {
                     call.callee = index.get(&(*k, *t)).copied();
                 }
                 (None, CallKind::Direct(t)) => {
-                    call.target = Some(t);
-                    call.callee = index.get(&(s.key, t)).copied();
+                    let resolved = self.local_plt.get(&t).copied().unwrap_or(t);
+                    call.target = Some(resolved);
+                    call.callee = index.get(&(s.key, resolved)).copied();
                 }
                 (None, CallKind::Jump(t)) => {
                     // Only jumps to the start of another function are tail calls.
-                    match index.get(&(s.key, t)) {
+                    let resolved = self.local_plt.get(&t).copied().unwrap_or(t);
+                    match index.get(&(s.key, resolved)) {
                         Some(&c) if c != caller => {
-                            call.target = Some(t);
+                            call.target = Some(resolved);
                             call.callee = Some(c);
                         }
                         _ => continue,
@@ -4544,7 +4663,7 @@ fn name_main(obj: &Obj, list: &mut [Function], calls: &[Call], stored: &[crate::
                 pc += 4;
             }
         }
-        Arch::Aarch64 | Arch::Arm | Arch::Mips | Arch::Other => {}
+        Arch::Aarch64 | Arch::Arm | Arch::Mips | Arch::RiscV32 | Arch::RiscV64 | Arch::Other => {}
     }
     if let Some(m) = main
         && let Some(f) = list.iter_mut().find(|f| f.address == m)
@@ -5407,9 +5526,121 @@ fn decode_calls(
         }
         Arch::Arm => arm_calls(bytes, start, thumb, arm_data, &mut out),
         Arch::Mips => mips_calls(obj, bytes, start, &mut out),
+        Arch::RiscV32 | Arch::RiscV64 => {
+            riscv_calls(bytes, start, obj.arch == Arch::RiscV64, &mut out);
+        }
         Arch::Other => {}
     }
     out
+}
+
+/// RISC-V (RV32 / RV64 + RVC): `jal`, `c.jal`, `j`/`c.j`, and `auipc` +
+/// `jalr` long-range call/tail-call pairs, plus `auipc` + `addi` references.
+fn riscv_calls(bytes: &[u8], start: u64, bits64: bool, out: &mut Vec<(u64, u64, CallKind)>) {
+    let mask = |a: u64| if bits64 { a } else { a & 0xffff_ffff };
+    let mut hi_reg: [Option<u64>; 32] = [None; 32];
+    let mut off = 0usize;
+    while off + 2 <= bytes.len() {
+        let pc = start + off as u64;
+        let lo16 = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        if lo16 & 3 != 3 {
+            // 16-bit RVC instruction
+            let op = lo16 & 3;
+            let f3 = (lo16 >> 13) & 7;
+            if op == 1 && (f3 == 5 || (!bits64 && f3 == 1)) {
+                // c.j (f3=5) or RV32 c.jal (f3=1): offset[11|4|9:8|10|6|7|3:1|5]
+                let j = ((((lo16 >> 12) & 1) as u32) << 11)
+                    | ((((lo16 >> 11) & 1) as u32) << 4)
+                    | ((((lo16 >> 9) & 3) as u32) << 8)
+                    | ((((lo16 >> 8) & 1) as u32) << 10)
+                    | ((((lo16 >> 7) & 1) as u32) << 6)
+                    | ((((lo16 >> 6) & 1) as u32) << 7)
+                    | ((((lo16 >> 3) & 7) as u32) << 1)
+                    | ((((lo16 >> 2) & 1) as u32) << 5);
+                let disp = (((j << 20) as i32) >> 20) as i64;
+                let t = mask(pc.wrapping_add(disp as u64));
+                let kind = if f3 == 1 {
+                    CallKind::Direct(t)
+                } else {
+                    CallKind::Jump(t)
+                };
+                out.push((pc, pc + 2, kind));
+                hi_reg = [None; 32];
+            } else if op == 2 && f3 == 4 {
+                // c.jr / c.jalr
+                hi_reg = [None; 32];
+            } else if op == 1 && (f3 == 6 || f3 == 7) {
+                hi_reg = [None; 32];
+            }
+            off += 2;
+            continue;
+        }
+        if off + 4 > bytes.len() {
+            break;
+        }
+        let w = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let op = w & 0x7f;
+        let rd = ((w >> 7) & 0x1f) as usize;
+        let rs1 = ((w >> 15) & 0x1f) as usize;
+        let funct3 = (w >> 12) & 7;
+        match op {
+            0x17 => {
+                // auipc rd, hi20
+                if rd != 0 {
+                    let hi = ((w & 0xffff_f000) as i32) as i64;
+                    hi_reg[rd] = Some(mask(pc.wrapping_add(hi as u64)));
+                }
+            }
+            0x6f => {
+                // jal rd, joff[20|10:1|11|19:12]
+                let j = (((w >> 31) & 1) << 20)
+                    | (((w >> 21) & 0x3ff) << 1)
+                    | (((w >> 20) & 1) << 11)
+                    | (((w >> 12) & 0xff) << 12);
+                let disp = (((j << 11) as i32) >> 11) as i64;
+                let t = mask(pc.wrapping_add(disp as u64));
+                if rd == 0 {
+                    out.push((pc, pc + 4, CallKind::Jump(t)));
+                } else {
+                    out.push((pc, pc + 4, CallKind::Direct(t)));
+                }
+                hi_reg = [None; 32];
+            }
+            0x67 if funct3 == 0 => {
+                // jalr rd, simm(rs1)
+                if let Some(base) = hi_reg[rs1] {
+                    let lo = ((w as i32) >> 20) as i64;
+                    let t = mask(base.wrapping_add(lo as u64));
+                    if rd == 0 {
+                        out.push((pc, pc + 4, CallKind::Jump(t)));
+                    } else {
+                        out.push((pc, pc + 4, CallKind::Direct(t)));
+                    }
+                }
+                hi_reg = [None; 32];
+            }
+            0x13 if funct3 == 0 => {
+                // addi rd, rs1, simm (e.g. `la` function pointer materialization)
+                if let Some(base) = hi_reg[rs1] {
+                    let lo = ((w as i32) >> 20) as i64;
+                    let t = mask(base.wrapping_add(lo as u64));
+                    out.push((pc, pc + 4, CallKind::Ref(t, false)));
+                }
+                if rd != 0 {
+                    hi_reg[rd] = None;
+                }
+            }
+            0x63 => {
+                hi_reg = [None; 32];
+            }
+            _ => {
+                if rd != 0 && op != 0x23 {
+                    hi_reg[rd] = None;
+                }
+            }
+        }
+        off += 4;
+    }
 }
 
 /// 32-bit MIPS: `jal` and `bal` calls, `j` jumps, and `jalr t9` with t9
@@ -6470,6 +6701,30 @@ fn jump_through_slot(obj: &Obj, bytes: &[u8], addr: u64) -> Option<(u64, u64)> {
             let page = ((addr & !0xfff) as i64).wrapping_add(imm << 12) as u64;
             Some((page + ((w1 >> 10) & 0xfff) as u64 * 8, 12))
         }
+        Arch::RiscV32 | Arch::RiscV64 => {
+            if bytes.len() < 12 {
+                return None;
+            }
+            let w0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let w1 = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let w2 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            if w0 & 0x7f != 0x17 || w1 & 0x7f != 0x03 || w2 & 0x7f != 0x67 {
+                return None;
+            }
+            let rd = (w0 >> 7) & 0x1f;
+            let funct3 = (w1 >> 12) & 7;
+            if (funct3 != 2 && funct3 != 3)
+                || ((w1 >> 15) & 0x1f) != rd
+                || ((w2 >> 15) & 0x1f) != ((w1 >> 7) & 0x1f)
+            {
+                return None;
+            }
+            let hi = ((w0 & 0xffff_f000) as i32) as i64;
+            let lo = ((w1 as i32) >> 20) as i64;
+            let slot = addr.wrapping_add(hi as u64).wrapping_add(lo as u64);
+            let slot = if obj.bits64 { slot } else { slot & 0xffff_ffff };
+            Some((slot, 16))
+        }
         Arch::Arm | Arch::Mips | Arch::Other => None,
     }
 }
@@ -7073,6 +7328,31 @@ fn trim_padding(body: &[u8], start: u64, arch: Arch) -> usize {
                 }
             }
         }
+        Arch::RiscV32 | Arch::RiscV64 => {
+            let mut off = 0usize;
+            while off + 2 <= body.len() {
+                let lo = u16::from_le_bytes([body[off], body[off + 1]]);
+                if lo & 3 != 3 {
+                    if lo != 0 && lo != 0x0001 {
+                        n = off + 2;
+                    }
+                    off += 2;
+                } else if off + 4 <= body.len() {
+                    let w = u32::from_le_bytes([
+                        body[off],
+                        body[off + 1],
+                        body[off + 2],
+                        body[off + 3],
+                    ]);
+                    if w != 0x0000_0013 {
+                        n = off + 4;
+                    }
+                    off += 4;
+                } else {
+                    break;
+                }
+            }
+        }
         _ => {
             for (i, w) in body.as_chunks::<4>().0.iter().enumerate() {
                 if *w != [0, 0, 0, 0] && *w != [0x1f, 0x20, 0x03, 0xd5] {
@@ -7134,6 +7414,7 @@ pub fn dump(
         && obj.wasm().is_none()
         && obj.pyc().is_none()
         && obj.jvm().is_none()
+        && obj.dex().is_none()
     {
         crate::util::warn(
             out,

@@ -40,9 +40,12 @@ use super::structure::{LoopKind, Node};
 
 mod calls;
 mod derived;
+mod enums;
 pub(crate) use derived::Extends;
 mod exprs;
 mod stmts;
+pub(super) mod this;
+pub(super) mod throws;
 mod vars;
 
 use vars::{passed_structs, var_widths, walked_arrays};
@@ -79,10 +82,14 @@ pub struct Printer<'a> {
     /// Printing a landing pad's clause: the C++ runtime's calls that
     /// begin and end the catch, on their own, left out.
     in_pad_clause: usize,
+    /// The variable just set from a call that returns an `int`.
+    int_result: Option<Loc>,
     /// The clause's caught object (its type, its name, whether a class),
     /// and whether the clause's code read it.
     catch_obj: std::cell::RefCell<Option<(String, String, bool)>>,
     catch_used: std::cell::Cell<bool>,
+    /// The variables its address is kept in (`caught_in`).
+    catch_vars: std::cell::RefCell<Vec<Loc>>,
     /// The selector register of the landing pad whose clause is printed.
     pad_sel: std::cell::Cell<Option<u8>>,
     /// A `__finally` block's lines: its copy on the normal path, right
@@ -119,6 +126,8 @@ pub struct Printer<'a> {
     slot_params: std::cell::RefCell<Vec<i64>>,
     /// Registers that hold a parameter all along: (param index, width).
     param_regs: HashMap<u8, (u32, u8)>,
+    /// The variables of an enumeration's type (`enums`), once asked for.
+    enum_vars: std::cell::RefCell<Option<std::rc::Rc<HashMap<Loc, String>>>>,
     /// Stack slots only ever given a parameter (unoptimized code keeps them
     /// there): that parameter.
     slot_copies: HashMap<i64, u32>,
@@ -309,6 +318,24 @@ const C_WORDS: &[&str] = &[
     "union", "unsigned", "void", "volatile", "while", "bool", "true", "false", "this", "new",
     "delete", "class", "flags",
 ];
+
+/// The pointer to an object of which `text` is a base's part, `f` of
+/// `&f->base_File.base_Writer` (the text as the printer writes it).
+fn of_base(text: &str) -> Option<&str> {
+    let word = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut t = text.strip_prefix('&')?;
+    loop {
+        if let Some((whole, b)) = t.rsplit_once("->base_")
+            && word(b)
+        {
+            return whole
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.->[]".contains(c))
+                .then_some(whole);
+        }
+        t = t.rsplit_once(".base_").filter(|(_, b)| word(b))?.0;
+    }
+}
 
 /// A name a variable can take: an identifier of two letters or more that
 /// isn't one the decompiler makes up (`a1`, `var_18`).
@@ -1184,7 +1211,18 @@ impl<'a> Printer<'a> {
         for (i, (l, w)) in f.params.iter().enumerate() {
             let Loc::Reg(r) = l else { continue };
             let reg = Expr::reg(*r);
-            let mut ok = true;
+            // (Not where the register is known to hold something of another
+            // type later: a tree's node in the `x0` its set came in, two
+            // variables and both `this` in yaml-cpp's
+            // `_M_get_insert_unique_pos`. Change 1077.)
+            let mut ok = f
+                .vars
+                .get(&crate::decompile::typing::Var::Reg(*r))
+                .filter(|v| v.name.is_none())
+                .and_then(|v| v.ty.as_ref())
+                .is_none_or(|t| {
+                    f.proto.as_ref().and_then(|p| p.params.get(i)).is_none_or(|p| p.ty.text == t.text)
+                });
             // Updated, and the value it came in with read after that too
             // (`r12 = rdi; rdi = rdi->strm; ... r12->x`): two variables.
             // Where an update may have happened: from the statement after
@@ -1271,8 +1309,13 @@ impl<'a> Printer<'a> {
             for (bi, b) in f.blocks.iter().enumerate() {
                 for (si, s) in b.stmts.iter().enumerate() {
                     let late = after[bi] || first_update[bi].is_some_and(|u| si > u);
+                    // (Set back to what it came in with, too: `A` at each
+                    // turn of a loop around one that steps it, kept on the
+                    // stack, in Mbed TLS's `mbedtls_mpi_core_mul`, was left
+                    // out as `A = A`. Change 1082, `KIRE_PARAM_RESET_LEFT_OUT`.)
                     if late
-                        && !matches!(&s.kind, StmtKind::Assign(Loc::Reg(x), Expr::Param(..)) if x == r)
+                        && !(matches!(&s.kind, StmtKind::Assign(Loc::Reg(x), Expr::Param(..)) if x == r)
+                            && crate::switches::on("KIRE_PARAM_RESET_LEFT_OUT"))
                         && reads_entry(s)
                     {
                         ok = false;
@@ -1497,6 +1540,7 @@ impl<'a> Printer<'a> {
             },
             stack_vars,
             param_regs,
+            enum_vars: Default::default(),
             f,
             ctx,
             reg_name,
@@ -1523,8 +1567,10 @@ impl<'a> Printer<'a> {
             filters: HashMap::default(),
             seq_depth: 0,
             in_pad_clause: 0,
+            int_result: None,
             catch_obj: Default::default(),
             catch_used: Default::default(),
+            catch_vars: Default::default(),
             pad_sel: Default::default(),
             skip_lines: Default::default(),
             finally_open: None,
@@ -1886,18 +1932,11 @@ impl<'a> Printer<'a> {
         if env.enumerators.is_empty() {
             return None;
         }
-        let t = super::typing::expr_type(self, of)?;
-        let members = env.enumerators.get(t.text.trim())?;
-        let b = 8 * w.clamp(1, 8) as u32;
-        let sv = if b >= 64 {
-            v as i64
-        } else {
-            ((v << (64 - b)) as i64) >> (64 - b)
+        let t = match self.enum_of(of) {
+            Some(t) => t,
+            None => super::typing::expr_type(self, of)?.text.trim().to_string(),
         };
-        members
-            .iter()
-            .find(|(_, x)| *x == sv || (b < 64 && (*x as u64) & ((1u64 << b) - 1) == v))
-            .map(|(n, _)| n.clone())
+        self.enumerator_in(&t, v, w)
     }
 
     /// A window or dialog procedure's message parameter, by name: `msg`
@@ -2024,7 +2063,24 @@ impl<'a> Printer<'a> {
             return None;
         }
         let p = super::typing::access(self, a, w, fl)?;
-        Some(self.path(&p))
+        Some(self.member(&p, w))
+    }
+
+    /// A path read or written by a `w`-byte access. C that compiles: sixteen
+    /// bytes go through a vector register, which an `__int128` member isn't
+    /// (`*(__m128*)&value.int128_value`, {fmt}'s). Change 1104,
+    /// `KIRE_INT128_MEMBERS_BARE`.
+    fn member(&self, p: &super::typing::Path<'_>, w: u8) -> String {
+        use super::proto::TKind;
+        if w == 16
+            && matches!(p.ty.kind, TKind::Int | TKind::Uint)
+            && p.ty.size == 16
+            && self.ctx.compilable.get()
+            && !crate::switches::on("KIRE_INT128_MEMBERS_BARE")
+        {
+            return format!("*(__m128*)&{}", self.path(p));
+        }
+        self.path(p)
     }
 
     /// A `w`-byte access to stack offset `o` inside a struct or array
@@ -2049,7 +2105,7 @@ impl<'a> Printer<'a> {
         }
         if let Some(p) = super::typing::stack_access(self, o, w, fl).filter(|p| !p.segs.is_empty())
         {
-            return Some(self.path(&p));
+            return Some(self.member(&p, w));
         }
         if let Some(p) = super::typing::stack_addr(self, o) {
             if self.rust_mode() {
@@ -2059,7 +2115,7 @@ impl<'a> Printer<'a> {
                     rust_type(&type_of(w, fl))
                 ));
             }
-            return Some(format!("*({}*)&{}", type_of(w, fl), self.path(&p)));
+            return Some(format!("*({}*)&{}", type_of(w, fl), self.place(&p)));
         }
         // Bytes the variable's type doesn't describe (a virtual base laid
         // out after the class): by offset.
@@ -2158,8 +2214,58 @@ impl<'a> Printer<'a> {
         })
     }
 
+    /// `p`, if it is the pointer a `std::unique_ptr` or `std::shared_ptr`
+    /// holds, as `get()` of that one: `this->m_pState.get()`, not
+    /// `this->m_pState._M_t._M_t.base__Tuple_impl_0_....base__Head_base_0_
+    /// ...._M_head_impl`. libstdc++'s and MSVC's, in the readable view.
+    /// Change 1079, `KIRE_SMART_POINTERS_OFF`.
+    fn smart_pointer<'e>(&self, p: &super::typing::Path<'e>) -> Option<super::typing::Path<'e>> {
+        use super::typing::{Path, Seg};
+        if self.ctx.compilable.get() || self.rust_mode() || self.go_mode() || crate::switches::on("KIRE_SMART_POINTERS_OFF") {
+            return None;
+        }
+        let pointer = p.ty.kind == super::proto::TKind::Pointer;
+        let name = |back: usize| match p.segs.len().checked_sub(back).and_then(|i| p.segs.get(i)) {
+            Some(Seg::Field(n)) => n.as_str(),
+            _ => "",
+        };
+        let inside = match name(1) {
+            "_M_head_impl"
+                if name(2).starts_with("base__Head_base_0_")
+                    && name(3).starts_with("base__Tuple_impl_0_")
+                    && name(4) == "_M_t"
+                    && name(if name(5).starts_with("base___uniq_ptr_impl_") { 6 } else { 5 }) == "_M_t" =>
+            {
+                if name(5) == "_M_t" { 5 } else { 6 }
+            }
+            "_M_ptr" if name(2).starts_with("base___shared_ptr_") => 2,
+            "_Myval2" if name(2) == "_Mypair" && pointer => 2,
+            "_Ptr" if name(2).starts_with("base__Ptr_base_") => 2,
+            _ => return None,
+        };
+        let mut of = Path { base: p.base.clone(), segs: p.segs[..p.segs.len() - inside].to_vec(), ty: p.ty.clone() };
+        if let Some(short) = self.without_bases(&of) {
+            of = short;
+        }
+        of.segs.push(Seg::Field("get()".into()));
+        Some(of)
+    }
+
+    /// A path written to or whose address is taken: a smart pointer's own
+    /// pointer as the smart pointer (`this->m_pState = p`).
+    fn place(&self, p: &super::typing::Path) -> String {
+        Self::as_place(self.path(p))
+    }
+
+    fn as_place(t: String) -> String {
+        if let Some(x) = t.strip_suffix("->get()") {
+            return if x.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') { format!("*{x}") } else { format!("*({x})") };
+        }
+        t.strip_suffix(".get()").map(str::to_string).unwrap_or(t)
+    }
+
     fn path(&self, p: &super::typing::Path) -> String {
-        let short = self.without_bases(p);
+        let short = self.smart_pointer(p).or_else(|| self.without_bases(p));
         let p = short.as_ref().unwrap_or(p);
         // A global debug information names as another thing of the same
         // name is (two files' static `feature_names`): by the name the
@@ -2212,13 +2318,39 @@ impl<'a> Printer<'a> {
                 // C that compiles: a pointer kept in a part of a slot written
                 // sixteen bytes at once (`value.f8`), declared a number:
                 // `((char*)value.f8)[n]` (OpenSSL's `do_body`). Change 998.
-                if prec == 16
+                // (15: read through, `*var_58[2]`. Change 1077.)
+                if matches!(prec, 15 | 16)
                     && self.ctx.compilable.get()
                 {
                     let t = self.expr(e, 16);
-                    if let Some((_, f)) = t.rsplit_once(".f")
-                        && !f.is_empty()
-                        && f.bytes().all(|b| b.is_ascii_digit())
+                    let half =
+                        t.rsplit_once(".f").is_some_and(|(_, f)| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+                    // (Or in a struct's first bytes, read by address, whose
+                    // `*(int64_t*)&source[n]` was the struct's element:
+                    // yaml-cpp's `ComputeStringFormat`. Change 1077,
+                    // `KIRE_POINTER_IN_STRUCT_BYTES_OFF`.)
+                    let bytes = t.starts_with("*(")
+                        && t.contains("*)&")
+                        && (matches!(e, Expr::Loc(Loc::Stack(..)))
+                            || matches!(e, Expr::Load(a, ..) if matches!(**a, Expr::StackAddr(_))))
+                        && !crate::switches::on("KIRE_POINTER_IN_STRUCT_BYTES_OFF");
+                    // (Or in an element of a local of numbers, a
+                    // `std::string` kept as `int64_t var_58[2]`:
+                    // `var_58[0][n] = 0`, in `EmitterState::EndedGroup`.)
+                    let element = t.ends_with(']')
+                        && match e {
+                            Expr::Loc(Loc::Stack(o, _)) => Some(*o),
+                            Expr::Load(a, ..) => match **a {
+                                Expr::StackAddr(o) => Some(o),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                        .and_then(|o| super::typing::Types::stack_var(self, o))
+                        .and_then(|(_, t)| t.pointee)
+                        .is_some_and(|t| matches!(t.kind, super::proto::TKind::Int | super::proto::TKind::Uint))
+                        && !crate::switches::on("KIRE_POINTER_IN_STRUCT_BYTES_OFF");
+                    if (half || bytes || element)
                         && let Some(ty) = super::typing::expr_type(self, e).filter(|t| t.kind == super::proto::TKind::Pointer)
                     {
                         let text = if ty.pointee.as_ref().is_some_and(|p| p.size == 1) { "char*" } else { ty.text.as_str() };
@@ -2296,6 +2428,8 @@ impl<'a> Printer<'a> {
         );
         if self.rust_mode() || self.go_mode() {
             out.replace("->", ".")
+        } else if out.contains(".get()->") && !crate::switches::on("KIRE_SMART_POINTERS_OFF") {
+            out.replace(".get()->", "->")
         } else {
             out
         }
@@ -2412,9 +2546,7 @@ impl<'a> Printer<'a> {
             // A 64-bit number in two registers (32-bit ARM, MIPS).
             (None, Some(_)) if crate::decompile::passes::returns_joined_pair(f) => "int64_t".into(),
             // Go readability mode: recovered struct pointer, string, or tuple return.
-            (None, Some(_)) if self.go_mode() && self.go_return_type().is_some() => {
-                self.go_return_type().unwrap()
-            }
+            (None, Some(_)) if self.go_mode() && let Some(t) = self.go_return_type() => t,
             // Two results: `{int64_t, int64_t}` in C readability mode, `&str`
             // or `(T1, T2)` in Rust readability mode, `(T1, T2)` in Go readability
             // mode, or `pair_type` in C that compiles.
@@ -2446,7 +2578,7 @@ impl<'a> Printer<'a> {
                     }
                 }
             }
-            (None, Some(_)) if f.ret_decl.is_some() => f.ret_decl.as_ref().unwrap().text.clone(),
+            (None, Some(_)) if let Some(d) = &f.ret_decl => d.text.clone(),
             (None, r) => one(r),
         };
         // A struct returned through memory the caller gives: the hidden
@@ -2749,6 +2881,10 @@ impl<'a> Printer<'a> {
                     crate::decompile::simplify::X87_W => "long double".to_string(),
                     _ => "__m128".to_string(),
                 }
+            } else if dw == 4
+                && let Some(t) = self.enum_var(&if n == 0 { Loc::Reg(r) } else { Loc::Web(r, n) })
+            {
+                t
             } else {
                 int_type(dw, !self.unsigned.contains(&(r, n)))
             };

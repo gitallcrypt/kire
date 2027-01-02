@@ -63,7 +63,7 @@ use crate::model::Obj;
 use extract::Facts;
 use resolve::{Lookup, Searcher};
 
-pub const SCHEMA_VERSION: &str = "20";
+pub const SCHEMA_VERSION: &str = "21";
 
 #[derive(Args, Debug)]
 pub struct DbArgs {
@@ -252,7 +252,7 @@ pub enum DbAction {
         /// wrapping them as ELF at `--base` so all Kire views, decompiler, and emulator work
         #[arg(long)]
         raw: bool,
-        /// Target architecture for `--raw` (x86_64, x86, aarch64, arm, armeb, mips, mipsbe;
+        /// Target architecture for `--raw` (x86_64, x86, aarch64, arm, armeb, mips, mipsbe, rv32, rv64;
         /// auto-detected for U-Boot uImage and ARM Cortex-M)
         #[arg(long, value_name = "ARCH")]
         arch: Option<String>,
@@ -262,6 +262,15 @@ pub enum DbAction {
         /// Entry point address in hex for `--raw` (defaults to `--base` or header entry)
         #[arg(long, value_name = "HEX")]
         entry: Option<String>,
+        /// Pass OPT on to the disassembler (RISC-V extensions: zcmp, no-zcmp, xh3, xthead, march=...; persisted per binary)
+        #[arg(
+            short = 'M',
+            long = "disassembler-options",
+            value_name = "OPT",
+            action = clap::ArgAction::Append,
+            value_delimiter = ','
+        )]
+        disassembler_options: Vec<String>,
     },
     /// Keep binaries' own bytes in the project (compressed, by SHA-256):
     /// disassembly and decompiled code work on another computer without
@@ -972,9 +981,20 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
             arch,
             base,
             entry,
+            disassembler_options,
         } => {
             if *progress {
                 crate::progress::force();
+            }
+            let mut riscv_ext_opts = Vec::new();
+            for o in disassembler_options {
+                match o.as_str() {
+                    "intel" | "intel-mnemonic" | "att" | "att-mnemonic" | "" => {}
+                    other if crate::disasm::riscv::is_ext_option(other) => {
+                        riscv_ext_opts.push(other.to_string());
+                    }
+                    other => eprintln!("kire: warning: unrecognized disassembler option: {other}"),
+                }
             }
             let mut conn = open(&args.project, true)?;
             let parse_hex_opt = |s: &Option<String>, label: &str| -> Result<Option<u64>, String> {
@@ -1073,6 +1093,7 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
                         },
                         run_time_libraries: !no_run_time_libraries,
                         run_time_max: run_time_max_mb.map(|m| m.saturating_mul(1 << 20)),
+                        riscv_ext_opts: &riscv_ext_opts,
                     },
                     &mut out,
                 )
@@ -1591,7 +1612,7 @@ pub fn run(args: &DbArgs) -> Result<String, String> {
             let conn = open(&args.project, false)?;
             let entries = export_java_entries(&conn, jar.as_deref())?;
             if entries.is_empty() {
-                return Err("no JVM .class binaries found in the project".into());
+                return Err("no JVM .class or Android DEX binaries found in the project".into());
             }
             let n = entries.len();
             if output
@@ -2166,6 +2187,8 @@ fn migrate(conn: &Connection, from: &str) -> Result<(), String> {
     // or analysis runs).
     // Version 20: explicitly recorded debugger runtime facts (`debugger_facts`:
     // new table created by the schema).
+    // Version 21: multi-ABI VM-to-native link tables (`dep_targets`, `import_targets`:
+    // new tables created by the schema, populated by `link`).
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         params![SCHEMA_VERSION],
@@ -2275,6 +2298,7 @@ fn inputs<'d>(path: &Path, data: &'d [u8], want_arch: Option<(&str, &str)>) -> V
         || crate::lua::is_luac_file(data)
         || crate::wasm::is_wasm_file(data)
         || crate::pyc::is_pyc_file(data)
+        || crate::dex::is_dex_file(data)
     {
         return vec![Input {
             path: path_s,
@@ -3199,6 +3223,8 @@ struct Ctx<'a> {
     /// The project's binaries by path (sha256): a file given that isn't
     /// where it was read from the project's copy.
     shas: &'a std::collections::HashMap<String, String>,
+    /// Optional `-M` RISC-V extension overrides applied while analysing.
+    riscv_ext_opts: &'a [String],
 }
 
 fn analyse(job: &Pending, ctx: &Ctx) -> Analysed {
@@ -3234,6 +3260,7 @@ fn analyse(job: &Pending, ctx: &Ctx) -> Analysed {
                 continue;
             }
         };
+        obj.apply_riscv_ext_options(ctx.riscv_ext_opts);
         let known = ctx.known.get(&item.path);
         let unchanged = known.is_some_and(|k| k.0 == extract::sha256_hex(item.data));
         // (A system library: its exports, imports and symbols only.)
@@ -3486,6 +3513,7 @@ pub(crate) fn add_paths_with(
             embed,
             run_time_libraries,
             run_time_max: None,
+            riscv_ext_opts: &[],
         },
         &mut out,
     )?;
@@ -3608,6 +3636,84 @@ pub(crate) fn expand_jar_inputs(
                 f.display(),
                 left.map(|l| format!("; {l}")).unwrap_or_default()
             ));
+        } else if let (Some(apk), left) = {
+            let (apk, left) = crate::util::left_out::during(|| crate::dex::apk::extract_apk(&bytes));
+            if let (None, Some(left)) = (&apk, &left) {
+                out.push_str(&format!("{}: {left}\n", f.display()));
+            }
+            (apk, left)
+        } {
+            let stem = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app");
+            let dir = project
+                .with_extension("carved")
+                .join(format!("{stem}.apk.extracted"));
+            let _ = std::fs::create_dir_all(&dir);
+            if let Some(m) = &apk.manifest
+                && !m.xml.is_empty()
+            {
+                let _ = std::fs::write(dir.join("AndroidManifest.xml"), &m.xml);
+            }
+            if let Some(raw_arsc) = &apk.resources_raw {
+                let _ = std::fs::write(dir.join("resources.arsc"), raw_arsc);
+            }
+            if let Some(rt) = &apk.resources {
+                let _ = std::fs::write(dir.join("resources.txt"), rt.to_summary_text());
+            }
+            if !apk.xml_resources.is_empty() {
+                let mut idx_lines = String::new();
+                for xr in &apk.xml_resources {
+                    let safe = xr.path.replace('\\', "/");
+                    if safe.starts_with('/') || safe.contains("..") {
+                        continue;
+                    }
+                    let dst = dir.join(&safe);
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&dst, &xr.xml).is_ok() {
+                        let rname = xr.resource_name.as_deref().unwrap_or("");
+                        idx_lines.push_str(&safe);
+                        idx_lines.push('\t');
+                        idx_lines.push_str(rname);
+                        idx_lines.push('\n');
+                    }
+                }
+                if !idx_lines.is_empty() {
+                    let _ = std::fs::write(dir.join("res_xml_index.txt"), idx_lines);
+                }
+            }
+            for entry in apk.dex_files.iter().chain(apk.native_libs.iter()) {
+                let safe = entry.path.replace('\\', "/");
+                if safe.starts_with('/') || safe.contains("..") {
+                    continue;
+                }
+                let dst = dir.join(&safe);
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&dst, &entry.data)
+                    .map_err(|e| format!("{}: {e}", dst.display()))?;
+                expanded.push(dst);
+            }
+            let pkg_note = apk
+                .manifest
+                .as_ref()
+                .and_then(|m| m.package.as_deref())
+                .map(|p| format!(" (package {p})"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "extracted {} DEX file{} and {} native lib{} from {}{}{}\n",
+                apk.dex_files.len(),
+                if apk.dex_files.len() == 1 { "" } else { "s" },
+                apk.native_libs.len(),
+                if apk.native_libs.len() == 1 { "" } else { "s" },
+                f.display(),
+                pkg_note,
+                left.map(|l| format!("; {l}")).unwrap_or_default()
+            ));
         } else {
             expanded.push(f.clone());
         }
@@ -3641,6 +3747,7 @@ struct AddOpts<'a> {
     embed: Embed,
     run_time_libraries: bool,
     run_time_max: Option<u64>,
+    riscv_ext_opts: &'a [String],
 }
 
 fn add(
@@ -3663,6 +3770,7 @@ fn add(
         embed,
         run_time_libraries,
         run_time_max,
+        riscv_ext_opts,
     } = *opts;
     // The binaries in the project by path (a file given that is gone, or
     // seen from the other system, is read from where the project finds
@@ -3691,10 +3799,16 @@ fn add(
     // `again`: the files given analysed again though they haven't changed
     // (as a newer Kire reads them), their annotations kept: they are
     // left out of what is known (an archive's members too).
-    let given: Vec<String> = if again {
+    let given: Vec<String> = if again || !riscv_ext_opts.is_empty() {
         files
             .iter()
             .map(|f| as_given(f).to_string_lossy().into_owned())
+            .filter(|p| {
+                again
+                    || shas
+                        .get(p)
+                        .is_none_or(|sha| store::read_riscv_exts_conn(&tx, sha) != riscv_ext_opts)
+            })
             .collect()
     } else {
         Vec::new()
@@ -3750,6 +3864,7 @@ fn add(
         hints: &hints,
         consts: &const_sets,
         shas: &shas,
+        riscv_ext_opts,
     };
     let mut wave: Vec<Pending> = files
         .iter()
@@ -3904,10 +4019,22 @@ fn add(
                     if !(job.system && !full) {
                         to_keep.push(facts.sha256.clone());
                     }
+                    let ext_changed = job.explicit
+                        && !riscv_ext_opts.is_empty()
+                        && store::read_riscv_exts_conn(&tx, &facts.sha256) != riscv_ext_opts;
                     let stored = {
                         let _s = crate::progress::step(format!("{}: written to the project", facts.path));
-                        store(&tx, &facts, job.explicit, &lookups, again && job.explicit)?
+                        store(
+                            &tx,
+                            &facts,
+                            job.explicit,
+                            &lookups,
+                            (again || ext_changed) && job.explicit,
+                        )?
                     };
+                    if job.explicit && !riscv_ext_opts.is_empty() {
+                        store::write_riscv_exts(&tx, &facts.sha256, riscv_ext_opts)?;
+                    }
                     let what =
                         match stored {
                             Stored::Duplicate(p) => {
@@ -4112,6 +4239,14 @@ pub(crate) fn export_java_entries(
     conn: &Connection,
     jar_filter: Option<&str>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let archive_name = |p: &str| -> Option<String> {
+        crate::jvm::jar::jar_name_from_path(p).or_else(|| {
+            p.replace('\\', "/")
+                .split('/')
+                .find_map(|seg| seg.strip_suffix(".apk.extracted").map(|s| format!("{s}.apk")))
+        })
+    };
+
     let mut st = conn
         .prepare("SELECT path, sha256 FROM binaries WHERE format = 'jvm-class' ORDER BY path")
         .map_err(|e| e.to_string())?;
@@ -4125,8 +4260,7 @@ pub(crate) fn export_java_entries(
     let mut seen: std::collections::HashSet<String> = Default::default();
     for (path, sha) in rows {
         if let Some(jf) = jar_filter {
-            let matches = crate::jvm::jar::jar_name_from_path(&path)
-                .is_some_and(|j| j.eq_ignore_ascii_case(jf));
+            let matches = archive_name(&path).is_some_and(|j| j.eq_ignore_ascii_case(jf));
             if !matches {
                 continue;
             }
@@ -4154,6 +4288,84 @@ pub(crate) fn export_java_entries(
         }
         let java = crate::jvm::decompile::decompile_class_with_pool(cf, Some(&pool));
         entries.push((rel.clone(), java.into_bytes()));
+    }
+
+    // Also export decompiled Java classes (plus decoded manifest & resources) from Dalvik DEX binaries.
+    let mut dex_st = conn
+        .prepare("SELECT path, sha256 FROM binaries WHERE format LIKE 'dalvik-dex%' ORDER BY path")
+        .map_err(|e| e.to_string())?;
+    let dex_rows: Vec<(String, String)> = dex_st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    for (path, sha) in dex_rows {
+        if let Some(jf) = jar_filter {
+            let matches = archive_name(&path).is_some_and(|j| j.eq_ignore_ascii_case(jf));
+            if !matches {
+                continue;
+            }
+        }
+        let Ok(bin) = funcs::load_binary(&path, &sha) else {
+            continue;
+        };
+        let Ok(dex) = crate::dex::parse(&bin.data) else {
+            continue;
+        };
+        let rt = crate::dex::arsc::ResourceTable::load_sibling_for_dex(&path);
+        let mut user_names: std::collections::HashMap<u64, String> =
+            std::collections::HashMap::new();
+        if let Ok(mut st) =
+            conn.prepare_cached("SELECT address, name FROM user_names WHERE binary_sha256 = ?1")
+            && let Ok(rows) = st.query_map([&sha], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+            })
+        {
+            for (addr, uname) in rows.flatten() {
+                user_names.insert(addr, uname);
+            }
+        }
+        let dex_opts = crate::dex::decompile::DecompileOpts {
+            resources: rt.as_ref(),
+            user_names: (!user_names.is_empty()).then_some(&user_names),
+        };
+        for cls in &dex.classes {
+            let internal = cls
+                .class_desc
+                .strip_prefix('L')
+                .and_then(|s| s.strip_suffix(';'))
+                .unwrap_or(&cls.class_desc);
+            let rel = format!("{internal}.java");
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            let java = crate::dex::decompile::decompile_class_with_opts(&dex, cls, dex_opts);
+            entries.push((rel, java.into_bytes()));
+        }
+        if let Some(dir) = std::path::Path::new(&path).parent() {
+            for extra in ["AndroidManifest.xml", "resources.txt"] {
+                if seen.insert(extra.to_string())
+                    && let Ok(bytes) = std::fs::read(dir.join(extra))
+                {
+                    entries.push((extra.to_string(), bytes));
+                }
+            }
+            if let Ok(index_txt) = std::fs::read_to_string(dir.join("res_xml_index.txt")) {
+                for line in index_txt.lines() {
+                    let rel = line.split('\t').next().unwrap_or("");
+                    if rel.is_empty()
+                        || rel.starts_with('/')
+                        || rel.contains("..")
+                        || !seen.insert(rel.to_string())
+                    {
+                        continue;
+                    }
+                    if let Ok(bytes) = std::fs::read(dir.join(rel)) {
+                        entries.push((rel.to_string(), bytes));
+                    }
+                }
+            }
+        }
     }
     Ok(entries)
 }

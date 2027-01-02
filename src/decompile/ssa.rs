@@ -294,7 +294,7 @@ impl Ssa {
             match &f.blocks[b].stmts[s].kind {
                 StmtKind::Assign(l, e)
                     if self.var(*l) == Some(v)
-                        && e.is_simple()
+                        && (e.is_simple() || e.is_param_in_register(f.conv))
                         && (!matches!(e, Expr::StackAddr(..)) || FOR_READER.with(|x| x.get())) =>
                 {
                     // (Only a write of the whole slot group's one location.)
@@ -527,9 +527,430 @@ pub fn dead_across(f: &mut Func) -> bool {
 /// which an exception enters; code nothing reaches), so that every block
 /// has dominators and a value can't seem to reach where it doesn't. The
 /// root is node `n`.
-struct Graph {
-    succs: Vec<Vec<usize>>,
-    preds: Vec<Vec<usize>>,
+pub(crate) struct Graph {
+    pub(crate) succs: Vec<Vec<usize>>,
+    pub(crate) preds: Vec<Vec<usize>>,
+}
+
+impl Graph {
+    /// Build a rooted CFG (with virtual root node `raw_succs.len()`) from a raw
+    /// per-block successor list. Entry `0` and any unreachable subgraphs (e.g.
+    /// exception handlers / landing pads) are connected from the virtual root.
+    pub(crate) fn from_succs(mut succs: Vec<Vec<usize>>) -> Self {
+        let n = succs.len();
+        succs.push(Vec::new());
+        let mut seen = vec![false; n];
+        let visit = |from: usize, seen: &mut Vec<bool>, succs: &Vec<Vec<usize>>| {
+            let mut work = vec![from];
+            seen[from] = true;
+            while let Some(b) = work.pop() {
+                for &s in &succs[b] {
+                    if s < n && !seen[s] {
+                        seen[s] = true;
+                        work.push(s);
+                    }
+                }
+            }
+        };
+        if n > 0 {
+            succs[n].push(0);
+            visit(0, &mut seen, &succs);
+        }
+        // Blocks entered otherwise: those without predecessors first, then
+        // any left (a loop nothing leads into).
+        loop {
+            let has_pred: Vec<bool> = {
+                let mut v = vec![false; n];
+                for (b, ss) in succs.iter().enumerate().take(n) {
+                    if !seen[b] {
+                        for &s in ss {
+                            if s < n {
+                                v[s] = true;
+                            }
+                        }
+                    }
+                }
+                v
+            };
+            let next = (0..n)
+                .find(|&b| !seen[b] && !has_pred[b])
+                .or_else(|| (0..n).find(|&b| !seen[b]));
+            let Some(b) = next else { break };
+            succs[n].push(b);
+            visit(b, &mut seen, &succs);
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (b, ss) in succs.iter().enumerate() {
+            for &s in ss {
+                if s <= n && !preds[s].contains(&b) {
+                    preds[s].push(b);
+                }
+            }
+        }
+        Graph { succs, preds }
+    }
+}
+
+/// Immediate post-dominator of each block (`None` when the immediate post-dominator
+/// is the virtual exit node or the block has no path to exit).
+pub(crate) fn post_dominators(raw_succs: &[Vec<usize>]) -> Vec<Option<usize>> {
+    let n = raw_succs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // Reverse CFG: edge `s -> b` for every `b -> s` in `raw_succs`.
+    let mut rev_succs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let vexit = n;
+    for (b, ss) in raw_succs.iter().enumerate() {
+        let mut has_in_range = false;
+        for &s in ss {
+            if s < n {
+                has_in_range = true;
+                if !rev_succs[s].contains(&b) {
+                    rev_succs[s].push(b);
+                }
+            }
+        }
+        if !has_in_range {
+            rev_succs[vexit].push(b);
+        }
+    }
+    // Connect any infinite-loop / unreachable tail nodes to virtual exit so
+    // Cooper-Harvey-Kennedy covers every block.
+    let mut seen = vec![false; n + 1];
+    let mut work = vec![vexit];
+    seen[vexit] = true;
+    while let Some(u) = work.pop() {
+        for &v in &rev_succs[u] {
+            if !seen[v] {
+                seen[v] = true;
+                work.push(v);
+            }
+        }
+    }
+    for b in (0..n).rev() {
+        if !seen[b] {
+            rev_succs[vexit].push(b);
+            seen[b] = true;
+            work.push(b);
+            while let Some(u) = work.pop() {
+                for &v in &rev_succs[u] {
+                    if !seen[v] {
+                        seen[v] = true;
+                        work.push(v);
+                    }
+                }
+            }
+        }
+    }
+    let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for (u, ss) in rev_succs.iter().enumerate() {
+        for &v in ss {
+            if !rev_preds[v].contains(&u) {
+                rev_preds[v].push(u);
+            }
+        }
+    }
+    let g = Graph {
+        succs: rev_succs,
+        preds: rev_preds,
+    };
+    let idom = dominators(&g);
+    (0..n)
+        .map(|b| {
+            let d = idom[b];
+            (d < n && d != b).then_some(d)
+        })
+        .collect()
+}
+
+/// Result of SSA-based register web splitting over an arbitrary register-machine CFG.
+pub(crate) struct RegisterWebs {
+    /// For each definition site `(block_id, insn_idx, reg)`, its web index (`0, 1, ...`).
+    pub(crate) def_web: HashMap<(usize, usize, u16), u16>,
+    /// Number of definition sites belonging to `(reg, web_idx)`.
+    pub(crate) web_writes: HashMap<(u16, u16), usize>,
+    /// Number of use sites belonging to `(reg, web_idx)`.
+    pub(crate) web_reads: HashMap<(u16, u16), usize>,
+    /// Webs whose value reaches a φ join node (e.g. `if`/`else` merge, loop header, catch).
+    pub(crate) web_join_live: HashSet<(u16, u16)>,
+}
+
+/// Split registers into disjoint def–use webs using Cytron et al. SSA (dominators +
+/// iterated dominance frontiers + reaching definitions + union-find).
+///
+/// `block_ops[bi]` holds `(defs, uses)` for each instruction in block `bi`.
+/// `entry_regs` lists parameter registers defined at function entry (virtual root).
+pub(crate) fn split_register_webs(
+    g: &Graph,
+    block_ops: &[Vec<(Vec<u16>, Vec<u16>)>],
+    entry_regs: &[u16],
+) -> RegisterWebs {
+    let n = block_ops.len();
+    let root = n;
+    let idom = dominators(g);
+    let df = frontiers(g, &idom);
+
+    // Collect per-block ordered def indices per register and the set of all registers.
+    let mut defs_in_block: Vec<HashMap<u16, Vec<usize>>> = vec![HashMap::default(); n + 1];
+    let mut def_blocks: HashMap<u16, Vec<usize>> = HashMap::default();
+    let mut all_regs: HashSet<u16> = HashSet::default();
+    for &r in entry_regs {
+        all_regs.insert(r);
+        def_blocks.entry(r).or_default().push(root);
+    }
+    for (bi, ops) in block_ops.iter().enumerate() {
+        for (si, (defs, uses)) in ops.iter().enumerate() {
+            for &r in uses {
+                all_regs.insert(r);
+            }
+            for &r in defs {
+                all_regs.insert(r);
+                let list = defs_in_block[bi].entry(r).or_default();
+                if list.last() != Some(&si) {
+                    list.push(si);
+                }
+                let bs = def_blocks.entry(r).or_default();
+                if bs.last() != Some(&bi) {
+                    bs.push(bi);
+                }
+            }
+        }
+    }
+
+    // Place φ nodes at the iterated dominance frontier for every register.
+    let mut phis: HashSet<(usize, u16)> = HashSet::default();
+    for (r, mut blocks) in def_blocks {
+        if !blocks.contains(&root) {
+            blocks.push(root);
+        }
+        let mut has: HashSet<usize> = HashSet::default();
+        let mut work = blocks.clone();
+        let mut seen: HashSet<usize> = blocks.into_iter().collect();
+        while let Some(b) = work.pop() {
+            if let Some(frontier) = df.get(b) {
+                for &y in frontier {
+                    if has.insert(y) {
+                        phis.insert((y, r));
+                        if seen.insert(y) {
+                            work.push(y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper: definition of `r` visible at entry of block `b`, walking up `idom`.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum RegDef {
+        Entry,
+        Insn(usize, usize),
+        Phi(usize),
+    }
+    let mut entry_cache: HashMap<(usize, u16), RegDef> = HashMap::default();
+    let at_entry = |b: usize,
+                    r: u16,
+                    cache: &mut HashMap<(usize, u16), RegDef>|
+     -> RegDef {
+        if let Some(&d) = cache.get(&(b, r)) {
+            return d;
+        }
+        let mut path = Vec::new();
+        let mut cur = b;
+        let found = loop {
+            if phis.contains(&(cur, r)) {
+                break RegDef::Phi(cur);
+            }
+            if cur == root {
+                break RegDef::Entry;
+            }
+            let up = idom[cur];
+            path.push(cur);
+            if up == root {
+                break RegDef::Entry;
+            }
+            if let Some(&last) = defs_in_block[up].get(&r).and_then(|l| l.last()) {
+                break RegDef::Insn(up, last);
+            }
+            cur = up;
+        };
+        cache.insert((b, r), found);
+        for p in path {
+            cache.insert((p, r), found);
+        }
+        found
+    };
+    let before = |bi: usize,
+                  si: usize,
+                  r: u16,
+                  cache: &mut HashMap<(usize, u16), RegDef>|
+     -> RegDef {
+        if let Some(list) = defs_in_block[bi].get(&r) {
+            let i = list.partition_point(|&x| x < si);
+            if i > 0 {
+                return RegDef::Insn(bi, list[i - 1]);
+            }
+        }
+        at_entry(bi, r, cache)
+    };
+
+    // Index all concrete definitions (Entry + Insn(bi, si)) per register for union-find.
+    let mut reg_def_ids: HashMap<(u16, RegDef), usize> = HashMap::default();
+    let mut reg_def_list: HashMap<u16, Vec<RegDef>> = HashMap::default();
+    for &r in entry_regs {
+        let list = reg_def_list.entry(r).or_default();
+        let id = list.len();
+        list.push(RegDef::Entry);
+        reg_def_ids.insert((r, RegDef::Entry), id);
+    }
+    for (bi, ops) in block_ops.iter().enumerate() {
+        for (si, (defs, _)) in ops.iter().enumerate() {
+            for &r in defs {
+                let d = RegDef::Insn(bi, si);
+                reg_def_ids.entry((r, d)).or_insert_with(|| {
+                    let list = reg_def_list.entry(r).or_default();
+                    let id = list.len();
+                    list.push(d);
+                    id
+                });
+            }
+        }
+    }
+
+    // Union-find per register.
+    let mut parent: HashMap<u16, Vec<usize>> = reg_def_list
+        .iter()
+        .map(|(&r, l)| (r, (0..l.len()).collect()))
+        .collect();
+    fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    fn uf_union(p: &mut [usize], a: usize, b: usize) {
+        let ra = uf_find(p, a);
+        let rb = uf_find(p, b);
+        if ra != rb {
+            if ra < rb {
+                p[rb] = ra;
+            } else {
+                p[ra] = rb;
+            }
+        }
+    }
+
+    // Track which concrete defs reach a φ and which concrete defs are used at each use site.
+    let mut phi_defs: HashSet<(u16, usize)> = HashSet::default();
+    let mut use_sites: Vec<(u16, usize)> = Vec::new(); // (reg, representative def_id)
+
+    for (bi, ops) in block_ops.iter().enumerate() {
+        for (si, (defs, uses)) in ops.iter().enumerate() {
+            for &r in uses {
+                let mut reached: Vec<RegDef> = Vec::new();
+                let mut seen_phi: HashSet<usize> = HashSet::default();
+                let mut work = vec![before(bi, si, r, &mut entry_cache)];
+                let mut hit_phi = false;
+                while let Some(d) = work.pop() {
+                    match d {
+                        RegDef::Phi(pb) => {
+                            hit_phi = true;
+                            if !seen_phi.insert(pb) || seen_phi.len() > 256 {
+                                continue;
+                            }
+                            for &pred in &g.preds[pb] {
+                                if pred >= n {
+                                    if !reached.contains(&RegDef::Entry) {
+                                        reached.push(RegDef::Entry);
+                                    }
+                                } else {
+                                    let end = block_ops[pred].len();
+                                    work.push(before(pred, end, r, &mut entry_cache));
+                                }
+                            }
+                        }
+                        other => {
+                            if !reached.contains(&other) {
+                                reached.push(other);
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = parent.get_mut(&r) {
+                    let mut ids: Vec<usize> = reached
+                        .iter()
+                        .filter_map(|&d| reg_def_ids.get(&(r, d)).copied())
+                        .collect();
+                    // If this instruction also defines `r` (e.g. `add-int/2addr v0, v1`),
+                    // keep it in the same web if a φ or loop already links them, OR keep
+                    // read-modify-write ops like `v0 = v0 + 1` in the same web!
+                    if defs.contains(&r)
+                        && let Some(&self_id) = reg_def_ids.get(&(r, RegDef::Insn(bi, si)))
+                    {
+                        ids.push(self_id);
+                    }
+                    if let Some(&first) = ids.first() {
+                        for &other in &ids[1..] {
+                            uf_union(p, first, other);
+                        }
+                        use_sites.push((r, first));
+                        if hit_phi {
+                            for &id in &ids {
+                                phi_defs.insert((r, id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Number each register's webs 0, 1, 2... in definition order (Entry web is always 0).
+    let mut def_web: HashMap<(usize, usize, u16), u16> = HashMap::default();
+    let mut web_writes: HashMap<(u16, u16), usize> = HashMap::default();
+    let mut web_reads: HashMap<(u16, u16), usize> = HashMap::default();
+    let mut web_join_live: HashSet<(u16, u16)> = HashSet::default();
+    let mut root_to_web: HashMap<(u16, usize), u16> = HashMap::default();
+
+    for (r, list) in &reg_def_list {
+        let Some(p) = parent.get_mut(r) else {
+            continue;
+        };
+        let mut next_idx = 0u16;
+        for (id, &d) in list.iter().enumerate() {
+            let rep = uf_find(p, id);
+            let widx = *root_to_web.entry((*r, rep)).or_insert_with(|| {
+                let k = next_idx;
+                next_idx = next_idx.saturating_add(1);
+                k
+            });
+            if let RegDef::Insn(bi, si) = d {
+                def_web.insert((bi, si, *r), widx);
+                *web_writes.entry((*r, widx)).or_default() += 1;
+            }
+            if phi_defs.contains(&(*r, id)) {
+                web_join_live.insert((*r, widx));
+            }
+        }
+    }
+
+    for (r, id) in use_sites {
+        if let Some(p) = parent.get_mut(&r) {
+            let rep = uf_find(p, id);
+            if let Some(&widx) = root_to_web.get(&(r, rep)) {
+                *web_reads.entry((r, widx)).or_default() += 1;
+            }
+        }
+    }
+
+    RegisterWebs {
+        def_web,
+        web_writes,
+        web_reads,
+        web_join_live,
+    }
 }
 
 /// The blocks that run, when no value comes into them from those that
@@ -567,59 +988,12 @@ fn graph(f: &Func) -> Graph {
             }
         }
     }
-    succs.push(Vec::new());
-    let mut seen = vec![false; n];
-    let visit = |from: usize, seen: &mut Vec<bool>, succs: &Vec<Vec<usize>>| {
-        let mut work = vec![from];
-        seen[from] = true;
-        while let Some(b) = work.pop() {
-            for &s in &succs[b] {
-                if !seen[s] {
-                    seen[s] = true;
-                    work.push(s);
-                }
-            }
-        }
-    };
-    if n > 0 {
-        succs[n].push(0);
-        visit(0, &mut seen, &succs);
-    }
-    // Blocks entered otherwise: those without predecessors first, then
-    // any left (a loop nothing leads into).
-    loop {
-        let has_pred: Vec<bool> = {
-            let mut v = vec![false; n];
-            for (b, ss) in succs.iter().enumerate().take(n) {
-                if !seen[b] {
-                    for &s in ss {
-                        v[s] = true;
-                    }
-                }
-            }
-            v
-        };
-        let next = (0..n)
-            .find(|&b| !seen[b] && !has_pred[b])
-            .or_else(|| (0..n).find(|&b| !seen[b]));
-        let Some(b) = next else { break };
-        succs[n].push(b);
-        visit(b, &mut seen, &succs);
-    }
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-    for (b, ss) in succs.iter().enumerate() {
-        for &s in ss {
-            if !preds[s].contains(&b) {
-                preds[s].push(b);
-            }
-        }
-    }
-    Graph { succs, preds }
+    Graph::from_succs(succs)
 }
 
 /// Immediate dominators (Cooper, Harvey, Kennedy) over the graph from its
 /// root (`n`, whose own is itself).
-fn dominators(g: &Graph) -> Vec<usize> {
+pub(crate) fn dominators(g: &Graph) -> Vec<usize> {
     let total = g.succs.len();
     let root = total - 1;
     // Reverse post-order.
@@ -680,7 +1054,7 @@ fn dominators(g: &Graph) -> Vec<usize> {
 }
 
 /// Dominance frontiers.
-fn frontiers(g: &Graph, idom: &[usize]) -> Vec<Vec<usize>> {
+pub(crate) fn frontiers(g: &Graph, idom: &[usize]) -> Vec<Vec<usize>> {
     let total = g.succs.len();
     let root = total - 1;
     let mut df: Vec<Vec<usize>> = vec![Vec::new(); total];
@@ -930,6 +1304,7 @@ pub fn forward_across(f: &mut Func) -> bool {
             continue;
         }
         let copyable = e.is_simple()
+            || e.is_param_in_register(f.conv)
             || (matches!(e, Expr::Loc(_)) && !reads.contains(&ssa.var(*l).unwrap_or(Var::Mem)))
             || (*l == Loc::Flags && super::passes::small_compare(e));
         if copyable

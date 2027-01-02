@@ -22,6 +22,10 @@ pub enum Arch {
     /// 32-bit MIPS (MIPS I, II, MIPS32 Release 1 and 2), either byte
     /// order.
     Mips,
+    /// 32-bit RISC-V (RV32IMAFDC).
+    RiscV32,
+    /// 64-bit RISC-V (RV64IMAFDC).
+    RiscV64,
     Other,
 }
 
@@ -37,6 +41,8 @@ impl Arch {
             "mips" | "mipsel" | "mipsbe" | "mipseb" | "mips:isa32r2" | "mips32" => {
                 Some(Arch::Mips)
             }
+            "riscv:rv32" | "riscv32" | "rv32" => Some(Arch::RiscV32),
+            "riscv:rv64" | "riscv64" | "rv64" | "riscv" => Some(Arch::RiscV64),
             _ => None,
         }
     }
@@ -104,6 +110,8 @@ pub struct Obj<'a> {
     pub wasm: std::sync::OnceLock<Option<crate::wasm::WasmModule>>,
     /// Python (`.pyc`) compiled bytecode file, parsed once on load.
     pub pyc: std::sync::OnceLock<Option<crate::pyc::PycFile>>,
+    /// Android Dalvik (`.dex`) executable, parsed once on load.
+    pub dex: std::sync::OnceLock<Option<crate::dex::DexFile>>,
     /// 32-bit MIPS: the GOT's global entries by their offset from gp, and
     /// whether the function each is for never returns (`__stack_chk_fail`,
     /// `exit`), read once for measuring functions (change 895).
@@ -112,6 +120,9 @@ pub struct Obj<'a> {
     /// Thumb), for what reads the code without them (`strings::xrefs`: the
     /// addresses it makes). Since change 700.
     pub arm_code: std::sync::Mutex<Option<Vec<(u64, u64, bool)>>>,
+    /// RISC-V enabled optional/vendor ISA extensions, detected once from
+    /// `.riscv.attributes` / `PT_RISCV_ATTRIBUTES` (or overridden via `-M`).
+    pub riscv_exts: std::sync::OnceLock<crate::disasm::riscv::RiscvExts>,
     /// For raw binary input: the `-m` machine and whether it is 64-bit.
     pub machine: Option<(String, bool)>,
     pub format_name: String,
@@ -160,6 +171,13 @@ impl<'a> Obj<'a> {
         {
             return Ok(Obj::from_pyc(path, data, pyc));
         }
+        // An Android Dalvik `.dex` bytecode file (`dex\n035\0`–`041\0`).
+        if !lx
+            && crate::dex::is_dex_file(data)
+            && let Ok(dex) = crate::dex::parse(data)
+        {
+            return Ok(Obj::from_dex(path, data, dex));
+        }
         // A 16-bit New Executable (Windows 3.x / OS/2 1.x): segments mapped
         // at `seg_idx * 0x10000`, disassembled as 16-bit x86 (`i8086`).
         if !lx && let Some(n) = crate::ne::parse(data) {
@@ -206,6 +224,8 @@ impl<'a> Obj<'a> {
             {
                 Arch::Mips
             }
+            Architecture::Riscv32 => Arch::RiscV32,
+            Architecture::Riscv64 => Arch::RiscV64,
             _ => Arch::Other,
         };
         let sections = match &file {
@@ -234,8 +254,10 @@ impl<'a> Obj<'a> {
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
             pyc: std::sync::OnceLock::new(),
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: None,
             relocatable: file.kind() == ObjectKind::Relocatable,
             file: Some(file),
@@ -303,8 +325,10 @@ impl<'a> Obj<'a> {
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
             pyc: std::sync::OnceLock::new(),
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: None,
             format_name: "ne-i8086".into(),
             arch_name: "i8086".into(),
@@ -349,8 +373,10 @@ impl<'a> Obj<'a> {
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
             pyc: std::sync::OnceLock::new(),
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: None,
             format_name: "msdos".into(),
             arch_name: "i8086".into(),
@@ -401,8 +427,10 @@ impl<'a> Obj<'a> {
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
             pyc: std::sync::OnceLock::new(),
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: Some((arch_name.to_string(), bits64)),
             format_name: if arch_name.to_ascii_lowercase().ends_with("be")
                 || arch_name.to_ascii_lowercase().ends_with("eb")
@@ -482,8 +510,10 @@ impl<'a> Obj<'a> {
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
             pyc: std::sync::OnceLock::new(),
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: None,
             format_name: "jvm-class".into(),
             arch_name: "jvm".into(),
@@ -541,8 +571,10 @@ impl<'a> Obj<'a> {
             lua: lua_cell,
             wasm: std::sync::OnceLock::new(),
             pyc: std::sync::OnceLock::new(),
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: None,
             format_name: "lua-chunk".into(),
             arch_name: "lua".into(),
@@ -593,8 +625,10 @@ impl<'a> Obj<'a> {
             lua: std::sync::OnceLock::new(),
             wasm: wasm_cell,
             pyc: std::sync::OnceLock::new(),
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: None,
             format_name: "wasm".into(),
             arch_name: "wasm32".into(),
@@ -646,8 +680,10 @@ impl<'a> Obj<'a> {
             lua: std::sync::OnceLock::new(),
             wasm: std::sync::OnceLock::new(),
             pyc: pyc_cell,
+            dex: std::sync::OnceLock::new(),
             mips_got_calls: std::sync::OnceLock::new(),
             arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
             machine: None,
             format_name,
             arch_name: "python".into(),
@@ -659,6 +695,80 @@ impl<'a> Obj<'a> {
     /// Parsed Python `.pyc` file, when the binary is a compiled Python bytecode file.
     pub fn pyc(&self) -> Option<&crate::pyc::PycFile> {
         self.pyc.get().and_then(|o| o.as_ref())
+    }
+
+    /// Construct an `Obj` for a parsed Android Dalvik `.dex` file.
+    pub fn from_dex(path: &str, data: &'a [u8], dex: crate::dex::DexFile) -> Obj<'a> {
+        let format_name = format!("dalvik-dex-{}", dex.version);
+        let section = Section {
+            index: Some(object::SectionIndex(0)),
+            name: ".dex".into(),
+            size: data.len() as u64,
+            header_size: data.len() as u64,
+            vma: 0,
+            lma: 0,
+            file_off: 0,
+            align_pow: 0,
+            flags: ["CONTENTS", "ALLOC", "LOAD", "CODE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            contents: true,
+            alloc: true,
+            code: true,
+            data: Cow::Borrowed(data),
+        };
+        let dex_cell = std::sync::OnceLock::new();
+        let _ = dex_cell.set(Some(dex));
+        Obj {
+            path: path.to_string(),
+            data,
+            own: None,
+            thunks16: Vec::new(),
+            file: None,
+            sections: vec![section],
+            bits64: false,
+            disasm_bits64: std::sync::atomic::AtomicBool::new(false),
+            pdata: std::sync::OnceLock::new(),
+            dotnet: std::sync::OnceLock::new(),
+            jvm: std::sync::OnceLock::new(),
+            lua: std::sync::OnceLock::new(),
+            wasm: std::sync::OnceLock::new(),
+            pyc: std::sync::OnceLock::new(),
+            dex: dex_cell,
+            mips_got_calls: std::sync::OnceLock::new(),
+            arm_code: std::sync::Mutex::new(None),
+            riscv_exts: std::sync::OnceLock::new(),
+            machine: None,
+            format_name,
+            arch_name: "dalvik".into(),
+            arch: Arch::Other,
+            relocatable: false,
+        }
+    }
+
+    /// Parsed Android Dalvik `.dex` file, when the binary is a Dalvik executable.
+    pub fn dex(&self) -> Option<&crate::dex::DexFile> {
+        self.dex.get().and_then(|o| o.as_ref())
+    }
+
+    /// Enabled RISC-V optional and vendor ISA extensions for this binary.
+    pub fn riscv_exts(&self) -> crate::disasm::riscv::RiscvExts {
+        *self
+            .riscv_exts
+            .get_or_init(|| crate::disasm::riscv::detect_exts(self))
+    }
+
+    /// Apply `-M` RISC-V extension overrides on top of auto-detected extensions.
+    pub fn apply_riscv_ext_options(&self, opts: &[String]) {
+        if opts.is_empty() {
+            return;
+        }
+        let mut exts = crate::disasm::riscv::detect_exts(self);
+        for o in opts {
+            exts.apply_option(o);
+        }
+        let _ = self.riscv_exts.set(exts);
     }
 }
 
@@ -909,15 +1019,14 @@ fn elf_sections<'a, Elf: FileHeader<Endian = Endianness>>(
             data: Cow::Borrowed(bytes),
         });
     }
-    // An executable whose section headers don't cover its code (a packer's
-    // or protector's: UPX, VMProtect keep only `.dynstr` and `.dynamic`):
-    // each loaded segment no section covers, by its bytes in the file, so
-    // its code can be read.
+    // An executable or shared library whose section headers are stripped or
+    // don't cover its code (OpenWrt `sstrip`, UPX, VMProtect): expose each
+    // loaded PT_LOAD segment not covered by a section so code and data can be read.
     let entry: u64 = f.elf_header().e_entry(endian).into();
     let covered = |out: &[Section], a: u64| out.iter().any(|s| s.alloc && a >= s.vma && a < s.vma + s.size);
+    let no_alloc = !out.iter().any(|s| s.alloc && s.size > 0);
     if f.elf_header().e_type(endian) != elf::ET_REL
-        && entry != 0
-        && !covered(&out, entry)
+        && (no_alloc || (entry != 0 && !covered(&out, entry)))
         && !crate::switches::on("KIRE_ELF_SEGMENTS_OFF")
     {
         for (k, ph) in phdrs.iter().enumerate() {
@@ -958,6 +1067,257 @@ fn elf_sections<'a, Elf: FileHeader<Endian = Endianness>>(
         }
     }
     out
+}
+
+/// Dynamic symbol parsed directly from `PT_DYNAMIC` (for `sstrip`/packed ELFs
+/// whose section headers have been removed).
+#[derive(Clone, Debug)]
+pub(crate) struct ElfDynSym {
+    pub name: String,
+    pub addr: u64,
+    pub size: u64,
+    pub st_info: u8,
+    pub st_other: u8,
+    pub shndx: u16,
+}
+
+/// Dynamic relocation parsed directly from `PT_DYNAMIC` (`DT_JMPREL` / `DT_RELA` / `DT_REL`).
+#[derive(Clone, Debug)]
+pub(crate) struct ElfDynReloc {
+    pub offset: u64,
+    pub r_type: u32,
+    pub sym_idx: usize,
+}
+
+/// Dynamic-linking metadata extracted straight from `PT_LOAD` + `PT_DYNAMIC`,
+/// working even when section headers (`e_shnum == 0`) have been stripped.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ElfDynamicInfo {
+    pub needed: Vec<String>,
+    pub soname: Option<String>,
+    pub rpath: Vec<String>,
+    pub runpath: Vec<String>,
+    pub flags_1: u64,
+    pub init: Option<u64>,
+    pub fini: Option<u64>,
+    pub symbols: Vec<ElfDynSym>,
+    pub relocs: Vec<ElfDynReloc>,
+}
+
+/// Parse `PT_DYNAMIC` metadata directly from ELF32 or ELF64 program headers.
+pub(crate) fn elf_dynamic_info(d: &[u8]) -> Option<ElfDynamicInfo> {
+    if d.len() < 52 || &d[..4] != b"\x7fELF" {
+        return None;
+    }
+    let class64 = match d[4] {
+        2 => true,
+        1 => false,
+        _ => return None,
+    };
+    let big = match d[5] {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    if class64 && d.len() < 64 {
+        return None;
+    }
+    let u16_at = |x: usize| -> Option<u16> {
+        let b: [u8; 2] = d.get(x..x + 2)?.try_into().ok()?;
+        Some(if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+    };
+    let u32_at = |x: usize| -> Option<u32> {
+        let b: [u8; 4] = d.get(x..x + 4)?.try_into().ok()?;
+        Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    let u64_at = |x: usize| -> Option<u64> {
+        let b: [u8; 8] = d.get(x..x + 8)?.try_into().ok()?;
+        Some(if big { u64::from_be_bytes(b) } else { u64::from_le_bytes(b) })
+    };
+    let (phoff, phentsize, phnum) = if class64 {
+        (u64_at(32)?, u16_at(54)? as u64, u16_at(56)? as u64)
+    } else {
+        (u32_at(28)? as u64, u16_at(42)? as u64, u16_at(44)? as u64)
+    };
+    if phentsize < if class64 { 56 } else { 32 } {
+        return None;
+    }
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+    let mut dynamic = None;
+    for i in 0..phnum.min(256) {
+        let p = phoff.checked_add(i.checked_mul(phentsize)?)? as usize;
+        let (pt, off, va, fsz) = if class64 {
+            (u32_at(p)?, u64_at(p + 8)?, u64_at(p + 16)?, u64_at(p + 32)?)
+        } else {
+            (u32_at(p)?, u32_at(p + 4)? as u64, u32_at(p + 8)? as u64, u32_at(p + 16)? as u64)
+        };
+        if pt == 1 && fsz > 0 {
+            loads.push((va, off, fsz));
+        } else if pt == 2 && fsz > 0 {
+            dynamic = Some((off, fsz));
+        }
+    }
+    let (doff, dsz) = dynamic?;
+    let vma_to_off = |va: u64| -> Option<usize> {
+        loads
+            .iter()
+            .find(|(v, _, n)| va >= *v && va < v.saturating_add(*n))
+            .map(|(v, off, _)| (off + (va - v)) as usize)
+    };
+    let step = if class64 { 16usize } else { 8usize };
+    let mut needed_offs: Vec<u64> = Vec::new();
+    let mut soname_off: Option<u64> = None;
+    let mut rpath_offs: Vec<u64> = Vec::new();
+    let mut runpath_offs: Vec<u64> = Vec::new();
+    let mut tags = crate::hmap::HashMap::default();
+    let count = ((dsz as usize) / step).min(4096);
+    for k in 0..count {
+        let x = (doff as usize).checked_add(k * step)?;
+        let (tag, val) = if class64 {
+            (u64_at(x)?, u64_at(x + 8)?)
+        } else {
+            (u32_at(x)? as u64, u32_at(x + 4)? as u64)
+        };
+        if tag == 0 {
+            break;
+        }
+        match tag {
+            1 => needed_offs.push(val),
+            14 => soname_off = Some(val),
+            15 => rpath_offs.push(val),
+            29 => runpath_offs.push(val),
+            _ => {
+                tags.entry(tag).or_insert(val);
+            }
+        }
+    }
+    let strtab_va = *tags.get(&5)?;
+    let str_off = vma_to_off(strtab_va)?;
+    let str_sz = tags
+        .get(&10)
+        .copied()
+        .map(|n| (n as usize).min(d.len().saturating_sub(str_off)))
+        .unwrap_or_else(|| d.len().saturating_sub(str_off));
+    let strtab = d.get(str_off..str_off + str_sz)?;
+    let cstr = |off: u64| -> Option<String> {
+        let tail = strtab.get(off as usize..)?;
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+    };
+
+    let mut info = ElfDynamicInfo {
+        needed: needed_offs.into_iter().filter_map(&cstr).filter(|s| !s.is_empty()).collect(),
+        soname: soname_off.and_then(cstr).filter(|s| !s.is_empty()),
+        rpath: rpath_offs
+            .into_iter()
+            .filter_map(&cstr)
+            .flat_map(|p| p.split(':').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>())
+            .collect(),
+        runpath: runpath_offs
+            .into_iter()
+            .filter_map(&cstr)
+            .flat_map(|p| p.split(':').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>())
+            .collect(),
+        flags_1: tags.get(&0x6fff_fffb).copied().unwrap_or(0),
+        init: tags.get(&12).copied().filter(|&v| v != 0),
+        fini: tags.get(&13).copied().filter(|&v| v != 0),
+        symbols: Vec::new(),
+        relocs: Vec::new(),
+    };
+
+    // Parse DT_SYMTAB using DT_HASH nchain (or DT_STRTAB - DT_SYMTAB fallback).
+    if let Some(&symtab_va) = tags.get(&6)
+        && let Some(sym_off) = vma_to_off(symtab_va)
+    {
+        let syment = tags
+            .get(&11)
+            .copied()
+            .filter(|&e| e >= if class64 { 24 } else { 16 })
+            .unwrap_or(if class64 { 24 } else { 16 }) as usize;
+        let nsyms_hash = tags
+            .get(&4)
+            .and_then(|&hva| vma_to_off(hva))
+            .and_then(|hoff| u32_at(hoff + 4))
+            .map(|n| n as usize);
+        let nsyms_gap = (symtab_va < strtab_va).then(|| ((strtab_va - symtab_va) as usize) / syment);
+        let nsyms = nsyms_hash.or(nsyms_gap).unwrap_or(0).min(65536);
+        info.symbols.reserve(nsyms);
+        for i in 0..nsyms {
+            let x = sym_off + i * syment;
+            if x + syment > d.len() {
+                break;
+            }
+            let (name_off, addr, size, st_info, st_other, shndx) = if class64 {
+                let name_off = u32_at(x)? as u64;
+                let st_info = d[x + 4];
+                let st_other = d[x + 5];
+                let shndx = u16_at(x + 6)?;
+                let addr = u64_at(x + 8)?;
+                let size = u64_at(x + 16)?;
+                (name_off, addr, size, st_info, st_other, shndx)
+            } else {
+                let name_off = u32_at(x)? as u64;
+                let addr = u32_at(x + 4)? as u64;
+                let size = u32_at(x + 8)? as u64;
+                let st_info = d[x + 12];
+                let st_other = d[x + 13];
+                let shndx = u16_at(x + 14)?;
+                (name_off, addr, size, st_info, st_other, shndx)
+            };
+            info.symbols.push(ElfDynSym {
+                name: cstr(name_off).unwrap_or_default(),
+                addr,
+                size,
+                st_info,
+                st_other,
+                shndx,
+            });
+        }
+    }
+
+    // Parse dynamic relocation tables: DT_JMPREL, DT_RELA, and DT_REL.
+    let mut seen_offsets = crate::hmap::HashSet::default();
+    let mut parse_relocs = |table_va: u64, total_sz: u64, is_rela: bool| {
+        let Some(off) = vma_to_off(table_va) else { return };
+        let ent = match (class64, is_rela) {
+            (true, true) => 24usize,
+            (true, false) => 16usize,
+            (false, true) => 12usize,
+            (false, false) => 8usize,
+        };
+        let n = ((total_sz as usize) / ent).min(65536);
+        for i in 0..n {
+            let x = off + i * ent;
+            if x + ent > d.len() {
+                break;
+            }
+            let (offset, sym_idx, r_type) = if class64 {
+                let (Some(o), Some(ri)) = (u64_at(x), u64_at(x + 8)) else { break };
+                (o, (ri >> 32) as usize, ri as u32)
+            } else {
+                let (Some(o), Some(ri)) = (u32_at(x), u32_at(x + 4)) else { break };
+                (o as u64, (ri >> 8) as usize, ri & 0xff)
+            };
+            if seen_offsets.insert(offset) {
+                info.relocs.push(ElfDynReloc {
+                    offset,
+                    r_type,
+                    sym_idx,
+                });
+            }
+        }
+    };
+    if let (Some(&va), Some(&sz)) = (tags.get(&23), tags.get(&2)) {
+        let is_rela = tags.get(&20).copied().unwrap_or(if class64 { 7 } else { 17 }) == 7;
+        parse_relocs(va, sz, is_rela);
+    }
+    if let (Some(&va), Some(&sz)) = (tags.get(&7), tags.get(&8)) {
+        parse_relocs(va, sz, true);
+    }
+    if let (Some(&va), Some(&sz)) = (tags.get(&17), tags.get(&18)) {
+        parse_relocs(va, sz, false);
+    }
+    Some(info)
 }
 
 fn coff_sections<'a>(file: &object::File<'a>) -> Vec<Section<'a>> {
@@ -1296,4 +1656,105 @@ pub fn what_it_is(data: &[u8]) -> Option<&'static str> {
         return Some(DOS_MZ);
     }
     None
+}
+
+#[cfg(test)]
+mod sstrip_tests {
+    use super::*;
+
+    #[test]
+    fn parses_sstrip_shared_library_segments_and_pt_dynamic() {
+        // Minimal sectionless (`e_shnum == 0`, `e_entry == 0`) ELF64 RISC-V shared library
+        // with PT_LOAD (code + rodata/dynamic tables) and PT_DYNAMIC.
+        let mut elf = vec![0u8; 0x600];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        // e_entry = 0 (shared library!)
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+        // Program header 0: PT_LOAD (0x0..0x600, PF_R|PF_X)
+        let ph0 = 64usize;
+        elf[ph0..ph0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R|PF_X
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&0x600u64.to_le_bytes()); // p_filesz
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&0x600u64.to_le_bytes()); // p_memsz
+        elf[ph0 + 48..ph0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        // Program header 1: PT_DYNAMIC at 0x400 (size 0x100)
+        let ph1 = 64 + 56;
+        elf[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        elf[ph1 + 4..ph1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R|PF_W
+        elf[ph1 + 8..ph1 + 16].copy_from_slice(&0x400u64.to_le_bytes());
+        elf[ph1 + 16..ph1 + 24].copy_from_slice(&0x400u64.to_le_bytes());
+        elf[ph1 + 24..ph1 + 32].copy_from_slice(&0x400u64.to_le_bytes());
+        elf[ph1 + 32..ph1 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[ph1 + 40..ph1 + 48].copy_from_slice(&0x100u64.to_le_bytes());
+        elf[ph1 + 48..ph1 + 56].copy_from_slice(&8u64.to_le_bytes());
+
+        // .dynstr at 0x200
+        let dynstr = b"\0libc.so\0libdemo.so\0exported_fn\0ext_import\0";
+        elf[0x200..0x200 + dynstr.len()].copy_from_slice(dynstr);
+        // Offsets: libc.so=1, libdemo.so=9, exported_fn=20, ext_import=32
+        // .dynsym at 0x180 (3 entries * 24 bytes: STN_UNDEF, exported_fn, ext_import)
+        let s1 = 0x180 + 24;
+        elf[s1..s1 + 4].copy_from_slice(&20u32.to_le_bytes()); // exported_fn
+        elf[s1 + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        elf[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes()); // shndx=1 (defined)
+        elf[s1 + 8..s1 + 16].copy_from_slice(&0x100u64.to_le_bytes()); // addr=0x100
+        elf[s1 + 16..s1 + 24].copy_from_slice(&4u64.to_le_bytes()); // size=4
+        let s2 = 0x180 + 48;
+        elf[s2..s2 + 4].copy_from_slice(&32u32.to_le_bytes()); // ext_import
+        elf[s2 + 4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        // shndx=0 (undefined)
+        // DT_HASH at 0x280: nbucket=1, nchain=3
+        elf[0x280..0x284].copy_from_slice(&1u32.to_le_bytes());
+        elf[0x284..0x288].copy_from_slice(&3u32.to_le_bytes());
+        // DT_JMPREL at 0x300: 1 RELA64 entry (offset=0x500, sym=2, type=5 R_RISCV_JUMP_SLOT)
+        elf[0x300..0x308].copy_from_slice(&0x500u64.to_le_bytes());
+        elf[0x308..0x310].copy_from_slice(&((2u64 << 32) | 5u64).to_le_bytes());
+        // Code at 0x100: c.ret (0x8082)
+        elf[0x100..0x102].copy_from_slice(&0x8082u16.to_le_bytes());
+        // PT_DYNAMIC entries at 0x400
+        let entries: &[(u64, u64)] = &[
+            (1, 1),     // DT_NEEDED libc.so
+            (14, 9),    // DT_SONAME libdemo.so
+            (4, 0x280), // DT_HASH
+            (5, 0x200), // DT_STRTAB
+            (10, 64),   // DT_STRSZ
+            (6, 0x180), // DT_SYMTAB
+            (11, 24),   // DT_SYMENT
+            (23, 0x300),// DT_JMPREL
+            (2, 24),    // DT_PLTRELSZ
+            (20, 7),    // DT_PLTREL = DT_RELA
+            (0, 0),
+        ];
+        for (i, &(tag, val)) in entries.iter().enumerate() {
+            let p = 0x400 + i * 16;
+            elf[p..p + 8].copy_from_slice(&tag.to_le_bytes());
+            elf[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
+        }
+
+        let obj = Obj::parse("libdemo.so", &elf).expect("parse sstrip shared lib");
+        assert!(
+            obj.sections.iter().any(|s| s.code && s.vma == 0),
+            "sstrip shared library must expose executable PT_LOAD segment"
+        );
+        let di = elf_dynamic_info(&elf).expect("PT_DYNAMIC info");
+        assert_eq!(di.needed, vec!["libc.so"]);
+        assert_eq!(di.soname.as_deref(), Some("libdemo.so"));
+        assert_eq!(di.symbols.len(), 3);
+        assert_eq!(di.symbols[1].name, "exported_fn");
+        assert_eq!(di.symbols[1].addr, 0x100);
+        assert_eq!(di.symbols[2].name, "ext_import");
+        assert_eq!(di.symbols[2].shndx, 0);
+        assert_eq!(di.relocs.len(), 1);
+        assert_eq!(di.relocs[0].offset, 0x500);
+        assert_eq!(di.relocs[0].sym_idx, 2);
+    }
 }

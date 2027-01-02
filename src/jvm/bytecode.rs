@@ -557,6 +557,15 @@ pub fn method_calls(cf: &ClassFile, m: &MethodInfo) -> Vec<JvmCall> {
                     import_name: Some(format!("{owner_simple}.{name}")),
                 });
             }
+        } else if owner.starts_with('[') {
+            let lib = crate::dex::format_class_name(&owner);
+            let simple = crate::dex::short_class_name(&owner);
+            calls.push(JvmCall {
+                site,
+                target: None,
+                import_lib: Some(lib),
+                import_name: Some(format!("{simple}.{name}")),
+            });
         } else if !(owner == "java/lang/Object" && name == "<init>") {
             let owner_simple = owner.rsplit('/').next().unwrap_or(&owner);
             calls.push(JvmCall {

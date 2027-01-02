@@ -89,7 +89,7 @@ pub fn run(conn: &Connection, binary_id: Option<i64>, spec: &Value) -> Result<Va
     // The libraries of the project its imports lead to, and theirs: their
     // bytes (the binary itself first, by id), and those that couldn't be.
     let mut order: Vec<i64> = vec![binary];
-    let mut libs: Vec<(i64, String, Vec<u8>)> = Vec::new();
+    let mut libs: Vec<(i64, String, String, Vec<u8>)> = Vec::new();
     let mut not_loaded: Vec<String> = Vec::new();
     let mut k = 0;
     while k < order.len() && order.len() < 64 {
@@ -115,13 +115,84 @@ pub fn run(conn: &Connection, binary_id: Option<i64>, spec: &Value) -> Result<Va
                 )
                 .map_err(|e| e.to_string())?;
             match super::funcs::load_binary(&lp, &ls) {
-                Ok(l) => libs.push((n, lname, crate::link::linked(&l.data).into_owned())),
+                Ok(l) => libs.push((n, lname, ls, crate::link::linked(&l.data).into_owned())),
                 Err(e) => not_loaded.push(format!("{lname}: {e}")),
             }
         }
     }
     let stdin = spec["stdin"].as_str().unwrap_or("").as_bytes().to_vec();
     super::funcs::with_binary(&path, &sha, |obj, _, _| {
+        // Dalvik DEX: run pure bytecode methods (string decryptors, `<clinit>`, helpers)
+        // in Kire's sandboxed `dex::emulate::DalvikVm`.
+        if let Some(dex) = obj.dex() {
+            use crate::dex::emulate::{DalvikVal, DalvikVm};
+            let mut vm = DalvikVm::new(dex);
+            vm.max_steps = max_steps;
+            let mut results = Vec::new();
+            for (c, (id, address, label)) in calls.iter().zip(&targets) {
+                let mut dargs = Vec::new();
+                for a in c["args"].as_array().into_iter().flatten() {
+                    dargs.push(dalvik_argument(a)?);
+                }
+                let r = vm.call_va(*address, &dargs);
+                let mut v = json!({
+                    "function_id": id,
+                    "function": label,
+                    "address": format!("{address:x}"),
+                    "args": c["args"].clone(),
+                    "steps": r.steps,
+                });
+                if let Some(why) = &r.stopped {
+                    v["stopped"] = json!(why);
+                } else {
+                    v["returned"] = match &r.returned {
+                        DalvikVal::Void => json!({ "kind": "void" }),
+                        DalvikVal::Null => json!({ "kind": "null" }),
+                        DalvikVal::Int(n) => json!({ "int": n, "int32": n, "hex": format!("0x{:x}", *n as u32) }),
+                        DalvikVal::Long(n) => json!({ "int": n, "int64": n, "hex": format!("0x{:x}", *n as u64) }),
+                        DalvikVal::Float(f) => json!({ "float": f }),
+                        DalvikVal::Double(f) => json!({ "float": f }),
+                        DalvikVal::String(s) | DalvikVal::StringBuilder(s) => {
+                            json!({ "kind": "String", "string": s })
+                        }
+                        DalvikVal::ByteArray(b) => json!({
+                            "kind": "byte[]",
+                            "length": b.len(),
+                            "hex": b.iter().take(512).map(|x| format!("{x:02x}")).collect::<String>(),
+                            "utf8": std::str::from_utf8(b).ok(),
+                        }),
+                        DalvikVal::CharArray(c) => json!({
+                            "kind": "char[]",
+                            "length": c.len(),
+                            "string": String::from_utf16_lossy(c),
+                        }),
+                        DalvikVal::IntArray(a) => json!({
+                            "kind": "int[]",
+                            "length": a.len(),
+                            "values": &a[..a.len().min(256)],
+                        }),
+                        DalvikVal::Object(cls) => json!({ "kind": "object", "class": cls }),
+                    };
+                }
+                let stopped = r.stopped.is_some();
+                results.push(v);
+                if stopped {
+                    break;
+                }
+            }
+            return Ok(json!({
+                "binary_id": binary,
+                "steps": vm.total_steps,
+                "results": results,
+                "buffers": [],
+                "data_written": [],
+                "data_runs": 0,
+                "called": vm.calls.iter().map(|(n, k)| json!({ "function": n, "times": k })).collect::<Vec<_>>(),
+                "output": "",
+                "libraries": [],
+                "not_loaded": [],
+            }));
+        }
         let names2 = names.clone();
         let ctx = crate::decompile::context_with(
             obj,
@@ -132,9 +203,13 @@ pub fn run(conn: &Connection, binary_id: Option<i64>, spec: &Value) -> Result<Va
         super::decls::apply(&ctx, &user);
         // The libraries parsed, those of another architecture left out.
         let mut lib_objs: Vec<(i64, String, crate::model::Obj)> = Vec::new();
-        for (id, name, bytes) in &libs {
+        for (id, name, lsha, bytes) in &libs {
             match crate::model::Obj::parse(name, bytes) {
-                Ok(o) if o.arch == obj.arch => lib_objs.push((*id, name.clone(), o)),
+                Ok(o) if o.arch == obj.arch => {
+                    let exts = super::store::read_riscv_exts_conn(conn, lsha);
+                    o.apply_riscv_ext_options(&exts);
+                    lib_objs.push((*id, name.clone(), o));
+                }
                 Ok(_) => not_loaded.push(format!("{name}: another architecture")),
                 Err(e) => not_loaded.push(format!("{name}: {e}")),
             }
@@ -497,6 +572,32 @@ pub fn execute(
                 {
                     v["returned"]["float"] = json!(f);
                 }
+                // If the return value is a managed JNI object handle (jstring, jbyteArray, etc.),
+                // decode its contents alongside the raw handle.
+                if let Some(jobj) = m.jni_object(r.ret_int) {
+                    use crate::decompile::jni::JniObj;
+                    v["returned"]["jni"] = match jobj {
+                        JniObj::String(s) => json!({ "kind": "jstring", "text": s }),
+                        JniObj::ByteArray(b) => json!({
+                            "kind": "jbyteArray",
+                            "length": b.len(),
+                            "hex": b.iter().take(512).map(|x| format!("{x:02x}")).collect::<String>(),
+                            "utf8": std::str::from_utf8(b).ok(),
+                        }),
+                        JniObj::IntArray(vals) => json!({
+                            "kind": "jintArray",
+                            "length": vals.len(),
+                            "values": &vals[..vals.len().min(256)],
+                        }),
+                        JniObj::Class(c) => json!({ "kind": "jclass", "name": c }),
+                        JniObj::DirectBuffer { addr, capacity } => json!({
+                            "kind": "DirectByteBuffer",
+                            "address": format!("{addr:x}"),
+                            "capacity": capacity,
+                        }),
+                        JniObj::Object(c) => json!({ "kind": "jobject", "class": c }),
+                    };
+                }
                 // A pointer to memory: what is there (a string, as one).
                 if r.ret_int >= 0x1000
                     && !crate::switches::on("KIRE_RUN_POINTS_TO_OFF")
@@ -558,14 +659,31 @@ pub fn execute(
             "hex": bytes.map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
         }));
     }
-    Ok(json!({
+    let mut out = json!({
         "dumps": dumps,
         "paused": paused, "memory": shown, "steps": m.total_steps,
         "results": results, "buffers": bufs,
         "data_written": writes, "data_runs": runs.len(),
         "called": m.calls.iter().map(|(n, k)| json!({ "function": n, "times": k })).collect::<Vec<_>>(),
         "output": m.output,
-    }))
+    });
+    if !m.jni_registered_natives().is_empty() {
+        out["jni_registered_natives"] = json!(
+            m.jni_registered_natives()
+                .iter()
+                .map(|rn| json!({
+                    "class": rn.class_name,
+                    "name": rn.name,
+                    "signature": rn.signature,
+                    "address": format!("{:x}", rn.fn_va),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some((cls, msg)) = m.jni.as_ref().and_then(|j| j.exception.as_ref()) {
+        out["jni_exception"] = json!({ "class": cls, "message": msg });
+    }
+    Ok(out)
 }
 
 /// What differs between two runs of the same calls (`against`): each
@@ -670,6 +788,59 @@ fn hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+fn dalvik_argument(a: &Value) -> Result<crate::dex::emulate::DalvikVal, String> {
+    use crate::dex::emulate::DalvikVal;
+    Ok(match a {
+        Value::Null => DalvikVal::Null,
+        Value::Bool(b) => DalvikVal::Int(i32::from(*b)),
+        Value::String(s) => DalvikVal::String(s.clone()),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if let Ok(i32v) = i32::try_from(i) {
+                    DalvikVal::Int(i32v)
+                } else {
+                    DalvikVal::Long(i)
+                }
+            } else {
+                DalvikVal::Double(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::Object(o) => {
+            if let Some(v) = o.get("int") {
+                DalvikVal::Int(v.as_i64().ok_or("int: a number")? as i32)
+            } else if let Some(v) = o.get("long") {
+                DalvikVal::Long(v.as_i64().ok_or("long: a number")?)
+            } else if let Some(v) = o.get("float") {
+                DalvikVal::Float(v.as_f64().ok_or("float: a number")? as f32)
+            } else if let Some(v) = o.get("double") {
+                DalvikVal::Double(v.as_f64().ok_or("double: a number")?)
+            } else if let Some(v) = o.get("string").or_else(|| o.get("jstring")) {
+                DalvikVal::String(v.as_str().ok_or("string: text")?.to_string())
+            } else if let Some(v) = o.get("jbytearray").or_else(|| o.get("bytes")) {
+                let h = v.as_str().ok_or("jbytearray: hex string")?;
+                DalvikVal::ByteArray(hex(h).ok_or("jbytearray: invalid hex")?)
+            } else if let Some(v) = o.get("jbytearray_utf8") {
+                DalvikVal::ByteArray(
+                    v.as_str()
+                        .ok_or("jbytearray_utf8: text")?
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else if let Some(v) = o.get("jintarray") {
+                let arr = v.as_array().ok_or("jintarray: array of integers")?;
+                let mut vals = Vec::with_capacity(arr.len());
+                for item in arr {
+                    vals.push(item.as_i64().ok_or("jintarray: integer element")? as i32);
+                }
+                DalvikVal::IntArray(vals)
+            } else {
+                return Err(format!("unsupported Dalvik argument {a}"));
+            }
+        }
+        _ => return Err(format!("unsupported Dalvik argument {a}")),
+    })
+}
+
 /// An argument as the spec gives it.
 fn argument(
     m: &mut Machine,
@@ -710,6 +881,32 @@ fn argument(
                     .find(|b| b.0 == n)
                     .ok_or_else(|| format!("no buffer {n} (give it in buffers)"))?;
                 Arg::Int(b.1 as i64)
+            } else if o.get("jni_env").and_then(Value::as_bool) == Some(true) {
+                let (_, env_ptr) = m.setup_jni()?;
+                Arg::Int(env_ptr as i64)
+            } else if o.get("jni_vm").and_then(Value::as_bool) == Some(true) {
+                let (vm_ptr, _) = m.setup_jni()?;
+                Arg::Int(vm_ptr as i64)
+            } else if let Some(v) = o.get("jstring") {
+                let s = v.as_str().ok_or("jstring: text")?;
+                Arg::Int(m.jni_new_string(s)? as i64)
+            } else if let Some(v) = o.get("jbytearray") {
+                let h = v.as_str().ok_or("jbytearray: hex string")?;
+                let bytes = hex(h).ok_or("jbytearray: invalid hex")?;
+                Arg::Int(m.jni_new_byte_array(bytes)? as i64)
+            } else if let Some(v) = o.get("jbytearray_utf8") {
+                let s = v.as_str().ok_or("jbytearray_utf8: text")?;
+                Arg::Int(m.jni_new_byte_array(s.as_bytes().to_vec())? as i64)
+            } else if let Some(v) = o.get("jintarray") {
+                let arr = v.as_array().ok_or("jintarray: array of integers")?;
+                let mut vals = Vec::with_capacity(arr.len());
+                for item in arr {
+                    vals.push(item.as_i64().ok_or("jintarray: integer element")? as i32);
+                }
+                Arg::Int(m.jni_new_int_array(vals)? as i64)
+            } else if let Some(v) = o.get("jclass") {
+                let s = v.as_str().ok_or("jclass: internal class name")?;
+                Arg::Int(m.jni_intern_class(s)? as i64)
             } else if let Some(v) = o.get("pointer") {
                 let t = v
                     .as_str()
@@ -962,6 +1159,8 @@ pub fn run_asm(spec: &Value) -> Result<Value, String> {
         "aarch64" | "arm64" => (Arch::Aarch64, true, "aarch64"),
         "arm" | "arm32" => (Arch::Arm, false, "arm"),
         "mips" => (Arch::Mips, false, "mips:3000"),
+        "riscv64" | "rv64" => (Arch::RiscV64, true, "riscv:rv64"),
+        "riscv32" | "rv32" => (Arch::RiscV32, false, "riscv:rv32"),
         other => return Err(format!("unsupported architecture: {other}")),
     };
     let abi = spec["abi"].as_str().unwrap_or("sysv");
@@ -987,6 +1186,8 @@ pub fn run_asm(spec: &Value) -> Result<Value, String> {
         (Arch::Aarch64, _) => "elf64-littleaarch64",
         (Arch::Arm, _) => "elf32-littlearm",
         (Arch::Mips, _) => "elf32-tradlittlemips",
+        (Arch::RiscV64, _) => "elf64-littleriscv",
+        (Arch::RiscV32, _) => "elf32-littleriscv",
         _ => "binary",
     };
     let section = Section {
@@ -1022,8 +1223,10 @@ pub fn run_asm(spec: &Value) -> Result<Value, String> {
         lua: std::sync::OnceLock::new(),
         wasm: std::sync::OnceLock::new(),
         pyc: std::sync::OnceLock::new(),
+        dex: std::sync::OnceLock::new(),
         mips_got_calls: std::sync::OnceLock::new(),
         arm_code: std::sync::Mutex::new(None),
+        riscv_exts: std::sync::OnceLock::new(),
         machine: Some((arch_name.to_string(), bits64)),
         format_name: format_name.into(),
         arch_name: arch_name.into(),
@@ -1151,6 +1354,8 @@ pub fn assemble_asm(spec: &Value) -> Result<Value, String> {
         "aarch64" | "arm64" => (Arch::Aarch64, true, "aarch64", "elf64-littleaarch64"),
         "arm" | "arm32" => (Arch::Arm, false, "arm", "elf32-littlearm"),
         "mips" | "mipsel" => (Arch::Mips, false, "mips", "elf32-littlemips"),
+        "riscv64" | "rv64" => (Arch::RiscV64, true, "riscv:rv64", "elf64-littleriscv"),
+        "riscv32" | "rv32" => (Arch::RiscV32, false, "riscv:rv32", "elf32-littleriscv"),
         other => return Err(format!("unsupported architecture: {other}")),
     };
     let mode = spec["mode"].as_str().unwrap_or("auto");
@@ -1199,8 +1404,10 @@ pub fn assemble_asm(spec: &Value) -> Result<Value, String> {
         lua: std::sync::OnceLock::new(),
         wasm: std::sync::OnceLock::new(),
         pyc: std::sync::OnceLock::new(),
+        dex: std::sync::OnceLock::new(),
         mips_got_calls: std::sync::OnceLock::new(),
         arm_code: std::sync::Mutex::new(None),
+        riscv_exts: std::sync::OnceLock::new(),
         machine: Some((arch_name.to_string(), bits64)),
         format_name: format_name.into(),
         arch_name: arch_name.into(),
@@ -1307,6 +1514,8 @@ fn assemble_snippet(arch: crate::model::Arch, syntax: &str, code: &str) -> Resul
         Arch::Aarch64 => "aarch64-linux-gnu",
         Arch::Arm => "arm-linux-gnueabi",
         Arch::Mips => "mipsel-linux-gnu",
+        Arch::RiscV64 => "riscv64-linux-gnu",
+        Arch::RiscV32 => "riscv32-linux-gnu",
         _ => return Err("unsupported architecture for assembly".into()),
     };
 
@@ -1971,6 +2180,8 @@ pub mod session {
                 "aarch64" | "arm64" => (crate::model::Arch::Aarch64, true, "aarch64"),
                 "arm" | "arm32" => (crate::model::Arch::Arm, false, "arm"),
                 "mips" => (crate::model::Arch::Mips, false, "mips:3000"),
+                "riscv64" | "rv64" => (crate::model::Arch::RiscV64, true, "riscv:rv64"),
+                "riscv32" | "rv32" => (crate::model::Arch::RiscV32, false, "riscv:rv32"),
                 other => return Err(format!("unsupported architecture: {other}")),
             };
             let abi = spec["abi"].as_str().unwrap_or("sysv").to_string();
@@ -1996,6 +2207,8 @@ pub mod session {
                 (crate::model::Arch::Aarch64, _) => "elf64-littleaarch64",
                 (crate::model::Arch::Arm, _) => "elf32-littlearm",
                 (crate::model::Arch::Mips, _) => "elf32-tradlittlemips",
+                (crate::model::Arch::RiscV64, _) => "elf64-littleriscv",
+                (crate::model::Arch::RiscV32, _) => "elf32-littleriscv",
                 _ => "binary",
             };
             std::thread::spawn(move || {
@@ -2032,8 +2245,10 @@ pub mod session {
                     lua: std::sync::OnceLock::new(),
                     wasm: std::sync::OnceLock::new(),
                     pyc: std::sync::OnceLock::new(),
+                    dex: std::sync::OnceLock::new(),
                     mips_got_calls: std::sync::OnceLock::new(),
                     arm_code: std::sync::Mutex::new(None),
+        riscv_exts: std::sync::OnceLock::new(),
                     machine: Some((arch_name.to_string(), bits64)),
                     format_name: format_name.into(),
                     arch_name: arch_name.into(),
@@ -2165,10 +2380,11 @@ pub mod session {
             let (names, sized) = crate::db::serve::binary_names(conn, binary).map_err(|e| e.1)?;
             let bin_loaded = crate::db::funcs::load_binary(&path, &sha)?;
             let bin_bytes = crate::link::linked(&bin_loaded.data).into_owned();
+            let bin_exts = crate::db::store::read_riscv_exts_conn(conn, &sha);
 
             // Linked project libraries.
             let mut order: Vec<i64> = vec![binary];
-            let mut libs: Vec<(i64, String, Vec<u8>)> = Vec::new();
+            let mut libs: Vec<(i64, String, Vec<String>, Vec<u8>)> = Vec::new();
             let mut k = 0;
             while k < order.len() && order.len() < 64 {
                 let b = order[k];
@@ -2191,7 +2407,8 @@ pub mod session {
                         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                     ) && let Ok(l) = crate::db::funcs::load_binary(&lp, &ls)
                     {
-                        libs.push((n, lname, crate::link::linked(&l.data).into_owned()));
+                        let lexts = crate::db::store::read_riscv_exts_conn(conn, &ls);
+                        libs.push((n, lname, lexts, crate::link::linked(&l.data).into_owned()));
                     }
                 }
             }
@@ -2225,11 +2442,13 @@ pub mod session {
                         return;
                     }
                 };
+                obj.apply_riscv_ext_options(&bin_exts);
                 let mut lib_objs: Vec<(String, crate::model::Obj)> = Vec::new();
-                for (_, name, bytes) in &libs {
+                for (_, name, lexts, bytes) in &libs {
                     if let Ok(o) = crate::model::Obj::parse(name, bytes)
                         && o.arch == obj.arch
                     {
+                        o.apply_riscv_ext_options(lexts);
                         lib_objs.push((name.clone(), o));
                     }
                 }

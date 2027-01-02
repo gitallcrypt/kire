@@ -541,6 +541,7 @@ fn register_names() -> &'static std::collections::HashSet<String> {
                 out.insert(super::arm64::reg_name(r, w));
                 out.insert(super::arm32::reg_name(r, w));
                 out.insert(super::mips::reg_name(r, w));
+                out.insert(super::riscv::reg_name(r, w));
             }
         }
         out.retain(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));

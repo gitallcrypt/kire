@@ -712,6 +712,16 @@ impl SymMap {
                 if name.starts_with('$') && obj.arch_name.starts_with("a") {
                     continue;
                 }
+                // (RISC-V's too, and the local labels its assembler leaves for
+                // the linker's relaxation, `.L0 ` in the middle of a
+                // function: `-d=SYM` had ended at the first. As BFD, which
+                // takes both for special. Change 1110.)
+                if matches!(obj.arch, crate::model::Arch::RiscV32 | crate::model::Arch::RiscV64)
+                    && (name.starts_with(".L") || name.starts_with("$x") || name.starts_with("$d"))
+                    && !crate::switches::on("KIRE_RISCV_LOCAL_LABELS")
+                {
+                    continue;
+                }
                 let (func, object, local, global) = match s.flags() {
                     SymbolFlags::Elf { st_info, .. } => {
                         let bind = st_info.0 >> 4;
@@ -966,6 +976,32 @@ pub fn got_info(obj: &Obj) -> GotInfo {
         }
     }
     let Some(relocs) = file.dynamic_relocations() else {
+        // Segment-only (`sstrip`) ELF fallback: read dynamic relocations from PT_DYNAMIC.
+        if let Some(di) = crate::model::elf_dynamic_info(obj.data) {
+            for r in &di.relocs {
+                if r.sym_idx != 0
+                    && let Some(sym) = di.symbols.get(r.sym_idx)
+                    && !sym.name.is_empty()
+                {
+                    let is_copy = matches!(
+                        (obj.arch, r.r_type),
+                        (crate::model::Arch::X86_64, 5)
+                            | (crate::model::Arch::Aarch64, 1024)
+                            | (crate::model::Arch::RiscV64 | crate::model::Arch::RiscV32, 4)
+                    );
+                    info.plt_names.insert(r.offset, sym.name.clone());
+                    info.slots.insert(
+                        r.offset,
+                        GotEntry {
+                            name: sym.name.clone(),
+                            value: sym.addr,
+                            undefined: sym.shndx == 0,
+                            data: (sym.st_info & 0xf) == object::elf::STT_OBJECT.0 && !is_copy,
+                        },
+                    );
+                }
+            }
+        }
         return info;
     };
     let Some(dynsyms) = file.dynamic_symbol_table() else {

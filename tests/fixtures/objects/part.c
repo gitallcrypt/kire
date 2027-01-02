@@ -4,7 +4,8 @@
      gcc -O2 -c -o part.o part.c
      clang -O2 -fPIC -c -o part_pic.o part.c
      gcc -m32 -O2 -fPIC -c -o part_32.o part.c
-     aarch64-linux-gnu-gcc -O2 -c -o part_a64.o part.c */
+     aarch64-linux-gnu-gcc -O2 -c -o part_a64.o part.c
+     gcc -O2 -g -gz=none -fdebug-prefix-map=$PWD=. -c -o part_g.o part.c (change 1101) */
 #include <stdio.h>
 #include <string.h>
 struct item { const char *name; int size; };

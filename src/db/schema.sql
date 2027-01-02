@@ -104,6 +104,26 @@ CREATE INDEX IF NOT EXISTS imports_name ON imports(name);
 CREATE INDEX IF NOT EXISTS imports_resolved_symbol ON imports(resolved_symbol_id);
 CREATE INDEX IF NOT EXISTS imports_resolved_binary ON imports(resolved_binary_id);
 
+-- Multi-target resolutions for architecture-independent VM binaries (e.g. a
+-- Dalvik `.dex` linking to all ABI copies of `libfoo.so` in the same APK).
+-- The scalar `dependencies.resolved_id` and `imports.resolved_binary_id` /
+-- `resolved_symbol_id` keep the primary target for backward compatibility.
+CREATE TABLE IF NOT EXISTS dep_targets (
+    dep_id      INTEGER NOT NULL REFERENCES dependencies(id) ON DELETE CASCADE,
+    resolved_id INTEGER NOT NULL REFERENCES binaries(id) ON DELETE CASCADE,
+    PRIMARY KEY (dep_id, resolved_id)
+);
+CREATE INDEX IF NOT EXISTS dep_targets_resolved ON dep_targets(resolved_id);
+
+CREATE TABLE IF NOT EXISTS import_targets (
+    import_id          INTEGER NOT NULL REFERENCES imports(id) ON DELETE CASCADE,
+    resolved_symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+    resolved_binary_id INTEGER NOT NULL REFERENCES binaries(id) ON DELETE CASCADE,
+    PRIMARY KEY (import_id, resolved_symbol_id)
+);
+CREATE INDEX IF NOT EXISTS import_targets_symbol ON import_targets(resolved_symbol_id);
+CREATE INDEX IF NOT EXISTS import_targets_binary ON import_targets(resolved_binary_id);
+
 CREATE TABLE IF NOT EXISTS strings (
     binary_id   INTEGER NOT NULL REFERENCES binaries(id) ON DELETE CASCADE,
     address     INTEGER,

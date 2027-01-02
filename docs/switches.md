@@ -93,7 +93,7 @@ are set, the `KIRE_*` one counts.
 | `KIRE_LONG_JUMP_NEAR_OFF` | MSVC: a jump to the function right after, in its long form, is one within the function (change 1054) |
 | `KIRE_REF_AFTER_RET_OFF` | A function whose address the code just before it takes isn't found without a frame or padding (x86-64, 32-bit PE; change 1054) |
 | `KIRE_LABEL_TABLES_OFF` | x86 and 64-bit ARM without unwind data: a computed goto's labels are functions (change 1054) |
-| `KIRE_OBJECTS_AS_THEY_ARE` | An object file (`a.o`, `a.ko`) is decompiled with its sections at 0 and no relocation applied (change 1055) |
+| `KIRE_OBJECTS_AS_THEY_ARE` | An object file (`a.o`, `a.ko`; a Windows one, `a.obj`, since change 1099) is decompiled with its sections at 0 and no relocation applied (change 1055) |
 | `KIRE_STRING_DISTANCES_KEPT` | clang's table of strings by distance is read as it is kept, `(char*)&reltable.show + reltable.show[k]`, not `show_strings[k]` (change 1056) |
 | `KIRE_TRAP_AFTER_END_KEPT` | the trap Microsoft's ARM64 compiler puts after a function's last jump (`svc #3`, `brk #0xf000`), which nothing reaches, is shown (change 1057) |
 | `KIRE_FCCMP_MIXED_AS_ASM` | ARM64's `fccmpe` stays assembly where the flags given for when it doesn't compare set `lo` and `lt` apart, as Microsoft's `#0xa` and `#0xe` do (change 1058) |
@@ -111,6 +111,91 @@ are set, the `KIRE_*` one counts.
 | `KIRE_ARM64_IMPORT_STUB_OFF` | on Windows on ARM a call of an import nothing describes, through its stub, takes and gives nothing (change 1065) |
 | `KIRE_QUIET_TRY_KEPT` | a range of a `__try` that only keeps a register in the frame is a `__try` block of its own (change 1065) |
 | `KIRE_DOUBLE_SIGN_BY_PS_OFF` | clang's `-x` and `fabs(x)` of a `double` by `xorps` and `andps` are left as the vector instruction (change 1068) |
+| `KIRE_ALIASES_ONE_DEEP` | Typedefs of one name and several types (`std::__ptr_rebind`) aren't looked for again among those that stand for another such, as before change 1074: a `std::deque`'s `_Elt_pointer` was `T**`, not `T*`. |
+| `KIRE_DROPPED_BY_ORDER_OFF` | Parameters GCC lists after ones the source has behind them (left out of a `.part` or `.isra` clone) are taken as passed, as before change 1074. |
+| `KIRE_EMPTY_MEMBERS_PASSED` | x86-64 (not Windows): a class passed by value whose only members are empty classes (a comparator around a lambda without captures) takes a register, as before change 1074; it takes none. |
+| `KIRE_STRUCT_RESULT_SLOT_OFF` | C that compiles: a struct of up to 8 bytes a call returns, kept in a stack slot that is a number, is assigned as it is (C refuses it), as before change 1074. |
+| `KIRE_CPP_BITS_UNCOMPARED` | C++ that compiles: comparisons of unlike pointers between `|`, `^` and `&`, and what is assigned or returned without brackets, are left as they are, as before change 1074. |
+| `KIRE_CPP_MEMBER_CALLS_OFF` | C++ that compiles: the arguments of a call through a member that points to a function aren't cast to what it takes, as before change 1074. |
+| `KIRE_LAMBDAS_UNNAMED` | A lambda's class in DWARF debug information has no name, as before change 1075: what it captures is read by offsets (`*(int64_t*)(__closure + 8)`), not as `__closure->colors` of a `lambda_880` (its line). |
+| `KIRE_ARRAY_REFERENCES_OFF` | C++: a reference to an array (`int (&)[256]`, what a lambda captures one by) has no type, as before change 1075; it is a pointer to the array's first. |
+| `KIRE_LAMBDA_CLONES_COUNTED` | A lambda's `.isra` clone takes the types its symbol says, one after another, as before change 1075: what it captured, passed in its first registers, was the `int` it is called with. |
+| `KIRE_LAMBDA_THIS_OFF` | Without debug information, a lambda's `operator()` takes the types its symbol says from its first register, as before change 1075; that holds what the lambda captured, its `this`. |
+| `KIRE_TREE_NODES_OFF` | The nodes of `std::map`'s and `std::set`'s trees aren't followed from the tree and have no value's type, as before change 1076: `rbp[5] == 0` for `rbp->_M_storage._M_string_length == 0`. |
+| `KIRE_POINTER_IN_STRUCT_BYTES_OFF` | A pointer kept in a struct's first bytes or in an element of an array of numbers is indexed as it is, `*(int64_t*)&source[n]` and `var_58[0][n]`, which C doesn't compile, as before change 1077; now `((char*)var_58[0])[n]` |
+| `KIRE_STRING_ARGS_UNSAID` | A call of `std::string`'s own functions in the C++ library takes whatever the registers hold, not what its name declares (before change 1078): `resize(result, n, 0, data_2, chunks, remainder)`, now `resize(result, n, 0)` |
+| `KIRE_SMART_POINTERS_OFF` | The pointer a `std::unique_ptr` or `std::shared_ptr` holds is read by the library's members on the way, `this->m_pState._M_t._M_t.base__Tuple_impl_0_....base__Head_base_0_...._M_head_impl`, not `this->m_pState.get()` (`this->m_pState->x` a member through it), as before change 1079. The readable view only; C that compiles always has the members |
+| `KIRE_VECTOR_PARTS_RETURNED` | A vector register filled in steps to store sixteen bytes at once (`movq xmm0, rax; punpcklqdq xmm0, xmm0; movups [rbx+0x30], xmm0`) and left at the return is the function's `double`, as before change 1080 |
+| `KIRE_DOUBLED_VECTOR_STORES_OFF` | One number stored in both halves of sixteen bytes (`movq xmm0, [rsi+8]; punpcklqdq xmm0, xmm0; movups [rdi+0x20], xmm0`) stays a vector's store, or four `float`s', as before change 1080 |
+| `KIRE_VARIABLE_SHIFT_NARROW` | A byte or an `int` shifted in 64 bits by a variable number, `(uint64_t)b << n`, is `b << n`, 32 bits in C, as before change 1082 |
+| `KIRE_SHIFT_COUNT_UNMASKED` | A shift's count that wraps as a byte is counted down, `1 << x - 175`, in C that compiles too, as before change 1082; now `1 << (x + 17 & 63)`, right for every `x` |
+| `KIRE_BUFFER_END_ALLOCA` | `buf + sizeof(buf) - n` is `alloca(n)`, as before change 1082 |
+| `KIRE_WIDE_TEXT_PAST_OBJECT` | Wide text is read past the end of the object it starts in, two numbers `42` one after the other as `L"**"`, as before change 1082 |
+| `KIRE_PARAM_RESET_LEFT_OUT` | A parameter's register set back to what it came in with after it has been changed is left out, as `A = A`, as before change 1082 |
+| `KIRE_BELOW_STRUCT_OFF` | `W[i - 15]` of an array inside a struct on the stack, read from below the struct, is an array of its own, as before change 1082 |
+| `KIRE_STEPPED_SHIFT_COUNTS` | A shift's count that is a multiple, `v << index * 8`, stands as it is in C that compiles, past 63 undefined there, as before change 1082; now `v << (index & 7) * 8`, what the machine does |
+| `KIRE_INT_RESULT_BEFORE_VECTOR` | A result in the integer register, set before a vector register is filled and stored in the same block, isn't seen as one (`xor eax, eax; movq xmm0, ...; movq [rbx+16], xmm0; ret` is `void` or a `double`), as before change 1082 |
+| `KIRE_MEMBER_CALL_TYPES_OFF` | A call through a struct's pointer to a function takes what the registers set just before it say, not what the member's type does (`(*info->sign_func)(ctx, md_alg, hash)` of nine arguments), as before change 1084 |
+| `KIRE_ENUM_VALUES_OFF` | What a call returns, an argument, a result and a variable given nothing else aren't taken for values of their enumeration: `get_type(key) == 2`, not `== MBEDTLS_ECP_TYPE_MONTGOMERY`, as before change 1084. The readable view only |
+| `KIRE_METHODS_AS_FUNCTIONS` | readable view: a C++ method called at its address as a function given the object (`YAML::Scanner::empty(this->m_pScanner.get())`), not as the object's method (`this->m_pScanner->empty()`) (change 1086) |
+| `KIRE_STRING_COPY_AS_CALL` | readable view: libstdc++'s copy of a string as a call (`this->m_lastError._M_assign(&s)`), not `this->m_lastError = s` (change 1086) |
+| `KIRE_PAD_READS_RESULT` | the result of a call an exception may leave kept though nothing reads it, as the landing pad reads the register the exception comes in (`rax_4 = f(x);`) (change 1086) |
+| `KIRE_THIS_KEPT` | readable view: `this->` written before every member, not only where a local or parameter has the member's name (change 1086) |
+| `KIRE_MEMBER_MARK_KEPT` | a variable holding a member named as the member with the underscore that marks members at its end (`prog_`, `prog__2`), not without (change 1086) |
+| `KIRE_PDB_SIGNS_KEPT` | a PDB's names of what the source doesn't name as they are (`<_Vals_0>`, `<begin>$L0`), which aren't C's (change 1087) |
+| `KIRE_THROW_AS_DECLARED` | C++ units: `_CxxThrowException` declared as the analysis has it, which MSVC's C++, with one of its own, refuses (change 1087) |
+| `KIRE_COMPOUND_LITERALS_AS_GNU` | MSVC's C and C++: `(T){}` as GNU C writes it, which cl refuses (change 1089) |
+| `KIRE_RETHROW_IN_C` | C that compiles: a catch's own function rethrows by `throw;`, which in C is a variable, not by the runtime's function (change 1090) |
+| `KIRE_ALIGN_BY_ORDER` | a struct's alignment from its members' types as far as they were known when it was read: one that comes later in the debug information by its size alone (change 1090) |
+| `KIRE_VBASES_FLAG_UNSAID` | a PDB's constructors of classes with virtual bases without the argument their types don't say, whether to make those too (change 1091) |
+| `KIRE_CONSTRUCTORS_AS_FUNCTIONS` | readable view: a constructor as a function given the object (`YAML::Token::Token(&token, type)`), not `token = YAML::Token(type)` (change 1093) |
+| `KIRE_REFERENCES_AS_ADDRESSES` | readable view: what is given for a reference as its address (`p.fail(&why)`), not as the object (change 1093) |
+| `KIRE_THROWN_AS_MADE` | readable view: an exception's object made, then thrown, each a line of its own (`e = A::E(mark); throw e;`), not `throw A::E(mark);` (change 1093) |
+| `KIRE_NAMESPACE_ALIASES_BY_NAME` | an alias template's types in a namespace (`std::__tuple_element_t`) and a template's `type` by those names, which the C has no types of, not what they stand for (change 1094) |
+| `KIRE_IMPORTS_QUALIFIED_AT_ADD` | the analysis when a binary is added names a C++ import the library table knows (`_Znwm`) by its qualified name, `operator new`, which the table hasn't: functions that only pass on what it returns seemed to return nothing (change 1095) |
+| `KIRE_SWITCH_ON_CALLS` | tests of a call's result, each making the call again, are one `switch` (change 1095) |
+| `KIRE_PAD_VALUES_APART` | what a landing pad reads in a register the call it protects keeps is a variable of its own, not the one the register held at that call (change 1095) |
+| `KIRE_X86_TABLES_BY_ADDRESS` | 32-bit x86: a variable indexed by its address in the instruction (`mov eax, [eax*4+table]`) is an address and a number, `*(int32_t*)(a1 * 4 + 0x402000)`, not `table[a1]` (change 1100) |
+| `KIRE_OBJECT_DEBUG_AS_IT_IS` | an ELF object file laid out to be read: no relocation applied to its debug information, so that it isn't used (change 1101) |
+| `KIRE_RESULTS_READ_FORGOTTEN` | a function given a result because its callers read it loses it when it is worked out again after the analysis's rounds, as before change 1102 |
+| `KIRE_VIRTUAL_CALL_BARE` | a virtual call whose object is still in the first argument register as it came in passes nothing, as before change 1103 |
+| `KIRE_BASES_METHODS_UNNAMED` | a method called through a base class that has no vtable of its own, or that is not the first base, isn't named, as before change 1103 |
+| `KIRE_TEMPLATE_CONSTANTS_CUT` | a name with a cast in a template's arguments (`string_literal<char, (char)44, (char)32>::value`) is cut at it, as before change 1104 |
+| `KIRE_LAMBDA_ALIASES_BY_NAME` | a `using` of a template's function used in its lambda goes by its name, which nothing defines, as before change 1104 |
+| `KIRE_DECLARED_CLASS_RETURNED_WHOLE` | a class the debug information only declares (`std::system_error`) is passed and returned by value, as before change 1104 |
+| `KIRE_INT128_MEMBERS_BARE` | sixteen bytes moved to or from an `__int128` member in C that compiles are the member itself, as before change 1104 |
+| `KIRE_LIBRARY_STRUCT_TAIL_BARE` | what a library's function nothing describes gives, passed on as a struct of one register, is returned as the number C takes it for, as before change 1104 |
+| `KIRE_MERGED_TEST_TARGETS_KEPT` | a loop's two tests made one keep the addresses they went to, past which blocks are gone: the loop can be left out as not reached, as before change 1104 |
+| `KIRE_DEMANGLED_THROWS_RETURN` | a call of `std::__throw_...` or `std::terminate` by its demangled name (`-C`) is taken to return, as before change 1105 |
+| `KIRE_CAUGHT_BY_ADDRESS` | what a `catch` clause keeps of `__cxa_begin_catch`'s result in a variable isn't the clause's own `e`, as before change 1105 |
+| `KIRE_OWN_DATA_IMPORTS_OFF` | a shared library's own data reached through its GOT is an address read from there, not the object, as before change 1106 |
+| `KIRE_CPP_POINTER_PARTS` | C++ that compiles: the low part of a pointer is cast from it at once, `(int32_t)p`, which clang refuses, as before change 1107 |
+| `KIRE_ATOMIC_OF_A_CAST` | an atomic update of the low part of a wider member takes the address of a cast, which no compiler does, as before change 1107 |
+| `KIRE_WALKED_FROM_INSIDE_OFF` | a stack slot written at once and then byte by byte from an address inside it is two variables, as before change 1107 |
+| `KIRE_QUADS_OFF` | AArch64's `long double`: libgcc's `__addtf3`, `__lttf2` and the rest as calls without arguments, its values as vectors (before change 1108). |
+| `KIRE_UCVTF_SIGNED` | AArch64's `ucvtf` of 64 bits converted as a signed number, `(double)(int64_t)x` (before change 1108). |
+| `KIRE_LONG_DOUBLE_FIELDS_OFF` | A `long double` in a struct worked out from the code as ten bytes, `unsigned char f_10[10]` (before change 1108). |
+| `KIRE_FORMAT_OWN_FLOATS_OFF` | AArch64: a `double` parameter passed on to `snprintf(buf, n, "%g", v)` in its register, never moved, left out (before change 1108). |
+| `KIRE_FORMAT_TWO_STEPS_OFF` | AArch64: a format whose address takes two instructions (`adrp`, `add`) not read to say what a variadic call takes (before change 1108). |
+| `KIRE_RISCV_FCVT_PLAIN` | RISC-V's conversions between floating point and integers without their rounding mode and sign, `(int64_t)x` for `floor(x)` (before change 1109). |
+| `KIRE_RISCV_FIXED_BASE_OFF` | RISC-V jump tables whose address is kept in a callee-saved register, or whose index is only masked (`goto *disptab[op & 127]`), not followed (before change 1109). |
+| `KIRE_RISCV_LOCAL_LABELS` | RISC-V's `.L0 ` and `$x` as labels in the disassembly, where `--disassemble=SYM` ends (before change 1110). |
+| `KIRE_RISCV_FLOATS_BARE` | RISC-V's floating point registers read without their width, `o->value_.gc = x` for a `double` stored in a union (before change 1110). |
+| `KIRE_FLOAT_COMPOUND_WRITTEN_OUT` | `d0 = d0 + x` for `d0 += x` of a floating point register's variable (before change 1110). |
+| `KIRE_RISCV_PLT_AS_CALL` | RISC-V's PLT stubs (`jalr t1, t3`) taken for functions that call and don't return (before change 1110). |
+| `KIRE_FLOAT_RESULTS_AS_NUMBERS` | In C that compiles, an import nothing is known of as giving an `int64_t` though its result goes into a `double` (before change 1111). |
+| `KIRE_RISCV_AUIPC_IN_IMAGE` | RISC-V: the upper half of an address (`auipc`) is a number where it points outside the image, as before change 1111 |
+| `KIRE_STRINGS_SHORT_AS_POINTERS` | A short string in a position-independent ELF file's read-only data that reads as an address in the image is taken for a pointer, as before change 1111 |
+| `KIRE_RISCV_FLAGS_SHOWN` | RISC-V: the floating-point flags read before a quiet comparison and put back after it are written out (`__csrr_0x1`), as before change 1111 |
+| `KIRE_ROOTS_TWICE` | `sqrt` as the instruction and, for a negative number, as the library's function that sets `errno`: both are written, each on its side of a branch, as before change 1111 |
+| `KIRE_RISCV_TABLES_CHECKED_ONLY` | RISC-V: a jump table is read only where the index is checked or masked before it, as before change 1111 |
+| `KIRE_XOR_COMPARES_SHOWN` | `(a ^ b) == 0`, how RISC-V and MIPS compare two values, stays as it is, as before change 1111 |
+| `KIRE_WIDENED_BY_SHIFTS` | `(x << 32) >> 29`, a 32-bit number widened and multiplied by 8 as RISC-V does it, stays as it is, as before change 1111 |
+| `KIRE_RISCV_UNKNOWN_ENDS` | RISC-V: a function's code ends at an instruction of an extension not read here, without a word, as before change 1112 |
+| `KIRE_SIGNED_WIDE_COMPARES` | `(uint64_t)(int64_t)(int32_t)x > 0x40000000` of two 32-bit numbers widened by their sign stays 64 bits wide, as before change 1112 |
+| `KIRE_RISCV_UNSIGNED_PARAMS` | RISC-V: an `unsigned` parameter's register holds it widened with zeros, as before change 1112 (the machine widens it by its sign) |
+| `KIRE_RISCV_RESULTS_UNSIGNED` | RISC-V: a 32-bit result read as its whole register is widened with zeros, as before change 1112 (the machine widens it by its sign) |
+| `KIRE_RISCV_TABLES_FROM_FAR` | RISC-V: a jump table's index is worked out from 24 instructions back only, though something may jump in between, as before change 1112 |
 | `KIRE_NEGATIVE_SHIFT_COUNTS` | A shift's count that is something less a value (`x >> -(n + 32)`) stays as the machine computes it, as before change 1046, not the bits the machine takes (`32 - n`). |
 | `KIRE_THREADS` | Threads Kire may use (default: the cores): the whole-program analysis, the decompiler, `db add`'s binaries at once, `check-decompiler`, a local `recompile`. tools/corpus sets it to the cores less `--spare-cores` (2). |
 | `KIRE_THREADS_KEPT` | Threads stay where they were first given: `db add`'s workers keep theirs after the last binary is taken, and a binary's whole-program analysis keeps the threads it got at its start, rather than taking the cores the others give back (a big binary that started while the others ran stayed on one thread). |
@@ -136,6 +221,7 @@ are set, the `KIRE_*` one counts.
 | `DIFFTEST_BINARY_API_POPS_OFF` | tools/difftest's stand-in for a Windows API function (not the C runtime's) called by the binary takes off what the C's declaration says (none where the C calls it through an undeclared pointer), as before change 834, not the API's stdcall bytes: the binary calls the API as it is, and through a pointer kept in its data (SQLite's `aSyscall[]`, `call [0x4dd480]`) its stack had been 4 bytes off after each call. |
 | `DIFFTEST_BRK_AS_CALL` | tools/difftest takes an AArch64 `brk` with a number of its own (Windows' `__fastfail`, `brk #0xf003`, or `__debugbreak`, `#0xf000`) for a call to wherever it is, as before change 838, not for a trap on both sides as x86's `int 0x29` is: the binary's address against the recompiled object's, always different (MSVC ARM64's `__scrt_fastfail`, `_invoke_watson`). |
 | `DIFFTEST_RETURNED_AS_MEMORY` | tools/difftest compares a struct returned through memory as any memory, as before change 1016: the C returns a copy of a variable, so a short `std::string`'s pointer to its own characters is into the variable, bytes the binary never set are the variable's, and a callee given the place is given the variable's. |
+| `DIFFTEST_UNSET_PASSED` | tools/difftest compares what nothing set in a struct returned through memory, read and passed on, as any argument, as before change 1078. |
 | `DIFFTEST_RESULT_PLACE` | tools/difftest compares where a callee is told to put a struct it returns in memory, as before change 1012: the binary may give it a static object, where the C assigns the result, through a temporary of the compiler's. What ends up there is compared either way. |
 | `DIFFTEST_TERMINATE_SELF_RETURNS` | tools/difftest's stand-in for `TerminateProcess` of the process itself (the handle `GetCurrentProcess`'s stand-in gave, or -1) returns, as before change 838, rather than ending the run as the process ends: Kire takes the call to end the process, so the C of MSVC's `exit_or_terminate_process` returned after it where the binary went on to `ExitProcess`. |
 | `DIFFTEST_CALL_POPS_OFF` | tools/difftest's stand-in for code that isn't there (a garbage vtable's method, 32-bit x86) takes nothing off, as before change 847, not what the manifest's `call_pops` says the binary's callee takes (and, for the recompiled code's n-th such call, what it took for the binary's n-th): the runs then give no verdict. |
@@ -838,7 +924,7 @@ worth. The feature is on unless the switch is set.
 | `KIRE_NOEXCEPT_AS_CATCH` | The end of the program for an exception leaving a `noexcept` function is a `try` with a `catch (...)`, as before change 1010; else a comment, and the unit stays C. |
 | `KIRE_LOCAL_REFERENCES_KEPT` | C that compiles: a variable that is a C++ reference stays one (`PROPVARIANT& prop;`), and the variables after it are declared `extern` too, as before change 1010. |
 | `KIRE_CPP_WORDS_KEPT` | C that compiles, a unit for a C++ compiler: names that are words of C++ (`this`, `new`) stay, and `()` says that a function takes nothing, as before change 1010. |
-| `KIRE_INLINED_LIBRARY_KEPT` | The readable view shows the code of C++'s standard library (libstdc++) that the compiler put inline, as before change 1019: `if (s._M_dataplus._M_p != s._M_local_buf) delete(...)`, the branches that copy a string, `std::__ostream_insert(os, "found ", 6)`, a stream's flags set bit by bit. Now it has what the source does: `std::string::~string(&s)`, `std::string::string(&s, from)`, `std::operator<<(os, "found ")`, `std::setw(16)`; and `std::string` for the template's long name. C that compiles is the same either way. |
+| `KIRE_INLINED_LIBRARY_KEPT` | The readable view shows the code of C++'s standard library (libstdc++) that the compiler put inline, as before change 1019: `if (s._M_dataplus._M_p != s._M_local_buf) delete(...)`, the branches that copy a string, `std::__ostream_insert(os, "found ", 6)`, a stream's flags set bit by bit. Now it has what the source does: `std::string::~string(&s)`, `std::string::string(&s, from)`, `std::operator<<(os, "found ")`, `std::setw(16)`; and `std::string` for the template's long name. C that compiles is the same either way.. And MSVC's, since change 1088: `if (s._Myres >= 16) { ... free(p); }` for `s.~string();` |
 | `KIRE_OPERATORS_AS_CALLS` | The readable view writes C++'s `<<` and `>>` and what is done to a `std::string` as calls (`std::operator<<(os, "found ")`, `std::string::string(&s, "text")`), a statement each, as before change 1020; now `os << "found " << n << '\n'`, `s = "text"`, and a string only made to be passed on is made where it is passed. |
 | `KIRE_SLOT_NAMES_MANGLED` | With `-C`, a function called through the import table (clang's, `-fno-plt`) keeps its symbol, `_ZNSolsEi(o, n)`, as before change 1019; now `std::ostream::operator<<(o, n)`. |
 | `KIRE_UNUSED_DECLARED_KEPT` | The readable view declares registers its code never mentions (`int64_t rax;`, used only by the stack protector's check that is left out), as before change 1019. |

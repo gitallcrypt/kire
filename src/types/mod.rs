@@ -30,6 +30,7 @@ pub const FROM_PDB: u8 = 2;
 pub const FROM_RTTI: u8 = 4;
 pub const FROM_DOTNET: u8 = 8;
 pub const FROM_JVM: u8 = 16;
+pub const FROM_DEX: u8 = 32;
 
 pub fn source_names(bits: u8) -> String {
     [
@@ -38,6 +39,7 @@ pub fn source_names(bits: u8) -> String {
         (FROM_RTTI, "rtti"),
         (FROM_DOTNET, "dotnet"),
         (FROM_JVM, "jvm"),
+        (FROM_DEX, "dex"),
     ]
     .iter()
     .filter(|(b, _)| bits & b != 0)
@@ -393,6 +395,9 @@ pub fn find(obj: &Obj, debug: Option<&crate::debuginfo::DebugInfo>) -> Types {
     }
     if let Some(cf) = obj.jvm() {
         all.extend(jvm_types(cf));
+    }
+    if let Some(dex) = obj.dex() {
+        all.extend(dex_types(dex));
     }
     let mut list = merge(all);
     typedef_sizes(&mut list);
@@ -1078,6 +1083,110 @@ fn jvm_types(cf: &crate::jvm::ClassFile) -> Vec<TypeDef> {
     }
 
     vec![def]
+}
+
+/// Android Dalvik `.dex` metadata as `TypeDef` records so every class,
+/// interface, enum, field, and method appears in Types view, API, and MCP.
+fn dex_types(dex: &crate::dex::DexFile) -> Vec<TypeDef> {
+    use crate::dex::{
+        ACC_ABSTRACT, ACC_ENUM, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC,
+        ACC_SYNTHETIC, format_class_name, format_type_desc,
+    };
+    let mut out = Vec::with_capacity(dex.classes.len());
+    for cls in &dex.classes {
+        let is_enum = (cls.access_flags & ACC_ENUM) != 0;
+        let is_iface = (cls.access_flags & ACC_INTERFACE) != 0;
+        let kind = if is_enum { Kind::Enum } else { Kind::Class };
+        let mut def = TypeDef::new(kind, cls.full_java_name(), FROM_DEX);
+        def.file = cls.source_file.clone();
+
+        if !is_enum
+            && !is_iface
+            && let Some(sup) = cls.superclass_desc.as_deref()
+            && sup != "Ljava/lang/Object;"
+            && sup != "Ljava/lang/Enum;"
+        {
+            let sup_full = format_class_name(sup);
+            def.members
+                .push(Member::new(MemberKind::Base, sup_full.clone(), sup_full));
+        }
+        for iface in &cls.interfaces {
+            let iface_full = format_class_name(iface);
+            def.members
+                .push(Member::new(MemberKind::Base, iface_full.clone(), iface_full));
+        }
+        for fld in cls.all_fields() {
+            let Some(fid) = dex.field_id(fld) else {
+                continue;
+            };
+            let fty = format_type_desc(&fid.type_desc);
+            if is_enum && (fld.access_flags & ACC_ENUM) != 0 {
+                def.members
+                    .push(Member::new(MemberKind::Enumerator, fid.name.clone(), fty));
+                continue;
+            }
+            let mk = if (fld.access_flags & ACC_STATIC) != 0 {
+                MemberKind::Static
+            } else {
+                MemberKind::Field
+            };
+            let mut m = Member::new(mk, fid.name.clone(), fty);
+            if (fld.access_flags & ACC_STATIC) != 0 {
+                m.flags.push("static");
+            }
+            if (fld.access_flags & ACC_PRIVATE) != 0 {
+                m.flags.push("private");
+            } else if (fld.access_flags & ACC_PROTECTED) != 0 {
+                m.flags.push("protected");
+            }
+            if (fld.access_flags & ACC_SYNTHETIC) != 0 {
+                m.flags.push("artificial");
+            }
+            def.members.push(m);
+        }
+        for md in cls.all_methods() {
+            let Some(mid) = dex.method_id(md) else {
+                continue;
+            };
+            let (params, ret) = dex
+                .method_proto(mid)
+                .map(|p| {
+                    (
+                        p.params
+                            .iter()
+                            .map(|t| format_type_desc(t))
+                            .collect::<Vec<_>>(),
+                        format_type_desc(&p.return_type),
+                    )
+                })
+                .unwrap_or_else(|| (Vec::new(), "void".to_string()));
+            let sig_s = format!("{ret}({})", params.join(", "));
+            let mut m = Member::new(MemberKind::Method, mid.name.clone(), sig_s);
+            if (md.access_flags & ACC_STATIC) != 0 {
+                m.flags.push("static");
+            }
+            if (md.access_flags & ACC_ABSTRACT) != 0 {
+                m.flags.push("virtual");
+                m.flags.push("pure");
+            } else if (md.access_flags & (ACC_STATIC | ACC_PRIVATE | ACC_FINAL)) == 0
+                && mid.name != "<init>"
+                && mid.name != "<clinit>"
+            {
+                m.flags.push("virtual");
+            }
+            if (md.access_flags & ACC_PRIVATE) != 0 {
+                m.flags.push("private");
+            } else if (md.access_flags & ACC_PROTECTED) != 0 {
+                m.flags.push("protected");
+            }
+            if (md.access_flags & ACC_SYNTHETIC) != 0 {
+                m.flags.push("artificial");
+            }
+            def.members.push(m);
+        }
+        out.push(def);
+    }
+    out
 }
 
 /// Render a JVM `TypeDef` as a Java class/enum declaration (for the Types view

@@ -67,7 +67,7 @@ compiles at all, and why not (the errors grouped by kind).
 ## Side by side: `tools/difftest`
 
 `tools/difftest/difftest.py` runs each function of the binary and its
-recompiled code in an emulator (Unicorn; x86-64 ELF and PE, 32-bit x86 PE, AArch64 ELF
+recompiled code in an emulator (Unicorn; x86-64 ELF and PE, 32-bit x86 PE, RV64 and AArch64 ELF
 and PE, 32-bit ARM ELF in Thumb and ARM state), with the same
 arguments and the same memory, several times with different inputs, and
 compares what they do: the result, the memory they write, the calls they
@@ -247,7 +247,9 @@ precision and recall, and all pairs'.
 (C++ with exceptions and the standard library), each with gcc and clang
 and with gcc for AArch64, and fd (Rust) the same way, with its own
 baseline (`holdout.json`). `headline.py --only arm64` (`--not arm64`)
-gives one processor's numbers, `--only jsoncpp` one program's. These
+gives one processor's numbers, `--only jsoncpp` one program's. On
+Windows `corpus.py --msvc --holdout` measures jsoncpp built by MSVC for
+x64, x86 and ARM64 (`target/holdout-msvc-result.json`). These
 programs are only measured: their code is never looked at while fixing
 the decompiler, so a change that only helps the corpus shows as a gap
 between the two.

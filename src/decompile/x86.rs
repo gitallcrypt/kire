@@ -117,7 +117,9 @@ pub fn call_regs(conv: Conv) -> (Vec<Loc>, Vec<Loc>) {
                 .collect(),
             Vec::new(),
         ),
-        Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 | Conv::O32 => (Vec::new(), Vec::new()),
+        Conv::Aapcs64 | Conv::GoArm64 | Conv::Aapcs32 | Conv::O32 | Conv::RiscV32 | Conv::RiscV64 => {
+            (Vec::new(), Vec::new())
+        }
         // Every register but rsp, rbp, r14 (the goroutine) and r15.
         Conv::GoAmd64 => (
             [RAX, RBX, RCX, RDX, RSI, RDI, R8, R9, 10, 11, 12, 13]
@@ -1652,10 +1654,11 @@ fn jump_table(
                 None => Some(t),
             }
         };
-        let target = match path.last().unwrap().op0_kind() {
+        let Some(jump) = path.last() else { continue };
+        let target = match jump.op0_kind() {
             OpKind::Register => {
                 match env
-                    .get(&Loc::Reg(reg_no(path.last().unwrap().op0_register())))
+                    .get(&Loc::Reg(reg_no(jump.op0_register())))
                     .cloned()
                 {
                     Some(e) => e,
@@ -1663,7 +1666,7 @@ fn jump_table(
                 }
             }
             OpKind::Memory => {
-                let addr = lift.addr(path.last().unwrap());
+                let addr = lift.addr(jump);
                 super::simplify::simplify(Expr::load(subst_env(addr, &env), (bits / 8) as u8))
             }
             _ => continue,
@@ -2657,6 +2660,24 @@ impl<'a> Lifter<'a> {
         match e {
             None => Expr::Global(disp),
             Some(b) if disp == 0 => b,
+            // (A table of the program's read by its address, `[eax*4 +
+            // table]`: `table[a1 & 3]`, as 64-bit code's `lea` and index
+            // are. Only a named variable's own start, so that no offset or
+            // constant is taken for one. Change 1100,
+            // `KIRE_X86_TABLES_BY_ADDRESS`.)
+            Some(b)
+                if aw == 4
+                    && index != Register::None
+                    && disp >= 0x1_0000
+                    && !self.ctx.pic
+                    && !(self.ctx.is_code)(disp)
+                    // (GCC's `CSWTCH.1` isn't made a name of C's in a PE.)
+                    && (self.ctx.name_at)(disp).is_some_and(|n| !n.contains('.'))
+                    && (self.ctx.string_at)(disp).is_none()
+                    && !crate::switches::on("KIRE_X86_TABLES_BY_ADDRESS") =>
+            {
+                Expr::bin(BinOp::Add, Expr::Global(disp), b, aw)
+            }
             Some(b) => Expr::bin(BinOp::Add, b, Expr::c(disp, aw), aw),
         }
     }
@@ -2912,11 +2933,12 @@ impl<'a> Lifter<'a> {
         // what was compared kept in temporaries (t9, t10) first when the
         // instruction changes it. `KIRE_LAHF_NEXT_ONLY`.
         let mut kinds = kinds;
-        if self.sse_cmp.as_ref().is_some_and(|c| c.2 == addr)
+        if let Some((a, b, at)) = &self.sse_cmp
+            && *at == addr
             && ins.mnemonic() != Mnemonic::Lahf
             && !crate::switches::on("KIRE_LAHF_NEXT_ONLY")
         {
-            let (a, b, _) = self.sse_cmp.clone().unwrap();
+            let (a, b) = (a.clone(), b.clone());
             let mut read = Vec::new();
             a.reads(&mut read);
             b.reads(&mut read);

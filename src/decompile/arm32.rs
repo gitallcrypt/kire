@@ -649,6 +649,13 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    /// Reset tracked flag-producer state (e.g. after `svc` updates `CPSR.C`
+    /// directly via BSD's carry-flag error convention).
+    pub fn reset_flags_by(&mut self) {
+        self.flags_by = FlagsBy::Other;
+        self.low = None;
+    }
+
     /// Keep a flag-setting add's or subtract's operands for a carry read
     /// later (or forget them: anything else set the flags).
     fn keep_low(&mut self, op: Option<BinOp>, a: &Expr, b: &Expr, out: &mut Vec<StmtKind>) {

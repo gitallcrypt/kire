@@ -647,6 +647,12 @@ impl Expr {
         }
     }
 
+    /// A 32-bit parameter as RISC-V holds it in its register, as simple as
+    /// the parameter itself. Change 1112.
+    pub fn is_param_in_register(&self, conv: super::Conv) -> bool {
+        conv == super::Conv::RiscV64 && matches!(self, Expr::Sext(p, 4, 8) if matches!(**p, Expr::Param(_, 4)))
+    }
+
     /// The width of the value in bytes, as far as it is known.
     pub fn width(&self) -> u8 {
         match self {
@@ -768,6 +774,9 @@ pub struct CallHints {
     /// (`if (f != Env::Open) f(env)`, GCC's guess at a virtual method):
     /// one of its type (change 1043).
     pub compared: Option<u64>,
+    /// The prototype the type of the struct's member it is called through
+    /// gives (`virtuals::virtual_calls`, change 1084).
+    pub through: Option<std::sync::Arc<super::proto::Proto>>,
 }
 
 #[derive(Clone, Debug)]

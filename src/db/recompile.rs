@@ -84,6 +84,8 @@ fn arch_name(a: Arch) -> &'static str {
         Arch::Aarch64 => "arm64",
         Arch::Arm => "arm",
         Arch::Mips => "mips",
+        Arch::RiscV32 => "riscv32",
+        Arch::RiscV64 => "riscv64",
         _ => "x64",
     }
 }
@@ -308,6 +310,7 @@ long long _InterlockedCompareExchange64(volatile long long *, long long, long lo
 #define __builtin_trap() __debugbreak()
 unsigned __int64 __umulh(unsigned __int64, unsigned __int64);
 __int64 __mulh(__int64, __int64);
+static __inline int64_t __mulhsu(int64_t a, uint64_t b) { uint64_t h = __umulh((uint64_t)a, b); if (a < 0) h -= b; return (int64_t)h; }
 static __inline __int64 __bsr_(unsigned __int64 x) { int n = 63; while (n > 0 && !(x >> n)) n--; return n; }
 #define __bsr(x) __bsr_(sizeof(x) <= 4 ? (unsigned)(x) : (unsigned __int64)(x))
 #define __isunordered(a, b) ((a) != (a) || (b) != (b))
@@ -766,7 +769,8 @@ pub fn to_msvc(unit: &str) -> String {
                     || t.contains("__umulh")
                     || t.contains("__stos")
                     || t.contains("__movs")
-                    || t.contains("__readfsqword")
+                    || t.contains("__readfs")
+                    || t.contains("__writefs")
                     || t.contains("__mulh")
                     || t.contains("__bsr")
                     || t.contains("__rol")
@@ -796,6 +800,14 @@ pub fn to_msvc(unit: &str) -> String {
             && !crate::switches::on("KIRE_MSVC_INTRINSIC_PROTOS_OFF")
         {
             out.push(proto.to_string());
+            continue;
+        }
+        // (One the preamble has as a macro, `#define __breakpoint(n)
+        // __debugbreak()`: its declaration had become another of
+        // `__debugbreak`, which C++ refuses. Change 1089.)
+        if let Some(name) = t.strip_prefix("int64_t ").and_then(|r| r.strip_suffix("();").or_else(|| r.strip_suffix("(...);")))
+            && MSVC_HELPERS.contains(&format!("#define {name}("))
+        {
             continue;
         }
         // ARM's `rbit` is an intrinsic of MSVC for ARM64, which can't be
@@ -961,7 +973,70 @@ pub fn to_msvc(unit: &str) -> String {
     if !crate::switches::on("KIRE_MSVC_PRAGMA_FUNCTION_OFF") {
         s = intrinsics_defined(&s);
     }
-    s
+    let cpp = crate::decompile::emit::is_cpp(unit);
+    s = compound_literals(&s, cpp);
+    if cpp { overloads(&s) } else { s }
+}
+
+/// `(T){...}` as MSVC takes it: in C one of nothing has a 0 in it, `(T){0}`
+/// ("syntax error: '}'"), and in C++ it is `T{...}` ("a parenthesized type
+/// followed by an initializer list is a non-standard explicit type
+/// conversion"). Change 1089, `KIRE_COMPOUND_LITERALS_AS_GNU`.
+fn compound_literals(s: &str, cpp: bool) -> String {
+    if !s.contains("){") || crate::switches::on("KIRE_COMPOUND_LITERALS_AS_GNU") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut from = 0;
+    for (i, _) in s.match_indices("){") {
+        let Some(open) = s[from..i].rfind('(').map(|k| from + k) else { continue };
+        let name = &s[open + 1..i];
+        let bare = name.strip_prefix("struct ").unwrap_or(name);
+        if bare.is_empty() || !bare.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            continue;
+        }
+        if cpp {
+            out.push_str(&s[from..open]);
+            out.push_str(bare);
+            out.push('{');
+        } else {
+            out.push_str(&s[from..i + 2]);
+            if s[i + 2..].starts_with('}') {
+                out.push('0');
+            }
+        }
+        from = i + 2;
+    }
+    out.push_str(&s[from..]);
+    out
+}
+
+/// The preamble's helpers chosen by type, `_Generic((x), __m128: f,
+/// default: g)(x)`, as functions of one name: C++ has no `_Generic`.
+/// Change 1089.
+fn overloads(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for l in s.split_inclusive('\n') {
+        let parts = l.strip_prefix("#define ").and_then(|r| {
+            let (name, r) = r.split_once("(x) _Generic((x), ")?;
+            Some((name, r.trim_end().strip_suffix(")(x)")?))
+        });
+        let Some((name, ways)) = parts else {
+            out.push_str(l);
+            continue;
+        };
+        for way in ways.split(", ") {
+            let Some((ty, f)) = way.split_once(": ") else { continue };
+            // (Any other, a pointer too, as the whole number it is.)
+            let whole = f.ends_with("_i") || f.contains("_i64") || f.contains("_i32");
+            out.push_str(&match ty {
+                "default" if whole => format!("template <class T> static inline auto {name}(T x) {{ return {f}((int64_t)x); }}\n"),
+                "default" => format!("template <class T> static inline auto {name}(T x) {{ return {f}(x); }}\n"),
+                ty => format!("static inline auto {name}({ty} x) {{ return {f}(x); }}\n"),
+            });
+        }
+    }
+    out
 }
 
 /// The C library's functions cl makes intrinsics of (with /O2, and on
@@ -1165,6 +1240,8 @@ fn local_compiler(r: &Recipe) -> Result<(String, Vec<String>), String> {
                     "arm" => "arm-linux-gnueabihf",
                     "mips" => "mips-linux-gnu",
                     "mipsel" => "mipsel-linux-gnu",
+                    "riscv64" => "riscv64-linux-gnu",
+                    "riscv32" => "riscv32-linux-gnu",
                     _ => "x86_64-linux-gnu",
                 };
                 let cross = format!("{triple}-gcc");
@@ -1172,6 +1249,11 @@ fn local_compiler(r: &Recipe) -> Result<(String, Vec<String>), String> {
                     cross
                 } else {
                     opts.push(format!("--target={triple}"));
+                    // (No C library for it here: clang's own <stdint.h>,
+                    // which is all a unit includes, not the host's.)
+                    if !std::path::Path::new("/usr").join(triple).join("include").is_dir() {
+                        opts.push("-nostdlibinc".into());
+                    }
                     "clang".into()
                 }
             };
@@ -1736,6 +1818,8 @@ pub fn object_functions(data: &[u8]) -> Result<(Arch, ObjFunctions), String> {
         Architecture::Aarch64 => Arch::Aarch64,
         Architecture::Arm => Arch::Arm,
         Architecture::Mips => Arch::Mips,
+        Architecture::Riscv32 => Arch::RiscV32,
+        Architecture::Riscv64 => Arch::RiscV64,
         _ => Arch::Other,
     };
     let big = !f.is_little_endian();
@@ -3232,6 +3316,10 @@ fn binary_arch(conn: &Connection, binary_id: i64) -> Arch {
         Arch::Arm
     } else if a.starts_with("mips") {
         Arch::Mips
+    } else if a.contains("rv32") || a == "riscv32" {
+        Arch::RiscV32
+    } else if a.contains("riscv") || a.contains("rv64") {
+        Arch::RiscV64
     } else if a.contains("x86-64") {
         Arch::X86_64
     } else if a.contains("i386") {
@@ -3318,6 +3406,16 @@ mod tests {
                 assert!(part.trim_start().starts_with('{'), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn msvc_literals_and_types_chosen() {
+        assert_eq!(compound_literals("f((tag){}, (v){0}); if (x) {", false), "f((tag){0}, (v){0}); if (x) {");
+        assert_eq!(compound_literals("f((struct tag){}, (v){0, 1});", true), "f(tag{}, v{0, 1});");
+        let o = overloads("#define __lo(x) _Generic((x), __m128: __lo_v, default: __b64_i)(x)\nint a;\n");
+        assert!(o.contains("static inline auto __lo(__m128 x) { return __lo_v(x); }\n"), "{o}");
+        assert!(o.contains("template <class T> static inline auto __lo(T x) { return __b64_i((int64_t)x); }\n"), "{o}");
+        assert!(o.ends_with("int a;\n") && !o.contains("_Generic"), "{o}");
     }
 
     #[test]

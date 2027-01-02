@@ -66,8 +66,8 @@ information, and every function is:
 
 The same is done with the programs stripped of symbols and debug
 information, so the decompiler's own work is measured, not the debug
-information's. A **hold-out set** of programs (jq, zstd, nginx, jsoncpp, fd) is
-only ever measured, never looked at while fixing things, so that tuning
+information's. A **hold-out set** of programs (jq, zstd, nginx, jsoncpp, fd;
+jsoncpp by MSVC too) is only ever measured, never looked at while fixing things, so that tuning
 to the corpus would show.
 
 The latest figures are on [What works](status.md#latest-measures):

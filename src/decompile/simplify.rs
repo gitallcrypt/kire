@@ -27,13 +27,21 @@ pub const FPU0: u8 = 72;
 /// The bytes of an 80-bit `long double`: `x86::X87_W`.
 pub const X87_W: u8 = 10;
 
-/// An 80-bit number's mantissa, and the exponent of its lowest bit.
-fn long_parts(bytes: &[u8]) -> Option<(bool, u64, i32)> {
+/// A `long double`'s mantissa, and the exponent of its lowest bit: of an
+/// 80-bit number, or AArch64's of 128 (by how many bytes there are).
+fn long_parts(bytes: &[u8]) -> Option<(bool, u128, i32)> {
+    if bytes.len() == 16 {
+        let v = u128::from_le_bytes(bytes.try_into().ok()?);
+        let x = (v >> 112) as i32 & 0x7fff;
+        let m = v & ((1 << 112) - 1);
+        let m = if x == 0 { m } else { m | 1 << 112 };
+        return (x != 0x7fff).then_some((v >> 127 == 1, m, x.max(1) - 16383 - 112));
+    }
     let m = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
     let e = u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?);
     let x = i32::from(e & 0x7fff);
     // (A number as the unit writes it: its first bit said.)
-    (x != 0x7fff && (m >> 63 == 1 || m == 0 && x == 0)).then_some((e >> 15 == 1, m, x - 16383 - 63))
+    (x != 0x7fff && (m >> 63 == 1 || m == 0 && x == 0)).then_some((e >> 15 == 1, m.into(), x - 16383 - 63))
 }
 
 /// The number, where a `double` is exactly it.
@@ -41,8 +49,13 @@ pub fn long_value(bytes: &[u8]) -> Option<f64> {
     if bytes.get(..10)? == [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x7f] {
         return Some(f64::INFINITY);
     }
+    if bytes.len() == 16 && bytes[..14].iter().all(|b| *b == 0) && bytes[14..] == [0xff, 0x7f] {
+        return Some(f64::INFINITY);
+    }
     let (neg, m, e) = long_parts(bytes)?;
-    if m != 0 && !(-1000..=950).contains(&e) || m & 0x7ff != 0 {
+    // (More digits than a `double` has; the last 11 of an 80-bit number's.)
+    let rest = if bytes.len() == 16 { (1 << 60) - 1 } else { 0x7ff };
+    if m != 0 && !(-1000..=950).contains(&e) || m & rest != 0 {
         return None;
     }
     let x = m as f64 * 2f64.powi(e);
@@ -54,24 +67,25 @@ pub fn long_value(bytes: &[u8]) -> Option<f64> {
 pub fn long_literal(bytes: &[u8], names: bool) -> Option<String> {
     let (neg, m, e) = long_parts(bytes)?;
     let sign = if neg { "-" } else { "" };
-    if names && m == u64::MAX && e == 16383 - 63 {
+    let bits = if bytes.len() == 16 { 113 } else { 64 };
+    if names && m == (1 << bits) - 1 && e == 16384 - bits {
         return Some(format!("{sign}LDBL_MAX"));
     }
-    if names && m == 1 << 63 && e == 1 - 16383 - 63 {
+    if names && m == 1 << (bits - 1) && e == 1 - 16382 - bits {
         return Some(format!("{sign}LDBL_MIN"));
     }
     if m != 0 && (-1000..=950).contains(&e) {
         let near = format!("{}", m as f64 * 2f64.powi(e));
-        if decimal_as_long(&near) == Some((m, e)) {
+        if decimal_as_long(&near, bits) == Some((m, e)) {
             return Some(format!("{sign}{near}L"));
         }
     }
     Some(format!("{sign}{m:#x}p{e}L"))
 }
 
-/// The nearest 80-bit number to a decimal one (`0.1`) of a few digits: its
-/// mantissa and the exponent of its lowest bit.
-fn decimal_as_long(text: &str) -> Option<(u64, i32)> {
+/// The nearest number of `bits` bits to a decimal one (`0.1`) of a few
+/// digits: its mantissa and the exponent of its lowest bit.
+fn decimal_as_long(text: &str, bits: i32) -> Option<(u128, i32)> {
     let (whole, part) = text.split_once('.').unwrap_or((text, ""));
     if part.len() > 18 {
         return None;
@@ -81,10 +95,11 @@ fn decimal_as_long(text: &str) -> Option<(u64, i32)> {
     if digits == 0 || digits >= 1 << 64 {
         return None;
     }
-    // Its bits, one after another, 64 from the first set and one to round.
+    // Its bits, one after another, as many from the first set and one to
+    // round.
     let (mut m, mut rest) = (digits / by, digits % by);
     let mut e = 0;
-    while m < 1 << 64 {
+    while m < 1 << bits {
         rest *= 2;
         m = m << 1 | u128::from(rest >= by);
         rest %= by;
@@ -96,7 +111,7 @@ fn decimal_as_long(text: &str) -> Option<(u64, i32)> {
     if half && (rest > 0 || m & 1 == 1) {
         m += 1;
     }
-    Some(if m == 1 << 64 { (1 << 63, e + 1) } else { (m as u64, e) })
+    Some(if m == 1 << bits { (1 << (bits - 1), e + 1) } else { (m, e) })
 }
 
 pub fn is_fpu(r: u8) -> bool {
@@ -416,9 +431,7 @@ fn step(e: Expr) -> Expr {
             }
             Expr::FConst(v, _) if fl => Expr::FConst(v, w),
             // An integer constant used as a float: the float it holds.
-            Expr::Const(v, cw) if fl && cw == w && float_bits(v, w).is_some() => {
-                Expr::FConst(float_bits(v, w).unwrap(), w)
-            }
+            Expr::Const(v, cw) if fl && cw == w && let Some(x) = float_bits(v, w) => Expr::FConst(x, w),
             Expr::Bits(y, _, _) => Expr::Bits(y, w, fl),
             x if fl && x.is_float() && x.width() == w => x,
             // (The first of two floats loaded together: it, `min.x > *want`'s
@@ -458,10 +471,10 @@ fn step(e: Expr) -> Expr {
                     && let [Expr::Const(v, _)] = args.as_slice()
                     && matches!(&**c, Callee::Named(n)
                         if matches!((n.as_str(), w), ("vmov_n_u32" | "vmovq_n_u32", 4) | ("vmov_n_u64" | "vmovq_n_u64", 8)))
-                    && float_bits(*v, w).is_some()
+                    && let Some(x) = float_bits(*v, w)
                     && !crate::switches::on("KIRE_NEON_LOW_LANE_OFF") =>
             {
-                Expr::FConst(float_bits(*v, w).unwrap(), w)
+                Expr::FConst(x, w)
             }
             x => Expr::Bits(b(x), w, fl),
         },
@@ -843,6 +856,22 @@ fn bin(op: BinOp, x: Expr, y: Expr, w: u8) -> Expr {
     {
         return Expr::zext(Expr::cmp(n, (**a).clone(), (**b).clone(), *cw), 1, w);
     }
+    // `slli a1, a1, 32; srli a1, a1, 29`, RISC-V's `(uint64_t)n * 8` of a
+    // 32-bit `n`: widened, then shifted (`n << 32` in C is of an `int`, and
+    // says nothing). The same with 48 and 56. Change 1111.
+    if matches!(op, BinOp::Shr | BinOp::Sar)
+        && w == 8
+        && let Some(k) = c
+        && let Expr::Bin(BinOp::Shl, v, up, 8) = &x
+        && let Expr::Const(up @ (32 | 48 | 56), _) = **up
+        && (1..=up).contains(&k)
+        && !crate::switches::on("KIRE_WIDENED_BY_SHIFTS")
+    {
+        let from = (8 - up / 8) as u8;
+        let low = trunc((**v).clone(), from);
+        let wide = if op == BinOp::Shr { Expr::zext(low, from, 8) } else { Expr::sext(low, from, 8) };
+        return if k == up { wide } else { bin(BinOp::Shl, wide, Expr::c(up - k, 8), 8) };
+    }
     // x - x, x ^ x
     if matches!(op, BinOp::Sub | BinOp::Xor) && x == y && pure(&x) {
         return Expr::Const(0, w);
@@ -936,6 +965,49 @@ fn trunc(x: Expr, w: u8) -> Expr {
     }
 }
 
+/// The comparison `x op 0` is, where `x` is what `__lttf2(a, b)` gives
+/// (less than zero, zero or more; more with a NaN), or `__gttf2(a, b)` (less
+/// with one):
+/// a comparison with a NaN is false, `!=` true.
+fn quad_order(op: CmpOp, x: &Expr) -> Option<Expr> {
+    let bare = |mut x: &Expr| -> Option<(bool, Expr, Expr)> {
+        while let Expr::Trunc(y, 4) | Expr::Zext(y, 4, _) | Expr::Sext(y, 4, _) = x {
+            x = y;
+        }
+        let Expr::Call(c, args) = x else { return None };
+        let (Callee::Named(n), [a, b]) = (&**c, args.as_slice()) else { return None };
+        match n.as_str() {
+            "__quad_lt" => Some((false, a.clone(), b.clone())),
+            "__quad_gt" => Some((true, a.clone(), b.clone())),
+            _ => None,
+        }
+    };
+    let ((less, p, q), op) = match x {
+        // (Its sign: `tbz w0, #31`.)
+        Expr::Bin(BinOp::And, v, k, _) if konst(k) == Some(0x8000_0000) => match op {
+            CmpOp::Ne => (bare(v)?, CmpOp::Lt),
+            CmpOp::Eq => (bare(v)?, CmpOp::Ge),
+            _ => return None,
+        },
+        x => (bare(x)?, op),
+    };
+    let is = |op| Expr::Cmp(op, b(p.clone()), b(q.clone()), X87_W);
+    let not = |op| Expr::LNot(b(is(op)));
+    Some(match (op, less) {
+        (CmpOp::Eq, _) => is(CmpOp::Eq),
+        (CmpOp::Ne, _) => is(CmpOp::Ne),
+        (CmpOp::Lt, false) => is(CmpOp::FLt),
+        (CmpOp::Le, false) => is(CmpOp::FLe),
+        (CmpOp::Gt, false) => not(CmpOp::FLe),
+        (CmpOp::Ge, false) => not(CmpOp::FLt),
+        (CmpOp::Gt, true) => is(CmpOp::FGt),
+        (CmpOp::Ge, true) => is(CmpOp::FGe),
+        (CmpOp::Le, true) => not(CmpOp::FGt),
+        (CmpOp::Lt, true) => not(CmpOp::FGe),
+        _ => return None,
+    })
+}
+
 fn cmp(op: CmpOp, x: Expr, y: Expr, w: u8) -> Expr {
     if let (Some(a), Some(c)) = (konst(&x), konst(&y))
         && let Some(v) = fold_cmp(op, a, c, w)
@@ -957,6 +1029,16 @@ fn cmp(op: CmpOp, x: Expr, y: Expr, w: u8) -> Expr {
             return Expr::Cmp(op, p, q, 8);
         }
         return Expr::Cmp(op, b(v), b(Expr::Const(0, 8)), 8);
+    }
+    // `xor a0, a0, a1; seqz a0, a0`, how RISC-V and MIPS compare two
+    // values: `a == b`, which two pointers can be. Change 1111.
+    if matches!(op, CmpOp::Eq | CmpOp::Ne)
+        && konst(&y) == Some(0)
+        && let Expr::Bin(BinOp::Xor, p, q, n) = &x
+        && *n == w
+        && !crate::switches::on("KIRE_XOR_COMPARES_SHOWN")
+    {
+        return cmp(op, (**p).clone(), (**q).clone(), w);
     }
     // A flag in a register's second byte, `test ah, 4`: `(x & 0x400) == 0`,
     // not `((int8_t)(x >> 8) & 4) == 0`. Change 1041,
@@ -1005,6 +1087,13 @@ fn cmp(op: CmpOp, x: Expr, y: Expr, w: u8) -> Expr {
         );
         return Expr::Const(v as u64, 1);
     }
+    // What `__lttf2` and `__gttf2` give of two `long double`s (AArch64),
+    // against zero, or its sign taken: the comparison. Change 1108.
+    if konst(&y) == Some(0)
+        && let Some(c) = quad_order(op, &x)
+    {
+        return c;
+    }
     // A boolean compared with 0 or 1.
     if x.is_condition() || matches!(&x, Expr::Zext(c, 1, _) if c.is_condition()) {
         let c = match x {
@@ -1039,6 +1128,24 @@ fn cmp(op: CmpOp, x: Expr, y: Expr, w: u8) -> Expr {
         && !matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
     {
         return Expr::Cmp(op, inner.clone(), b(Expr::c(c, *f)), *f);
+    }
+    // Both widened by their sign, which keeps their order as unsigned
+    // numbers too: RISC-V's registers, `bltu a4, a2` of two `unsigned`s.
+    // Change 1112.
+    if let Expr::Sext(p, f, _) = &x
+        && *f == 4
+        && w == 8
+        && !crate::switches::on("KIRE_SIGNED_WIDE_COMPARES")
+    {
+        let unsigned = matches!(op, CmpOp::Ult | CmpOp::Ule | CmpOp::Ugt | CmpOp::Uge);
+        let signed = matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge | CmpOp::Eq | CmpOp::Ne);
+        match &y {
+            Expr::Sext(q, 4, _) if unsigned || signed => return Expr::Cmp(op, p.clone(), q.clone(), 4),
+            Expr::Const(c, _) if unsigned && i32::try_from(*c as i64).is_ok() => {
+                return Expr::Cmp(op, p.clone(), b(Expr::c(*c, 4)), 4);
+            }
+            _ => {}
+        }
     }
     if let Expr::Sext(inner, f, _) = &x
         && let Some(c) = konst(&y)
@@ -1395,6 +1502,11 @@ mod tests {
     #[test]
     fn long_doubles_written_as_numbers() {
         let text = |b: [u8; 10], names| (super::long_value(&b), super::long_literal(&b, names));
+        // (128 bits: 3.0 and 0.1L.)
+        let quad = |v: u128| (super::long_value(&v.to_le_bytes()), super::long_literal(&v.to_le_bytes(), true));
+        assert_eq!(quad(0x4000_8000 << 96).0, Some(3.0));
+        assert_eq!(quad(0x3ffb_9999_9999_9999_9999_9999_9999_999a), (None, Some("0.1L".into())));
+        assert_eq!(quad((0x7fff << 112) - 1).1, Some("LDBL_MAX".into()));
         // 1.5, 0.1L, LDBL_MAX and M_PIl.
         assert_eq!(text([0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x3f], false).0, Some(1.5));
         let tenth = [0xcd, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xfb, 0x3f];

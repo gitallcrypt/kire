@@ -3,6 +3,7 @@
 pub mod arm32;
 pub mod arm64;
 pub mod mips;
+pub mod riscv;
 pub mod x86;
 
 use std::fmt::Write as _;
@@ -66,6 +67,8 @@ pub fn make_decoder(arch: Arch, intel: bool) -> Option<Box<dyn InsnDecoder>> {
         Arch::X86 => Some(Box::new(x86::X86Decoder::new(32, intel))),
         Arch::Aarch64 => Some(Box::new(arm64::Arm64Decoder::new())),
         Arch::Arm => Some(Box::new(arm32::Arm32Decoder::new())),
+        Arch::RiscV32 => Some(Box::new(riscv::RiscvDecoder::new(false))),
+        Arch::RiscV64 => Some(Box::new(riscv::RiscvDecoder::new(true))),
         Arch::Mips | Arch::Other => None,
     }
 }
@@ -96,6 +99,12 @@ fn decoder_for(obj: &Obj, intel: bool) -> Option<Box<dyn InsnDecoder>> {
             let big = obj.format_name.contains("big");
             return Some(Box::new(mips::MipsDecoder::new(big, 3)));
         }
+    }
+    if matches!(obj.arch, Arch::RiscV32 | Arch::RiscV64) {
+        return Some(Box::new(riscv::RiscvDecoder::with_exts(
+            obj.arch == Arch::RiscV64,
+            obj.riscv_exts(),
+        )));
     }
     make_decoder(obj.arch, intel)
 }
@@ -210,6 +219,11 @@ pub fn disassemble(
     // Python `.pyc` bytecode: disassemble CPython instructions (`dis` style).
     if let Some(pyc) = obj.pyc() {
         out.push_str(&crate::pyc::bytecode::disassemble_file(pyc));
+        return;
+    }
+    // Android Dalvik `.dex` file: disassemble Dalvik bytecode (`dexdump`/`baksmali` style).
+    if let Some(dex) = obj.dex() {
+        out.push_str(&crate::dex::bytecode::format_dex_disasm(dex));
         return;
     }
     // IL-only .NET assembly: disassemble managed CIL methods (`ildasm`-style).
@@ -403,9 +417,13 @@ fn disassemble_range(
         let rel = ctx
             .insn_relocs
             .get(ctx.insn_relocs.partition_point(|r| r.addr < a))
-            // (ARM: the relocation's own instruction, not the one after
-            // a 16-bit Thumb one.)
-            .filter(|r| r.addr < a + 4 && (obj.arch != Arch::Arm || r.addr == a));
+            // (ARM / RISC-V: the relocation's own instruction, not the one
+            // after a 16-bit Thumb or RVC one.)
+            .filter(|r| {
+                r.addr < a + 4
+                    && (!matches!(obj.arch, Arch::Arm | Arch::RiscV32 | Arch::RiscV64)
+                        || r.addr == a)
+            });
         let insn = match rel {
             Some(r) => {
                 let (undefined, value, demangle) = (r.undefined.clone(), r.value, ctx.demangle);

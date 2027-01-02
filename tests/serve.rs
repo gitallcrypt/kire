@@ -438,7 +438,7 @@ fn types_api() {
     // The prototype from DWARF.
     assert!(body.contains("int main()"), "{body}");
     assert!(body.contains("prototype from DWARF"), "{body}");
-    assert!(body.contains("zoo::describe(&d)"), "{body}");
+    assert!(body.contains("zoo::describe(d)"), "{body}");
     // Locals named and typed from DWARF.
     assert!(body.contains("class zoo::Dog d;"), "{body}");
     assert!(body.contains("\"map\":[[\"119a\","), "{body}");
@@ -1665,6 +1665,18 @@ fn global_overlay_api() {
     assert!(body.contains("struct limits_t {"), "{body}");
     let (status, _, _) = get(&srv, "/api/binary/1/type/nothing");
     assert_eq!(status, 404);
+}
+
+#[test]
+fn methods_called_as_the_objects_link_to_theirs() {
+    // `scanner_->skip(depth)` links to `Scanner::skip`, by the method's own
+    // name and with its whole one. Change 1086.
+    let args = ["--no-deps", "--no-code", &fixture("decompile/methods")];
+    let srv = start_with("methodlinks", &args);
+    let v = decompiled_json(&srv, "_ZN6Parser4nextEv");
+    assert!(v["text"].as_str().unwrap().contains("scanner_->skip("), "{v}");
+    assert_eq!(v["links"]["->skip"][1], "Scanner::skip", "{v}");
+    assert!(v["links"]["->skip"][0].is_i64(), "{v}");
 }
 
 #[test]

@@ -28,6 +28,9 @@ pub(super) fn scalar_call(ctx: &Ctx, e: &Expr) -> Option<u8> {
         return crate::decompile::float_result_width(ctx, *a);
     };
     let t = p.ret;
+    if t.is_quad(crate::decompile::Conv::Aapcs64) && ctx.conv == Some(crate::decompile::Conv::Aapcs64) {
+        return Some(crate::decompile::simplify::X87_W);
+    }
     (t.kind == crate::decompile::proto::TKind::Float && matches!(t.size, 4 | 8)).then_some(t.size as u8)
 }
 
@@ -119,6 +122,8 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         // number it gives, not a whole vector. Change 1008,
                         // `KIRE_ROUNDED_AS_VECTOR`.)
                         e if let Some(w) = scalar_call(ctx, e) => w,
+                        // (A parameter that is a `long double`.)
+                        Expr::Param(_, crate::decompile::simplify::X87_W) => crate::decompile::simplify::X87_W,
                         // The x87 stack only holds doubles (`sqrt(st0)`).
                         // (`long double`s in 64-bit code.)
                         _ if crate::decompile::simplify::is_fpu(k.0) => {
@@ -129,7 +134,9 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         // sqrt(d0)` isn't a `__m128`.)
                         _ if matches!(
                             f.conv,
-                            crate::decompile::Conv::O32 | crate::decompile::Conv::Aapcs32
+                            crate::decompile::Conv::O32
+                                | crate::decompile::Conv::Aapcs32
+                                | crate::decompile::Conv::RiscV32
                         ) && !crate::switches::on("KIRE_FLOAT_REGS32_OFF") =>
                         {
                             8
@@ -202,7 +209,9 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         let vector = k.0 >= crate::decompile::simplify::VEC_BASE.with(|v| v.get())
                             && matches!(
                                 f.conv,
-                                crate::decompile::Conv::O32 | crate::decompile::Conv::Aapcs32
+                                crate::decompile::Conv::O32
+                                    | crate::decompile::Conv::Aapcs32
+                                    | crate::decompile::Conv::RiscV32
                             )
                             && !crate::switches::on("KIRE_VEC_RET_FULL");
                         let w = ctx
@@ -212,6 +221,11 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
                         if vector && let Some(w) = w {
                             let e = vec.entry(k).or_insert(0);
                             *e = (*e).max(w);
+                        }
+                        // (AArch64's `long double`: change 1108.)
+                        if ctx.callee_proto(callee).is_some_and(|p| p.ret.is_quad(f.conv)) {
+                            let e = vec.entry(k).or_insert(0);
+                            *e = (*e).max(crate::decompile::simplify::X87_W);
                         }
                         // (A result on the x87 stack is a double, as there
                         // assigned: without a prototype it had taken the
@@ -280,8 +294,10 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
         if all > narrow {
             // (MIPS: a floating point register read whole is a double's
             // 8 bytes, not the integers' 4.)
-            let vector = f.conv == crate::decompile::Conv::O32
-                && k.0 >= crate::decompile::simplify::VEC_BASE.with(|v| v.get());
+            let vector = matches!(
+                f.conv,
+                crate::decompile::Conv::O32 | crate::decompile::Conv::RiscV32
+            ) && k.0 >= crate::decompile::simplify::VEC_BASE.with(|v| v.get());
             read.insert(k, if vector { 8 } else { full });
         }
     }
@@ -327,8 +343,12 @@ pub(super) fn var_widths(f: &Func, ctx: &Ctx) -> (Widths, HashSet<(u8, u16)>) {
     // compares both as one. (32-bit ARM and MIPS have no such: their
     // registers hold a double at most.) Change 1003,
     // `KIRE_TWO_FLOATS_AS_DOUBLE`.
-    if !matches!(f.conv, crate::decompile::Conv::O32 | crate::decompile::Conv::Aapcs32)
-        && !single.is_empty()
+    if !matches!(
+        f.conv,
+        crate::decompile::Conv::O32
+            | crate::decompile::Conv::Aapcs32
+            | crate::decompile::Conv::RiscV32
+    ) && !single.is_empty()
         && !moved.is_empty()
         && !crate::switches::on("KIRE_TWO_FLOATS_AS_DOUBLE")
     {
@@ -2075,12 +2095,20 @@ pub(super) fn far_below(
         let Expr::StackAddr(o) = **b else { return };
         // (An element's low bytes too: `*(int32_t*)&W[j - 2]` of 8 bytes
         // each, curl's `sha256_compress`.)
+        let read = i64::from(w);
         let Some((i, w)) = scaled_index(i, w) else { return };
         let found = least.of(i, at, &mut Vec::new()).filter(|m| (1..=0x1000).contains(m)).and_then(|m| {
             let first = o + m * w;
             let (s, t) = vars.range(..=first).next_back()?;
             let array = t.kind == crate::decompile::proto::TKind::Aggregate
                 && t.pointee.as_deref().is_some_and(|p| i64::from(p.size) == w);
+            // (Or an array inside a struct, read by whole elements: `W[80]`
+            // of a struct of all its variables, Mbed TLS's SHA-256 and
+            // SHA-512. Change 1082, `KIRE_BELOW_STRUCT_OFF`.)
+            let array = array
+                || t.kind == crate::decompile::proto::TKind::Aggregate
+                    && read == w
+                    && !crate::switches::on("KIRE_BELOW_STRUCT_OFF");
             (array && *s > o && first < s + i64::from(t.size) && (s - o) % w == 0).then_some((*s, (s - o) / w))
         });
         // (Every access from there, or none.)
@@ -2299,6 +2327,70 @@ pub(super) fn walked_arrays(f: &Func) -> Vec<(i64, crate::decompile::proto::CTyp
     }
     if !crate::switches::on("KIRE_WALKED_TO_MARK_OFF") {
         out.extend(walked_to_mark(f, &starts, &out));
+    }
+    if !crate::switches::on("KIRE_WALKED_FROM_INSIDE_OFF") {
+        out.extend(walked_from_inside(f, &out));
+    }
+    out
+}
+
+/// Stack slots written at once and then byte by byte from an address inside
+/// them (`char buf[2]; fill(buf, '0'); p = buf + 2; do *--p = digits[n &
+/// 15]; while (n >>= 4);`, {fmt}'s): one array of bytes. The address had
+/// been another variable's, and the digits lost. Change 1107.
+fn walked_from_inside(
+    f: &Func,
+    others: &[(i64, crate::decompile::proto::CType)],
+) -> Vec<(i64, crate::decompile::proto::CType)> {
+    let stmts = || f.blocks.iter().flat_map(|b| &b.stmts);
+    let mut stepped: HashSet<Loc> = HashSet::default();
+    let mut from: HashMap<Loc, Vec<i64>> = HashMap::default();
+    let mut through: HashSet<Loc> = HashSet::default();
+    // What is read and written by name, and how wide at most.
+    let mut named: BTreeMap<i64, u8> = BTreeMap::new();
+    let mut wide: BTreeMap<i64, u8> = BTreeMap::new();
+    for s in stmts() {
+        match &s.kind {
+            StmtKind::Assign(l, Expr::StackAddr(o)) => from.entry(*l).or_default().push(*o),
+            StmtKind::Assign(l, Expr::Bin(BinOp::Add | BinOp::Sub, x, c, _))
+                if **x == Expr::Loc(*l) && matches!(**c, Expr::Const(1 | u64::MAX, _)) =>
+            {
+                stepped.insert(*l);
+            }
+            StmtKind::Store(Expr::Loc(l), _, 1) => {
+                through.insert(*l);
+            }
+            StmtKind::Store(Expr::StackAddr(o), _, w) | StmtKind::Assign(Loc::Stack(o, w), _) => {
+                let e = wide.entry(*o).or_default();
+                *e = (*e).max(*w);
+                let e = named.entry(*o).or_default();
+                *e = (*e).max(*w);
+            }
+            _ => {}
+        }
+        for e in s.exprs() {
+            e.walk(&mut |x| {
+                let at = match x {
+                    Expr::Loc(Loc::Stack(o, w)) => Some((*o, *w)),
+                    Expr::Load(a, w, _) if let Expr::StackAddr(o) = **a => Some((o, *w)),
+                    _ => None,
+                };
+                if let Some((o, w)) = at {
+                    let e = named.entry(o).or_default();
+                    *e = (*e).max(w);
+                }
+            });
+        }
+    }
+    let mut out: Vec<(i64, crate::decompile::proto::CType)> = Vec::new();
+    for at in from.iter().filter(|(l, _)| stepped.contains(l) && through.contains(l)).flat_map(|(_, v)| v) {
+        let Some((&start, &w)) = wide.range(..*at).next_back() else { continue };
+        let end = start + i64::from(w);
+        let taken = |v: &[(i64, crate::decompile::proto::CType)]| v.iter().any(|(o, t)| *o < end && start < o + i64::from(t.size));
+        if *at >= end || named.range(start + 1..end).next().is_some() || taken(others) || taken(&out) {
+            continue;
+        }
+        out.push((start, byte_array(u32::from(w))));
     }
     out
 }
@@ -2828,6 +2920,12 @@ impl Printer<'_> {
             || n.starts_with("base_")
             // (Half of a slot, `var_c.f0`.)
             || n.strip_prefix('f').is_some_and(|h| h.starts_with(|c: char| c.is_ascii_digit()) && h.chars().all(|c| c.is_ascii_hexdigit()));
+        // (Nor the mark at the end: `prog` for `prog_`, which the member
+        // itself keeps. Change 1086, `KIRE_MEMBER_MARK_KEPT`.)
+        let n = match n.trim_end_matches('_') {
+            x if x.len() >= 2 && !crate::switches::on("KIRE_MEMBER_MARK_KEPT") => x,
+            _ => n,
+        };
         (!made).then(|| n.to_string())
     }
 
@@ -4078,7 +4176,17 @@ impl Printer<'_> {
                                 .find(|t| void_ptr(t))
                         })
                 });
-                if let Some(t) = t.filter(|t| !in_vector(v, t)) {
+                // (Nor a pointer one narrower than an address is, the low byte
+                // of a register that had held one: clang's Mbed TLS, `sete
+                // sil`. Change 1082.)
+                let narrow = |t: &crate::decompile::proto::CType| {
+                    t.kind == crate::decompile::proto::TKind::Pointer
+                        && matches!(*v, Var::Reg(r) | Var::Web(r, _) if {
+                            let n = if let Var::Web(_, n) = *v { n } else { 0 };
+                            !self.vector(r) && self.declared_width(r, n) < self.f.full
+                        })
+                };
+                if let Some(t) = t.filter(|t| !in_vector(v, t) && !narrow(t)) {
                     self.inferred.borrow_mut().insert(*v, t);
                     if round > 0 {
                         strict.insert(*v);
@@ -5262,7 +5370,8 @@ impl Printer<'_> {
             }
             let v = if whole == 16 {
                 CType {
-                    text: "__m128".into(),
+                    // (Change 1108.)
+                    text: if self.f.quad_slots.contains(&start) { "long double" } else { "__m128" }.into(),
                     size: 16,
                     kind: TKind::Float,
                     pointee: None,
@@ -5369,7 +5478,7 @@ impl Printer<'_> {
             if let Some(p) = crate::decompile::typing::stack_access(self, o + b as i64, n, false)
                 .filter(|p| !p.segs.is_empty() && p.ty.size == n as u32)
             {
-                lines.push(format!("{} = {};", self.path(&p), self.expr(v, 0)));
+                lines.push(format!("{} = {};", self.place(&p), self.expr(v, 0)));
                 continue;
             }
             // Bytes of another struct variable (`(uint32_t)*(int64_t*)&a`):
@@ -5443,7 +5552,7 @@ impl Printer<'_> {
                 fl.ty.is_float(),
             )
             .filter(|p| !p.segs.is_empty())?;
-            lines.push(format!("{} = {};", self.path(&p), constant(v, n as u8)));
+            lines.push(format!("{} = {};", self.place(&p), constant(v, n as u8)));
         }
         // (Bytes no member covers: zero, padding.)
         if konst & left != 0 || lines.is_empty() {
@@ -5771,24 +5880,42 @@ impl Printer<'_> {
     /// named as a method.
     pub(super) fn slot_function(&self, class: &str, k: i64) -> Option<String> {
         let full = self.f.full as u64;
-        let (&vt, _) = self
-            .env
-            .vtables
-            .iter()
-            .find(|(_, (c, o))| c == class && *o == 0)?;
-        let b = (self.ctx.read)(vt + k as u64, full as usize)?;
-        if b.len() < full as usize {
-            return None;
-        }
-        let a = super::super::read_ptr_endian(&b, full, self.ctx.is_big_endian());
-        if !(self.ctx.is_code)(a) {
-            return None;
-        }
-        let n = (self.ctx.name_at)(a).unwrap_or_else(|| format!("sub_{a:x}"));
+        let own = || -> Option<u64> {
+            let (&vt, _) = self
+                .env
+                .vtables
+                .iter()
+                .find(|(_, (c, o))| c == class && *o == 0)?;
+            let b = (self.ctx.read)(vt + k as u64, full as usize)?;
+            if b.len() < full as usize {
+                return None;
+            }
+            let a = super::super::read_ptr_endian(&b, full, self.ctx.is_big_endian());
+            ((self.ctx.is_code)(a) && !super::super::virtuals::is_pure(self.ctx, a)).then_some(a)
+        };
+        // (An abstract class's method by a derived one's name; not by
+        // `sub_...`, one of several.)
+        let (a, derived) = match own() {
+            Some(a) => (a, false),
+            None => (self.ctx.slot_method(class, k)?, true),
+        };
+        let n = match (self.ctx.name_at)(a) {
+            Some(n) if !(derived && n.starts_with("sub_")) => n,
+            _ if derived => return None,
+            _ => format!("sub_{a:x}"),
+        };
         // `zoo::Dog::legs() const`: the method's own name.
+        let n = crate::symbols::demangle_any(&n).replace("(anonymous namespace)::", "");
         let head = n.split('(').next().unwrap_or(&n);
+        if head.ends_with("operator") {
+            return Some("operator()".into());
+        }
+        // (A destructor is named after its class: not a derived one's.)
+        if derived && head.contains('~') {
+            return None;
+        }
         Some(match head.rsplit_once("::") {
-            Some((_, m)) if n.contains('(') => m.to_string(),
+            Some((_, m)) if n.contains('(') || !head.contains(" operator") && !head.contains("::operator") => m.to_string(),
             _ => n.clone(),
         })
     }

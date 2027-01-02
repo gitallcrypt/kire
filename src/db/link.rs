@@ -188,8 +188,12 @@ pub fn link(tx: &Transaction) -> rusqlite::Result<Stats> {
     };
     // binary id -> [(dependency, resolved binary)] in load order.
     let mut graph: HashMap<i64, Vec<(&Dep, Option<i64>)>> = HashMap::new();
+    tx.execute("DELETE FROM dep_targets", [])?;
+    tx.execute("DELETE FROM import_targets", [])?;
     {
         let mut upd = tx.prepare("UPDATE dependencies SET resolved_id = ?2 WHERE id = ?1")?;
+        let mut ins_dt =
+            tx.prepare("INSERT OR IGNORE INTO dep_targets(dep_id, resolved_id) VALUES (?1, ?2)")?;
         for d in &deps {
             let Some(owner) = by_id.get(&d.binary_id) else {
                 continue;
@@ -203,24 +207,44 @@ pub fn link(tx: &Transaction) -> rusqlite::Result<Stats> {
                     && b.arch == owner.arch
                     && b.kind != "object"
             };
-            let target = d
-                .resolved_path
-                .as_deref()
-                .and_then(|p| {
-                    let same_file = |b: &&Bin| b.format == owner.format && b.arch == owner.arch;
-                    by_path.get(p).copied().filter(same_file).or_else(|| {
-                        // The matching slice of a universal binary.
-                        bins.iter()
-                            .filter(same_file)
-                            .find(|b| b.path.len() > p.len() && strip_slice(&b.path) == p)
+            let target = if owner.format.starts_with("dalvik-dex") && d.library.ends_with(".so") {
+                let mut matches: Vec<&Bin> = bins
+                    .iter()
+                    .filter(|b| {
+                        b.id != owner.id
+                            && b.format.starts_with("elf")
+                            && b.kind == "shared-library"
+                            && names_match(b, &d.library)
                     })
-                })
-                .or_else(|| {
-                    bins.iter()
-                        .filter(same)
-                        .find(|b| names_match(b, &d.library))
-                })
-                .map(|b| b.id);
+                    .collect();
+                matches.sort_by_key(|b| jni_lib_priority(owner, b));
+                // If any match lives inside the same extracted APK dir, restrict to that APK.
+                if matches.first().is_some_and(|b| same_apk_dir(owner, b)) {
+                    matches.retain(|b| same_apk_dir(owner, b));
+                }
+                for m in &matches {
+                    ins_dt.execute(params![d.id, m.id])?;
+                }
+                matches.first().map(|b| b.id)
+            } else {
+                d.resolved_path
+                    .as_deref()
+                    .and_then(|p| {
+                        let same_file = |b: &&Bin| b.format == owner.format && b.arch == owner.arch;
+                        by_path.get(p).copied().filter(same_file).or_else(|| {
+                            // The matching slice of a universal binary.
+                            bins.iter()
+                                .filter(same_file)
+                                .find(|b| b.path.len() > p.len() && strip_slice(&b.path) == p)
+                        })
+                    })
+                    .or_else(|| {
+                        bins.iter()
+                            .filter(same)
+                            .find(|b| names_match(b, &d.library))
+                    })
+                    .map(|b| b.id)
+            };
             if target.is_some() {
                 stats.deps_linked += 1;
             }
@@ -291,6 +315,11 @@ pub fn link(tx: &Transaction) -> rusqlite::Result<Stats> {
     let mut upd = tx.prepare(
         "UPDATE imports SET resolved_symbol_id = ?2, resolved_binary_id = ?3 WHERE id = ?1",
     )?;
+    let mut ins_it = tx.prepare(
+        "INSERT OR IGNORE INTO import_targets(import_id, resolved_symbol_id, resolved_binary_id)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let mut provider_bins: HashSet<i64> = HashSet::new();
     for imp in &imports {
         let Some(owner) = by_id.get(&imp.binary_id) else {
             continue;
@@ -316,6 +345,20 @@ pub fn link(tx: &Transaction) -> rusqlite::Result<Stats> {
                         .find_map(|&b| ctx.macho_lookup(b, &imp.name, &mut HashSet::new()))
                 }
             }
+        } else if owner.format.starts_with("dalvik-dex") && imp.name.starts_with("Java_") {
+            // Dalvik `.dex` `native` methods import `Java_pkg_Class_method`: link to
+            // ALL matching ABI ELF shared libraries in the same APK (keeping the
+            // primary 64-bit ABI in the scalar columns and all ABIs in `import_targets`).
+            let all = ctx.jni_lookup_all(owner, &imp.name, imp.version.as_deref());
+            for &(sym_id, bin_id) in &all {
+                ins_it.execute(params![imp.id, sym_id, bin_id])?;
+                provider_bins.insert(bin_id);
+            }
+            all.first().copied()
+        } else if owner.format.starts_with("dalvik-dex") {
+            // Multi-DEX call linking: resolve calls to classes defined in sibling
+            // `classes2.dex`, `classes3.dex`, ... inside the same extracted APK.
+            ctx.dex_lookup(owner, imp.library.as_deref(), &imp.name)
         } else {
             let scope = scope_cache
                 .entry(owner.id)
@@ -327,12 +370,67 @@ pub fn link(tx: &Transaction) -> rusqlite::Result<Stats> {
                 imp.version.as_deref(),
             )
         };
-        if found.is_some() {
+        if let Some((_, bin_id)) = found {
             stats.imports_linked += 1;
+            provider_bins.insert(bin_id);
         }
         upd.execute(params![imp.id, found.map(|f| f.0), found.map(|f| f.1)])?;
     }
     drop(upd);
+    drop(ins_it);
+    // Resolve cross-DEX virtual/interface/inherited dispatch edges across sibling
+    // `.dex` files in multi-DEX APKs and include affected binaries in count sync.
+    let (vcall_caller_bins, vcall_callee_bins) = link_cross_dex_vcalls(tx, &bins)?;
+    provider_bins.extend(vcall_callee_bins);
+    if !vcall_caller_bins.is_empty() {
+        let mut sync_calls = tx.prepare(
+            "UPDATE functions SET
+                calls = (SELECT COUNT(*) FROM calls c WHERE c.caller_id = functions.id)
+                      + (SELECT COUNT(DISTINCT v.site) FROM vcalls v
+                         WHERE v.caller_id = functions.id
+                           AND NOT EXISTS (
+                               SELECT 1 FROM calls c
+                               WHERE c.caller_id = v.caller_id AND c.site = v.site
+                           ))
+             WHERE binary_id = ?1",
+        )?;
+        for bid in vcall_caller_bins {
+            sync_calls.execute([bid])?;
+        }
+    }
+    // Keep `functions.callers` in sync with cross-binary import callers for
+    // provider binaries so exported functions called from other binaries (such
+    // as `Java_*` JNI entries across all ABI `.so`s or sibling DEX methods)
+    // show their callers in the Functions table.
+    if !provider_bins.is_empty() {
+        let mut sync_callers = tx.prepare(
+            "UPDATE functions SET
+                callers = (SELECT COUNT(*) FROM calls c WHERE c.callee_id = functions.id)
+                        + (SELECT COUNT(*) FROM vcalls v WHERE v.callee_id = functions.id)
+                        + (SELECT COUNT(DISTINCT c.rowid)
+                           FROM symbols s
+                           JOIN (
+                               SELECT binary_id, library, name, resolved_symbol_id
+                               FROM imports WHERE resolved_symbol_id IS NOT NULL
+                               UNION
+                               SELECT i.binary_id, i.library, i.name, it.resolved_symbol_id
+                               FROM import_targets it JOIN imports i ON i.id = it.import_id
+                           ) ri ON ri.resolved_symbol_id = s.id
+                           JOIN calls c ON c.binary_id = ri.binary_id AND c.import_name = ri.name
+                                AND (c.import_library IS NULL OR ri.library IS NULL OR c.import_library = ri.library COLLATE NOCASE)
+                           JOIN functions cf ON cf.id = c.caller_id
+                           WHERE s.binary_id = functions.binary_id
+                             AND s.address IN (functions.address, functions.address + 1)
+              AND (s.address = functions.address OR s.address & 1 AND NOT EXISTS
+                   (SELECT 1 FROM functions e WHERE e.binary_id = s.binary_id AND e.address = s.address))
+                             AND s.exported = 1
+                             AND cf.import_name IS NULL)
+             WHERE binary_id = ?1",
+        )?;
+        for bid in provider_bins {
+            sync_callers.execute([bid])?;
+        }
+    }
     // Names from code signatures, then what functions do (which needs the
     // imports resolved and the names).
     stats.matched = super::analysis::match_signatures(tx)?;
@@ -537,4 +635,206 @@ impl Ctx<'_> {
         }
         self.bins.iter().filter(compatible).find_map(find)
     }
+
+    /// Resolve a Dalvik cross-DEX method import (`library = Some("com.example.Extra")`,
+    /// `name = "Extra.helper"`) against sibling `.dex` files in the same extracted APK.
+    fn dex_lookup(&self, owner: &Bin, library: Option<&str>, name: &str) -> Option<(i64, i64)> {
+        for b in self.bins {
+            if b.id == owner.id
+                || !b.format.starts_with("dalvik-dex")
+                || !same_apk_dir(owner, b)
+            {
+                continue;
+            }
+            let Some(cands) = self.exports.get(&b.id).and_then(|e| e.by_name.get(name)) else {
+                continue;
+            };
+            let hit = match library {
+                Some(lib) => cands.iter().find(|e| e.version.as_deref() == Some(lib)),
+                None => cands.first(),
+            };
+            if let Some(ex) = hit {
+                return Some((ex.id, b.id));
+            }
+        }
+        None
+    }
+
+    /// Resolve a Dalvik JNI `Java_pkg_Class_method` import against ALL matching
+    /// ABI ELF `.so` shared libraries in the same APK (or project if standalone),
+    /// ordered by ABI priority (64-bit first). Falls back to dynamically registered
+    /// `JNI_RegisterNatives::<name><signature>` bindings discovered via `JNI_OnLoad`.
+    fn jni_lookup_all(&self, owner: &Bin, name: &str, dyn_sig: Option<&str>) -> Vec<(i64, i64)> {
+        let mut candidates: Vec<&Bin> = self
+            .bins
+            .iter()
+            .filter(|b| {
+                b.id != owner.id && b.format.starts_with("elf") && b.kind == "shared-library"
+            })
+            .collect();
+        candidates.sort_by_key(|b| jni_lib_priority(owner, b));
+        let overload_prefix = format!("{name}__");
+        let dyn_name = dyn_sig.map(|sig| format!("JNI_RegisterNatives::{sig}"));
+        let mut out: Vec<(i64, i64)> = Vec::new();
+        let mut any_same_dir = false;
+        for b in candidates {
+            let in_same_dir = same_apk_dir(owner, b);
+            if any_same_dir && !in_same_dir {
+                break;
+            }
+            let Some(e) = self.exports.get(&b.id) else {
+                continue;
+            };
+            let hit = e
+                .by_name
+                .get(name)
+                .and_then(|list| list.iter().find(|x| !x.weak).or_else(|| list.first()))
+                .or_else(|| {
+                    e.by_name.iter().find_map(|(sym_name, list)| {
+                        sym_name
+                            .starts_with(&overload_prefix)
+                            .then(|| list.iter().find(|x| !x.weak).or_else(|| list.first()))
+                            .flatten()
+                    })
+                })
+                .or_else(|| {
+                    dyn_name.as_deref().and_then(|dn| {
+                        e.by_name
+                            .get(dn)
+                            .and_then(|list| list.iter().find(|x| !x.weak).or_else(|| list.first()))
+                    })
+                });
+            if let Some(ex) = hit {
+                if in_same_dir {
+                    any_same_dir = true;
+                }
+                out.push((ex.id, b.id));
+            }
+        }
+        out
+    }
+}
+
+fn same_apk_dir(owner: &Bin, lib: &Bin) -> bool {
+    std::path::Path::new(&owner.path)
+        .parent()
+        .is_some_and(|dir| std::path::Path::new(&lib.path).starts_with(dir))
+}
+
+/// Resolve virtual, interface, and inherited call edges that cross sibling `.dex`
+/// files inside the same extracted APK directory, storing them in `vcalls`.
+/// Returns `(caller_bins_changed, callee_bins_changed)` for count resynchronisation.
+fn link_cross_dex_vcalls(
+    tx: &Transaction,
+    bins: &[Bin],
+) -> rusqlite::Result<(HashSet<i64>, HashSet<i64>)> {
+    let mut by_dir: HashMap<std::path::PathBuf, Vec<&Bin>> = HashMap::new();
+    for b in bins {
+        if b.format.starts_with("dalvik-dex")
+            && let Some(dir) = std::path::Path::new(&b.path).parent()
+        {
+            by_dir.entry(dir.to_path_buf()).or_default().push(b);
+        }
+    }
+    let mut caller_bins = HashSet::new();
+    let mut callee_bins = HashSet::new();
+
+    for group in by_dir.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        // Clear any previously linked cross-DEX vcalls for this APK group while
+        // keeping intra-DEX vcalls (where callee belongs to the same binary).
+        for b in group {
+            let removed = tx.execute(
+                "DELETE FROM vcalls
+                 WHERE binary_id = ?1
+                   AND callee_id NOT IN (SELECT id FROM functions WHERE binary_id = ?1)",
+                [b.id],
+            )?;
+            if removed > 0 {
+                caller_bins.insert(b.id);
+                callee_bins.extend(group.iter().map(|g| g.id));
+            }
+        }
+
+        let mut parsed: Vec<(i64, crate::dex::DexFile)> = Vec::new();
+        for b in group {
+            if let Ok(bytes) = std::fs::read(&b.path)
+                && let Ok(dex) = crate::dex::parse(&bytes)
+            {
+                parsed.push((b.id, dex));
+            }
+        }
+        if parsed.len() < 2 {
+            continue;
+        }
+        let refs: Vec<(i64, &crate::dex::DexFile)> =
+            parsed.iter().map(|(id, d)| (*id, d)).collect();
+        let vcalls = crate::dex::bytecode::collect_cross_dex_vcalls(&refs);
+        if vcalls.is_empty() {
+            continue;
+        }
+
+        // Map `(binary_id, address) -> function_id` for all DEXs in this group.
+        let mut fn_id: HashMap<(i64, u64), i64> = HashMap::new();
+        {
+            let mut st = tx.prepare(
+                "SELECT address, COALESCE(piece_of, id) FROM functions WHERE binary_id = ?1",
+            )?;
+            for b in group {
+                let rows = st.query_map([b.id], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (addr, fid) = row?;
+                    fn_id.insert((b.id, addr), fid);
+                }
+            }
+        }
+
+        let mut ins = tx.prepare(
+            "INSERT INTO vcalls(binary_id, caller_id, site, callee_id, tail, via_class, slot)
+             SELECT ?1, ?2, ?3, ?4, 0, ?5, NULL
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM vcalls
+                 WHERE caller_id = ?2 AND site = ?3 AND callee_id = ?4
+             )",
+        )?;
+        for vc in vcalls {
+            let Some(&cid) = fn_id.get(&(vc.caller_bin, vc.caller)) else {
+                continue;
+            };
+            let Some(&tid) = fn_id.get(&(vc.callee_bin, vc.callee)) else {
+                continue;
+            };
+            let inserted = ins.execute(params![
+                vc.caller_bin,
+                cid,
+                vc.site as i64,
+                tid,
+                vc.via.as_str(),
+            ])?;
+            if inserted > 0 {
+                caller_bins.insert(vc.caller_bin);
+                callee_bins.insert(vc.callee_bin);
+            }
+        }
+    }
+
+    Ok((caller_bins, callee_bins))
+}
+
+/// Rank candidate native `.so` libraries for a Dalvik `.dex` file:
+/// prefer libraries inside the same extracted APK directory, then 64-bit ABIs.
+fn jni_lib_priority(owner: &Bin, lib: &Bin) -> (u8, u8, i64) {
+    let same_dir = same_apk_dir(owner, lib);
+    let abi_rank = match lib.arch.as_str() {
+        "aarch64" => 0,
+        "i386:x86-64" | "x86_64" => 1,
+        "armv7" | "arm" => 2,
+        "i386" | "x86" => 3,
+        _ => 4,
+    };
+    (u8::from(!same_dir), abi_rank, lib.id)
 }

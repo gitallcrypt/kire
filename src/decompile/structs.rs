@@ -1893,8 +1893,9 @@ impl Types {
                 && let Some(kb) = self.clash_kn.remove(&b)
             {
                 let ka = self.clash_kn.entry(a).or_default();
-                if !ka.is_empty() && ka.is_disjoint(&kb) {
-                    let (x, y) = (ka.iter().next().unwrap().clone(), kb.iter().next().unwrap().clone());
+                if ka.is_disjoint(&kb)
+                    && let (Some(x), Some(y)) = (ka.first().cloned(), kb.first().cloned())
+                {
                     let key = if x < y { (x, y) } else { (y, x) };
                     if self.clash_seen.insert(key.clone()) && crate::switches::on("KIRE_STRUCTS_CLASH") {
                         eprintln!("clash: {} + {} at {}: {}", key.0, key.1, self.site, self.hint);
@@ -2928,7 +2929,7 @@ pub fn recover_with(
     let mut base_of: HashMap<usize, BTreeSet<String>> = HashMap::default();
     let ancestors = |c: &str| {
         let mut out = vec![c.to_string()];
-        while let Some(p) = parents.get(out.last().unwrap()) {
+        while let Some(p) = out.last().and_then(|c| parents.get(c)) {
             if out.contains(p) || out.len() > 16 {
                 break;
             }
@@ -3221,7 +3222,7 @@ pub fn recover_with(
             sizes.entry(c).or_default().insert(n);
         }
         for (c, ns) in sizes {
-            let n = *ns.iter().next().unwrap();
+            let Some(&n) = ns.first() else { continue };
             if ns.len() == 1
                 && t.vt[c].is_empty()
                 && !size.contains_key(&c)
@@ -3492,6 +3493,7 @@ pub fn recover_with(
         let fields = layout(&t.fields[*c], full);
         let embedded = inside.get(c).cloned().unwrap_or_default();
         let mut used: HashSet<String> = HashSet::default();
+        let starts: Vec<i64> = fields.iter().map(|x| x.0).chain(embedded.keys().copied()).collect();
         for (k, f) in fields {
             // A struct inside, where it starts.
             if k >= at
@@ -3540,7 +3542,15 @@ pub fn recover_with(
             } else {
                 field_name(*c, k, &mut used)
             };
+            // (A `long double` and its padding, sixteen bytes: change 1108.)
+            let long = f.w == crate::decompile::simplify::X87_W
+                && f.flags & FLOAT != 0
+                && full == 8
+                && k % 16 == 0
+                && !starts.iter().any(|x| (k + 1..k + 16).contains(x))
+                && !crate::switches::on("KIRE_LONG_DOUBLE_FIELDS_OFF");
             let line = match (pointee, f.w, f.flags) {
+                _ if long => format!("long double {fname}"),
                 (_, w, _) if !aligned => format!("unsigned char {fname}[{w}]"),
                 (_, w, fl) if w == full && fl & VTABLE != 0 => {
                     if k == 0 {
@@ -3558,7 +3568,7 @@ pub fn recover_with(
                 (None, w, _) => format!("unsigned char {fname}[{w}]"),
             };
             decls.push_str(&format!("    {line};\n"));
-            at = k + f.w as i64;
+            at = k + if long { 16 } else { f.w as i64 };
         }
         if let Some((&j, &d)) = embedded.range(at..).next() {
             if j > at {

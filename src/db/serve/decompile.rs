@@ -162,8 +162,15 @@ pub(crate) fn binary_names(
                             && !crate::switches::on("KIRE_ANONYMOUS_DATA_CUT"))
                     })
                     .filter(|d| d.contains('(') && !cold)
-                    .map(function_qualified_name)
-                    .map(str::to_string)
+                    // (Nor what has them only in a template's arguments,
+                    // `string_literal<char, (char)44>::value`. Change 1104.)
+                    .map(|d| (d, function_qualified_name(d)))
+                    .filter(|(d, q)| {
+                        r.4.as_deref() != Some("object")
+                            || d != q
+                            || crate::switches::on("KIRE_TEMPLATE_CONSTANTS_CUT")
+                    })
+                    .map(|(_, q)| q.to_string())
                     .unwrap_or_else(|| r.1.clone())
             });
             if r.4.as_deref() == Some("object") && r.3.unwrap_or(0) > 0 {
@@ -590,6 +597,7 @@ pub(crate) fn warm_project(project: &Path) {
                 .query_row(
                     "SELECT id FROM binaries
                      WHERE format NOT IN ('jvm-class', 'pyc', 'wasm', 'lua')
+                       AND format NOT LIKE 'dalvik-dex%'
                      ORDER BY explicit DESC, size DESC LIMIT 1",
                     [],
                     |r| r.get(0),
@@ -702,6 +710,7 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
         let mut p: Option<Prep> = None;
         let mut ctx: Option<crate::decompile::Ctx> = None;
         let mut jvm_siblings: Option<Vec<crate::jvm::ClassFile>> = None;
+        let mut dex_resources: Option<Option<crate::dex::arsc::ResourceTable>> = None;
         let mut disasm: std::collections::HashMap<(String, Option<String>), crate::db::funcs::DisasmPrep> =
             Default::default();
         // (The graph's own: names and the analysis's facts only, as
@@ -799,6 +808,9 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
                     let p = p.as_ref().expect("read above");
                     let ctx = ctx.get_or_insert_with(|| ctx_for(&conn, binary_id, obj, p, Some(&memo)));
                     let siblings = jvm_siblings.get_or_insert_with(|| load_jvm_pool(&conn, &p.path, obj));
+                    let dex_res = dex_resources
+                        .get_or_insert_with(|| load_dex_resources(obj, full, &p.path))
+                        .as_ref();
                     for (k, &(id, address, size)) in items.iter().enumerate() {
                         if k > 0 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
                             break;
@@ -808,7 +820,18 @@ fn session_thread(project: &Path, binary_id: i64, rx: std::sync::mpsc::Receiver<
                             .get(&address)
                             .cloned()
                             .unwrap_or_else(|| format!("sub_{address:x}"));
-                        let r = while_busy(|| match decompile_with_jvm_pool(obj, ctx, address, size, &name, siblings) {
+                        let r = while_busy(|| match decompile_with_jvm_pool(
+                            obj,
+                            ctx,
+                            address,
+                            size,
+                            &name,
+                            siblings,
+                            crate::dex::decompile::DecompileOpts {
+                                resources: dex_res,
+                                user_names: Some(&p.names),
+                            },
+                        ) {
                             Ok(out) => decompiled_json(&conn, binary_id, id, address, size, p, out),
                             Err(msg) => Err((409, msg)),
                         });
@@ -1173,9 +1196,10 @@ pub(crate) fn decompile_each_from(
     mut each: impl FnMut(i64, ApiResult),
 ) -> Result<usize, (u16, String)> {
     let p = prep(conn, binary_id)?;
-    crate::db::funcs::with_binary(&p.path, &p.sha, |obj, _, _| {
+    crate::db::funcs::with_binary(&p.path, &p.sha, |obj, full, _| {
         let ctx = ctx_for(conn, binary_id, obj, &p, None);
         let siblings = load_jvm_pool(conn, &p.path, obj);
+        let dex_res = load_dex_resources(obj, full, &p.path);
         let mut done = 0;
         loop {
             if done > 0 && deadline.is_some_and(|d| std::time::Instant::now() > d) {
@@ -1188,7 +1212,18 @@ pub(crate) fn decompile_each_from(
                 .get(&address)
                 .cloned()
                 .unwrap_or_else(|| format!("sub_{address:x}"));
-            let r = match decompile_with_jvm_pool(obj, &ctx, address, size, &name, &siblings) {
+            let r = match decompile_with_jvm_pool(
+                obj,
+                &ctx,
+                address,
+                size,
+                &name,
+                &siblings,
+                crate::dex::decompile::DecompileOpts {
+                    resources: dex_res.as_ref(),
+                    user_names: Some(&p.names),
+                },
+            ) {
                 Ok(out) => decompiled_json(conn, binary_id, id, address, size, &p, out),
                 Err(msg) => Err((409, msg)),
             };
@@ -1217,11 +1252,12 @@ pub(crate) fn decompile_shared(
     send: &(dyn Fn(i64, Result<String, String>) + Sync),
 ) -> Result<(), String> {
     let p = prep(conn, binary_id).map_err(|(_, m)| m)?;
-    crate::db::funcs::with_binary(&p.path, &p.sha, |obj, _, _| {
+    crate::db::funcs::with_binary(&p.path, &p.sha, |obj, full, _| {
         let ctx = ctx_for(conn, binary_id, obj, &p, None);
         let siblings = load_jvm_pool(conn, &p.path, obj);
+        let dex_res = load_dex_resources(obj, full, &p.path);
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let (next, p, siblings) = (&next, &p, &siblings);
+        let (next, p, siblings, dex_res) = (&next, &p, &siblings, &dex_res);
         let t0 = std::time::Instant::now();
         std::thread::scope(|sc| {
             let forks = crate::progress::step(format!("decompiler set-up: {} threads started", threads.max(1)));
@@ -1246,7 +1282,18 @@ pub(crate) fn decompile_shared(
                             .get(&address)
                             .cloned()
                             .unwrap_or_else(|| format!("sub_{address:x}"));
-                        let r = while_busy(|| match decompile_with_jvm_pool(obj, &ctx, address, size, &name, siblings) {
+                        let r = while_busy(|| match decompile_with_jvm_pool(
+                            obj,
+                            &ctx,
+                            address,
+                            size,
+                            &name,
+                            siblings,
+                            crate::dex::decompile::DecompileOpts {
+                                resources: dex_res.as_ref(),
+                                user_names: Some(&p.names),
+                            },
+                        ) {
                             Ok(out) => decompiled_json(&c, binary_id, id, address, size, p, out),
                             Err(msg) => Err((409, msg)),
                         });
@@ -1354,6 +1401,16 @@ pub(super) fn load_jvm_pool(
     out
 }
 
+fn load_dex_resources(
+    obj: &crate::model::Obj,
+    full_path: &str,
+    db_path: &str,
+) -> Option<crate::dex::arsc::ResourceTable> {
+    obj.dex()?;
+    crate::dex::arsc::ResourceTable::load_sibling_for_dex(full_path)
+        .or_else(|| crate::dex::arsc::ResourceTable::load_sibling_for_dex(db_path))
+}
+
 fn decompile_with_jvm_pool(
     obj: &crate::model::Obj,
     ctx: &crate::decompile::Ctx,
@@ -1361,6 +1418,7 @@ fn decompile_with_jvm_pool(
     size: u64,
     name: &str,
     jvm_siblings: &[crate::jvm::ClassFile],
+    dex_opts: crate::dex::decompile::DecompileOpts<'_>,
 ) -> Result<crate::decompile::Output, String> {
     if !jvm_siblings.is_empty()
         && let Some(cf) = obj.jvm()
@@ -1375,6 +1433,21 @@ fn decompile_with_jvm_pool(
             .collect();
         return Ok(crate::decompile::Output {
             text: crate::jvm::decompile::decompile_method_with_pool(cf, method, Some(&pool)),
+            map: Vec::new(),
+            vars: Vec::new(),
+            data: Vec::new(),
+            tables: Vec::new(),
+            cfg_loops: 0,
+            low_sp: None,
+            dispatch: Vec::new(),
+            decoded: Vec::new(),
+        });
+    }
+    if let Some(dex) = obj.dex()
+        && let Some((cls, method)) = dex.method_by_va(address)
+    {
+        return Ok(crate::decompile::Output {
+            text: crate::dex::decompile::decompile_method_with_opts(dex, cls, method, dex_opts),
             map: Vec::new(),
             vars: Vec::new(),
             data: Vec::new(),
@@ -2233,6 +2306,23 @@ fn decompile_links(
                 }
             } else {
                 ns.push(imp.clone());
+                // Dalvik JNI import `Java_pkg_Class_method`: also link the unmangled
+                // short Java method name (e.g. `nTransformMasterKey`, `this.nUpdate`)
+                // so clicking the call inside decompiled Java jumps straight to the `.so`.
+                if let Some(rest) = imp.strip_prefix("Java_") {
+                    let base = rest.split("__").next().unwrap_or(rest);
+                    let unescaped = base.replace("_1", "\x01");
+                    let segs: Vec<&str> = unescaped.split('_').collect();
+                    if let Some(m) = segs.last().filter(|s| !s.is_empty()) {
+                        let mname = m.replace('\x01', "_");
+                        ns.push(mname.clone());
+                        ns.push(format!("this.{mname}"));
+                        if segs.len() >= 2 {
+                            let cls = segs[segs.len() - 2].replace('\x01', "_");
+                            ns.push(format!("{cls}.{mname}"));
+                        }
+                    }
+                }
             }
         }
         if !r.label.is_empty() && !r.label.starts_with('#') {
@@ -2247,6 +2337,33 @@ fn decompile_links(
             if words.contains(n.as_str()) {
                 links.insert(n, json!(r.id));
             }
+        }
+    }
+    // Methods called as the object's (`this->m_pState->SetAlias()`): by the
+    // method's own name, `->SetAlias`, with its whole name, where one
+    // function called here has it. Change 1086.
+    let mut methods: std::collections::HashMap<String, Option<(i64, String)>> = std::collections::HashMap::new();
+    for c in &callees_list {
+        let Some(n) = c.target.and_then(|t| names.get(&(t as u64))) else { continue };
+        let (Some(f), Some((_, last))) = (c.remote.as_ref().or(c.local.as_ref()), crate::decompile::last_scope(n)) else {
+            continue;
+        };
+        if f.id == id || !words.iter().any(|w| w.rsplit('.').next() == Some(last.split('<').next().unwrap_or(last))) {
+            continue;
+        }
+        let last = last.split('<').next().unwrap_or(last);
+        methods
+            .entry(format!("->{last}"))
+            .and_modify(|m| {
+                if m.as_ref().is_some_and(|m| m.0 != f.id) {
+                    *m = None;
+                }
+            })
+            .or_insert_with(|| Some((f.id, n.clone())));
+    }
+    for (k, m) in methods {
+        if let Some((f, n)) = m {
+            links.insert(k, json!([f, n]));
         }
     }
     // JVM `.class` binaries:

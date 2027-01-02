@@ -1289,7 +1289,10 @@ impl<'s, 'a> Explorer<'s, 'a> {
                         cond.push(format!("(not (and {} (bvugt {q} {p})))", inw(q)));
                     }
                 }
-                let cond = if cond.len() == 1 { cond.pop().unwrap() } else { format!("(and {})", cond.join(" ")) };
+                let cond = match &cond[..] {
+                    [one] => one.clone(),
+                    _ => format!("(and {})", cond.join(" ")),
+                };
                 e = format!("(ite {cond} (select {fj} (bvsub x {p})) {e})");
             }
             st.fmem = self.smt.def_mem(format!("(lambda ((x (_ BitVec {ab}))) {e})"));
@@ -1853,12 +1856,12 @@ fn finish_explore(
     bounded: bool,
 ) -> Result<Explored, String> {
     let _ = f;
-    if ends.is_empty() {
+    let Some(last) = ends.last() else {
         return Err(format!("{}: no path returns within {} rounds of its loops (more with --rounds)", p.label, o.rounds));
-    }
+    };
     // The result and memory under the paths' conditions, the last path's
     // the rest.
-    let (mut ret, mut mem) = (ends.last().unwrap().ret.clone(), ends.last().unwrap().mem.clone());
+    let (mut ret, mut mem) = (last.ret.clone(), last.mem.clone());
     for e in ends.iter().rev().skip(1) {
         ret = format!("(ite {} {} {ret})", e.pc, e.ret);
         mem = format!("(ite {} {} {mem})", e.pc, e.mem);
@@ -1874,7 +1877,7 @@ fn finish_explore(
     };
     // Calls in lockstep: the k-th call of the path taken.
     let pick = |f: &dyn Fn(&PathEnd) -> String| -> String {
-        let mut t = f(ends.last().unwrap());
+        let mut t = f(last);
         for e in ends.iter().rev().skip(1) {
             let v = f(e);
             if v != t {
@@ -2257,7 +2260,10 @@ pub fn compare(a: &Piece, b: &Piece, o: &Options) -> Result<Outcome, String> {
             ways.push(format!("(and (bvult {} {ca}) (bvult {} {cb}) (or {}))", bv(k as u64, 16), bv(k as u64, 16), one.join(" ")));
         }
     }
-    let differs = if ways.len() == 1 { ways.pop().unwrap() } else { format!("(or {})", ways.join(" ")) };
+    let differs = match &ways[..] {
+        [one] => one.clone(),
+        _ => format!("(or {})", ways.join(" ")),
+    };
     smt.lines.push(format!("(assert {differs})"));
     smt.lines.push("(check-sat)".into());
     let mut values: Vec<String> = (0..fa.arg_regs.len()).map(|k| format!("arg{k}")).collect();
@@ -2352,6 +2358,8 @@ fn reg_name(conv: Conv, r: u8, w: u8) -> String {
         Conv::Aapcs64 | Conv::GoArm64 => super::arm64::reg_name(r, w.max(4)),
         Conv::Aapcs32 => super::arm32::reg_name(r, 4),
         Conv::O32 => super::mips::reg_name(r, 4),
+        Conv::RiscV32 => super::riscv::reg_name(r, 4),
+        Conv::RiscV64 => super::riscv::reg_name(r, 8),
     }
 }
 

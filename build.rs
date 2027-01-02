@@ -147,9 +147,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=isa");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    // (One description so far; more architectures add their names.)
-    {
-        let name = "mips";
+    for name in ["mips", "riscv", "riscv_c", "riscv_xhazard3", "riscv_xthead"] {
         let path = root.join("isa").join(format!("{name}.isa"));
         let src = std::fs::read_to_string(&path).expect("isa description");
         match isagen::generate(&src) {

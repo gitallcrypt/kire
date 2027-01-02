@@ -610,8 +610,18 @@ pub fn parse_raw_arch(s: &str) -> Result<RawArchSpec, String> {
             big_endian: true,
             name: "mipsbe",
         }),
+        "rv32" | "riscv32" | "riscv:rv32" => Ok(RawArchSpec {
+            arch: Arch::RiscV32,
+            big_endian: false,
+            name: "riscv32",
+        }),
+        "rv64" | "riscv64" | "riscv:rv64" | "riscv" => Ok(RawArchSpec {
+            arch: Arch::RiscV64,
+            big_endian: false,
+            name: "riscv64",
+        }),
         other => Err(format!(
-            "unknown raw architecture `{other}` (expected x86_64, x86, aarch64, arm, armeb, mips, mipsbe)"
+            "unknown raw architecture `{other}` (expected x86_64, x86, aarch64, arm, armeb, mips, mipsbe, rv32, rv64)"
         )),
     }
 }
@@ -627,20 +637,22 @@ pub fn wrap_raw_as_elf(
     symbols: &[(&str, u64)],
 ) -> Vec<u8> {
     use crate::model::Arch;
-    let is_64 = matches!(spec.arch, Arch::X86_64 | Arch::Aarch64);
+    let is_64 = matches!(spec.arch, Arch::X86_64 | Arch::Aarch64 | Arch::RiscV64);
     let be = spec.big_endian;
 
     let e_machine: u16 = match spec.arch {
-        Arch::X86 => 3,      // EM_386
-        Arch::Mips => 8,     // EM_MIPS
-        Arch::Arm => 40,     // EM_ARM
-        Arch::X86_64 => 62,  // EM_X86_64
+        Arch::X86 => 3,       // EM_386
+        Arch::Mips => 8,      // EM_MIPS
+        Arch::Arm => 40,      // EM_ARM
+        Arch::X86_64 => 62,   // EM_X86_64
         Arch::Aarch64 => 183, // EM_AARCH64
+        Arch::RiscV32 | Arch::RiscV64 => 243, // EM_RISCV
         _ => 0,
     };
     let e_flags: u32 = match spec.arch {
         Arch::Mips => 0x7000_0001, // EF_MIPS_ARCH_32R2 | EF_MIPS_NOREORDER
         Arch::Arm => 0x0500_0000,  // EF_ARM_EABI_VER5
+        Arch::RiscV32 | Arch::RiscV64 => 0x1, // EF_RISCV_RVC
         _ => 0,
     };
 

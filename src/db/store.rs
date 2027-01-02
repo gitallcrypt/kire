@@ -146,6 +146,53 @@ pub fn read_stored(project: &Path, sha256: &str) -> Option<(String, Vec<u8>)> {
     (super::extract::sha256_hex(&data) == sha256).then_some((name, data))
 }
 
+fn riscv_ext_key(sha256: &str) -> String {
+    format!("riscv_ext:{sha256}")
+}
+
+/// Persist `-M` RISC-V extension overrides for a binary in the project's
+/// `meta` table (no schema migration required).
+pub fn write_riscv_exts(conn: &Connection, sha256: &str, opts: &[String]) -> Result<(), String> {
+    let key = riscv_ext_key(sha256);
+    if opts.is_empty() {
+        conn.execute("DELETE FROM meta WHERE key = ?1", [&key])
+            .map_err(e)?;
+    } else {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            params![key, opts.join(",")],
+        )
+        .map_err(e)?;
+    }
+    Ok(())
+}
+
+/// Read persisted `-M` RISC-V extension overrides for a binary from an open
+/// project connection.
+pub fn read_riscv_exts_conn(conn: &Connection, sha256: &str) -> Vec<String> {
+    let key = riscv_ext_key(sha256);
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .map(|v| {
+        v.split(',')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Read persisted `-M` RISC-V extension overrides for a binary from the
+/// project database at `project`.
+pub fn read_riscv_exts(project: &Path, sha256: &str) -> Option<Vec<String>> {
+    let conn =
+        Connection::open_with_flags(project, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let opts = read_riscv_exts_conn(&conn, sha256);
+    (!opts.is_empty()).then_some(opts)
+}
+
 /// The binaries a selection names (all of them for none).
 fn selected(conn: &Connection, sel: &[String]) -> Result<Vec<(i64, String, String)>, String> {
     if sel.is_empty() {

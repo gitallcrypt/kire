@@ -1083,8 +1083,10 @@ fn fixed_regs(code: &[u8], start: u64, ctx: &Ctx, info: &Info) -> HashMap<u8, Ex
                         finals.push(p);
                     }
                 }
-                add if add.count_loc(Loc::Reg(r)) == 1 && cur.is_some() => {
-                    let v = super::simplify::simplify(add.subst(Loc::Reg(r), cur.as_ref().unwrap()));
+                add if add.count_loc(Loc::Reg(r)) == 1
+                    && let Some(c) = &cur =>
+                {
+                    let v = super::simplify::simplify(add.subst(Loc::Reg(r), c));
                     // (`lui`'s high half an address's: the sum one too.)
                     let v = match &v {
                         Expr::Bin(BinOp::Add, g, c, _) => match (&**g, &**c) {

@@ -125,7 +125,7 @@ pub fn variables(f: &mut Func) {
             if ws.len() < 2 || o >= 0 || f.escaped.contains(&o) {
                 continue;
             }
-            let top = *ws.iter().max().unwrap();
+            let Some(&top) = ws.iter().max() else { continue };
             let clear = !list.iter().any(|&(o2, w2)| o2 != o && o2 < o + top as i64 && o < o2 + w2.max(1) as i64)
                 && !addressed.iter().any(|&a| a >= o && a < o + top as i64);
             if !clear {
@@ -347,7 +347,7 @@ fn addressed_param_webs(f: &mut Func, fresh: &mut i64, made: &mut Vec<(i64, i64,
         if ws.len() != 1 {
             continue;
         }
-        let w = *ws.iter().next().unwrap();
+        let Some(&w) = ws.iter().next() else { continue };
         if starts.iter().any(|&x| x != o && x < o + w as i64 && o < x + 8) {
             continue;
         }
@@ -885,19 +885,45 @@ fn split_loc_with(
     let n = nd + nb;
     let in_of = |bi: usize| (nd + bi) as u32;
     let mut parent: Vec<u32> = (0..n as u32).collect();
+    // (A landing pad is entered from the call it protects, with what the
+    // register held there, when the call keeps it: `rbx_2 = p + 8; try {
+    // ... } catch (...) { operator delete(r12, rbx); }`, its `rbx` a value
+    // nothing had set. Change 1095, `KIRE_PAD_VALUES_APART`.)
+    let mut from_call: HashMap<(usize, usize), Vec<usize>> = HashMap::default();
+    let mut entered = vec![false; nb];
+    // (Not in those the exception itself comes in.)
+    if !f.entry_seeds.is_empty()
+        && !super::passes::given_to_pad(f.conv, &reg)
+        && !crate::switches::on("KIRE_PAD_VALUES_APART")
+    {
+        for (&pad, &p) in &f.entry_seeds {
+            let Some(pi) = f.index_of(pad).filter(|&i| live[i]) else { continue };
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for (si, s) in b.stmts.iter().enumerate() {
+                    if matches!(s.kind, StmtKind::Call { .. }) && s.addrs.contains(&p) && def_kind(s, reg) == Def::No {
+                        from_call.entry((bi, si)).or_default().push(pi);
+                        entered[pi] = true;
+                    }
+                }
+            }
+        }
+    }
     // For each statement reading the register: the value it reads.
     let mut use_def: Vec<Vec<Option<u32>>> = Vec::with_capacity(nb);
     let mut ends: Vec<u32> = Vec::with_capacity(nb);
     let mut next = 1u32;
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut cur = in_of(bi);
-        if live[bi] && (bi == 0 || b.preds.is_empty()) {
+        if live[bi] && (bi == 0 || b.preds.is_empty() && !entered[bi]) {
             union(&mut parent, cur, 0);
         }
         let mut ud = vec![None; b.stmts.len()];
         for (si, s) in b.stmts.iter().enumerate() {
             if reads_at(bi, si) {
                 ud[si] = Some(cur);
+            }
+            for &pi in from_call.get(&(bi, si)).into_iter().flatten() {
+                union(&mut parent, in_of(pi), cur);
             }
             if def_kind(s, reg) != Def::No {
                 let d = next;
@@ -1298,8 +1324,10 @@ pub(super) fn slot_values_apart(f: &mut Func) {
             // variable still. Since change 1003 elsewhere a `long` and
             // then a `float` are two, `KIRE_FLOAT_VALUES_TOGETHER`.)
             || (floats.contains(&o)
-                && (matches!(f.conv, super::Conv::Cdecl32 | super::Conv::Aapcs32 | super::Conv::O32)
-                    || crate::switches::on("KIRE_FLOAT_VALUES_TOGETHER")))
+                && (matches!(
+                    f.conv,
+                    super::Conv::Cdecl32 | super::Conv::Aapcs32 | super::Conv::O32 | super::Conv::RiscV32
+                ) || crate::switches::on("KIRE_FLOAT_VALUES_TOGETHER")))
             || access.range(o - 64..o + top).any(|(&o2, ws2)| o2 != o && ws2.iter().any(|&w2| o2 + i64::from(w2) > o))
             || meets(o, o + top, &reach)
             || meets(o, o + top, &spans)

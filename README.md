@@ -44,7 +44,7 @@ Special focus has been given to show C++ virtual tables, classes and exceptions.
 
 A webserver view to show and edit the result together with the AI assistant.
 
-Reads PE, ELF, Mach-O, .NET, Java, Lua, WebAssembly and Python files, and firmware images.
+Reads PE, ELF, Mach-O, .NET, Java, Android APK/DEX, Lua, WebAssembly and Python files, and firmware images.
 
 ## Current Status
 
@@ -54,7 +54,8 @@ Reads PE, ELF, Mach-O, .NET, Java, Lua, WebAssembly and Python files, and firmwa
 |---|---|---|
 | C | C | Strongest: Nearly everything compiles again and behaves the same |
 | C++ | C | Good: classes, virtual calls and try/catch shown, but the output is C, not C++ |
-| Java | Java | Mostly close to source |
+| Java (JVM) | Java | Mostly close to source |
+| Java / Kotlin (Android DEX) | Java | Good: Dalvik `.dex`/`.apk` to Java (Smali disassembly), resources & JNI linking; newer than JVM |
 | C#/.NET | C# | Mostly close to source |
 | Rust | C | Usable: names, strings and conventions known; doesn't read like Rust |
 | Go | C | Usable: as Rust; 1.17+ on x86-64 |
@@ -73,11 +74,11 @@ Reads PE, ELF, Mach-O, .NET, Java, Lua, WebAssembly and Python files, and firmwa
 | MIPS (32-bit, MIPS I to MIPS32r2) | good | good | good |
 | 16-bit x86 (`i8086`, NE & DOS MZ) | strong | early | no |
 | PowerPC | future release | future release | future release |
-| RISC-V | future release | future release | future release |
+| RISC-V (RV32 / RV64) | early | early | early |
 | Others | when need arises | when need arises | when need arises |
 
 * Strong = tested on many real programs, good = well tested, but with known
-gaps, early = basic support
+gaps, early = new or basic support, not yet thoroughly tested
 
 ### Operating systems
 
@@ -88,10 +89,10 @@ do we handle functions like LoadLibrary or dlopen.
 |---|---|---|
 | Windows | User and Kernel Mode | Yes |
 | Linux | User and Kernel Mode | Yes |
-| BSD | User mode | Partly |
+| BSD | User mode | Yes |
 | macOS | C library, but not Apple's frameworks | Partly |
 | iOS | Untested | Untested |
-| Android | No specific beyond Linux | Untested |
+| Android | APK (DEX + native `.so`, JNI, manifest & resources) | Partly (native JNI & pure Dalvik) |
 | Other | Patchy support | Partly |
 
 ## Building

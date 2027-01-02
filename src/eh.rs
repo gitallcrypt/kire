@@ -840,7 +840,7 @@ fn pdata_raw(obj: &Obj, mem: &Mem) -> Vec<(u64, u64)> {
     ) else {
         return Vec::new();
     };
-    let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+    let w = |b: &[u8], i: usize| crate::util::bytes::u32_le(b, i).unwrap_or(0) as u64;
     table
         .as_chunks::<12>()
         .0
@@ -880,7 +880,7 @@ fn pdata(obj: &Obj, mem: &Mem) -> Vec<Rf> {
     let Some(table) = mem.bytes(base + rva, size) else {
         return Vec::new();
     };
-    let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+    let w = |b: &[u8], i: usize| crate::util::bytes::u32_le(b, i).unwrap_or(0) as u64;
     let mut out = Vec::new();
     match obj.arch {
         Arch::X86_64 => {
@@ -1187,11 +1187,11 @@ fn handler_name(mem: &Mem, h: u64, names: &dyn Fn(u64) -> Option<String>) -> Opt
 pub fn import_thunk(mem: &Mem, h: u64) -> Option<u64> {
     let b = mem.bytes(h, 12)?;
     if b[0] == 0xff && b[1] == 0x25 {
-        let disp = i32::from_le_bytes(b[2..6].try_into().unwrap()) as i64;
+        let disp = crate::util::bytes::i32_le(b, 2)? as i64;
         return Some((h as i64 + 6 + disp) as u64);
     }
-    let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-    let (adrp, ldr, br) = (w(0), w(1), w(2));
+    let w = |i: usize| crate::util::bytes::u32_le(b, i * 4);
+    let (adrp, ldr, br) = (w(0)?, w(1)?, w(2)?);
     if adrp & 0x9f00_001f == 0x9000_0010 && ldr & 0xffc0_03ff == 0xf940_0210 && br == 0xd61f_0200 {
         let imm = (((adrp >> 5) & 0x7ffff) << 2 | (adrp >> 29) & 3) as i64;
         let imm = (imm << 43) >> 31; // sign-extend 21 bits, times 4096
@@ -1405,13 +1405,12 @@ impl Tables<'_, '_, '_> {
     /// With the catches around each catch block (FuncInfo4's funclets have
     /// no tables of their own: a try block's catches are in the states
     /// after it, which the blocks around it cover).
-    #[allow(clippy::type_complexity)]
     fn fh4(
         &self,
         fi: u64,
         begin: u64,
         end: u64,
-    ) -> Result<(Vec<Region>, Vec<(u64, Vec<Action>)>), String> {
+    ) -> Result<(Vec<Region>, CatchesAround), String> {
         let mut p = Cursor {
             mem: self.mem,
             at: fi,
@@ -1701,6 +1700,9 @@ struct Cursor<'m, 'o, 'a> {
     at: u64,
 }
 
+/// Each catch block (its address) and the catches around it.
+type CatchesAround = Vec<(u64, Vec<Action>)>;
+
 impl Cursor<'_, '_, '_> {
     fn u8(&mut self) -> Option<u8> {
         let b = self.mem.bytes(self.at, 1)?[0];
@@ -1710,7 +1712,7 @@ impl Cursor<'_, '_, '_> {
     fn u16(&mut self) -> Option<u16> {
         let b = self.mem.bytes(self.at, 2)?;
         self.at += 2;
-        Some(u16::from_le_bytes(b.try_into().unwrap()))
+        crate::util::bytes::u16_le(b, 0)
     }
     fn u32(&mut self) -> Option<u32> {
         let v = self.mem.u32(self.at)?;
@@ -1775,7 +1777,7 @@ impl Cursor<'_, '_, '_> {
             4 => {
                 (b[0] >> 4) as u32 | (b[1] as u32) << 4 | (b[2] as u32) << 12 | (b[3] as u32) << 20
             }
-            _ => u32::from_le_bytes(b[1..5].try_into().unwrap()),
+            _ => crate::util::bytes::u32_le(b, 1)?,
         })
     }
 }
@@ -2147,14 +2149,8 @@ fn compact_unwind(
         .map(|s| s.address())
         .unwrap_or(0);
     let d: &[u8] = &sec.data;
-    let w = |o: usize| -> Option<u32> {
-        d.get(o..o + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let h = |o: usize| -> Option<u16> {
-        d.get(o..o + 2)
-            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-    };
+    let w = |o: usize| crate::util::bytes::u32_le(d, o);
+    let h = |o: usize| crate::util::bytes::u16_le(d, o);
     let (
         Some(1),
         Some(common_off),
@@ -2186,8 +2182,10 @@ fn compact_unwind(
         if i + 1 < idx_n {
             let next_lo = w(e + 12 + 8).unwrap_or(lo) as usize;
             let mut l = lo as usize;
-            while l + 8 <= next_lo && l + 8 <= d.len() {
-                lsdas.push((base + w(l).unwrap() as u64, base + w(l + 4).unwrap() as u64));
+            while l + 8 <= next_lo
+                && let (Some(f), Some(lsda)) = (w(l), w(l + 4))
+            {
+                lsdas.push((base + f as u64, base + lsda as u64));
                 l += 8;
             }
         } else {

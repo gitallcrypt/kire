@@ -550,6 +550,19 @@ impl TypeEnv {
                 return Some(ty);
             }
         }
+        // (A reference to an array, `int[256]&`, what a lambda captures one
+        // by: used as a pointer to its first. Change 1075,
+        // `KIRE_ARRAY_REFERENCES_OFF`.)
+        if let Some(array) = t.strip_suffix('&').map(|t| t.trim_end_matches('&').trim_end())
+            && array.ends_with(']')
+            && let Some(open) = array.find('[')
+            && let Some(close) = array[open..].find(']')
+            && !crate::switches::on("KIRE_ARRAY_REFERENCES_OFF")
+        {
+            let (elem, rest) = (array[..open].trim_end(), &array[open + close + 1..]);
+            let to = if rest.is_empty() { format!("{elem}*") } else { format!("{elem} (*){rest}") };
+            return self.parse_type(&to, abi);
+        }
         // (A type without a name, a lambda's, `?*` as the DWARF reader
         // writes it: `void*`. Change 1016, `KIRE_MEMBER_POINTERS_KEPT`.)
         let bare = t.strip_prefix("const ").unwrap_or(t);
@@ -712,25 +725,7 @@ impl TypeEnv {
             }
             fields.sort_by_key(|f| f.offset);
         }
-        // (No more than the members' places and the size allow: a member
-        // at offset 4 isn't 8-aligned, whatever its type says, nor is a
-        // struct of 20 bytes. OpenSSL's `RSA_PSS_PARAMS_30`: an anonymous
-        // 8-byte struct written `uint64_t` at 4 had made it 8-aligned, 24
-        // bytes, and every member of `rsa_st` after it 4 bytes late.)
-        let fits = |n: u32| {
-            if n == 0 {
-                u32::MAX
-            } else {
-                1 << n.trailing_zeros()
-            }
-        };
-        let align = fields
-            .iter()
-            .map(|f| self.align_of(&f.ty, abi).min(fits(f.offset)))
-            .max()
-            .unwrap_or(1)
-            .min(fits(size))
-            .max(1);
+        let align = self.fields_align(&fields, size, abi);
         self.records.insert(
             name.to_string(),
             Record {
@@ -742,6 +737,56 @@ impl TypeEnv {
                 incomplete: false,
             },
         );
+    }
+
+    /// The alignment a struct's members give it.
+    /// (No more than the members' places and the size allow: a member
+    /// at offset 4 isn't 8-aligned, whatever its type says, nor is a
+    /// struct of 20 bytes. OpenSSL's `RSA_PSS_PARAMS_30`: an anonymous
+    /// 8-byte struct written `uint64_t` at 4 had made it 8-aligned, 24
+    /// bytes, and every member of `rsa_st` after it 4 bytes late.)
+    fn fields_align(&self, fields: &[Field], size: u32, abi: Abi) -> u32 {
+        let fits = |n: u32| {
+            if n == 0 {
+                u32::MAX
+            } else {
+                1 << n.trailing_zeros()
+            }
+        };
+        fields
+            .iter()
+            .map(|f| self.align_of(&f.ty, abi).min(fits(f.offset)))
+            .max()
+            .unwrap_or(1)
+            .min(fits(size))
+            .max(1)
+    }
+
+    /// Alignments settled of `late`, records with a member whose own type
+    /// came after them and had only its size then: 8 for the 16 bytes of
+    /// characters and a pointer in 32-bit MSVC's `std::string`, which is
+    /// 4-aligned, so that a struct with one at offset 20 had it at 24 in
+    /// the C. Change 1090, `KIRE_ALIGN_BY_ORDER`.
+    fn settle_aligns(&mut self, late: &[String], abi: Abi) {
+        if crate::switches::on("KIRE_ALIGN_BY_ORDER") {
+            return;
+        }
+        for _ in 0..16 {
+            let mut changed = false;
+            for n in late {
+                let Some(r) = self.records.get(n) else { continue };
+                let align = self.fields_align(&r.fields, r.size, abi);
+                if align != r.align
+                    && let Some(r) = self.records.get_mut(n)
+                {
+                    r.align = align;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Register a record's name and size before its members are known (so
@@ -956,12 +1001,24 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
             break;
         }
     }
+    let mut settled: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut late: Vec<String> = Vec::new();
     for t in types {
         if matches!(t.kind.as_str(), "class" | "struct" | "union")
             && t.size > 0
             && !(vector_union(&t.name) && !crate::switches::on("KIRE_PDB_VECTOR_UNIONS_KEEP"))
         {
             env.add_debug_record(&t.name, t.kind == "union", t.size, &t.members, abi);
+            // (One with a member not known yet, or that has one.)
+            let known = |f: &Field| {
+                f.ty.kind != TKind::Aggregate
+                    || env.record_of(f.ty.pointee.as_deref().unwrap_or(&f.ty)).is_none_or(|r| settled.contains(&r.name))
+            };
+            if env.records.get(&t.name).is_some_and(|r| r.fields.iter().all(known)) {
+                settled.insert(t.name.clone());
+            } else {
+                late.push(t.name.clone());
+            }
             if !t.virtuals.is_empty() {
                 let slots = env.virtuals.entry(t.name.clone()).or_default();
                 slots.extend(t.virtuals.iter().cloned());
@@ -995,6 +1052,7 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
             }
         }
     }
+    env.settle_aligns(&late, abi);
     // Classes known only from RTTI (no debug information): their vtable
     // pointers, so an object of the class shows `p->vptr` and its virtual
     // calls resolve.
@@ -1039,7 +1097,7 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
     }
     // Their bases (offsets from RTTI) that are such classes too: the
     // base's record where its vtable pointer is (`p->base_Named.vptr`).
-    for t in rtti_only {
+    for t in &rtti_only {
         let Some(rec) = env.records.get(&t.name) else {
             continue;
         };
@@ -1097,6 +1155,23 @@ pub fn debug_env(types: &[DebugType], abi: Abi) -> TypeEnv {
             rec.fields = fields;
         }
     }
+    // (A base's base's, at an offset: it is the base's own, `p->base_File.
+    // base_Writer.vptr`, not `p->vptr_16` beside it.)
+    if !crate::switches::on("KIRE_BASES_METHODS_UNNAMED") {
+        for t in &rtti_only {
+            if let Some(rec) = env.records.get_mut(&t.name) {
+                let bases: Vec<(u32, u32)> = rec
+                    .fields
+                    .iter()
+                    .filter(|f| f.name.starts_with("base_"))
+                    .map(|f| (f.offset, f.offset + f.ty.size))
+                    .collect();
+                rec.fields
+                    .retain(|f| !f.name.starts_with("vptr_") || !bases.iter().any(|&(a, b)| a < f.offset && f.offset < b));
+            }
+        }
+    }
+    super::tree_nodes::into_types(&mut env, abi);
     env
 }
 
@@ -3622,5 +3697,30 @@ mod tests {
         // before it.)
         let (_, errs) = parse_header("enum e { A0x1 = 1, B = 1 ? A0x1 : 2 };\n", Abi::new(8, true), &TypeEnv::default());
         assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn alignment_of_a_member_described_later() {
+        // (32-bit MSVC's `std::string`: a union of 16 characters and a
+        // pointer, after the struct that has it. Change 1090.)
+        let of = |name: &str, kind: &str, size: u32, m: &[(&str, &str, u32, u32)]| DebugType {
+            name: name.into(),
+            kind: kind.into(),
+            size,
+            members: m
+                .iter()
+                .map(|(n, t, o, s)| ("field".to_string(), n.to_string(), t.to_string(), Some(*o), Some(*s), None, None))
+                .collect(),
+            ..Default::default()
+        };
+        let types = [
+            of("Token", "struct", 32, &[("a", "Str", 0, 24), ("b", "int", 24, 4)]),
+            of("Str", "struct", 24, &[("u", "Bxty", 0, 16), ("n", "unsigned int", 16, 4), ("cap", "unsigned int", 20, 4)]),
+            of("Bxty", "union", 16, &[("buf", "char[16]", 0, 16), ("p", "char*", 0, 4)]),
+        ];
+        let env = debug_env(&types, super::Abi { ptr: 4, long: 4, max_align: 16, wchar: 2 });
+        for n in ["Token", "Str", "Bxty"] {
+            assert_eq!(env.records[n].align, 4, "{n}");
+        }
     }
 }

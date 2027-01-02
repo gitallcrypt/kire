@@ -54,7 +54,8 @@ src/functions.rs   --functions: function discovery (symbols, exports, unwind dat
 src/types/         --types: DWARF (dwarf.rs), PDB (pdb.rs) and C++ RTTI (rtti.rs), merged in mod.rs;
                    cpp.rs prints them as C++
 src/decompile/     --decompile: x86.rs and arm64.rs (finding and lifting the code), ir.rs, simplify.rs,
-                   passes.rs (stack, calls, propagation, type inference), structure.rs
+                   context.rs (what is known of the binary), prepare.rs, passes/ (stack, calls,
+                   parameters, propagation, type inference), exceptions.rs, structure.rs
                    (if/while/switch), print/ (C text), compare.rs (scores against the source), proto.rs and
                    protos.txt (prototypes, calling conventions, the library table), ctypes.rs (C
                    declarations, struct layout), typing.rs (members through typed pointers),

@@ -100,7 +100,9 @@ pub(super) fn binaries(conn: &Connection) -> ApiResult {
            (SELECT COUNT(*) FROM imports i WHERE i.binary_id = b.id) AS imports,
            (SELECT COUNT(*) FROM imports i WHERE i.binary_id = b.id AND i.resolved_symbol_id IS NOT NULL) AS imports_resolved,
            (SELECT COUNT(*) FROM symbols s WHERE s.binary_id = b.id AND s.exported = 1) AS exports,
-           (SELECT COUNT(*) FROM dependencies d WHERE d.resolved_id = b.id) AS used_by,
+           (SELECT COUNT(DISTINCT d.binary_id) FROM dependencies d
+            WHERE d.resolved_id = b.id
+               OR EXISTS (SELECT 1 FROM dep_targets dt WHERE dt.dep_id = d.id AND dt.resolved_id = b.id)) AS used_by,
            (SELECT COUNT(*) FROM functions f WHERE f.binary_id = b.id) AS functions,
            (SELECT COUNT(*) FROM types t WHERE t.binary_id = b.id AND t.system = 0) AS types
          FROM binaries b ORDER BY b.explicit DESC, b.name COLLATE NOCASE",
@@ -116,7 +118,13 @@ pub(super) fn graph(conn: &Connection) -> ApiResult {
     )?;
     let edges = rows(
         conn,
-        "SELECT binary_id AS source, resolved_id AS target, library, kind, lookup FROM dependencies ORDER BY id",
+        "SELECT d.binary_id AS source, dt.resolved_id AS target, d.library, d.kind, d.lookup
+         FROM dependencies d JOIN dep_targets dt ON dt.dep_id = d.id
+         UNION ALL
+         SELECT d.binary_id AS source, d.resolved_id AS target, d.library, d.kind, d.lookup
+         FROM dependencies d
+         WHERE NOT EXISTS (SELECT 1 FROM dep_targets dt WHERE dt.dep_id = d.id)
+         ORDER BY source, target",
         &[],
     )?;
     Ok(json!({ "nodes": nodes, "edges": edges }))
@@ -167,7 +175,9 @@ pub(super) fn binary(conn: &Connection, id: i64) -> ApiResult {
         conn,
         "SELECT DISTINCT b.id, b.name, b.kind, d.library, d.kind AS dep_kind
          FROM dependencies d JOIN binaries b ON b.id = d.binary_id
-         WHERE d.resolved_id = ?1 ORDER BY b.name COLLATE NOCASE",
+         WHERE d.resolved_id = ?1
+            OR EXISTS (SELECT 1 FROM dep_targets dt WHERE dt.dep_id = d.id AND dt.resolved_id = ?1)
+         ORDER BY b.name COLLATE NOCASE",
         &[&id],
     )?;
     let import_sources = rows(
@@ -281,9 +291,15 @@ pub(super) fn exports(conn: &Connection, id: i64, p: &Params) -> ApiResult {
         &format!(
             "SELECT s.id, s.name, s.demangled, s.version, printf('%x', s.address) AS address, s.size, s.kind,
                     s.binding, s.section, s.ordinal, s.forwarder,
-                    (SELECT COUNT(*) FROM imports i WHERE i.resolved_symbol_id = s.id) AS users,
-                    (SELECT f.id FROM functions f WHERE f.binary_id = s.binary_id AND f.address = s.address
-                       AND (s.section IS NULL OR f.section = s.section) LIMIT 1) AS function_id
+                    (SELECT COUNT(DISTINCT imp_id) FROM (
+                     SELECT i.id AS imp_id FROM imports i WHERE i.resolved_symbol_id = s.id
+                     UNION
+                     SELECT it.import_id AS imp_id FROM import_targets it WHERE it.resolved_symbol_id = s.id
+                 )) AS users,
+                    (SELECT f.id FROM functions f WHERE f.binary_id = s.binary_id
+                       AND f.address IN (s.address, s.address - (s.address & 1))
+                       AND (s.section IS NULL OR f.section = s.section)
+                       ORDER BY f.address DESC LIMIT 1) AS function_id
              FROM symbols s WHERE {filter}
              ORDER BY s.address, s.name LIMIT ?4 OFFSET ?5"
         ),
@@ -653,8 +669,15 @@ pub(super) fn function(conn: &Connection, id: i64) -> ApiResult {
     let exported_as = rows(
         conn,
         "SELECT s.id, s.name, s.version, s.ordinal,
-                (SELECT COUNT(*) FROM imports i WHERE i.resolved_symbol_id = s.id) AS users
-         FROM functions f JOIN symbols s ON s.binary_id = f.binary_id AND s.address = f.address
+                (SELECT COUNT(DISTINCT imp_id) FROM (
+                     SELECT i.id AS imp_id FROM imports i WHERE i.resolved_symbol_id = s.id
+                     UNION
+                     SELECT it.import_id AS imp_id FROM import_targets it WHERE it.resolved_symbol_id = s.id
+                 )) AS users
+         FROM functions f JOIN symbols s ON s.binary_id = f.binary_id
+              AND s.address IN (f.address, f.address + 1)
+              AND (s.address = f.address OR s.address & 1 AND NOT EXISTS
+                   (SELECT 1 FROM functions e WHERE e.binary_id = s.binary_id AND e.address = s.address))
               AND s.exported = 1 AND (s.section IS NULL OR s.section = f.section)
          WHERE f.id = ?1 ORDER BY s.name",
         &[&id],
@@ -704,6 +727,31 @@ pub(super) fn function(conn: &Connection, id: i64) -> ApiResult {
         .iter()
         .map(|(g, site)| json!({ "site": format!("{:x}", *site as u64), "function": fn_ref_json(g) }))
         .collect();
+    // Resolved virtual / interface / indirect-field calls and callers (`vcalls`).
+    let vcalls: Vec<Value> = crate::db::funcs::vcallees(conn, id, MAX_CALLS)
+        .map_err(db_err)?
+        .iter()
+        .map(|v| {
+            json!({
+                "site": format!("{:x}", v.site as u64),
+                "function": fn_ref_json(&v.function),
+                "via": v.via_label(),
+                "tail": v.tail,
+            })
+        })
+        .collect();
+    let vcallers: Vec<Value> = crate::db::funcs::vcallers(conn, id, MAX_CALLS)
+        .map_err(db_err)?
+        .iter()
+        .map(|v| {
+            json!({
+                "site": format!("{:x}", v.site as u64),
+                "function": fn_ref_json(&v.function),
+                "via": v.via_label(),
+                "tail": v.tail,
+            })
+        })
+        .collect();
     // The vtables it is in: which class, which slot.
     let vtables = rows(
         conn,
@@ -746,7 +794,8 @@ pub(super) fn function(conn: &Connection, id: i64) -> ApiResult {
         .collect();
     Ok(
         json!({ "function": f, "exported_as": exported_as, "calls": callees, "callers": callers,
-               "calls_total": calls_total, "callers_total": callers_total, "vtables": vtables,
+               "calls_total": calls_total, "callers_total": callers_total,
+               "vcalls": vcalls, "vcallers": vcallers, "vtables": vtables,
                "refs_to": refs_to, "refs_from": refs_from,
                "comment": comment, "bookmark": bookmark, "tags": tags, "consts": consts,
                "prototype": prototype, "variables": variables,
@@ -1197,7 +1246,7 @@ pub(super) fn type_decompile(conn: &Connection, id: i64) -> ApiResult {
     let name = row["name"].as_str().unwrap_or("");
     let path = row["path"].as_str().unwrap_or("");
     let sha = row["sha256"].as_str().unwrap_or("");
-    let text = crate::db::funcs::with_binary(path, sha, |obj, _, _| {
+    let text = crate::db::funcs::with_binary(path, sha, |obj, full, _| {
         if let Some(cf) = obj.jvm() {
             let siblings = load_jvm_pool(conn, path, obj);
             let pool: std::collections::HashMap<String, &crate::jvm::ClassFile> = siblings
@@ -1207,9 +1256,33 @@ pub(super) fn type_decompile(conn: &Connection, id: i64) -> ApiResult {
             let pool_opt = (!pool.is_empty()).then_some(&pool);
             return Ok(crate::jvm::decompile::decompile_class_with_pool(cf, pool_opt));
         }
+        if let Some(dex) = obj.dex() {
+            let cls = dex
+                .class_by_name(name)
+                .ok_or_else(|| format!("class {name} not found in DEX metadata"))?;
+            let rt = crate::dex::arsc::ResourceTable::load_sibling_for_dex(full)
+                .or_else(|| crate::dex::arsc::ResourceTable::load_sibling_for_dex(path));
+            let user_names: std::collections::HashMap<u64, String> = conn
+                .prepare("SELECT address, name FROM user_names WHERE binary_sha256 = ?1")
+                .and_then(|mut st| {
+                    st.query_map([sha], |r| {
+                        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<_, _>>()
+                })
+                .unwrap_or_default();
+            return Ok(crate::dex::decompile::decompile_class_with_opts(
+                dex,
+                cls,
+                crate::dex::decompile::DecompileOpts {
+                    resources: rt.as_ref(),
+                    user_names: (!user_names.is_empty()).then_some(&user_names),
+                },
+            ));
+        }
         let asm = obj
             .dotnet()
-            .ok_or_else(|| "not a .NET assembly or JVM class".to_string())?;
+            .ok_or_else(|| "not a .NET assembly, JVM class, or DEX file".to_string())?;
         let td = asm
             .type_defs
             .iter()

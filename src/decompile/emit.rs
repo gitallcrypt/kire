@@ -606,7 +606,38 @@ fn vptr_union(text: &str, vtbl: &str) -> Option<String> {
 fn sanitize(text: &str, odd: &Renames) -> String {
     // (The known names first: a function's own, `X<void>::operator()
     // <<lambda_...>,...>`, is one.)
-    declared_names(&lambda_names(&odd.apply(text))).into_owned()
+    // (MSVC's tables of a class that no list of the binary's data has:
+    // named as `ident` has the whole name, which a template's class, gone
+    // from the text by then, ends in one `_` more: `...char___vbtable`. As
+    // the run's symbols are. Changes 1087, 1091.)
+    const TABLES: [&str; 2] = ["vbtable", "vftable"];
+    let mut marked = std::borrow::Cow::Borrowed(text);
+    for w in TABLES {
+        let (template, mark) = (format!(">::{w}"), format!(">\u{2}{w}"));
+        if marked.contains(&template) {
+            marked = marked.replace(&template, &mark).into();
+        }
+    }
+    let mut t = declared_names(&lambda_names(&odd.apply(&marked))).into_owned();
+    for w in TABLES {
+        for (from, to) in [(format!("\u{2}{w}"), format!("___{w}")), (format!("::{w}"), format!("__{w}"))] {
+            if t.contains(&from) {
+                t = t.replace(&from, &to);
+            }
+        }
+    }
+    // (What C has no name for, a pointer's size: `nullptr`'s own type, and
+    // the class of a lambda inside a library's function. Last: a template's
+    // name may have them. Change 1095, `KIRE_ANON_STRUCT_PARAM_KEPT`.)
+    if (t.contains("nullptr") || t.contains("{...}")) && !crate::switches::on("KIRE_ANON_STRUCT_PARAM_KEPT") {
+        t = t.replace("std::nullptr_t", "void*").replace("decltype(nullptr)", "void*");
+        for k in ["struct", "class", "union"] {
+            for p in ["*", "&"] {
+                t = t.replace(&format!("{k} {{...}}{p}"), "void*");
+            }
+        }
+    }
+    t
 }
 
 /// Classes the debug information only declares, which no list of its types
@@ -1033,6 +1064,12 @@ fn cpp_words(text: &str) -> String {
     const WORDS: &[&str] = &[
         "this", "new", "delete", "class", "template", "typename", "operator", "private", "public", "protected", "friend",
         "virtual", "namespace", "using", "export", "explicit", "mutable", "and", "or", "not", "xor", "typeid",
+        // (MSVC's C++ has these types before a unit starts ("predefined
+        // C++ types (compiler internal)"): a PDB's own were each "type
+        // redefinition". Change 1087.)
+        "_PMD", "_TypeDescriptor", "_s__RTTIBaseClassDescriptor", "_s__RTTIBaseClassArray",
+        "_s__RTTIClassHierarchyDescriptor", "_s__RTTICompleteObjectLocator2", "_s__CatchableType",
+        "_s__CatchableTypeArray", "_s__ThrowInfo", "_CatchableType", "_CatchableTypeArray", "_ThrowInfo", "__s_GUID",
     ];
     if crate::switches::on("KIRE_CPP_WORDS_KEPT") {
         return text.to_string();
@@ -1283,6 +1320,13 @@ fn c_words(text: &str) -> String {
 
 fn ptr_to_fn_ptr(text: &str) -> String {
     let mut out = text.to_string();
+    // (`bool (*&f)(int)`, a parameter: not `g(*&x)`.)
+    for (i, _) in text.match_indices("(*&") {
+        let name = text[i + 3..].trim_start_matches(word_char);
+        if name.starts_with(")(") && name.len() < text.len() - i - 3 {
+            out.replace_range(i..i + 3, "(**");
+        }
+    }
     let mut from = 0;
     while let Some(k) = out[from..].find("(*)(") {
         let i = from + k;
@@ -1303,9 +1347,11 @@ fn ptr_to_fn_ptr(text: &str) -> String {
             }
         }
         let Some(end) = end else { break };
-        if out[end + 1..].starts_with('*') {
-            out.replace_range(end + 1..end + 2, "");
-            out.replace_range(i..i + 3, "(**)");
+        // (A reference to one is a pointer to it: change 1095.)
+        let stars = out[end + 1..].bytes().take_while(|&c| matches!(c, b'*' | b'&')).count();
+        if stars > 0 {
+            out.replace_range(end + 1..end + 1 + stars, "");
+            out.replace_range(i..i + 3, &format!("({}*)", "*".repeat(stars)));
         }
         from = i + 3;
     }
@@ -2609,6 +2655,12 @@ static inline uint64_t __cpuid_ab(uint64_t l, uint64_t s) { uint32_t a, b, c, d;
 static inline uint64_t __cpuid_cd(uint64_t l, uint64_t s) { uint32_t a, b, c, d; __asm__ volatile(\"cpuid\" : \"=a\"(a), \"=b\"(b), \"=c\"(c), \"=d\"(d) : \"a\"((uint32_t)l), \"c\"((uint32_t)s)); return (uint64_t)d << 32 | c; }\n\
 static inline uint64_t __xgetbv(uint64_t c) { uint32_t a, d; __asm__ volatile(\"xgetbv\" : \"=a\"(a), \"=d\"(d) : \"c\"((uint32_t)c)); return (uint64_t)d << 32 | a; }\n\
 #endif\n\
+#if defined(__aarch64__) && __SIZEOF_LONG_DOUBLE__ == 16\n\
+static inline int __quad_lt(long double a, long double b) { return a < b ? -1 : a <= b ? 0 : 1; }\n\
+static inline int __quad_gt(long double a, long double b) { return a > b ? 1 : a >= b ? 0 : -1; }\n\
+static inline long double __lo_ld(__m128 x) { long double v; __builtin_memcpy(&v, &x, 16); return v; }\n\
+static inline __m128 __vec_ld(long double x) { __m128 v; __builtin_memcpy(&v, &x, 16); return v; }\n\
+#endif\n\
 #if defined(__aarch64__)\n\
 static inline uint64_t __getfpcr(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(v)); return v; }\n\
 static inline uint64_t __getfpsr(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpsr\" : \"=r\"(v)); return v; }\n\
@@ -2720,8 +2772,16 @@ static inline int32_t __revsh(uint32_t x) { return (int16_t)((x & 0xff) << 8 | (
 static inline uint32_t __rbit(uint32_t x) { x = (x >> 1 & 0x55555555u) | (x & 0x55555555u) << 1; x = (x >> 2 & 0x33333333u) | (x & 0x33333333u) << 2; x = (x >> 4 & 0x0f0f0f0fu) | (x & 0x0f0f0f0fu) << 4; return __builtin_bswap32(x); }\n\
 static inline uint64_t __rbit64(uint64_t x) { return (uint64_t)__rbit((uint32_t)x) << 32 | __rbit((uint32_t)(x >> 32)); }\n\
 static inline uint32_t __clz(uint32_t x) { return x ? __builtin_clz(x) : 32; }\n\
+static inline uint64_t __clz64(uint64_t x) { return x ? __builtin_clzll(x) : 64; }\n\
+static inline uint32_t __ctz(uint32_t x) { return x ? __builtin_ctz(x) : 32; }\n\
+static inline uint64_t __ctz64(uint64_t x) { return x ? __builtin_ctzll(x) : 64; }\n\
 static inline uint32_t __clo(uint32_t x) { return __clz(~x); }\n\
 static inline uint32_t __wsbh(uint32_t x) { return __rev16(x); }\n\
+static inline uint64_t __orc_b(uint64_t x) { uint64_t r = 0; for (int i = 0; i < 64; i += 8) if ((x >> i) & 0xff) r |= 0xffull << i; return r; }\n\
+static inline float __fsgnjx_s(float a, float b) { uint32_t ua, ub; __builtin_memcpy(&ua, &a, 4); __builtin_memcpy(&ub, &b, 4); ua ^= ub & 0x80000000u; __builtin_memcpy(&a, &ua, 4); return a; }\n\
+static inline double __fsgnjx_d(double a, double b) { uint64_t ua, ub; __builtin_memcpy(&ua, &a, 8); __builtin_memcpy(&ub, &b, 8); ua ^= ub & 0x8000000000000000ull; __builtin_memcpy(&a, &ua, 8); return a; }\n\
+static inline uint32_t __fclass_s(float a) { uint32_t u; __builtin_memcpy(&u, &a, 4); uint32_t s = u >> 31, e = (u >> 23) & 0xff, m = u & 0x7fffffu; if (e == 0xff) return m ? ((m & 0x400000u) ? 512u : 256u) : (s ? 1u : 128u); if (e == 0) return m ? (s ? 4u : 32u) : (s ? 8u : 16u); return s ? 2u : 64u; }\n\
+static inline uint32_t __fclass_d(double a) { uint64_t u; __builtin_memcpy(&u, &a, 8); uint64_t s = u >> 63, e = (u >> 52) & 0x7ff, m = u & 0xfffffffffffffull; if (e == 0x7ff) return m ? ((m & 0x8000000000000ull) ? 512u : 256u) : (s ? 1u : 128u); if (e == 0) return m ? (s ? 4u : 32u) : (s ? 8u : 16u); return s ? 2u : 64u; }\n\
 static inline uint64_t __rol(uint64_t x, int n) { return x << (n & 63) | x >> (-n & 63); }\n\
 static inline uint64_t __ror(uint64_t x, int n) { return x >> (n & 63) | x << (-n & 63); }\n\
 static inline uint32_t __rol32(uint32_t x, int n) { return x << (n & 31) | x >> (-n & 31); }\n\
@@ -2730,16 +2790,22 @@ static inline uint16_t __rol16(uint16_t x, int n) { return (uint16_t)(x << (n & 
 static inline uint16_t __ror16(uint16_t x, int n) { return (uint16_t)(x >> (n & 15) | x << (-n & 15)); }\n\
 static inline uint8_t __rol8(uint8_t x, int n) { return (uint8_t)(x << (n & 7) | x >> (-n & 7)); }\n\
 static inline uint8_t __ror8(uint8_t x, int n) { return (uint8_t)(x >> (n & 7) | x << (-n & 7)); }\n\
+/* A product without carries (RISC-V's `clmul`), its bits from 0, 63 and 64 up */\n\
+static inline uint64_t __clmul(uint64_t a, uint64_t b) { uint64_t r = 0; for (; b; b >>= 1, a <<= 1) if (b & 1) r ^= a; return r; }\n\
+static inline uint64_t __clmulr(uint64_t a, uint64_t b) { uint64_t r = 0; for (int i = 0; i < 64; i++) if (b >> i & 1) r ^= a >> (63 - i); return r; }\n\
+static inline uint64_t __clmulh(uint64_t a, uint64_t b) { return __clmulr(a, b) >> 1; }\n\
 /* 32-bit MSVC's `__ultod3` and `__dtoul3`: unsigned 64-bit <-> double */\n\
 static inline double __u64_to_double(uint64_t x) { return (double)x; }\n\
 static inline uint64_t __double_to_u64(double x) { return x > -1.0 && x < 18446744073709551616.0 ? (uint64_t)x : ~(uint64_t)0; }\n\
 #ifdef __SIZEOF_INT128__\n\
 static inline uint64_t __umulh(uint64_t a, uint64_t b) { return (unsigned __int128)a * b >> 64; }\n\
 static inline int64_t __mulh(int64_t a, int64_t b) { return (__int128)a * b >> 64; }\n\
+static inline int64_t __mulhsu(int64_t a, uint64_t b) { return (int64_t)((unsigned __int128)(__int128)a * (unsigned __int128)b >> 64); }\n\
 #elif !(defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64)))\n\
 /* without __int128 (32-bit targets): by 32-bit halves (change 683) */\n\
 static inline uint64_t __umulh(uint64_t a, uint64_t b) { uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32; uint64_t ll = al * bl, lh = al * bh, hl = ah * bl; uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl; return ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32); }\n\
 static inline int64_t __mulh(int64_t a, int64_t b) { uint64_t h = __umulh((uint64_t)a, (uint64_t)b); if (a < 0) h -= (uint64_t)b; if (b < 0) h -= (uint64_t)a; return (int64_t)h; }\n\
+static inline int64_t __mulhsu(int64_t a, uint64_t b) { uint64_t h = __umulh((uint64_t)a, b); if (a < 0) h -= b; return (int64_t)h; }\n\
 #endif\n\
 /* (a negative int is 32 bits here, not 64 with its sign: change 1008) */\n\
 #define __bsr(x) ((int64_t)(sizeof(x) <= 4 ? 31 - __builtin_clz((uint32_t)(x)) : 63 - __builtin_clzll((uint64_t)(x))))\n\
@@ -2757,6 +2823,27 @@ static inline void __movs4(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s
 static inline void __movs8(void* d, void* s, uint64_t n) { __builtin_memcpy(d, s, 8 * n); }\n\
 #if defined(__x86_64__)\n\
 static inline uint64_t __readfsqword(uint64_t o) { uint64_t v; __asm__ volatile(\"movq %%fs:(%1), %0\" : \"=r\"(v) : \"r\"(o)); return v; }\n\
+#endif\n\
+#if defined(__x86_64__)\n\
+static inline uint32_t __readfsdword(uint64_t o) { uint32_t v; __asm__ volatile(\"movl %%fs:(%1), %0\" : \"=r\"(v) : \"r\"(o)); return v; }\n\
+#endif\n\
+#if defined(__x86_64__)\n\
+static inline uint16_t __readfsword(uint64_t o) { uint16_t v; __asm__ volatile(\"movw %%fs:(%1), %0\" : \"=r\"(v) : \"r\"(o)); return v; }\n\
+#endif\n\
+#if defined(__x86_64__)\n\
+static inline uint8_t __readfsbyte(uint64_t o) { uint8_t v; __asm__ volatile(\"movb %%fs:(%1), %0\" : \"=q\"(v) : \"r\"(o)); return v; }\n\
+#endif\n\
+#if defined(__x86_64__)\n\
+static inline void __writefsqword(uint64_t o, uint64_t v) { __asm__ volatile(\"movq %0, %%fs:(%1)\" : : \"r\"(v), \"r\"(o) : \"memory\"); }\n\
+#endif\n\
+#if defined(__x86_64__)\n\
+static inline void __writefsdword(uint64_t o, uint32_t v) { __asm__ volatile(\"movl %0, %%fs:(%1)\" : : \"r\"(v), \"r\"(o) : \"memory\"); }\n\
+#endif\n\
+#if defined(__x86_64__)\n\
+static inline void __writefsword(uint64_t o, uint16_t v) { __asm__ volatile(\"movw %0, %%fs:(%1)\" : : \"r\"(v), \"r\"(o) : \"memory\"); }\n\
+#endif\n\
+#if defined(__x86_64__)\n\
+static inline void __writefsbyte(uint64_t o, uint8_t v) { __asm__ volatile(\"movb %0, %%fs:(%1)\" : : \"q\"(v), \"r\"(o) : \"memory\"); }\n\
 #endif\n\
 #define __isunordered(a, b) __builtin_isunordered(a, b)\n\
 #define __halt() __builtin_trap()\n\
@@ -3191,8 +3278,12 @@ const DEFINED: &[&str] = &[
     "__ror8",
     "__u64_to_double",
     "__double_to_u64",
+    "__clmul",
+    "__clmulr",
+    "__clmulh",
     "__umulh",
     "__mulh",
+    "__mulhsu",
     "__as_vec",
     "__bsr",
     "__stos1",
@@ -3206,6 +3297,13 @@ const DEFINED: &[&str] = &[
     "__repne_scas1",
     "__repe_scas1",
     "__readfsqword",
+    "__readfsdword",
+    "__readfsword",
+    "__readfsbyte",
+    "__writefsqword",
+    "__writefsdword",
+    "__writefsword",
+    "__writefsbyte",
     "__isunordered",
     "__halt",
     "__bits_int64_t",
@@ -3248,6 +3346,10 @@ const DEFINED: &[&str] = &[
     "__lo_i64",
     "__lo_i32",
     "__lo_f64",
+    "__lo_ld",
+    "__quad_lt",
+    "__quad_gt",
+    "__vec_ld",
     "__lo_f32",
     "__f64_bits",
     "__f32_bits",
@@ -3294,8 +3396,16 @@ const DEFINED: &[&str] = &[
     "__rbit",
     "__rbit64",
     "__clz",
+    "__clz64",
+    "__ctz",
+    "__ctz64",
     "__clo",
     "__wsbh",
+    "__orc_b",
+    "__fsgnjx_s",
+    "__fsgnjx_d",
+    "__fclass_s",
+    "__fclass_d",
 ];
 
 /// Types the compiler has (`__builtin_va_list`).
@@ -3311,6 +3421,13 @@ fn header_record_guard(n: &str) -> Option<&'static str> {
         "__fsid_t" => Some("_BITS_TYPES_H"),
         _ => None,
     }
+}
+
+/// The preamble's access to a thread's own variables (`__readfsbyte(-16)`)
+/// but for `__readfsqword`, which it always had: declared where it isn't
+/// 64-bit x86's. Change 1104.
+fn x86_64_only(n: &str) -> bool {
+    n.starts_with("__writefs") || n.starts_with("__readfs") && n != "__readfsqword"
 }
 
 fn builtin(n: &str) -> bool {
@@ -3422,6 +3539,20 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
         // `parse_lzma12`, clang's 10 of 13 differing. Change 858.)
         let (code, lits) = string_literals_out(t);
         let code = seh_c(&c_only(&sanitize(&code, odd))).replace("* const ", "* ");
+        // (A catch's own function, decompiled alone: C has no `throw;`, and
+        // it was a variable of that name, read. Change 1090,
+        // `KIRE_RETHROW_IN_C`.)
+        let code = if cpp || !code.contains(" throw;\n") || crate::switches::on("KIRE_RETHROW_IN_C") {
+            code
+        } else {
+            let to = match names.platform {
+                Some(super::consts::Platform::Windows) => "_CxxThrowException(0, 0);",
+                _ => "__cxa_rethrow();",
+            };
+            // (A statement, not C's variable of the name: `return a * throw;`.)
+            let line = |l: &str| if l.trim() == "throw;" { l.replace("throw;", to) } else { l.to_string() };
+            code.split_inclusive('\n').map(line).collect()
+        };
         // (Before the locals are read: they ended at the first reference,
         // and the rest were `extern`s too.)
         let code = match code.split_once("\n{\n") {
@@ -3649,7 +3780,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
             continue;
         }
         if defined.contains_key(c.as_str())
-            || DEFINED.contains(&c.as_str())
+            || DEFINED.contains(&c.as_str()) && !x86_64_only(c)
             || SSE.iter().any(|(n, _)| n == c)
             || OVERFLOW.iter().any(|(n, _)| n == c)
             || neon.contains_key(c.as_str())
@@ -3669,7 +3800,11 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                 || crate::switches::on("KIRE_PROTO_FIT_OFF")
                 || call_arg_counts(&funcs, c).iter().all(|k| *k == p.params.len())
         };
-        let decl = match (names.proto)(c).filter(fits) {
+        // (Whatever the analysis made of a library's function that only
+        // stops there, stripped: the compiler's own. Change 1087.)
+        let known = (names.proto)(c).filter(fits);
+        let known = known.filter(|_| c != "__debugbreak" || crate::switches::on("KIRE_DEBUGBREAK_AS_CALL"));
+        let decl = match known {
             Some(mut p) => {
                 // (A parameter pointing to a struct with no name, `struct
                 // {...}*`: a `void*`, as the function's own header has it.
@@ -3713,6 +3848,13 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                         let ps = if n == 0 { "void".to_string() } else { vec!["void*"; n].join(", ") };
                         (cv, ps)
                     }
+                    // (C++ takes no empty list for "any", and a stdcall
+                    // function can't have `...`: as many as every call
+                    // passes, "function does not take 2 arguments". Change
+                    // 1089.)
+                    Some((cv, n)) if cpp && n > 0 && call_arg_counts(&funcs, c).iter().all(|k| *k == n) => {
+                        (cv, vec!["void*"; n].join(", "))
+                    }
                     Some((cv, _)) => (cv, String::new()),
                     None => (String::new(), String::new()),
                 };
@@ -3739,6 +3881,7 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
                     // Change 1021, `KIRE_PAIR_CALLEES_AS_ONE`.)
                     _ if let Some(t) = pair_given(&funcs, c) => format!("{t} {cv}{c}({ps});"),
                     _ if let Some(t) = (names.float_ret)(c) => format!("{t} {cv}{c}({ps});"),
+                    _ if let Some(t) = float_given(&funcs, c) => format!("{t} {cv}{c}({ps});"),
                     // (A Windows API function's result is eax: `!= 0` on
                     // an `int64_t` would read edx too, which it leaves as
                     // it likes.)
@@ -3767,6 +3910,12 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
         {
             ptr_vars.insert(c.clone());
             format!("extern {}", decl.replacen(&format!(" {c}("), &format!(" (*{c})("), 1))
+        } else {
+            decl
+        };
+        // (The preamble has them for 64-bit x86. MSVC's has its own.)
+        let decl = if x86_64_only(c) && names.platform != Some(super::consts::Platform::Windows) {
+            format!("#ifndef __x86_64__\n{decl}\n#endif")
         } else {
             decl
         };
@@ -4132,10 +4281,61 @@ pub fn unit_prepared(texts: &[String], p: &Prepared, names: &Names) -> String {
     let (code, lits) = string_literals_out(&out);
     let text = string_literals_back(&c_only(&code), &lits);
     if is_cpp(&text) && !crate::switches::on("KIRE_CPP_UNITS_OFF") {
+        let text = cpp_throw(&text);
         super::cpp_casts::cpp_casts(&cpp_any_params(&cpp_enums(&text.replace("__auto_type ", "auto ").replace("void* __cxa_begin_catch(void* exc);", "void* __cxa_begin_catch(void* exc) throw();"))))
     } else {
         text
     }
+}
+
+/// `_CxxThrowException` as MSVC's C++ declares it itself, before a unit
+/// starts, with a type of its own: ours is for other compilers, and what
+/// it is given is of that type ("you cannot overload a function with
+/// 'extern "C"' linkage"). Change 1087, `KIRE_THROW_AS_DECLARED`.
+fn cpp_throw(text: &str) -> String {
+    const CALL: &str = "_CxxThrowException(";
+    if !text.contains(CALL) || crate::switches::on("KIRE_THROW_AS_DECLARED") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 256);
+    for l in text.split_inclusive('\n') {
+        // (Its declaration: at the line's start, after what it returns.)
+        if let Some(i) = l.find(CALL)
+            && !l.starts_with([' ', '/'])
+            && l.trim_end().ends_with(");")
+            && l[..i].trim_end().bytes().all(|c| c.is_ascii_alphanumeric() || b"_ *()".contains(&c))
+        {
+            out.push_str("#ifndef _MSC_VER\ntypedef struct _ThrowInfo _ThrowInfo;\nvoid _CxxThrowException(void*, _ThrowInfo*);\n#endif\n");
+            continue;
+        }
+        let Some(i) = l.find(CALL).filter(|_| l.starts_with(' ')) else {
+            out.push_str(l);
+            continue;
+        };
+        // (Its two arguments, by the comma between them.)
+        let at = i + CALL.len();
+        let mut depth = 0i32;
+        let (mut comma, mut end) = (None, None);
+        for (k, c) in l[at..].char_indices() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' if depth == 0 => {
+                    end = Some(at + k);
+                    break;
+                }
+                ')' | ']' => depth -= 1,
+                ',' if depth == 0 => comma = Some(at + k),
+                _ => {}
+            }
+        }
+        match (comma, end) {
+            (Some(c), Some(e)) => {
+                out.push_str(&format!("{}(void*)({}), (_ThrowInfo*)({}){}", &l[..at], &l[at..c], l[c + 1..e].trim_start(), &l[e..]));
+            }
+            _ => out.push_str(l),
+        }
+    }
+    out
 }
 
 /// For C++ `try`/`catch` units, declare caught namespaced types (`eh2::Error`)
@@ -4525,6 +4725,29 @@ fn pair_given(funcs: &[Func], c: &str) -> Option<&'static str> {
         .find(|t| funcs.iter().any(|f| f.text.contains(&format!("{{ {t} pair_ = {c}("))))
         // (Windows on ARM64: `print::PAIR_STRUCT`. Change 1023.)
         .or_else(|| funcs.iter().any(|f| f.text.contains(&format!("pair_ = __pair128_of({c}("))).then_some("__pair128"))
+}
+
+/// The type of a function nothing says anything of (an import) whose every
+/// result goes into a `double` variable, or a `float` one: that, not an
+/// `int64_t`, a number from another register converted. Change 1111,
+/// `KIRE_FLOAT_RESULTS_AS_NUMBERS`.
+fn float_given(funcs: &[Func], c: &str) -> Option<&'static str> {
+    if crate::switches::on("KIRE_FLOAT_RESULTS_AS_NUMBERS") {
+        return None;
+    }
+    let call = format!(" = {c}(");
+    let mut found = None;
+    for f in funcs {
+        for l in f.text.lines().filter(|l| l.contains(&call)) {
+            let var = l.trim_start().strip_suffix(l.split_once(&call)?.1)?.strip_suffix(&call)?;
+            let t = ["double", "float"].into_iter().find(|t| f.text.contains(&format!("\n    {t} {var};\n")) || f.text.contains(&format!("{t} {var},")) || f.text.contains(&format!("{t} {var})")))?;
+            if found.is_some_and(|x| x != t) {
+                return None;
+            }
+            found = Some(t);
+        }
+    }
+    found
 }
 
 /// `__pair128_of(f(x))` as `f(x)`, for an `f` declared to give the pair:
@@ -5136,6 +5359,13 @@ int64_t g(void)
         assert!(!u.contains("typedef struct enumerator"), "{u}");
         assert!(u.contains("extern int64_t enumerator;"), "{u}");
         assert!(!u.contains("extern int64_t h;") && !u.contains("typedef struct h "), "{u}");
+    }
+
+    #[test]
+    fn msvcs_throw_as_it_declares_it() {
+        let c = cpp_throw("void _CxxThrowException(void* p, _s__ThrowInfo_* q);\nvoid f()\n{\n    _CxxThrowException(&e, g(1, 2));\n}\n");
+        assert!(c.contains("#ifndef _MSC_VER\n") && !c.contains("_s__ThrowInfo_"), "{c}");
+        assert!(c.contains("    _CxxThrowException((void*)(&e), (_ThrowInfo*)(g(1, 2)));\n"), "{c}");
     }
 
     #[test]

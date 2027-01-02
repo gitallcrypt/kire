@@ -162,6 +162,16 @@ pub fn dump_file_header(obj: &Obj, out: &mut String) {
             .unwrap_or(0)
     };
     let _ = writeln!(out, "start address 0x{}", obj.fmt_vma(entry));
+    if let Some(dex) = obj.dex() {
+        let _ = writeln!(
+            out,
+            "Dalvik DEX: v{} ({} classes, {} methods with code, {} strings)",
+            dex.version,
+            dex.classes.len(),
+            dex.total_code_methods(),
+            dex.strings.len()
+        );
+    }
     if let Some(pyc) = obj.pyc() {
         let _ = writeln!(
             out,

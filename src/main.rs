@@ -95,7 +95,7 @@ struct Cli {
     #[arg(short = 'j', long = "section", value_name = "NAME", action = ArgAction::Append)]
     sections: Vec<String>,
 
-    /// Pass OPT on to the disassembler (intel, att)
+    /// Pass OPT on to the disassembler (intel, att, or RISC-V extensions: zcmp, xh3, xthead, march=...)
     #[arg(short = 'M', long = "disassembler-options", value_name = "OPT", action = ArgAction::Append, value_delimiter = ',')]
     disassembler_options: Vec<String>,
 
@@ -343,6 +343,7 @@ struct Opts {
     xrefs: bool,
     sections: Vec<String>,
     intel: bool,
+    riscv_ext_opts: Vec<String>,
     zeros: bool,
     show_raw: bool,
     start: Option<u64>,
@@ -358,11 +359,15 @@ impl Opts {
     fn from_cli(cli: &Cli) -> Opts {
         let x = cli.all_headers;
         let mut intel = false;
+        let mut riscv_ext_opts = Vec::new();
         for o in &cli.disassembler_options {
             match o.as_str() {
                 "intel" | "intel-mnemonic" => intel = true,
                 "att" | "att-mnemonic" => intel = false,
                 "" => {}
+                other if disasm::riscv::is_ext_option(other) => {
+                    riscv_ext_opts.push(other.to_string());
+                }
                 other => eprintln!("kire: warning: unrecognized disassembler option: {other}"),
             }
         }
@@ -426,6 +431,7 @@ impl Opts {
             xrefs: !cli.no_xrefs,
             sections: cli.sections.clone(),
             intel,
+            riscv_ext_opts,
             zeros: cli.disassemble_zeroes,
             show_raw: !cli.no_show_raw_insn || cli.show_raw_insn,
             start: cli.start_address,
@@ -517,6 +523,7 @@ fn dump_object(
     out: &mut String,
     seen: &mut HashSet<String>,
 ) {
+    obj.apply_riscv_ext_options(&opts.riscv_ext_opts);
     seen.extend(obj.sections.iter().map(|s| s.name.clone()));
     // A separate debug file (PDB, .debug, .dSYM): for --functions, for
     // -l/-S line information and, for PE, for labels in the disassembly.
@@ -710,6 +717,14 @@ fn dump_object(
             && pattern.is_empty()
         {
             out.push_str(&pyc::decompile::decompile_file(pyc));
+        } else if let Some(dex) = obj.dex()
+            && pattern.is_empty()
+        {
+            let rt = dex::arsc::ResourceTable::load_sibling_for_dex(&obj.path);
+            out.push_str(&dex::decompile::decompile_dex_with_resources(
+                dex,
+                rt.as_ref(),
+            ));
         } else if opts.compilable
             && let Some(asm) = obj.dotnet()
         {
@@ -865,6 +880,7 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
         if opts.raw_binary {
             obj.sections[0].code = true;
         }
+        obj.apply_riscv_ext_options(&opts.riscv_ext_opts);
         let v = runcode::run(&obj, &spec).map_err(|e| format!("{path}: {e}"))?;
         out.push_str(&if opts.run_json {
             serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
@@ -927,6 +943,67 @@ fn process_file(path: &str, opts: &Opts, seen: &mut HashSet<String>) -> Result<(
             return Ok(());
         }
         for entry in jar.classes {
+            let entry_bytes: &'static [u8] = Box::leak(entry.data.into_boxed_slice());
+            match Obj::parse(&entry.path, entry_bytes) {
+                Ok(obj) => dump_object(&obj, opts, None, &mut out, seen),
+                Err(e) => eprintln!("kire: {}: {e}", entry.path),
+            }
+            emit(&mut out).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+
+    let (apk, apk_left) = util::left_out::during(|| dex::apk::extract_apk(data));
+    if let (None, Some(left)) = (&apk, &apk_left) {
+        return Err(format!("{path}: {left}"));
+    }
+    if let Some(apk) = apk {
+        if !opts.strings_only_machine() {
+            out.push_str(&apk.summary(path));
+            if let Some(left) = apk_left {
+                out.push_str(&format!("  note: {left}\n"));
+            }
+            emit(&mut out).map_err(|e| e.to_string())?;
+        }
+        // When decompiling an APK (`--decompile` or `--decompile=SYM`), pass
+        // `apk.resources` directly so `0x7f...` constants resolve to `R.string.*` / `R.id.*`.
+        if let Some(pattern) = opts.decompile.as_deref()
+            && !opts.disassemble
+            && !opts.functions
+            && !opts.strings
+            && !opts.file_headers
+            && !opts.section_headers
+            && !opts.syms
+        {
+            for entry in apk.dex_files {
+                if let Ok(dex) = dex::parse(&entry.data) {
+                    let mut section = String::new();
+                    if pattern.is_empty() {
+                        section.push_str(&dex::decompile::decompile_dex_with_resources(
+                            &dex,
+                            apk.resources.as_ref(),
+                        ));
+                    } else {
+                        decompile::dump_dex_with_resources(
+                            &dex,
+                            pattern,
+                            apk.resources.as_ref(),
+                            &mut section,
+                        );
+                    }
+                    if !section.is_empty() {
+                        out.push_str(&format!(
+                            "\n{}:     file format dalvik-dex-{}\n\n",
+                            entry.path, dex.version
+                        ));
+                        out.push_str(&section);
+                        emit(&mut out).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for entry in apk.dex_files {
             let entry_bytes: &'static [u8] = Box::leak(entry.data.into_boxed_slice());
             match Obj::parse(&entry.path, entry_bytes) {
                 Ok(obj) => dump_object(&obj, opts, None, &mut out, seen),

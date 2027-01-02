@@ -165,6 +165,64 @@ fn code_refs(obj: &Obj, refs: &mut Vec<Ref>) {
             Arch::Arm if !crate::switches::on("KIRE_ARM_CODE_REFS_OFF") => {
                 arm_code_refs(obj, sec, &in_memory, &mut push);
             }
+            Arch::RiscV32 | Arch::RiscV64 => {
+                // RISC-V PC-relative pairs: `auipc rd, hi` + `addi`/`load`/`store`
+                let bits64 = obj.arch == Arch::RiscV64;
+                let mut hi_reg: [Option<u64>; 32] = [None; 32];
+                let data = &sec.data[..];
+                let mut off = 0usize;
+                while off + 2 <= data.len() {
+                    let pc = sec.vma + off as u64;
+                    let lo16 = u16::from_le_bytes([data[off], data[off + 1]]);
+                    if lo16 & 3 != 3 {
+                        // 16-bit compressed: invalidate destination register if written
+                        off += 2;
+                        continue;
+                    }
+                    if off + 4 > data.len() {
+                        break;
+                    }
+                    let w = u32::from_le_bytes([
+                        data[off],
+                        data[off + 1],
+                        data[off + 2],
+                        data[off + 3],
+                    ]);
+                    let op = w & 0x7f;
+                    let rd = ((w >> 7) & 0x1f) as usize;
+                    let rs1 = ((w >> 15) & 0x1f) as usize;
+                    let funct3 = (w >> 12) & 7;
+                    if op == 0x17 && rd != 0 {
+                        // auipc rd, hi20
+                        let hi = ((w & 0xffff_f000) as i32) as i64;
+                        let base = pc.wrapping_add(hi as u64);
+                        hi_reg[rd] = Some(if bits64 { base } else { base & 0xffff_ffff });
+                    } else if (op == 0x13 && funct3 == 0) || op == 0x03 {
+                        // addi / load rd, simm(rs1)
+                        if let Some(base) = hi_reg[rs1] {
+                            let lo = ((w as i32) >> 20) as i64;
+                            let target = base.wrapping_add(lo as u64);
+                            push(pc, if bits64 { target } else { target & 0xffff_ffff });
+                        }
+                        if rd != 0 {
+                            hi_reg[rd] = None;
+                        }
+                    } else if op == 0x23 {
+                        // store rs2, simm(rs1)
+                        if let Some(base) = hi_reg[rs1] {
+                            let imm = (((w >> 25) << 5) | ((w >> 7) & 0x1f)) as i32;
+                            let lo = ((imm << 20) >> 20) as i64;
+                            let target = base.wrapping_add(lo as u64);
+                            push(pc, if bits64 { target } else { target & 0xffff_ffff });
+                        }
+                    } else if op == 0x63 || op == 0x6f || op == 0x67 {
+                        hi_reg = [None; 32];
+                    } else if rd != 0 {
+                        hi_reg[rd] = None;
+                    }
+                    off += 4;
+                }
+            }
             Arch::Arm | Arch::Mips | Arch::Other => {}
         }
     }

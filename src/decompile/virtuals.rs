@@ -23,6 +23,73 @@ use crate::hmap::{HashMap, HashSet};
 /// don't agree on how it is called.
 pub(crate) type SlotProtos = HashMap<(String, i64), Option<Proto>>;
 
+/// By class and the slot's byte offset: the function there.
+pub(crate) type SlotMethods = HashMap<(String, i64), u64>;
+
+/// Is the function at `a` what a pure virtual method's slot holds?
+pub(crate) fn is_pure(ctx: &Ctx, a: u64) -> bool {
+    (ctx.name_at)(a).is_some_and(|n| n.contains("__cxa_pure_virtual") || n.contains("_purecall"))
+}
+
+/// The class whose part of a `class` starts at `off`, and the bases each
+/// starts with.
+fn bases_at(env: &TypeEnv, class: &str, mut off: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(mut r) = env.records.get(class) else {
+        return if off == 0 { vec![class.to_string()] } else { out };
+    };
+    for _ in 0..16 {
+        if off == 0 {
+            out.push(r.name.clone());
+        }
+        let base = r.fields.iter().find(|f| {
+            (f.name == "base" || f.name.starts_with("base_"))
+                && (i64::from(f.offset) == off || (i64::from(f.offset)..i64::from(f.offset + f.ty.size)).contains(&off))
+        });
+        let Some((f, b)) = base.and_then(|f| Some((f, env.record_of(&f.ty)?))) else { break };
+        off -= i64::from(f.offset);
+        r = b;
+    }
+    out
+}
+
+/// How many arguments the methods of the class `f`'s first parameter
+/// points at take (its type the analysis's, without debug information),
+/// for the calls of them that pass its own parameters on as they came:
+/// `f->write(c)` first in `both(File *f, int c)` lost its `c`. Change 1103.
+pub(crate) fn own_methods(f: &mut Func, ctx: &Ctx, start: u64, summary: &dyn Fn(u64) -> Option<super::passes::Summary>) {
+    if f.proto.is_some()
+        || !matches!(f.conv, Conv::SysV | Conv::Win64 | Conv::Aapcs64)
+        || !f.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(&s.kind, StmtKind::Call { callee: Callee::Ptr(_), .. }))
+    {
+        return;
+    }
+    let Some(class) = ctx
+        .known_ref()
+        .get(&start)
+        .and_then(|k| k.param_types.first().cloned().flatten())
+        .and_then(|t| t.pointee.map(|p| plain(&p.text).to_string()))
+    else {
+        return;
+    };
+    let methods = ctx.slot_methods();
+    for k in 0..256 {
+        let k = k * i64::from(f.full);
+        if let Some(&t) = methods.get(&(class.clone(), k))
+            && t != start
+            && let Some(s) = summary(t)
+            && s.fargs == 0
+            && !s.variadic
+        {
+            let width = |i: usize| match s.param_types.get(i).cloned().flatten() {
+                Some(t) if matches!(t.kind, TKind::Int | TKind::Uint) && t.size == 4 => 4,
+                _ => f.full,
+            };
+            f.own_methods.insert(k, (0..s.args).map(width).collect());
+        }
+    }
+}
+
 /// What a register or stack slot holds.
 #[derive(Clone, Debug, PartialEq)]
 enum Held {
@@ -36,6 +103,9 @@ enum Held {
     Method(String, i64),
     /// Read at this offset from what isn't known: maybe a method too.
     Read(i64),
+    /// A pointer to a function of this type, read from a struct's member
+    /// (`ctx->pk_info->sign_func`).
+    Function(CType),
 }
 
 type State = HashMap<Loc, Held>;
@@ -58,6 +128,24 @@ fn into(ty: CType, off: i64) -> Held {
     let n = i64::from(ty.size);
     let off = if n > 0 { off.rem_euclid(n) } else { off };
     Held::Into(ty, off)
+}
+
+/// A pointer to a function whose type says its parameters, `int (*)(void*,
+/// size_t)`, itself or by a name.
+fn function_type(env: &TypeEnv, ty: &CType) -> Option<CType> {
+    if ty.kind != TKind::Pointer {
+        return None;
+    }
+    let mut ty = ty.clone();
+    for _ in 0..4 {
+        if ty.text.contains("(*)") {
+            break;
+        }
+        ty = env.typedefs.get(ty.text.trim())?.clone();
+    }
+    let i = ty.text.find("(*)(")?;
+    // (`()` says nothing of them.)
+    (!ty.text[i + 4..].trim_start().starts_with(')')).then_some(ty)
 }
 
 /// The record of `ty` that starts at `off`, the outermost.
@@ -100,6 +188,13 @@ fn loaded(env: &TypeEnv, ty: &CType, off: i64, full: u8) -> Option<Held> {
         }
         if off == 0
             && f.ty.size == u32::from(full)
+            && !crate::switches::on("KIRE_MEMBER_CALL_TYPES_OFF")
+            && let Some(t) = function_type(env, &f.ty)
+        {
+            return Some(Held::Function(t));
+        }
+        if off == 0
+            && f.ty.size == u32::from(full)
             && let Some(p) = &f.ty.pointee
         {
             return Some(into((**p).clone(), 0));
@@ -110,6 +205,58 @@ fn loaded(env: &TypeEnv, ty: &CType, off: i64, full: u8) -> Option<Held> {
 }
 
 impl Ctx<'_> {
+    /// The function in slot `k` (a byte offset) of `class`'s vtable: its
+    /// own, or, where it has none (an abstract class, whose vtable the
+    /// program may not hold), one of a class derived from it.
+    pub(crate) fn slot_method(&self, class: &str, k: i64) -> Option<u64> {
+        self.slot_methods().get(&(class.to_string(), k)).copied()
+    }
+
+    fn slot_methods(&self) -> Arc<SlotMethods> {
+        let env = self.types.borrow().clone();
+        let key = Arc::as_ptr(&env) as usize;
+        if let Some((k, m)) = self.slot_methods.borrow().as_ref()
+            && *k == key
+        {
+            return m.clone();
+        }
+        let full = u64::from(self.ptr);
+        let mut vts: Vec<(&u64, &(String, i64))> = env.vtables.iter().collect();
+        vts.sort_unstable();
+        let mut own = SlotMethods::default();
+        let mut derived = SlotMethods::default();
+        for (&vt, (class, off)) in vts {
+            let classes = bases_at(&env, class, *off);
+            // (As in `slot_protos`.)
+            let mut none = 0;
+            for k in 0..512u64 {
+                let at = vt + k * full;
+                if none == 3 || k > 0 && env.vtables.contains_key(&at) {
+                    break;
+                }
+                let Some(b) = (self.read)(at, full as usize).filter(|b| b.len() == full as usize) else { break };
+                let f = super::read_ptr_endian(&b, full, self.is_big_endian());
+                if !(self.is_code)(f) || is_pure(self, f) {
+                    none += 1;
+                    continue;
+                }
+                none = 0;
+                for (i, c) in classes.iter().enumerate() {
+                    let of = if i == 0 && *off == 0 { &mut own } else { &mut derived };
+                    of.entry((c.clone(), (k * full) as i64)).or_insert(f);
+                }
+            }
+        }
+        if !crate::switches::on("KIRE_BASES_METHODS_UNNAMED") {
+            for (k, f) in derived {
+                own.entry(k).or_insert(f);
+            }
+        }
+        let m = Arc::new(own);
+        *self.slot_methods.borrow_mut() = Some((key, m.clone()));
+        m
+    }
+
     /// The prototype of what is in each slot of each class's vtable: the
     /// class's own function, or, for a class that leaves it to others, a
     /// derived one's.
@@ -336,6 +483,20 @@ fn signature(sig: &str) -> Option<(&str, Vec<&str>)> {
     None
 }
 
+/// The prototype a pointer to a function's type gives, where each argument
+/// is a number or an address: how a struct is passed its type doesn't say.
+/// Change 1084, `KIRE_MEMBER_CALL_TYPES_OFF`.
+fn scalar_proto(ctx: &Ctx, env: &TypeEnv, t: &CType) -> Option<Proto> {
+    let parse = |d: &str| super::ctypes::parse_prototype(d, ctx.abi, env).ok().map(|x| x.1);
+    let mut p = super::proto::pointed_proto(t, ctx.ptr, &parse)?;
+    let known = |t: &CType| t.kind != TKind::Aggregate && t.text != "?" && (t.size > 0 || t.is_void());
+    if p.variadic || !known(&p.ret) || !p.params.iter().all(|q| known(&q.ty) && !q.ty.is_void()) {
+        return None;
+    }
+    p.source = "pointer";
+    Some(p)
+}
+
 /// The virtual calls of `f` whose method is known, by slot: only where
 /// every call through a pointer read at that offset is of the same method,
 /// as a call is asked about without its place.
@@ -352,10 +513,14 @@ pub(crate) fn virtual_calls(f: &mut Func, ctx: &Ctx) -> HashMap<i64, Proto> {
         return out;
     }
     let slots = ctx.slot_protos();
-    if slots.is_empty() {
+    let members = !crate::switches::on("KIRE_MEMBER_CALL_TYPES_OFF");
+    if slots.is_empty() && !members {
         return out;
     }
     let env = ctx.types.borrow().clone();
+    if env.records.is_empty() {
+        return out;
+    }
     let full = f.full;
     let eval = |st: &State, e: &Expr| value(&env, st, e, full, 0);
     // What the function is given.
@@ -432,9 +597,20 @@ pub(crate) fn virtual_calls(f: &mut Func, ctx: &Ctx) -> HashMap<i64, Proto> {
     }
     let mut found: HashMap<i64, Option<Proto>> = HashMap::default();
     let mut again: Vec<(usize, usize, Loc, i64)> = Vec::new();
+    let mut through: Vec<(usize, usize, Proto)> = Vec::new();
     for (bi, (b, st)) in f.blocks.iter().zip(ins).enumerate() {
         let mut st = st.unwrap_or_default();
         for (i, s) in b.stmts.iter().enumerate() {
+            // (Through a struct's member, of the type it has: Mbed TLS's
+            // `(*info->sign_func)(ctx, md_alg, hash)` passes nine.)
+            if let StmtKind::Call { callee: Callee::Ptr(e), .. } = &s.kind {
+                let held = if let Expr::Loc(l) = e { st.get(l).cloned() } else { eval(&st, e) };
+                if let Some(Held::Function(t)) = held
+                    && let Some(p) = scalar_proto(ctx, &env, &t)
+                {
+                    through.push((bi, i, p));
+                }
+            }
             let at = match &s.kind {
                 StmtKind::Call { callee, .. } => match callee {
                     Callee::Ptr(Expr::Loc(l)) => match st.get(l) {
@@ -474,6 +650,11 @@ pub(crate) fn virtual_calls(f: &mut Func, ctx: &Ctx) -> HashMap<i64, Proto> {
                     .or_insert(p);
             }
             step(&mut st, &s.kind);
+        }
+    }
+    for (b, i, p) in through {
+        if let StmtKind::Call { hints, .. } = &mut f.blocks[b].stmts[i].kind {
+            hints.through = Some(Arc::new(p));
         }
     }
     out.extend(found.into_iter().filter_map(|(k, p)| Some((k, p?))));

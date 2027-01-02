@@ -1,0 +1,343 @@
+# RISC-V (RV32 / RV64 IMAFD + Zicsr + Zifencei + Zba + Zbb + Zbc) 32-bit
+# instructions, as GNU objdump 2.42 prints them (standard ABI register
+# names and pseudo-instruction aliases). See isa/gen.rs for the format.
+# 16-bit compressed (RVC) instructions live in isa/riscv_c.isa.
+
+width 32
+dispatch 6:0
+pc_bias 0
+levels rv32 rv64
+
+names gpr zero ra sp gp tp t0 t1 t2 s0/fp s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6
+names fpr ft0 ft1 ft2 ft3 ft4 ft5 ft6 ft7 fs0 fs1 fa0 fa1 fa2 fa3 fa4 fa5 fa6 fa7 fs2 fs3 fs4 fs5 fs6 fs7 fs8 fs9 fs10 fs11 ft8 ft9 ft10 ft11
+
+# General and floating-point registers.
+field rd names:gpr
+field rs1 names:gpr
+field rs2 names:gpr
+field frd names:fpr
+field frs1 names:fpr
+field frs2 names:fpr
+field frs3 names:fpr
+# Immediates and offsets.
+field simm sdec
+field uimm hex
+field shamt dec
+field boff branch_byte
+field joff branch_byte
+field csr hex
+field zimm dec
+field pred dec
+field succ dec
+field aq dec
+field rl dec
+field rm dec
+
+# ------------------------------------------------------- LUI / AUIPC
+lui    rd,uimm       | uimm:20 rd:5 0110111 => rd = upper(%uimm)
+auipc  rd,uimm       | uimm:20 rd:5 0010111 => rd = auipc(%uimm)
+
+# ------------------------------------------------------- JAL / JALR
+j      joff          | joff[20] joff[10:1] joff[11] joff[19:12] 00000 1101111 => jump(%joff)
+jal    joff          | joff[20] joff[10:1] joff[11] joff[19:12] 00001 1101111 => call(%joff)
+jal    rd,joff       | joff[20] joff[10:1] joff[11] joff[19:12] rd:5 1101111 => call_link(%rd, %joff)
+
+ret                  | 000000000000 00001 000 00000 1100111 => ret()
+jr     rs1           | 000000000000 rs1:5 000 00000 1100111 => jumpreg(%rs1, 0)
+jr     simm(rs1)     | simm:12 rs1:5 000 00000 1100111 => jumpreg(%rs1, %simm)
+jalr   rs1           | 000000000000 rs1:5 000 00001 1100111 => callreg(%rs1, 0)
+jalr   simm(rs1)     | simm:12 rs1:5 000 00001 1100111 => callreg(%rs1, %simm)
+jalr   rd,rs1        | 000000000000 rs1:5 000 rd:5 1100111 => callreg_link(%rd, %rs1, 0)
+jalr   rd,simm(rs1)  | simm:12 rs1:5 000 rd:5 1100111 => callreg_link(%rd, %rs1, %simm)
+
+# ------------------------------------------------------- BRANCH
+beqz   rs1,boff      | boff[12] boff[10:5] 00000 rs1:5 000 boff[4:1] boff[11] 1100011 => branch(eq(rs1, 0), %boff)
+beq    rs1,rs2,boff  | boff[12] boff[10:5] rs2:5 rs1:5 000 boff[4:1] boff[11] 1100011 => branch(eq(rs1, rs2), %boff)
+bnez   rs1,boff      | boff[12] boff[10:5] 00000 rs1:5 001 boff[4:1] boff[11] 1100011 => branch(ne(rs1, 0), %boff)
+bne    rs1,rs2,boff  | boff[12] boff[10:5] rs2:5 rs1:5 001 boff[4:1] boff[11] 1100011 => branch(ne(rs1, rs2), %boff)
+bltz   rs1,boff      | boff[12] boff[10:5] 00000 rs1:5 100 boff[4:1] boff[11] 1100011 => branch(lt(rs1, 0), %boff)
+bgtz   rs2,boff      | boff[12] boff[10:5] rs2:5 00000 100 boff[4:1] boff[11] 1100011 => branch(gt(rs2, 0), %boff)
+blt    rs1,rs2,boff  | boff[12] boff[10:5] rs2:5 rs1:5 100 boff[4:1] boff[11] 1100011 => branch(lt(rs1, rs2), %boff)
+bgez   rs1,boff      | boff[12] boff[10:5] 00000 rs1:5 101 boff[4:1] boff[11] 1100011 => branch(ge(rs1, 0), %boff)
+blez   rs2,boff      | boff[12] boff[10:5] rs2:5 00000 101 boff[4:1] boff[11] 1100011 => branch(le(rs2, 0), %boff)
+bge    rs1,rs2,boff  | boff[12] boff[10:5] rs2:5 rs1:5 101 boff[4:1] boff[11] 1100011 => branch(ge(rs1, rs2), %boff)
+bltu   rs1,rs2,boff  | boff[12] boff[10:5] rs2:5 rs1:5 110 boff[4:1] boff[11] 1100011 => branch(ltu(rs1, rs2), %boff)
+bgeu   rs1,rs2,boff  | boff[12] boff[10:5] rs2:5 rs1:5 111 boff[4:1] boff[11] 1100011 => branch(geu(rs1, rs2), %boff)
+
+# ------------------------------------------------------- LOAD / STORE
+lb     rd,simm(rs1)  | simm:12 rs1:5 000 rd:5 0000011 => rd = load(rs1 + %simm, 1, 1)
+lh     rd,simm(rs1)  | simm:12 rs1:5 001 rd:5 0000011 => rd = load(rs1 + %simm, 2, 1)
+lw     rd,simm(rs1)  | simm:12 rs1:5 010 rd:5 0000011 => rd = load(rs1 + %simm, 4, 1)
+ld     rd,simm(rs1)  | simm:12 rs1:5 011 rd:5 0000011 @rv64 => rd = load(rs1 + %simm, 8, 1)
+lbu    rd,simm(rs1)  | simm:12 rs1:5 100 rd:5 0000011 => rd = load(rs1 + %simm, 1, 0)
+lhu    rd,simm(rs1)  | simm:12 rs1:5 101 rd:5 0000011 => rd = load(rs1 + %simm, 2, 0)
+lwu    rd,simm(rs1)  | simm:12 rs1:5 110 rd:5 0000011 @rv64 => rd = load(rs1 + %simm, 4, 0)
+
+sb     rs2,simm(rs1) | simm[11:5] rs2:5 rs1:5 000 simm[4:0] 0100011 => store(rs1 + %simm, 1, rs2)
+sh     rs2,simm(rs1) | simm[11:5] rs2:5 rs1:5 001 simm[4:0] 0100011 => store(rs1 + %simm, 2, rs2)
+sw     rs2,simm(rs1) | simm[11:5] rs2:5 rs1:5 010 simm[4:0] 0100011 => store(rs1 + %simm, 4, rs2)
+sd     rs2,simm(rs1) | simm[11:5] rs2:5 rs1:5 011 simm[4:0] 0100011 @rv64 => store(rs1 + %simm, 8, rs2)
+
+# ------------------------------------------------------- OP-IMM (I + Zbb)
+nop                  | 000000000000 00000 000 00000 0010011 => nop()
+li     rd,simm       | simm:12 00000 000 rd:5 0010011 => rd = %simm
+mv     rd,rs1        | 000000000000 rs1:5 000 rd:5 0010011 => rd = rs1
+addi   rd,rs1,simm   | simm:12 rs1:5 000 rd:5 0010011 => rd = rs1 + %simm
+slti   rd,rs1,simm   | simm:12 rs1:5 010 rd:5 0010011 => rd = flag(lt(rs1, %simm))
+seqz   rd,rs1        | 000000000001 rs1:5 011 rd:5 0010011 => rd = flag(eq(rs1, 0))
+sltiu  rd,rs1,simm   | simm:12 rs1:5 011 rd:5 0010011 => rd = flag(ltu(rs1, %simm))
+not    rd,rs1        | 111111111111 rs1:5 100 rd:5 0010011 => rd = ~rs1
+xori   rd,rs1,simm   | simm:12 rs1:5 100 rd:5 0010011 => rd = rs1 ^ %simm
+ori    rd,rs1,simm   | simm:12 rs1:5 110 rd:5 0010011 => rd = rs1 | %simm
+zext.b rd,rs1        | 000011111111 rs1:5 111 rd:5 0010011 => rd = rs1 & 255
+andi   rd,rs1,simm   | simm:12 rs1:5 111 rd:5 0010011 => rd = rs1 & %simm
+slli   rd,rs1,{shamt:x} | 0000000 shamt:5 rs1:5 001 rd:5 0010011 @=rv32 => rd = rs1 << %shamt
+slli   rd,rs1,{shamt:x} | 000000 shamt:6 rs1:5 001 rd:5 0010011 @rv64 => rd = rs1 << %shamt
+srli   rd,rs1,{shamt:x} | 0000000 shamt:5 rs1:5 101 rd:5 0010011 @=rv32 => rd = rs1 >> %shamt
+srli   rd,rs1,{shamt:x} | 000000 shamt:6 rs1:5 101 rd:5 0010011 @rv64 => rd = rs1 >> %shamt
+srai   rd,rs1,{shamt:x} | 0100000 shamt:5 rs1:5 101 rd:5 0010011 @=rv32 => rd = sar(rs1, %shamt)
+srai   rd,rs1,{shamt:x} | 010000 shamt:6 rs1:5 101 rd:5 0010011 @rv64 => rd = sar(rs1, %shamt)
+# Zbb unary / rotate-immediate
+clz    rd,rs1        | 0110000 00000 rs1:5 001 rd:5 0010011 => rd = clz(rs1)
+ctz    rd,rs1        | 0110000 00001 rs1:5 001 rd:5 0010011 => rd = ctz(rs1)
+cpop   rd,rs1        | 0110000 00010 rs1:5 001 rd:5 0010011 => rd = cpop(rs1)
+sext.b rd,rs1        | 0110000 00100 rs1:5 001 rd:5 0010011 => rd = sext(rs1, 1)
+sext.h rd,rs1        | 0110000 00101 rs1:5 001 rd:5 0010011 => rd = sext(rs1, 2)
+orc.b  rd,rs1        | 0010100 00111 rs1:5 101 rd:5 0010011 => rd = orc_b(rs1)
+rev8   rd,rs1        | 0110100 11000 rs1:5 101 rd:5 0010011 @=rv32 => rd = bswap(rs1)
+rev8   rd,rs1        | 0110101 11000 rs1:5 101 rd:5 0010011 @rv64 => rd = bswap(rs1)
+rori   rd,rs1,{shamt:x} | 0110000 shamt:5 rs1:5 101 rd:5 0010011 @=rv32 => rd = ror(rs1, %shamt)
+rori   rd,rs1,{shamt:x} | 011000 shamt:6 rs1:5 101 rd:5 0010011 @rv64 => rd = ror(rs1, %shamt)
+# Zbs immediate (single-bit manipulation)
+bseti  rd,rs1,{shamt:x} | 0010100 shamt:5 rs1:5 001 rd:5 0010011 @=rv32 => rd = rs1 | (1 << %shamt)
+bseti  rd,rs1,{shamt:x} | 001010 shamt:6 rs1:5 001 rd:5 0010011 @rv64 => rd = rs1 | (1 << %shamt)
+bclri  rd,rs1,{shamt:x} | 0100100 shamt:5 rs1:5 001 rd:5 0010011 @=rv32 => rd = rs1 & ~(1 << %shamt)
+bclri  rd,rs1,{shamt:x} | 010010 shamt:6 rs1:5 001 rd:5 0010011 @rv64 => rd = rs1 & ~(1 << %shamt)
+bexti  rd,rs1,{shamt:x} | 0100100 shamt:5 rs1:5 101 rd:5 0010011 @=rv32 => rd = (rs1 >> %shamt) & 1
+bexti  rd,rs1,{shamt:x} | 010010 shamt:6 rs1:5 101 rd:5 0010011 @rv64 => rd = (rs1 >> %shamt) & 1
+binvi  rd,rs1,{shamt:x} | 0110100 shamt:5 rs1:5 001 rd:5 0010011 @=rv32 => rd = rs1 ^ (1 << %shamt)
+binvi  rd,rs1,{shamt:x} | 011010 shamt:6 rs1:5 001 rd:5 0010011 @rv64 => rd = rs1 ^ (1 << %shamt)
+
+# ------------------------------------------------------- OP-IMM-32 (RV64I + Zba/Zbb)
+sext.w rd,rs1        | 000000000000 rs1:5 000 rd:5 0011011 @rv64 => rd = sext(rs1, 4)
+addiw  rd,rs1,simm   | simm:12 rs1:5 000 rd:5 0011011 @rv64 => rd = addw(rs1, %simm)
+slliw  rd,rs1,{shamt:x} | 0000000 shamt:5 rs1:5 001 rd:5 0011011 @rv64 => rd = sllw(rs1, %shamt)
+slli.uw rd,rs1,{shamt:x} | 000010 shamt:6 rs1:5 001 rd:5 0011011 @rv64 => rd = zext32(rs1) << %shamt
+clzw   rd,rs1        | 0110000 00000 rs1:5 001 rd:5 0011011 @rv64 => rd = clzw(rs1)
+ctzw   rd,rs1        | 0110000 00001 rs1:5 001 rd:5 0011011 @rv64 => rd = ctzw(rs1)
+cpopw  rd,rs1        | 0110000 00010 rs1:5 001 rd:5 0011011 @rv64 => rd = cpopw(rs1)
+srliw  rd,rs1,{shamt:x} | 0000000 shamt:5 rs1:5 101 rd:5 0011011 @rv64 => rd = srlw(rs1, %shamt)
+sraiw  rd,rs1,{shamt:x} | 0100000 shamt:5 rs1:5 101 rd:5 0011011 @rv64 => rd = sraw(rs1, %shamt)
+roriw  rd,rs1,{shamt:x} | 0110000 shamt:5 rs1:5 101 rd:5 0011011 @rv64 => rd = rorw(rs1, %shamt)
+
+# ------------------------------------------------------- OP (I + M + Zba + Zbb)
+add    rd,rs1,rs2    | 0000000 rs2:5 rs1:5 000 rd:5 0110011 => rd = rs1 + rs2
+neg    rd,rs2        | 0100000 rs2:5 00000 000 rd:5 0110011 => rd = -rs2
+sub    rd,rs1,rs2    | 0100000 rs2:5 rs1:5 000 rd:5 0110011 => rd = rs1 - rs2
+sll    rd,rs1,rs2    | 0000000 rs2:5 rs1:5 001 rd:5 0110011 => rd = rs1 << rs2
+sltz   rd,rs1        | 0000000 00000 rs1:5 010 rd:5 0110011 => rd = flag(lt(rs1, 0))
+sgtz   rd,rs2        | 0000000 rs2:5 00000 010 rd:5 0110011 => rd = flag(gt(rs2, 0))
+slt    rd,rs1,rs2    | 0000000 rs2:5 rs1:5 010 rd:5 0110011 => rd = flag(lt(rs1, rs2))
+snez   rd,rs2        | 0000000 rs2:5 00000 011 rd:5 0110011 => rd = flag(ne(rs2, 0))
+sltu   rd,rs1,rs2    | 0000000 rs2:5 rs1:5 011 rd:5 0110011 => rd = flag(ltu(rs1, rs2))
+xor    rd,rs1,rs2    | 0000000 rs2:5 rs1:5 100 rd:5 0110011 => rd = rs1 ^ rs2
+srl    rd,rs1,rs2    | 0000000 rs2:5 rs1:5 101 rd:5 0110011 => rd = rs1 >> rs2
+sra    rd,rs1,rs2    | 0100000 rs2:5 rs1:5 101 rd:5 0110011 => rd = sar(rs1, rs2)
+or     rd,rs1,rs2    | 0000000 rs2:5 rs1:5 110 rd:5 0110011 => rd = rs1 | rs2
+and    rd,rs1,rs2    | 0000000 rs2:5 rs1:5 111 rd:5 0110011 => rd = rs1 & rs2
+# M extension
+mul    rd,rs1,rs2    | 0000001 rs2:5 rs1:5 000 rd:5 0110011 => rd = rs1 * rs2
+mulh   rd,rs1,rs2    | 0000001 rs2:5 rs1:5 001 rd:5 0110011 => rd = mulhs(rs1, rs2)
+mulhsu rd,rs1,rs2    | 0000001 rs2:5 rs1:5 010 rd:5 0110011 => rd = mulhsu(rs1, rs2)
+mulhu  rd,rs1,rs2    | 0000001 rs2:5 rs1:5 011 rd:5 0110011 => rd = mulhu(rs1, rs2)
+div    rd,rs1,rs2    | 0000001 rs2:5 rs1:5 100 rd:5 0110011 => rd = sdiv(rs1, rs2)
+divu   rd,rs1,rs2    | 0000001 rs2:5 rs1:5 101 rd:5 0110011 => rd = udiv(rs1, rs2)
+rem    rd,rs1,rs2    | 0000001 rs2:5 rs1:5 110 rd:5 0110011 => rd = srem(rs1, rs2)
+remu   rd,rs1,rs2    | 0000001 rs2:5 rs1:5 111 rd:5 0110011 => rd = urem(rs1, rs2)
+# Zba / Zbb
+sh1add rd,rs1,rs2    | 0010000 rs2:5 rs1:5 010 rd:5 0110011 => rd = (rs1 << 1) + rs2
+sh2add rd,rs1,rs2    | 0010000 rs2:5 rs1:5 100 rd:5 0110011 => rd = (rs1 << 2) + rs2
+sh3add rd,rs1,rs2    | 0010000 rs2:5 rs1:5 110 rd:5 0110011 => rd = (rs1 << 3) + rs2
+xnor   rd,rs1,rs2    | 0100000 rs2:5 rs1:5 100 rd:5 0110011 => rd = ~(rs1 ^ rs2)
+orn    rd,rs1,rs2    | 0100000 rs2:5 rs1:5 110 rd:5 0110011 => rd = rs1 | ~rs2
+andn   rd,rs1,rs2    | 0100000 rs2:5 rs1:5 111 rd:5 0110011 => rd = rs1 & ~rs2
+min    rd,rs1,rs2    | 0000101 rs2:5 rs1:5 100 rd:5 0110011 => rd = smin(rs1, rs2)
+minu   rd,rs1,rs2    | 0000101 rs2:5 rs1:5 101 rd:5 0110011 => rd = umin(rs1, rs2)
+max    rd,rs1,rs2    | 0000101 rs2:5 rs1:5 110 rd:5 0110011 => rd = smax(rs1, rs2)
+maxu   rd,rs1,rs2    | 0000101 rs2:5 rs1:5 111 rd:5 0110011 => rd = umax(rs1, rs2)
+rol    rd,rs1,rs2    | 0110000 rs2:5 rs1:5 001 rd:5 0110011 => rd = rol(rs1, rs2)
+ror    rd,rs1,rs2    | 0110000 rs2:5 rs1:5 101 rd:5 0110011 => rd = ror(rs1, rs2)
+zext.h rd,rs1        | 0000100 00000 rs1:5 100 rd:5 0110011 @=rv32 => rd = rs1 & 0xffff
+# Zbc (carry-less multiplication)
+clmul  rd,rs1,rs2    | 0000101 rs2:5 rs1:5 001 rd:5 0110011 => rd = clmul(rs1, rs2)
+clmulr rd,rs1,rs2    | 0000101 rs2:5 rs1:5 010 rd:5 0110011 => rd = clmulr(rs1, rs2)
+clmulh rd,rs1,rs2    | 0000101 rs2:5 rs1:5 011 rd:5 0110011 => rd = clmulh(rs1, rs2)
+# Zbs register (single-bit manipulation)
+bset   rd,rs1,rs2    | 0010100 rs2:5 rs1:5 001 rd:5 0110011 => rd = rs1 | (1 << rs2)
+bclr   rd,rs1,rs2    | 0100100 rs2:5 rs1:5 001 rd:5 0110011 => rd = rs1 & ~(1 << rs2)
+bext   rd,rs1,rs2    | 0100100 rs2:5 rs1:5 101 rd:5 0110011 => rd = (rs1 >> rs2) & 1
+binv   rd,rs1,rs2    | 0110100 rs2:5 rs1:5 001 rd:5 0110011 => rd = rs1 ^ (1 << rs2)
+# Zbkb (pack / packh)
+pack   rd,rs1,rs2    | 0000100 rs2:5 rs1:5 100 rd:5 0110011 @=rv32 => rd = (rs1 & 0xffff) | (rs2 << 16)
+pack   rd,rs1,rs2    | 0000100 rs2:5 rs1:5 100 rd:5 0110011 @rv64 => rd = zext32(rs1) | (rs2 << 32)
+packh  rd,rs1,rs2    | 0000100 rs2:5 rs1:5 111 rd:5 0110011 => rd = (rs1 & 0xff) | ((rs2 & 0xff) << 8)
+
+# ------------------------------------------------------- OP-32 (RV64I + M + Zba + Zbb)
+addw   rd,rs1,rs2    | 0000000 rs2:5 rs1:5 000 rd:5 0111011 @rv64 => rd = addw(rs1, rs2)
+negw   rd,rs2        | 0100000 rs2:5 00000 000 rd:5 0111011 @rv64 => rd = subw(0, rs2)
+subw   rd,rs1,rs2    | 0100000 rs2:5 rs1:5 000 rd:5 0111011 @rv64 => rd = subw(rs1, rs2)
+sllw   rd,rs1,rs2    | 0000000 rs2:5 rs1:5 001 rd:5 0111011 @rv64 => rd = sllw(rs1, rs2)
+srlw   rd,rs1,rs2    | 0000000 rs2:5 rs1:5 101 rd:5 0111011 @rv64 => rd = srlw(rs1, rs2)
+sraw   rd,rs1,rs2    | 0100000 rs2:5 rs1:5 101 rd:5 0111011 @rv64 => rd = sraw(rs1, rs2)
+mulw   rd,rs1,rs2    | 0000001 rs2:5 rs1:5 000 rd:5 0111011 @rv64 => rd = mulw(rs1, rs2)
+divw   rd,rs1,rs2    | 0000001 rs2:5 rs1:5 100 rd:5 0111011 @rv64 => rd = sdivw(rs1, rs2)
+divuw  rd,rs1,rs2    | 0000001 rs2:5 rs1:5 101 rd:5 0111011 @rv64 => rd = udivw(rs1, rs2)
+remw   rd,rs1,rs2    | 0000001 rs2:5 rs1:5 110 rd:5 0111011 @rv64 => rd = sremw(rs1, rs2)
+remuw  rd,rs1,rs2    | 0000001 rs2:5 rs1:5 111 rd:5 0111011 @rv64 => rd = uremw(rs1, rs2)
+zext.w rd,rs1        | 0000100 00000 rs1:5 000 rd:5 0111011 @rv64 => rd = zext32(rs1)
+add.uw rd,rs1,rs2    | 0000100 rs2:5 rs1:5 000 rd:5 0111011 @rv64 => rd = zext32(rs1) + rs2
+zext.h rd,rs1        | 0000100 00000 rs1:5 100 rd:5 0111011 @rv64 => rd = rs1 & 0xffff
+packw  rd,rs1,rs2    | 0000100 rs2:5 rs1:5 100 rd:5 0111011 @rv64 => rd = sext((rs1 & 0xffff) | (rs2 << 16), 4)
+sh1add.uw rd,rs1,rs2 | 0010000 rs2:5 rs1:5 010 rd:5 0111011 @rv64 => rd = (zext32(rs1) << 1) + rs2
+sh2add.uw rd,rs1,rs2 | 0010000 rs2:5 rs1:5 100 rd:5 0111011 @rv64 => rd = (zext32(rs1) << 2) + rs2
+sh3add.uw rd,rs1,rs2 | 0010000 rs2:5 rs1:5 110 rd:5 0111011 @rv64 => rd = (zext32(rs1) << 3) + rs2
+rolw   rd,rs1,rs2    | 0110000 rs2:5 rs1:5 001 rd:5 0111011 @rv64 => rd = rolw(rs1, rs2)
+rorw   rd,rs1,rs2    | 0110000 rs2:5 rs1:5 101 rd:5 0111011 @rv64 => rd = rorw(rs1, rs2)
+
+# ------------------------------------------------------- MISC-MEM (FENCE)
+pause                | 0000 0001 0000 00000 000 00000 0001111 => nop()
+fence.tso            | 1000 0011 0011 00000 000 00000 0001111 => nop()
+fence                | 0000 1111 1111 00000 000 00000 0001111 => nop()
+fence  {fence(pred,succ)} | 0000 pred:4 succ:4 00000 000 00000 0001111 => nop()
+fence.i              | 000000000000 00000 001 00000 0001111 => nop()
+
+# ------------------------------------------------------- SYSTEM + Zicsr
+ecall                | 000000000000 00000 000 00000 1110011 => syscall()
+ebreak               | 000000000001 00000 000 00000 1110011 => stop()
+sret                 | 0001000 00010 00000 000 00000 1110011 => ret()
+mret                 | 0011000 00010 00000 000 00000 1110011 => ret()
+wfi                  | 0001000 00101 00000 000 00000 1110011 => nop()
+sfence.vma           | 0001001 00000 00000 000 00000 1110011 => nop()
+sfence.vma rs1       | 0001001 00000 rs1:5 000 00000 1110011 => nop()
+sfence.vma rs1,rs2   | 0001001 rs2:5 rs1:5 000 00000 1110011 => nop()
+
+csrr   rd,{csr(csr)}      | csr:12 00000 010 rd:5 1110011 => rd = csrr(%csr)
+csrw   {csr(csr)},rs1     | csr:12 rs1:5 001 00000 1110011 => csrw(%csr, rs1)
+csrs   {csr(csr)},rs1     | csr:12 rs1:5 010 00000 1110011 => csrw(%csr, csrr(%csr) | rs1)
+csrc   {csr(csr)},rs1     | csr:12 rs1:5 011 00000 1110011 => csrw(%csr, csrr(%csr) & ~rs1)
+csrwi  {csr(csr)},zimm    | csr:12 zimm:5 101 00000 1110011 => csrw(%csr, %zimm)
+csrsi  {csr(csr)},zimm    | csr:12 zimm:5 110 00000 1110011 => csrw(%csr, csrr(%csr) | %zimm)
+csrci  {csr(csr)},zimm    | csr:12 zimm:5 111 00000 1110011 => csrw(%csr, csrr(%csr) & ~%zimm)
+csrrw  rd,{csr(csr)},rs1  | csr:12 rs1:5 001 rd:5 1110011 => let old = csrr(%csr); csrw(%csr, rs1); rd = old
+csrrs  rd,{csr(csr)},rs1  | csr:12 rs1:5 010 rd:5 1110011 => let old = csrr(%csr); csrw(%csr, old | rs1); rd = old
+csrrc  rd,{csr(csr)},rs1  | csr:12 rs1:5 011 rd:5 1110011 => let old = csrr(%csr); csrw(%csr, old & ~rs1); rd = old
+csrrwi rd,{csr(csr)},zimm | csr:12 zimm:5 101 rd:5 1110011 => let old = csrr(%csr); csrw(%csr, %zimm); rd = old
+csrrsi rd,{csr(csr)},zimm | csr:12 zimm:5 110 rd:5 1110011 => let old = csrr(%csr); csrw(%csr, old | %zimm); rd = old
+csrrci rd,{csr(csr)},zimm | csr:12 zimm:5 111 rd:5 1110011 => let old = csrr(%csr); csrw(%csr, old & ~%zimm); rd = old
+
+# ------------------------------------------------------- A extension (Atomics)
+lr.w{aqrl(aq,rl)}      rd,(rs1)      | 00010 aq:1 rl:1 00000 rs1:5 010 rd:5 0101111 => rd = load(rs1, 4, 1)
+sc.w{aqrl(aq,rl)}      rd,rs2,(rs1)  | 00011 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => store(rs1, 4, rs2); rd = 0
+amoswap.w{aqrl(aq,rl)} rd,rs2,(rs1)  | 00001 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, rs2); rd = old
+amoadd.w{aqrl(aq,rl)}  rd,rs2,(rs1)  | 00000 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, old + rs2); rd = old
+amoxor.w{aqrl(aq,rl)}  rd,rs2,(rs1)  | 00100 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, old ^ rs2); rd = old
+amoand.w{aqrl(aq,rl)}  rd,rs2,(rs1)  | 01100 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, old & rs2); rd = old
+amoor.w{aqrl(aq,rl)}   rd,rs2,(rs1)  | 01000 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, old | rs2); rd = old
+amomin.w{aqrl(aq,rl)}  rd,rs2,(rs1)  | 10000 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, smin(old, rs2)); rd = old
+amomax.w{aqrl(aq,rl)}  rd,rs2,(rs1)  | 10100 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, smax(old, rs2)); rd = old
+amominu.w{aqrl(aq,rl)} rd,rs2,(rs1)  | 11000 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, umin(old, rs2)); rd = old
+amomaxu.w{aqrl(aq,rl)} rd,rs2,(rs1)  | 11100 aq:1 rl:1 rs2:5 rs1:5 010 rd:5 0101111 => let old = load(rs1, 4, 1); store(rs1, 4, umax(old, rs2)); rd = old
+
+lr.d{aqrl(aq,rl)}      rd,(rs1)      | 00010 aq:1 rl:1 00000 rs1:5 011 rd:5 0101111 @rv64 => rd = load(rs1, 8, 1)
+sc.d{aqrl(aq,rl)}      rd,rs2,(rs1)  | 00011 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => store(rs1, 8, rs2); rd = 0
+amoswap.d{aqrl(aq,rl)} rd,rs2,(rs1)  | 00001 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, rs2); rd = old
+amoadd.d{aqrl(aq,rl)}  rd,rs2,(rs1)  | 00000 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, old + rs2); rd = old
+amoxor.d{aqrl(aq,rl)}  rd,rs2,(rs1)  | 00100 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, old ^ rs2); rd = old
+amoand.d{aqrl(aq,rl)}  rd,rs2,(rs1)  | 01100 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, old & rs2); rd = old
+amoor.d{aqrl(aq,rl)}   rd,rs2,(rs1)  | 01000 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, old | rs2); rd = old
+amomin.d{aqrl(aq,rl)}  rd,rs2,(rs1)  | 10000 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, smin(old, rs2)); rd = old
+amomax.d{aqrl(aq,rl)}  rd,rs2,(rs1)  | 10100 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, smax(old, rs2)); rd = old
+amominu.d{aqrl(aq,rl)} rd,rs2,(rs1)  | 11000 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, umin(old, rs2)); rd = old
+amomaxu.d{aqrl(aq,rl)} rd,rs2,(rs1)  | 11100 aq:1 rl:1 rs2:5 rs1:5 011 rd:5 0101111 @rv64 => let old = load(rs1, 8, 1); store(rs1, 8, umax(old, rs2)); rd = old
+
+# ------------------------------------------------------- F / D extensions (FP)
+flw    frd,simm(rs1)  | simm:12 rs1:5 010 frd:5 0000111 => setf(4, %frd, loadf(rs1 + %simm, 4))
+fld    frd,simm(rs1)  | simm:12 rs1:5 011 frd:5 0000111 => setf(8, %frd, loadf(rs1 + %simm, 8))
+fsw    frs2,simm(rs1) | simm[11:5] frs2:5 rs1:5 010 simm[4:0] 0100111 => storef(rs1 + %simm, 4, getf(4, %frs2))
+fsd    frs2,simm(rs1) | simm[11:5] frs2:5 rs1:5 011 simm[4:0] 0100111 => storef(rs1 + %simm, 8, getf(8, %frs2))
+
+fmadd.s  frd,frs1,frs2,frs3{rm(rm)} | frs3:5 00 frs2:5 frs1:5 rm:3 frd:5 1000011 ?rm != 5 && rm != 6 => setf(4, %frd, fadd(4, fmul(4, getf(4, %frs1), getf(4, %frs2)), getf(4, %frs3)))
+fmadd.d  frd,frs1,frs2,frs3{rm(rm)} | frs3:5 01 frs2:5 frs1:5 rm:3 frd:5 1000011 ?rm != 5 && rm != 6 => setf(8, %frd, fadd(8, fmul(8, getf(8, %frs1), getf(8, %frs2)), getf(8, %frs3)))
+fmsub.s  frd,frs1,frs2,frs3{rm(rm)} | frs3:5 00 frs2:5 frs1:5 rm:3 frd:5 1000111 ?rm != 5 && rm != 6 => setf(4, %frd, fsub(4, fmul(4, getf(4, %frs1), getf(4, %frs2)), getf(4, %frs3)))
+fmsub.d  frd,frs1,frs2,frs3{rm(rm)} | frs3:5 01 frs2:5 frs1:5 rm:3 frd:5 1000111 ?rm != 5 && rm != 6 => setf(8, %frd, fsub(8, fmul(8, getf(8, %frs1), getf(8, %frs2)), getf(8, %frs3)))
+fnmsub.s frd,frs1,frs2,frs3{rm(rm)} | frs3:5 00 frs2:5 frs1:5 rm:3 frd:5 1001011 ?rm != 5 && rm != 6 => setf(4, %frd, fsub(4, getf(4, %frs3), fmul(4, getf(4, %frs1), getf(4, %frs2))))
+fnmsub.d frd,frs1,frs2,frs3{rm(rm)} | frs3:5 01 frs2:5 frs1:5 rm:3 frd:5 1001011 ?rm != 5 && rm != 6 => setf(8, %frd, fsub(8, getf(8, %frs3), fmul(8, getf(8, %frs1), getf(8, %frs2))))
+fnmadd.s frd,frs1,frs2,frs3{rm(rm)} | frs3:5 00 frs2:5 frs1:5 rm:3 frd:5 1001111 ?rm != 5 && rm != 6 => setf(4, %frd, fneg(4, fadd(4, fmul(4, getf(4, %frs1), getf(4, %frs2)), getf(4, %frs3))))
+fnmadd.d frd,frs1,frs2,frs3{rm(rm)} | frs3:5 01 frs2:5 frs1:5 rm:3 frd:5 1001111 ?rm != 5 && rm != 6 => setf(8, %frd, fneg(8, fadd(8, fmul(8, getf(8, %frs1), getf(8, %frs2)), getf(8, %frs3))))
+
+fadd.s   frd,frs1,frs2{rm(rm)} | 0000000 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, fadd(4, getf(4, %frs1), getf(4, %frs2)))
+fadd.d   frd,frs1,frs2{rm(rm)} | 0000001 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, fadd(8, getf(8, %frs1), getf(8, %frs2)))
+fsub.s   frd,frs1,frs2{rm(rm)} | 0000100 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, fsub(4, getf(4, %frs1), getf(4, %frs2)))
+fsub.d   frd,frs1,frs2{rm(rm)} | 0000101 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, fsub(8, getf(8, %frs1), getf(8, %frs2)))
+fmul.s   frd,frs1,frs2{rm(rm)} | 0001000 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, fmul(4, getf(4, %frs1), getf(4, %frs2)))
+fmul.d   frd,frs1,frs2{rm(rm)} | 0001001 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, fmul(8, getf(8, %frs1), getf(8, %frs2)))
+fdiv.s   frd,frs1,frs2{rm(rm)} | 0001100 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, fdiv(4, getf(4, %frs1), getf(4, %frs2)))
+fdiv.d   frd,frs1,frs2{rm(rm)} | 0001101 frs2:5 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, fdiv(8, getf(8, %frs1), getf(8, %frs2)))
+fsqrt.s  frd,frs1{rm(rm)}      | 0101100 00000 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, fsqrt(4, getf(4, %frs1)))
+fsqrt.d  frd,frs1{rm(rm)}      | 0101101 00000 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, fsqrt(8, getf(8, %frs1)))
+
+fmv.s    frd,frs1              | 0010000 frs2:5 frs1:5 000 frd:5 1010011 ?frs1 == frs2 => setf(4, %frd, getf(4, %frs1))
+fsgnj.s  frd,frs1,frs2         | 0010000 frs2:5 frs1:5 000 frd:5 1010011 => setf(4, %frd, fsgnj(4, getf(4, %frs1), getf(4, %frs2), 0))
+fneg.s   frd,frs1              | 0010000 frs2:5 frs1:5 001 frd:5 1010011 ?frs1 == frs2 => setf(4, %frd, fneg(4, getf(4, %frs1)))
+fsgnjn.s frd,frs1,frs2         | 0010000 frs2:5 frs1:5 001 frd:5 1010011 => setf(4, %frd, fsgnj(4, getf(4, %frs1), getf(4, %frs2), 1))
+fabs.s   frd,frs1              | 0010000 frs2:5 frs1:5 010 frd:5 1010011 ?frs1 == frs2 => setf(4, %frd, fabs(4, getf(4, %frs1)))
+fsgnjx.s frd,frs1,frs2         | 0010000 frs2:5 frs1:5 010 frd:5 1010011 => setf(4, %frd, fsgnj(4, getf(4, %frs1), getf(4, %frs2), 2))
+fmv.d    frd,frs1              | 0010001 frs2:5 frs1:5 000 frd:5 1010011 ?frs1 == frs2 => setf(8, %frd, getf(8, %frs1))
+fsgnj.d  frd,frs1,frs2         | 0010001 frs2:5 frs1:5 000 frd:5 1010011 => setf(8, %frd, fsgnj(8, getf(8, %frs1), getf(8, %frs2), 0))
+fneg.d   frd,frs1              | 0010001 frs2:5 frs1:5 001 frd:5 1010011 ?frs1 == frs2 => setf(8, %frd, fneg(8, getf(8, %frs1)))
+fsgnjn.d frd,frs1,frs2         | 0010001 frs2:5 frs1:5 001 frd:5 1010011 => setf(8, %frd, fsgnj(8, getf(8, %frs1), getf(8, %frs2), 1))
+fabs.d   frd,frs1              | 0010001 frs2:5 frs1:5 010 frd:5 1010011 ?frs1 == frs2 => setf(8, %frd, fabs(8, getf(8, %frs1)))
+fsgnjx.d frd,frs1,frs2         | 0010001 frs2:5 frs1:5 010 frd:5 1010011 => setf(8, %frd, fsgnj(8, getf(8, %frs1), getf(8, %frs2), 2))
+
+fmin.s   frd,frs1,frs2         | 0010100 frs2:5 frs1:5 000 frd:5 1010011 => setf(4, %frd, fmin(4, getf(4, %frs1), getf(4, %frs2)))
+fmax.s   frd,frs1,frs2         | 0010100 frs2:5 frs1:5 001 frd:5 1010011 => setf(4, %frd, fmax(4, getf(4, %frs1), getf(4, %frs2)))
+fmin.d   frd,frs1,frs2         | 0010101 frs2:5 frs1:5 000 frd:5 1010011 => setf(8, %frd, fmin(8, getf(8, %frs1), getf(8, %frs2)))
+fmax.d   frd,frs1,frs2         | 0010101 frs2:5 frs1:5 001 frd:5 1010011 => setf(8, %frd, fmax(8, getf(8, %frs1), getf(8, %frs2)))
+
+fcvt.s.d frd,frs1{rm(rm)}      | 0100000 00001 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, fconv(8, 4, getf(8, %frs1)))
+fcvt.d.s frd,frs1              | 0100001 00000 frs1:5 000 frd:5 1010011 => setf(8, %frd, fconv(4, 8, getf(4, %frs1)))
+fcvt.d.s frd,frs1{rm(rm)}      | 0100001 00000 frs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, fconv(4, 8, getf(4, %frs1)))
+
+feq.s    rd,frs1,frs2          | 1010000 frs2:5 frs1:5 010 rd:5 1010011 => rd = fcmp(0, 4, getf(4, %frs1), getf(4, %frs2))
+flt.s    rd,frs1,frs2          | 1010000 frs2:5 frs1:5 001 rd:5 1010011 => rd = fcmp(1, 4, getf(4, %frs1), getf(4, %frs2))
+fle.s    rd,frs1,frs2          | 1010000 frs2:5 frs1:5 000 rd:5 1010011 => rd = fcmp(2, 4, getf(4, %frs1), getf(4, %frs2))
+feq.d    rd,frs1,frs2          | 1010001 frs2:5 frs1:5 010 rd:5 1010011 => rd = fcmp(0, 8, getf(8, %frs1), getf(8, %frs2))
+flt.d    rd,frs1,frs2          | 1010001 frs2:5 frs1:5 001 rd:5 1010011 => rd = fcmp(1, 8, getf(8, %frs1), getf(8, %frs2))
+fle.d    rd,frs1,frs2          | 1010001 frs2:5 frs1:5 000 rd:5 1010011 => rd = fcmp(2, 8, getf(8, %frs1), getf(8, %frs2))
+
+fcvt.w.s  rd,frs1{rm(rm)}      | 1100000 00000 frs1:5 rm:3 rd:5 1010011 ?rm != 5 && rm != 6 => rd = ftoi(4, 4, 1, %rm, getf(4, %frs1))
+fcvt.wu.s rd,frs1{rm(rm)}      | 1100000 00001 frs1:5 rm:3 rd:5 1010011 ?rm != 5 && rm != 6 => rd = ftoi(4, 4, 0, %rm, getf(4, %frs1))
+fcvt.l.s  rd,frs1{rm(rm)}      | 1100000 00010 frs1:5 rm:3 rd:5 1010011 @rv64 ?rm != 5 && rm != 6 => rd = ftoi(4, 8, 1, %rm, getf(4, %frs1))
+fcvt.lu.s rd,frs1{rm(rm)}      | 1100000 00011 frs1:5 rm:3 rd:5 1010011 @rv64 ?rm != 5 && rm != 6 => rd = ftoi(4, 8, 0, %rm, getf(4, %frs1))
+fcvt.w.d  rd,frs1{rm(rm)}      | 1100001 00000 frs1:5 rm:3 rd:5 1010011 ?rm != 5 && rm != 6 => rd = ftoi(8, 4, 1, %rm, getf(8, %frs1))
+fcvt.wu.d rd,frs1{rm(rm)}      | 1100001 00001 frs1:5 rm:3 rd:5 1010011 ?rm != 5 && rm != 6 => rd = ftoi(8, 4, 0, %rm, getf(8, %frs1))
+fcvt.l.d  rd,frs1{rm(rm)}      | 1100001 00010 frs1:5 rm:3 rd:5 1010011 @rv64 ?rm != 5 && rm != 6 => rd = ftoi(8, 8, 1, %rm, getf(8, %frs1))
+fcvt.lu.d rd,frs1{rm(rm)}      | 1100001 00011 frs1:5 rm:3 rd:5 1010011 @rv64 ?rm != 5 && rm != 6 => rd = ftoi(8, 8, 0, %rm, getf(8, %frs1))
+
+fcvt.s.w  frd,rs1{rm(rm)}      | 1101000 00000 rs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, itof(4, 4, 1, rs1))
+fcvt.s.wu frd,rs1{rm(rm)}      | 1101000 00001 rs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(4, %frd, itof(4, 4, 0, rs1))
+fcvt.s.l  frd,rs1{rm(rm)}      | 1101000 00010 rs1:5 rm:3 frd:5 1010011 @rv64 ?rm != 5 && rm != 6 => setf(4, %frd, itof(8, 4, 1, rs1))
+fcvt.s.lu frd,rs1{rm(rm)}      | 1101000 00011 rs1:5 rm:3 frd:5 1010011 @rv64 ?rm != 5 && rm != 6 => setf(4, %frd, itof(8, 4, 0, rs1))
+fcvt.d.w  frd,rs1              | 1101001 00000 rs1:5 000 frd:5 1010011 => setf(8, %frd, itof(4, 8, 1, rs1))
+fcvt.d.w  frd,rs1{rm(rm)}      | 1101001 00000 rs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, itof(4, 8, 1, rs1))
+fcvt.d.wu frd,rs1              | 1101001 00001 rs1:5 000 frd:5 1010011 => setf(8, %frd, itof(4, 8, 0, rs1))
+fcvt.d.wu frd,rs1{rm(rm)}      | 1101001 00001 rs1:5 rm:3 frd:5 1010011 ?rm != 5 && rm != 6 => setf(8, %frd, itof(4, 8, 0, rs1))
+fcvt.d.l  frd,rs1{rm(rm)}      | 1101001 00010 rs1:5 rm:3 frd:5 1010011 @rv64 ?rm != 5 && rm != 6 => setf(8, %frd, itof(8, 8, 1, rs1))
+fcvt.d.lu frd,rs1{rm(rm)}      | 1101001 00011 rs1:5 rm:3 frd:5 1010011 @rv64 ?rm != 5 && rm != 6 => setf(8, %frd, itof(8, 8, 0, rs1))
+
+fmv.x.w   rd,frs1              | 1110000 00000 frs1:5 000 rd:5 1010011 => rd = fbits(4, %frs1)
+fclass.s  rd,frs1              | 1110000 00000 frs1:5 001 rd:5 1010011 => rd = fclass(4, getf(4, %frs1))
+fmv.x.d   rd,frs1              | 1110001 00000 frs1:5 000 rd:5 1010011 @rv64 => rd = fbits(8, %frs1)
+fclass.d  rd,frs1              | 1110001 00000 frs1:5 001 rd:5 1010011 => rd = fclass(8, getf(8, %frs1))
+fmv.w.x   frd,rs1              | 1111000 00000 rs1:5 000 frd:5 1010011 => setf(4, %frd, fromint(4, rs1))
+fmv.d.x   frd,rs1              | 1111001 00000 rs1:5 000 frd:5 1010011 @rv64 => setf(8, %frd, fromint(8, rs1))

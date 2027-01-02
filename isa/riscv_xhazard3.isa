@@ -1,0 +1,22 @@
+# Raspberry Pi RP2350 Hazard3 vendor custom extension (`Xh3bextm`).
+# Gated by `RiscvExts::xh3bextm` (detected from `.riscv.attributes` /
+# `PT_RISCV_ATTRIBUTES` or enabled via `-M xh3` / `-M xh3bextm`).
+# See isa/gen.rs for the format.
+
+width 32
+dispatch 6:0
+pc_bias 0
+module xh3_generated
+levels rv32 rv64
+
+names gpr zero ra sp gp tp t0 t1 t2 s0/fp s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6
+
+field rd names:gpr
+field rs1 names:gpr
+field rs2 names:gpr
+field shamt dec
+field nbits dec
+
+# Xh3bextm: extract (nbits + 1) contiguous bits (`1..=8`) from rs1 >> shamt/rs2.
+h3.bextm  rd,rs1,rs2,{nbits + 1}   | 000 nbits:3 0 rs2:5 rs1:5 000 rd:5 0001011 => rd = bextm(rs1, rs2, %nbits)
+h3.bextmi rd,rs1,shamt,{nbits + 1} | 000 nbits:3 0 shamt:5 rs1:5 100 rd:5 0001011 => rd = bextm(rs1, %shamt, %nbits)

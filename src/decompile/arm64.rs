@@ -20,6 +20,11 @@ pub const FP: u8 = 29;
 pub const LR: u8 = 30;
 pub const V0: u8 = 32;
 
+/// A 64-bit number to be converted as an unsigned one.
+pub(super) fn unsigned64(x: Expr) -> Expr {
+    Expr::Call(Box::new(Callee::Named("__u64".into())), vec![x])
+}
+
 pub fn reg_name(r: u8, w: u8) -> String {
     match r {
         SP => "sp".into(),
@@ -235,7 +240,7 @@ fn gap_root(
             continue;
         }
         let off = (p - start) as usize;
-        let w = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
+        let Some(w) = crate::util::bytes::u32_le(code, off) else { break };
         if w == 0 || w == 0xd503_201f || tried.contains(&p) || pool.contains(&p) {
             p += 4;
             continue;
@@ -651,11 +656,7 @@ enum FlagsBy {
     FCmp,
 }
 
-pub struct Lifter<'a> {
-    // (Not read yet: kept so the AArch64 lifter takes what x86's does,
-    // for the code review to settle.)
-    #[allow(dead_code)]
-    ctx: &'a Ctx<'a>,
+pub struct Lifter {
     flags_by: FlagsBy,
     /// Whether the next `fccmp` may be lifted: none of the conditions that
     /// read its flags would read its fixed NZCV wrongly (see `fccmp_safe`).
@@ -689,15 +690,20 @@ pub(super) fn teb_offset(a: &Expr) -> Option<u64> {
     }
 }
 
-impl<'a> Lifter<'a> {
-    pub fn new(ctx: &'a Ctx<'a>) -> Lifter<'a> {
+impl Lifter {
+    pub fn new(ctx: &Ctx) -> Lifter {
         Lifter {
-            ctx,
             flags_by: FlagsBy::Other,
             fccmp_ok: false,
             fccmp_less: None,
             fused: ctx.compilable.get() && !crate::switches::on("KIRE_ARM64_FMA_IN_TWO"),
         }
+    }
+
+    /// Reset tracked flag-producer state (e.g. after `svc` updates `PSTATE.C`
+    /// directly via BSD's carry-flag error convention).
+    pub fn reset_flags_by(&mut self) {
+        self.flags_by = FlagsBy::Other;
     }
 
     /// A general register read at a width (register 31 is zero).
@@ -2011,10 +2017,18 @@ impl<'a> Lifter<'a> {
                     }
                     _ => return None,
                 };
-                let src = if ins.opcode == O::UCVTF {
-                    Expr::zext(src, from, 8)
+                // (An unsigned number of 64 bits is said to be one, `(double)
+                // (uint64_t)x`: it was converted as a signed one, and what is
+                // past 2^63 came out negative. Change 1108,
+                // `KIRE_UCVTF_SIGNED`.)
+                let (src, from) = if ins.opcode != O::UCVTF {
+                    (src, from)
+                } else if crate::switches::on("KIRE_UCVTF_SIGNED") {
+                    (Expr::zext(src, from, 8), from)
+                } else if from == 8 {
+                    (unsigned64(src), 8)
                 } else {
-                    src
+                    (Expr::zext(src, from, 8), 8)
                 };
                 let mut v = Expr::IntToFloat(Box::new(src), from, w0);
                 // (Fixed point: `scvtf s0, w1, #4` is w1 / 16.)
@@ -2155,7 +2169,7 @@ enum Neon {
     AccBySource,
 }
 
-impl<'a> Lifter<'a> {
+impl Lifter {
     /// A vector (NEON) instruction as its intrinsic, as for SSE on x86:
     /// `v16 = vaddq_s32(v16, v17)`.
     fn neon(&self, ins: &Instruction, pc: u64) -> Option<Vec<StmtKind>> {

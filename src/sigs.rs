@@ -613,6 +613,8 @@ pub fn target_of(obj: &crate::model::Obj) -> (&'static str, &'static str) {
         Arch::Aarch64 => "aarch64",
         Arch::Arm => "arm",
         Arch::Mips => "mips",
+        Arch::RiscV32 => "riscv32",
+        Arch::RiscV64 => "riscv64",
         Arch::Other => "other",
     };
     let os = if obj.format_name.starts_with("pe") || obj.format_name.starts_with("coff") {

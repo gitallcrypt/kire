@@ -371,13 +371,13 @@ fn finish(base: &Base, pieces: Vec<Piece>, blocks: &[Block], min_len: usize, out
     for mut run in runs {
         // Later stores win where they overlap.
         run.sort_by_key(|&i| pieces[i].at);
-        let start = run.iter().map(|&i| pieces[i].off).min().unwrap();
+        let Some(start) = run.iter().map(|&i| pieces[i].off).min() else { continue };
         let compose = |run: &[usize]| -> Vec<u8> {
             let stop = run
                 .iter()
                 .map(|&i| pieces[i].off + pieces[i].bytes.len() as i64)
                 .max()
-                .unwrap();
+                .unwrap_or(start);
             let mut bytes = vec![0u8; (stop - start) as usize];
             for &i in run {
                 let p = &pieces[i];

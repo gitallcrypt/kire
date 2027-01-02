@@ -31,6 +31,7 @@ pub mod dataview;
 pub mod db;
 pub mod debuginfo;
 pub mod decompile;
+pub mod dex;
 pub mod disasm;
 pub mod dotnet;
 pub mod dumps;
@@ -51,6 +52,7 @@ pub mod lx_ordinals;
 pub mod model;
 pub mod mz;
 pub mod ne;
+pub mod cofflink;
 pub mod objlink;
 pub mod packing;
 pub mod pointers;
@@ -87,6 +89,9 @@ pub fn build_symmap_with(
         model::Arch::X86 | model::Arch::X86_64 => disasm::x86::plt_symbols(obj, &got.plt_names),
         model::Arch::Aarch64 => disasm::arm64::plt_symbols(obj, &got.plt_names),
         model::Arch::Arm => disasm::arm32::plt_symbols(obj, &got.plt_names),
+        model::Arch::RiscV32 | model::Arch::RiscV64 => {
+            disasm::riscv::plt_symbols(obj, &got.plt_names)
+        }
         model::Arch::Mips | model::Arch::Other => Vec::new(),
     };
     if let Some(d) = debug.filter(|d| d.kind == debuginfo::Kind::Pdb) {
@@ -164,6 +169,9 @@ pub fn decompile_bytes(path: &str, data: &[u8]) -> Result<String, String> {
     }
     if let Some(pyc) = obj.pyc() {
         return Ok(pyc::decompile::decompile_file(pyc));
+    }
+    if let Some(dex) = obj.dex() {
+        return Ok(dex::decompile::decompile_dex(dex));
     }
     if let Some(asm) = obj.dotnet() {
         return Ok(dotnet::decompile::decompile_assembly(&obj, asm));

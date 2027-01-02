@@ -201,6 +201,13 @@ fn dump_elf<Elf: FileHeader<Endian = Endianness>>(
             out.push_str(&text);
         }
     }
+    if f.elf_header().e_machine(endian) == object::elf::EM_RISCV {
+        let ef: u32 = f.elf_header().e_flags(endian).0;
+        let _ = writeln!(out, "{}", crate::disasm::riscv::private_flags(ef));
+        if let Some(arch) = crate::disasm::riscv::arch_attr(obj) {
+            let _ = writeln!(out, "Tag_RISCV_arch: {arch}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,118 @@
+# T-Head / XuanTie vendor custom extensions (`XTheadBa`, `XTheadBb`,
+# `XTheadBs`, `XTheadCondMov`, `XTheadMac`, `XTheadMemIdx`, `XTheadMemPair`),
+# formatted as GNU objdump 2.42 prints them.
+# Gated by `RiscvExts::xthead` (detected from `.riscv.attributes` /
+# `PT_RISCV_ATTRIBUTES` or enabled via `-M xthead`).
+# See isa/gen.rs for the format.
+
+width 32
+dispatch 6:0
+pc_bias 0
+module xthead_generated
+levels rv32 rv64
+
+names gpr zero ra sp gp tp t0 t1 t2 s0/fp s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6
+
+field rd names:gpr
+field rd2 names:gpr
+field rs1 names:gpr
+field rs2 names:gpr
+field imm2 dec
+field simm5 sdec
+field shamt dec
+field msb dec
+field lsb dec
+
+# ------------------------------------------------------- XTheadBa
+th.addsl  rd,rs1,rs2,imm2      | 00000 imm2:2 rs2:5 rs1:5 001 rd:5 0001011 => rd = rs1 + (rs2 << %imm2)
+
+# ------------------------------------------------------- XTheadBb
+th.srri   rd,rs1,shamt         | 000100 shamt:6 rs1:5 001 rd:5 0001011 @rv64 => rd = ror(rs1, %shamt)
+th.srri   rd,rs1,shamt         | 0001000 shamt:5 rs1:5 001 rd:5 0001011 @=rv32 => rd = ror(rs1, %shamt)
+th.srriw  rd,rs1,shamt         | 0001010 shamt:5 rs1:5 001 rd:5 0001011 @rv64 => rd = rorw(rs1, %shamt)
+th.ext    rd,rs1,msb,lsb       | msb:6 lsb:6 rs1:5 010 rd:5 0001011 @rv64 => rd = bfx(rs1, %msb, %lsb, 1)
+th.ext    rd,rs1,msb,lsb       | 0 msb:5 0 lsb:5 rs1:5 010 rd:5 0001011 @=rv32 => rd = bfx(rs1, %msb, %lsb, 1)
+th.extu   rd,rs1,msb,lsb       | msb:6 lsb:6 rs1:5 011 rd:5 0001011 @rv64 => rd = bfx(rs1, %msb, %lsb, 0)
+th.extu   rd,rs1,msb,lsb       | 0 msb:5 0 lsb:5 rs1:5 011 rd:5 0001011 @=rv32 => rd = bfx(rs1, %msb, %lsb, 0)
+th.tstnbz rd,rs1               | 1000000 00000 rs1:5 001 rd:5 0001011 => rd = ~orc_b(rs1)
+th.rev    rd,rs1               | 1000001 00000 rs1:5 001 rd:5 0001011 => rd = bswap(rs1)
+th.ff0    rd,rs1               | 1000010 00000 rs1:5 001 rd:5 0001011 => rd = clz(~rs1)
+th.ff1    rd,rs1               | 1000011 00000 rs1:5 001 rd:5 0001011 => rd = clz(rs1)
+th.revw   rd,rs1               | 1001000 00000 rs1:5 001 rd:5 0001011 @rv64 => rd = bswapw(rs1)
+
+# ------------------------------------------------------- XTheadBs
+th.tst    rd,rs1,shamt         | 100010 shamt:6 rs1:5 001 rd:5 0001011 @rv64 => rd = (rs1 >> %shamt) & 1
+th.tst    rd,rs1,shamt         | 1000100 shamt:5 rs1:5 001 rd:5 0001011 @=rv32 => rd = (rs1 >> %shamt) & 1
+
+# ------------------------------------------------------- XTheadCondMov
+th.mveqz  rd,rs1,rs2           | 0100000 rs2:5 rs1:5 001 rd:5 0001011 => rd = select(eq(rs2, 0), rs1, rd)
+th.mvnez  rd,rs1,rs2           | 0100001 rs2:5 rs1:5 001 rd:5 0001011 => rd = select(ne(rs2, 0), rs1, rd)
+
+# ------------------------------------------------------- XTheadMac
+th.mula   rd,rs1,rs2           | 0010000 rs2:5 rs1:5 001 rd:5 0001011 => rd = rd + rs1 * rs2
+th.muls   rd,rs1,rs2           | 0010001 rs2:5 rs1:5 001 rd:5 0001011 => rd = rd - rs1 * rs2
+th.mulaw  rd,rs1,rs2           | 0010010 rs2:5 rs1:5 001 rd:5 0001011 @rv64 => rd = addw(rd, mulw(rs1, rs2))
+th.mulsw  rd,rs1,rs2           | 0010011 rs2:5 rs1:5 001 rd:5 0001011 @rv64 => rd = subw(rd, mulw(rs1, rs2))
+th.mulah  rd,rs1,rs2           | 0010100 rs2:5 rs1:5 001 rd:5 0001011 => rd = addw(rd, mulw(sext(rs1, 2), sext(rs2, 2)))
+th.mulsh  rd,rs1,rs2           | 0010101 rs2:5 rs1:5 001 rd:5 0001011 => rd = subw(rd, mulw(sext(rs1, 2), sext(rs2, 2)))
+
+# ------------------------------------------------------- XTheadMemIdx (register-indexed)
+th.lrb    rd,rs1,rs2,imm2      | 00000 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 => rd = load(rs1 + (rs2 << %imm2), 1, 1)
+th.lrh    rd,rs1,rs2,imm2      | 00100 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 => rd = load(rs1 + (rs2 << %imm2), 2, 1)
+th.lrw    rd,rs1,rs2,imm2      | 01000 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 => rd = load(rs1 + (rs2 << %imm2), 4, 1)
+th.lrd    rd,rs1,rs2,imm2      | 01100 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (rs2 << %imm2), 8, 1)
+th.lrbu   rd,rs1,rs2,imm2      | 10000 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 => rd = load(rs1 + (rs2 << %imm2), 1, 0)
+th.lrhu   rd,rs1,rs2,imm2      | 10100 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 => rd = load(rs1 + (rs2 << %imm2), 2, 0)
+th.lrwu   rd,rs1,rs2,imm2      | 11000 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (rs2 << %imm2), 4, 0)
+
+th.lurb   rd,rs1,rs2,imm2      | 00010 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (zext32(rs2) << %imm2), 1, 1)
+th.lurh   rd,rs1,rs2,imm2      | 00110 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (zext32(rs2) << %imm2), 2, 1)
+th.lurw   rd,rs1,rs2,imm2      | 01010 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (zext32(rs2) << %imm2), 4, 1)
+th.lurd   rd,rs1,rs2,imm2      | 01110 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (zext32(rs2) << %imm2), 8, 1)
+th.lurbu  rd,rs1,rs2,imm2      | 10010 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (zext32(rs2) << %imm2), 1, 0)
+th.lurhu  rd,rs1,rs2,imm2      | 10110 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (zext32(rs2) << %imm2), 2, 0)
+th.lurwu  rd,rs1,rs2,imm2      | 11010 imm2:2 rs2:5 rs1:5 100 rd:5 0001011 @rv64 => rd = load(rs1 + (zext32(rs2) << %imm2), 4, 0)
+
+th.srb    rd,rs1,rs2,imm2      | 00000 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 => store(rs1 + (rs2 << %imm2), 1, rd)
+th.srh    rd,rs1,rs2,imm2      | 00100 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 => store(rs1 + (rs2 << %imm2), 2, rd)
+th.srw    rd,rs1,rs2,imm2      | 01000 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 => store(rs1 + (rs2 << %imm2), 4, rd)
+th.srd    rd,rs1,rs2,imm2      | 01100 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 @rv64 => store(rs1 + (rs2 << %imm2), 8, rd)
+
+th.surb   rd,rs1,rs2,imm2      | 00010 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 @rv64 => store(rs1 + (zext32(rs2) << %imm2), 1, rd)
+th.surh   rd,rs1,rs2,imm2      | 00110 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 @rv64 => store(rs1 + (zext32(rs2) << %imm2), 2, rd)
+th.surw   rd,rs1,rs2,imm2      | 01010 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 @rv64 => store(rs1 + (zext32(rs2) << %imm2), 4, rd)
+th.surd   rd,rs1,rs2,imm2      | 01110 imm2:2 rs2:5 rs1:5 101 rd:5 0001011 @rv64 => store(rs1 + (zext32(rs2) << %imm2), 8, rd)
+
+# ------------------------------------------------------- XTheadMemIdx (pre/post-increment)
+th.lbib   rd,(rs1),simm5,imm2  | 00001 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; rd = load(a, 1, 1)
+th.lhib   rd,(rs1),simm5,imm2  | 00101 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; rd = load(a, 2, 1)
+th.lwib   rd,(rs1),simm5,imm2  | 01001 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; rd = load(a, 4, 1)
+th.ldib   rd,(rs1),simm5,imm2  | 01101 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 @rv64 => let a = rs1 + (%simm5 << %imm2); rs1 = a; rd = load(a, 8, 1)
+th.lbuib  rd,(rs1),simm5,imm2  | 10001 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; rd = load(a, 1, 0)
+th.lhuib  rd,(rs1),simm5,imm2  | 10101 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; rd = load(a, 2, 0)
+th.lwuib  rd,(rs1),simm5,imm2  | 11001 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 @rv64 => let a = rs1 + (%simm5 << %imm2); rs1 = a; rd = load(a, 4, 0)
+
+th.lbia   rd,(rs1),simm5,imm2  | 00011 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let v = load(rs1, 1, 1); rs1 = rs1 + (%simm5 << %imm2); rd = v
+th.lhia   rd,(rs1),simm5,imm2  | 00111 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let v = load(rs1, 2, 1); rs1 = rs1 + (%simm5 << %imm2); rd = v
+th.lwia   rd,(rs1),simm5,imm2  | 01011 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let v = load(rs1, 4, 1); rs1 = rs1 + (%simm5 << %imm2); rd = v
+th.ldia   rd,(rs1),simm5,imm2  | 01111 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 @rv64 => let v = load(rs1, 8, 1); rs1 = rs1 + (%simm5 << %imm2); rd = v
+th.lbuia  rd,(rs1),simm5,imm2  | 10011 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let v = load(rs1, 1, 0); rs1 = rs1 + (%simm5 << %imm2); rd = v
+th.lhuia  rd,(rs1),simm5,imm2  | 10111 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 => let v = load(rs1, 2, 0); rs1 = rs1 + (%simm5 << %imm2); rd = v
+th.lwuia  rd,(rs1),simm5,imm2  | 11011 imm2:2 simm5:5 rs1:5 100 rd:5 0001011 @rv64 => let v = load(rs1, 4, 0); rs1 = rs1 + (%simm5 << %imm2); rd = v
+
+th.sbib   rd,(rs1),simm5,imm2  | 00001 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; store(a, 1, rd)
+th.shib   rd,(rs1),simm5,imm2  | 00101 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; store(a, 2, rd)
+th.swib   rd,(rs1),simm5,imm2  | 01001 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 => let a = rs1 + (%simm5 << %imm2); rs1 = a; store(a, 4, rd)
+th.sdib   rd,(rs1),simm5,imm2  | 01101 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 @rv64 => let a = rs1 + (%simm5 << %imm2); rs1 = a; store(a, 8, rd)
+
+th.sbia   rd,(rs1),simm5,imm2  | 00011 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 => store(rs1, 1, rd); rs1 = rs1 + (%simm5 << %imm2)
+th.shia   rd,(rs1),simm5,imm2  | 00111 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 => store(rs1, 2, rd); rs1 = rs1 + (%simm5 << %imm2)
+th.swia   rd,(rs1),simm5,imm2  | 01011 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 => store(rs1, 4, rd); rs1 = rs1 + (%simm5 << %imm2)
+th.sdia   rd,(rs1),simm5,imm2  | 01111 imm2:2 simm5:5 rs1:5 101 rd:5 0001011 @rv64 => store(rs1, 8, rd); rs1 = rs1 + (%simm5 << %imm2)
+
+# ------------------------------------------------------- XTheadMemPair
+th.lwd    rd,rd2,(rs1),imm2,3  | 11100 imm2:2 rd2:5 rs1:5 100 rd:5 0001011 => let b = rs1 + (%imm2 << 3); rd = load(b, 4, 1); rd2 = load(b + 4, 4, 1)
+th.lwud   rd,rd2,(rs1),imm2,3  | 11110 imm2:2 rd2:5 rs1:5 100 rd:5 0001011 @rv64 => let b = rs1 + (%imm2 << 3); rd = load(b, 4, 0); rd2 = load(b + 4, 4, 0)
+th.ldd    rd,rd2,(rs1),imm2,4  | 11111 imm2:2 rd2:5 rs1:5 100 rd:5 0001011 @rv64 => let b = rs1 + (%imm2 << 4); rd = load(b, 8, 1); rd2 = load(b + 8, 8, 1)
+th.swd    rd,rd2,(rs1),imm2,3  | 11100 imm2:2 rd2:5 rs1:5 101 rd:5 0001011 => let b = rs1 + (%imm2 << 3); store(b, 4, rd); store(b + 4, 4, rd2)
+th.sdd    rd,rd2,(rs1),imm2,4  | 11111 imm2:2 rd2:5 rs1:5 101 rd:5 0001011 @rv64 => let b = rs1 + (%imm2 << 4); store(b, 8, rd); store(b + 8, 8, rd2)

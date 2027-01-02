@@ -1,0 +1,100 @@
+# RISC-V 16-bit compressed (RVC / C extension) instructions for RV32C and
+# RV64C, printed with GNU objdump 2.42's standard aliases.
+# See isa/gen.rs for the format; 32-bit instructions live in isa/riscv.isa.
+
+width 16
+dispatch 1:0
+pc_bias 0
+module c_generated
+levels rv32 rv64
+
+names gpr zero ra sp gp tp t0 t1 t2 s0/fp s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6
+names gprc s0/fp s1 a0 a1 a2 a3 a4 a5
+names fpr ft0 ft1 ft2 ft3 ft4 ft5 ft6 ft7 fs0 fs1 fa0 fa1 fa2 fa3 fa4 fa5 fa6 fa7 fs2 fs3 fs4 fs5 fs6 fs7 fs8 fs9 fs10 fs11 ft8 ft9 ft10 ft11
+names fprc fs0 fs1 fa0 fa1 fa2 fa3 fa4 fa5
+
+field rd names:gpr
+field rs1 names:gpr
+field rs2 names:gpr
+field rdc names:gprc
+field rs1c names:gprc
+field rs2c names:gprc
+field frd names:fpr
+field frs2 names:fpr
+field frdc names:fprc
+field frs2c names:fprc
+field simm sdec
+field uimm dec
+field nzuimm dec
+field nzimm sdec
+field clui dec
+field shamt dec
+field boff branch_byte
+field joff branch_byte
+
+# ------------------------------------------------------- Quadrant 0 (00)
+addi   rdc,"sp,"nzuimm       | 000 nzuimm[5:4] nzuimm[9:6] nzuimm[2] nzuimm[3] rdc:3 00 ?nzuimm != 0 => rdc = sp + %nzuimm
+fld    frdc,uimm(rs1c)       | 001 uimm[5:3] rs1c:3 uimm[7:6] frdc:3 00 => setfc(8, %frdc, loadf(rs1c + %uimm, 8))
+lw     rdc,uimm(rs1c)        | 010 uimm[5:3] rs1c:3 uimm[2] uimm[6] rdc:3 00 => rdc = load(rs1c + %uimm, 4, 1)
+flw    frdc,uimm(rs1c)       | 011 uimm[5:3] rs1c:3 uimm[2] uimm[6] frdc:3 00 @=rv32 => setfc(4, %frdc, loadf(rs1c + %uimm, 4))
+ld     rdc,uimm(rs1c)        | 011 uimm[5:3] rs1c:3 uimm[7:6] rdc:3 00 @rv64 => rdc = load(rs1c + %uimm, 8, 1)
+# Zcb byte/halfword compressed loads & stores
+lbu    rdc,uimm(rs1c)        | 100 000 rs1c:3 uimm[0] uimm[1] rdc:3 00 => rdc = load(rs1c + %uimm, 1, 0)
+lhu    rdc,uimm(rs1c)        | 100 001 rs1c:3 0 uimm[1] rdc:3 00 => rdc = load(rs1c + %uimm, 2, 0)
+lh     rdc,uimm(rs1c)        | 100 001 rs1c:3 1 uimm[1] rdc:3 00 => rdc = load(rs1c + %uimm, 2, 1)
+sb     rs2c,uimm(rs1c)       | 100 010 rs1c:3 uimm[0] uimm[1] rs2c:3 00 => store(rs1c + %uimm, 1, rs2c)
+sh     rs2c,uimm(rs1c)       | 100 011 rs1c:3 0 uimm[1] rs2c:3 00 => store(rs1c + %uimm, 2, rs2c)
+fsd    frs2c,uimm(rs1c)      | 101 uimm[5:3] rs1c:3 uimm[7:6] frs2c:3 00 => storef(rs1c + %uimm, 8, getfc(8, %frs2c))
+sw     rs2c,uimm(rs1c)       | 110 uimm[5:3] rs1c:3 uimm[2] uimm[6] rs2c:3 00 => store(rs1c + %uimm, 4, rs2c)
+fsw    frs2c,uimm(rs1c)      | 111 uimm[5:3] rs1c:3 uimm[2] uimm[6] frs2c:3 00 @=rv32 => storef(rs1c + %uimm, 4, getfc(4, %frs2c))
+sd     rs2c,uimm(rs1c)       | 111 uimm[5:3] rs1c:3 uimm[7:6] rs2c:3 00 @rv64 => store(rs1c + %uimm, 8, rs2c)
+
+# ------------------------------------------------------- Quadrant 1 (01)
+nop                          | 000 0 00000 00000 01 => nop()
+addi   rd,rd,simm            | 000 simm[5] rd:5 simm[4:0] 01 ?rd != 0 && simm != 0 => rd = rd + %simm
+jal    joff                  | 001 joff[11] joff[4] joff[9:8] joff[10] joff[6] joff[7] joff[3:1] joff[5] 01 @=rv32 => call(%joff)
+sext.w rd,rd                 | 001 0 rd:5 00000 01 @rv64 ?rd != 0 => rd = sext(rd, 4)
+addiw  rd,rd,simm            | 001 simm[5] rd:5 simm[4:0] 01 @rv64 ?rd != 0 => rd = addw(rd, %simm)
+li     rd,simm               | 010 simm[5] rd:5 simm[4:0] 01 ?rd != 0 => rd = %simm
+addi   "sp,sp,"nzimm         | 011 nzimm[9] 00010 nzimm[4] nzimm[6] nzimm[8:7] nzimm[5] 01 ?nzimm != 0 => sp = sp + %nzimm
+lui    rd,{clui(clui)}       | 011 clui[5] rd:5 clui[4:0] 01 ?rd != 0 && rd != 2 && clui != 0 => rd = upper_c(%clui)
+srli   rdc,rdc,{shamt:x}     | 100 0 00 rdc:3 shamt[4:0] 01 @=rv32 ?shamt != 0 => rdc = rdc >> %shamt
+srli   rdc,rdc,{shamt:x}     | 100 shamt[5] 00 rdc:3 shamt[4:0] 01 @rv64 ?shamt != 0 => rdc = rdc >> %shamt
+srai   rdc,rdc,{shamt:x}     | 100 0 01 rdc:3 shamt[4:0] 01 @=rv32 ?shamt != 0 => rdc = sar(rdc, %shamt)
+srai   rdc,rdc,{shamt:x}     | 100 shamt[5] 01 rdc:3 shamt[4:0] 01 @rv64 ?shamt != 0 => rdc = sar(rdc, %shamt)
+andi   rdc,rdc,simm          | 100 simm[5] 10 rdc:3 simm[4:0] 01 => rdc = rdc & %simm
+sub    rdc,rdc,rs2c          | 100 0 11 rdc:3 00 rs2c:3 01 => rdc = rdc - rs2c
+xor    rdc,rdc,rs2c          | 100 0 11 rdc:3 01 rs2c:3 01 => rdc = rdc ^ rs2c
+or     rdc,rdc,rs2c          | 100 0 11 rdc:3 10 rs2c:3 01 => rdc = rdc | rs2c
+and    rdc,rdc,rs2c          | 100 0 11 rdc:3 11 rs2c:3 01 => rdc = rdc & rs2c
+subw   rdc,rdc,rs2c          | 100 1 11 rdc:3 00 rs2c:3 01 @rv64 => rdc = subw(rdc, rs2c)
+addw   rdc,rdc,rs2c          | 100 1 11 rdc:3 01 rs2c:3 01 @rv64 => rdc = addw(rdc, rs2c)
+# Zcb compressed mul, zero/sign-extend, and bitwise not
+mul    rdc,rdc,rs2c          | 100 1 11 rdc:3 10 rs2c:3 01 => rdc = rdc * rs2c
+zext.b rdc,rdc               | 100 1 11 rdc:3 11 000 01 => rdc = rdc & 255
+sext.b rdc,rdc               | 100 1 11 rdc:3 11 001 01 => rdc = sext(rdc, 1)
+zext.h rdc,rdc               | 100 1 11 rdc:3 11 010 01 => rdc = rdc & 65535
+sext.h rdc,rdc               | 100 1 11 rdc:3 11 011 01 => rdc = sext(rdc, 2)
+zext.w rdc,rdc               | 100 1 11 rdc:3 11 100 01 @rv64 => rdc = zext32(rdc)
+not    rdc,rdc               | 100 1 11 rdc:3 11 101 01 => rdc = ~rdc
+j      joff                  | 101 joff[11] joff[4] joff[9:8] joff[10] joff[6] joff[7] joff[3:1] joff[5] 01 => jump(%joff)
+beqz   rs1c,boff             | 110 boff[8] boff[4:3] rs1c:3 boff[7:6] boff[2:1] boff[5] 01 => branch(eq(rs1c, 0), %boff)
+bnez   rs1c,boff             | 111 boff[8] boff[4:3] rs1c:3 boff[7:6] boff[2:1] boff[5] 01 => branch(ne(rs1c, 0), %boff)
+
+# ------------------------------------------------------- Quadrant 2 (10)
+slli   rd,rd,{shamt:x}       | 000 0 rd:5 shamt[4:0] 10 @=rv32 ?rd != 0 && shamt != 0 => rd = rd << %shamt
+slli   rd,rd,{shamt:x}       | 000 shamt[5] rd:5 shamt[4:0] 10 @rv64 ?rd != 0 && shamt != 0 => rd = rd << %shamt
+fld    frd,uimm"(sp)"        | 001 uimm[5] frd:5 uimm[4:3] uimm[8:6] 10 => setf(8, %frd, loadf(sp + %uimm, 8))
+lw     rd,uimm"(sp)"         | 010 uimm[5] rd:5 uimm[4:2] uimm[7:6] 10 ?rd != 0 => rd = load(sp + %uimm, 4, 1)
+flw    frd,uimm"(sp)"        | 011 uimm[5] frd:5 uimm[4:2] uimm[7:6] 10 @=rv32 => setf(4, %frd, loadf(sp + %uimm, 4))
+ld     rd,uimm"(sp)"         | 011 uimm[5] rd:5 uimm[4:3] uimm[8:6] 10 @rv64 ?rd != 0 => rd = load(sp + %uimm, 8, 1)
+ret                          | 100 0 00001 00000 10 => ret()
+jr     rs1                   | 100 0 rs1:5 00000 10 ?rs1 != 0 => jumpreg(%rs1, 0)
+mv     rd,rs2                | 100 0 rd:5 rs2:5 10 ?rd != 0 && rs2 != 0 => rd = rs2
+ebreak                       | 100 1 00000 00000 10 => stop()
+jalr   rs1                   | 100 1 rs1:5 00000 10 ?rs1 != 0 => callreg(%rs1, 0)
+add    rd,rd,rs2             | 100 1 rd:5 rs2:5 10 ?rd != 0 && rs2 != 0 => rd = rd + rs2
+fsd    frs2,uimm"(sp)"       | 101 uimm[5:3] uimm[8:6] frs2:5 10 => storef(sp + %uimm, 8, getf(8, %frs2))
+sw     rs2,uimm"(sp)"        | 110 uimm[5:2] uimm[7:6] rs2:5 10 => store(sp + %uimm, 4, rs2)
+fsw    frs2,uimm"(sp)"       | 111 uimm[5:2] uimm[7:6] frs2:5 10 @=rv32 => storef(sp + %uimm, 4, getf(4, %frs2))
+sd     rs2,uimm"(sp)"        | 111 uimm[5:3] uimm[8:6] rs2:5 10 @rv64 => store(sp + %uimm, 8, rs2)

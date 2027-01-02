@@ -79,10 +79,10 @@ code ──► discover ──► lift ──► passes ──► split ──�
    branches. An instruction the lifter doesn't know becomes an `__asm`
    statement: nothing is dropped. `lift.rs` cuts the statements into
    blocks the same way for both.
-2. **Prepare** (`mod.rs::prepare_with`): exception landing pads and
+2. **Prepare** (`prepare.rs::prepare_with`): exception landing pads and
    handlers attached, Go's stack check and the stack protector's canary
    recognised, constants read from read-only data.
-3. **Passes** (`passes.rs`, in the order `final_ir` runs them):
+3. **Passes** (`passes.rs` and `passes/`, in the order `final_ir` runs them):
    - `stack`: the stack pointer tracked, stack slots become variables
      (`var_18`), the frame setup goes away;
    - `call_args`, `params`, `returns_with`: the calling convention
@@ -218,7 +218,7 @@ above.
 | `strings/*`, `debuginfo.rs`, `symsrv.rs`, `types/*`, `langmeta/*`, `build.rs`, `eh.rs` | Reading a file |
 | `pointers.rs`, `functions.rs`, `sigs.rs`, `consts.rs`, `dataview.rs`, `cheaders/*`, `hmap.rs`, `util.rs`, `switches.rs`, `progress.rs` | Reading a file |
 | `codesign/*` (DER, CMS and X.509, SHA-1 and RSA checking) | Reading a file: code signatures |
-| `decompile/mod.rs`, `x86.rs`, `arm64.rs`, `arm32.rs`, `mips.rs`, `lift.rs`, `ir.rs`, `passes.rs`, `ssa.rs`, `simplify.rs`, `arith.rs`, `built.rs`, `split.rs`, `structure.rs`, `print/*`, `typing.rs`, `ctypes.rs`, `proto.rs`, `emit.rs`, `neon.rs`, `neon_crypto.rs`, `sse_emu.rs`, `consts.rs`, `compare.rs`, `recover.rs` | The decompiler: one function |
+| `decompile/mod.rs` (the order of the work: `decompile`, `final_ir`), `context.rs` (what is known of the binary, `Ctx`), `prepare.rs`, `summary.rs`, `hints.rs`, `variables.rs`, `exceptions.rs`, `checks.rs`, `chunks.rs`, `go.rs`, `names.rs`, `origins.rs`, `unit.rs` (C that compiles), `x86.rs`, `arm64.rs`, `arm32.rs`, `mips.rs`, `lift.rs`, `ir.rs`, `passes.rs` and `passes/*` (`frame`, `calls`, `params`, `returns`, `summary`, `propagate`, `conditions`, `param_types`, `patterns`), `ssa.rs`, `simplify.rs`, `arith.rs`, `built.rs`, `split.rs`, `structure.rs`, `print/*`, `typing.rs`, `ctypes.rs`, `proto.rs`, `emit.rs`, `neon.rs`, `neon_crypto.rs`, `sse_emu.rs`, `consts.rs`, `compare.rs`, `recover.rs` | The decompiler: one function |
 | `decompile/emulate.rs`, `vmir.rs`, `looked_up.rs`, `unflatten.rs`, `decoders.rs`, `dialogs.rs`, `dispatch.rs`, `chains.rs`, `implied.rs`, `pairs.rs`, `same.rs`, `cfg.rs` | Emulator, devirtualisation, deobfuscation, equivalence |
 | `decompile/analysis.rs`, `decompile/structs.rs` | The decompiler: the whole program |
 | `db/mod.rs`, `extract.rs`, `resolve.rs`, `link.rs`, `analysis.rs`, `libpaths.rs`, `projects.rs`, `jobs.rs` | The project: adding & management |

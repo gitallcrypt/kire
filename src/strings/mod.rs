@@ -307,6 +307,59 @@ fn overlaps(covered: &[(u64, u64)], start: u64, end: u64) -> bool {
 pub fn collect(obj: &Obj, data: &[u8], opts: &Options, syms: &SymMap) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
     let mut covered: Vec<(u64, u64)> = Vec::new();
+    // Dalvik DEX: extract structured MUTF-8 strings from the DEX string pool,
+    // distinguishing bytecode `const-string` literals (`dex-const`) from pool metadata.
+    if let Some(dex) = obj.dex() {
+        let mut const_refs: std::collections::HashMap<u32, Vec<(u64, String)>> = Default::default();
+        for cls in &dex.classes {
+            let (_, simple) = cls.package_and_simple_name();
+            for m in cls.all_methods() {
+                let Some(code) = &m.code else { continue };
+                let mname = dex
+                    .method_id(m)
+                    .map(|mid| mid.name.as_str())
+                    .unwrap_or("unknown");
+                let label = format!("{simple}.{mname}");
+                for ins in crate::dex::bytecode::decode(&code.insns) {
+                    if let crate::dex::bytecode::Operand::String(sidx) = ins.operand {
+                        let addr = code.code_offset + (ins.pc as u64) * 2;
+                        const_refs.entry(sidx).or_default().push((addr, label.clone()));
+                    }
+                }
+            }
+        }
+        for (idx, text) in dex.strings.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            let refs = const_refs.get(&idx_u32);
+            if refs.is_none() && text.len() < opts.scan.min_len {
+                continue;
+            }
+            let xrefs = if opts.xrefs {
+                refs.map(|r| {
+                    r.iter()
+                        .take(32)
+                        .map(|(a, lbl)| (*a, lbl.clone(), "code", 0))
+                        .collect()
+                })
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            found.push(Found {
+                file_off: None,
+                vma: Some(idx as u64),
+                section: None,
+                region: ".dex".into(),
+                byte_len: text.len(),
+                enc: Enc::Utf8,
+                origin: if refs.is_some() { "dex-const" } else { "dex-pool" }.into(),
+                text: text.clone(),
+                xrefs,
+            });
+        }
+        return found;
+    }
+
     // A DOS program: its parts as themselves, the load module's strings
     // at their offsets in it.
     if obj.format_name == "msdos"

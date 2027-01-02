@@ -99,16 +99,23 @@ pub fn callees(conn: &Connection, id: i64, limit: i64) -> rusqlite::Result<Vec<C
          LEFT JOIN functions g ON g.id = c.callee_id
          LEFT JOIN binaries gb ON gb.id = g.binary_id
          LEFT JOIN imports i ON c.import_name IS NOT NULL AND i.id = {CALL_IMPORT}
-         LEFT JOIN symbols s ON s.id = i.resolved_symbol_id
+         LEFT JOIN import_targets it ON it.import_id = i.id
+         LEFT JOIN symbols s ON s.id = COALESCE(it.resolved_symbol_id, i.resolved_symbol_id)
          LEFT JOIN binaries p ON p.id = s.binary_id
          LEFT JOIN functions h ON h.id = (SELECT h2.id FROM functions h2
-              WHERE h2.binary_id = s.binary_id AND h2.address = s.address
-                AND (s.section IS NULL OR h2.section = s.section) LIMIT 1)
+              WHERE h2.binary_id = s.binary_id
+                -- (A Thumb function's symbol is odd, one past its start; but
+                -- a function there, in x86's code, is that one: 1092.)
+                AND h2.address IN (s.address, s.address - (s.address & 1))
+                AND (s.section IS NULL OR h2.section = s.section)
+              ORDER BY h2.address DESC LIMIT 1)
          WHERE c.caller_id = ?1
            -- (Not a jump to its own piece, of a function laid out in
-           -- pieces: that is the function itself.)
-           AND NOT (c.tail = 1 AND g.id IS NOT NULL AND (g.id = c.caller_id OR g.piece_of = c.caller_id))
-         ORDER BY c.site LIMIT ?2",
+           -- pieces: that is the function itself. `IS`: most have no `piece_of`,
+           -- and with `=` no jump to another function was listed until
+           -- change 1086.)
+           AND NOT (c.tail = 1 AND g.id IS NOT NULL AND (g.id = c.caller_id OR g.piece_of IS c.caller_id))
+         ORDER BY c.site, p.id LIMIT ?2",
         lg = label("g"),
         lh = label("h"),
     );
@@ -158,14 +165,24 @@ pub fn callers(conn: &Connection, id: i64, limit: i64) -> rusqlite::Result<Vec<C
         out.push(r?);
     }
     // Callers in other binaries, through an import resolved to this
-    // function's exported symbol.
+    // function's exported symbol (including multi-ABI VM `import_targets`).
     let sql = format!(
-        "SELECT DISTINCT cf.id, cf.binary_id, cb.name, {lc}, cf.address, c.site, i.name, c.tail
+        "SELECT DISTINCT cf.id, cf.binary_id, cb.name, {lc}, cf.address, c.site, ri.name, c.tail
          FROM functions f
-         JOIN symbols s ON s.binary_id = f.binary_id AND s.address = f.address AND s.exported = 1
-         JOIN imports i ON i.resolved_symbol_id = s.id
-         JOIN calls c ON c.binary_id = i.binary_id AND c.import_name = i.name
-              AND (c.import_library IS NULL OR i.library IS NULL OR c.import_library = i.library COLLATE NOCASE)
+         JOIN symbols s ON s.binary_id = f.binary_id
+              AND s.address IN (f.address, f.address + 1)
+              AND (s.address = f.address OR s.address & 1 AND NOT EXISTS
+                   (SELECT 1 FROM functions e WHERE e.binary_id = s.binary_id AND e.address = s.address))
+              AND s.exported = 1
+         JOIN (
+             SELECT binary_id, library, name, resolved_symbol_id
+             FROM imports WHERE resolved_symbol_id IS NOT NULL
+             UNION
+             SELECT i.binary_id, i.library, i.name, it.resolved_symbol_id
+             FROM import_targets it JOIN imports i ON i.id = it.import_id
+         ) ri ON ri.resolved_symbol_id = s.id
+         JOIN calls c ON c.binary_id = ri.binary_id AND c.import_name = ri.name
+              AND (c.import_library IS NULL OR ri.library IS NULL OR c.import_library = ri.library COLLATE NOCASE)
          JOIN functions cf ON cf.id = c.caller_id
          JOIN binaries cb ON cb.id = c.binary_id
          WHERE f.id = ?1 AND cf.import_name IS NULL
@@ -507,6 +524,24 @@ pub fn disassemble(path: &str, sha256: &str, opts: &DisasmOpts) -> Result<Listin
     })
 }
 
+/// Apply persisted `-M` RISC-V extension overrides (stored in the opened
+/// project DB's `meta` table) to `obj` when it is a RISC-V binary.
+pub fn apply_stored_riscv_exts(obj: &crate::model::Obj, sha256: &str) {
+    if !matches!(
+        obj.arch,
+        crate::model::Arch::RiscV32 | crate::model::Arch::RiscV64
+    ) {
+        return;
+    }
+    if let Some(opts) = crate::util::project_files()
+        .into_iter()
+        .rev()
+        .find_map(|p| super::store::read_riscv_exts(&p, sha256))
+    {
+        obj.apply_riscv_ext_options(&opts);
+    }
+}
+
 /// Open the binary at `path` (an archive member as `lib.a(member)`), check
 /// it is the one that was analysed, and run `f` on it (with the path and
 /// the file it was found in).
@@ -521,6 +556,7 @@ pub fn with_binary<T>(
     let bytes = crate::link::linked(&b.data);
     let bytes = crate::objlink::laid_out(&bytes);
     let obj = crate::model::Obj::parse(&b.name, &bytes).map_err(|err| format!("{path}: {err}"))?;
+    apply_stored_riscv_exts(&obj, sha256);
     f(&obj, &b.full, &b.file)
 }
 
@@ -813,6 +849,17 @@ pub fn disassemble_with(
     {
         return Ok(Listing {
             text: crate::pyc::bytecode::disassemble_func(pyc, func),
+            truncated: false,
+            map: Vec::new(),
+            sources: Vec::new(),
+        });
+    }
+    // Android Dalvik `.dex` method: emit Dalvik bytecode listing.
+    if let Some(dex) = obj.dex()
+        && let Some((cls, method)) = dex.method_by_va(address)
+    {
+        return Ok(Listing {
+            text: crate::dex::bytecode::format_method_listing(dex, cls, method),
             truncated: false,
             map: Vec::new(),
             sources: Vec::new(),
@@ -1304,6 +1351,7 @@ pub(crate) fn symbol_map(
         Arch::X86 | Arch::X86_64 => crate::disasm::x86::plt_symbols(obj, &got.plt_names),
         Arch::Aarch64 => crate::disasm::arm64::plt_symbols(obj, &got.plt_names),
         Arch::Arm => crate::disasm::arm32::plt_symbols(obj, &got.plt_names),
+        Arch::RiscV32 | Arch::RiscV64 => crate::disasm::riscv::plt_symbols(obj, &got.plt_names),
         Arch::Mips | Arch::Other => Vec::new(),
     };
     for (addr, name, section, _) in functions {
@@ -1377,10 +1425,20 @@ pub fn call_totals(conn: &Connection, id: i64) -> rusqlite::Result<(i64, i64)> {
     let remote: i64 = conn.query_row(
         "SELECT COUNT(*) FROM (SELECT DISTINCT c.rowid
          FROM functions f
-         JOIN symbols s ON s.binary_id = f.binary_id AND s.address = f.address AND s.exported = 1
-         JOIN imports i ON i.resolved_symbol_id = s.id
-         JOIN calls c ON c.binary_id = i.binary_id AND c.import_name = i.name
-              AND (c.import_library IS NULL OR i.library IS NULL OR c.import_library = i.library COLLATE NOCASE)
+         JOIN symbols s ON s.binary_id = f.binary_id
+              AND s.address IN (f.address, f.address + 1)
+              AND (s.address = f.address OR s.address & 1 AND NOT EXISTS
+                   (SELECT 1 FROM functions e WHERE e.binary_id = s.binary_id AND e.address = s.address))
+              AND s.exported = 1
+         JOIN (
+             SELECT binary_id, library, name, resolved_symbol_id
+             FROM imports WHERE resolved_symbol_id IS NOT NULL
+             UNION
+             SELECT i.binary_id, i.library, i.name, it.resolved_symbol_id
+             FROM import_targets it JOIN imports i ON i.id = it.import_id
+         ) ri ON ri.resolved_symbol_id = s.id
+         JOIN calls c ON c.binary_id = ri.binary_id AND c.import_name = ri.name
+              AND (c.import_library IS NULL OR ri.library IS NULL OR c.import_library = ri.library COLLATE NOCASE)
          JOIN functions cf ON cf.id = c.caller_id
          WHERE f.id = ?1 AND cf.import_name IS NULL)",
         params![id],

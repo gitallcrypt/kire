@@ -549,6 +549,176 @@ pub const RULES: &[(&str, &[&str])] = &[
             "OleInitialize",
         ],
     ),
+    // Java / Android SDK capabilities (used by Dalvik `.dex` and JVM `.class` binaries).
+    (
+        "crypto",
+        &[
+            "Cipher.*",
+            "MessageDigest.*",
+            "Mac.*",
+            "SecretKeySpec.*",
+            "SecretKeyFactory.*",
+            "KeyGenerator.*",
+            "KeyPairGenerator.*",
+            "KeyStore.*",
+            "Signature.*",
+            "SecureRandom.*",
+            "IvParameterSpec.*",
+            "GCMParameterSpec.*",
+            "PBEKeySpec.*",
+        ],
+    ),
+    (
+        "biometric",
+        &[
+            "BiometricPrompt.*",
+            "BiometricManager.*",
+            "FingerprintManager.*",
+            "KeyguardManager.*",
+        ],
+    ),
+    (
+        "clipboard",
+        &[
+            "ClipboardManager.*",
+            "ClipData.*",
+        ],
+    ),
+    (
+        "file-read",
+        &[
+            "FileInputStream.*",
+            "FileReader.*",
+            "RandomAccessFile.*",
+            "ContentResolver.openInputStream",
+            "ContentResolver.openFileDescriptor",
+            "ContentResolver.query",
+            "AssetManager.open*",
+            "Files.read*",
+        ],
+    ),
+    (
+        "file-write",
+        &[
+            "FileOutputStream.*",
+            "FileWriter.*",
+            "ContentResolver.openOutputStream",
+            "ContentResolver.insert",
+            "ContentResolver.update",
+            "Files.write*",
+        ],
+    ),
+    (
+        "file-delete",
+        &[
+            "File.delete",
+            "ContentResolver.delete",
+            "Files.delete*",
+        ],
+    ),
+    (
+        "compression",
+        &[
+            "GZIPInputStream.*",
+            "GZIPOutputStream.*",
+            "Inflater.*",
+            "Deflater.*",
+            "InflaterInputStream.*",
+            "DeflaterOutputStream.*",
+            "ZipInputStream.*",
+            "ZipOutputStream.*",
+            "ZipFile.*",
+        ],
+    ),
+    (
+        "preferences",
+        &[
+            "SharedPreferences.*",
+            "SharedPreferences$Editor.*",
+            "PreferenceManager.*",
+            "SQLiteDatabase.*",
+            "SQLiteOpenHelper.*",
+        ],
+    ),
+    (
+        "network",
+        &[
+            "Socket.*",
+            "DatagramSocket.*",
+            "InetAddress.*",
+        ],
+    ),
+    (
+        "network-server",
+        &[
+            "ServerSocket.*",
+        ],
+    ),
+    (
+        "http",
+        &[
+            "HttpURLConnection.*",
+            "HttpsURLConnection.*",
+            "URL.openConnection",
+            "URL.openStream",
+        ],
+    ),
+    (
+        "tls",
+        &[
+            "SSLContext.*",
+            "SSLSocket.*",
+            "SSLSocketFactory.*",
+            "TrustManagerFactory.*",
+            "X509TrustManager.*",
+        ],
+    ),
+    (
+        "process",
+        &[
+            "Runtime.exec",
+            "ProcessBuilder.*",
+        ],
+    ),
+    (
+        "thread",
+        &[
+            "Thread.start",
+            "Executors.*",
+            "ExecutorService.*",
+            "ThreadPoolExecutor.*",
+            "ScheduledExecutorService.*",
+        ],
+    ),
+    (
+        "dynamic-load",
+        &[
+            "System.loadLibrary",
+            "System.load",
+            "DexClassLoader.*",
+            "PathClassLoader.*",
+            "InMemoryDexClassLoader.*",
+            "Class.forName",
+            "Method.invoke",
+        ],
+    ),
+    (
+        "notification",
+        &[
+            "NotificationManager.*",
+            "NotificationManagerCompat.*",
+        ],
+    ),
+    (
+        "ipc",
+        &[
+            "Context.registerReceiver",
+            "Context.sendBroadcast",
+            "Context.startService",
+            "Context.bindService",
+            "BroadcastReceiver.*",
+        ],
+    ),
 ];
 
 /// The API name a symbol stands for: without leading underscores, symbol
@@ -858,6 +1028,14 @@ pub fn compute_tags(tx: &Transaction) -> rusqlite::Result<usize> {
                     callers.entry(r).or_default().push(caller);
                 }
             }
+        }
+    }
+    // Also propagate capability tags up through resolved virtual/interface calls (`vcalls`).
+    if let Ok(mut st) = tx.prepare("SELECT caller_id, callee_id FROM vcalls")
+        && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+    {
+        for row in rows.flatten() {
+            callers.entry(row.1).or_default().push(row.0);
         }
     }
     // Functions that use known constants (AES's tables, a CRC table):
@@ -1483,52 +1661,72 @@ pub fn store_vcalls(
     binary_id: i64,
     calls: &[crate::decompile::structs::ResolvedCall],
 ) -> Result<(), String> {
-    conn.execute("DELETE FROM vcalls WHERE binary_id = ?1", [binary_id])
+    let deleted = conn
+        .execute("DELETE FROM vcalls WHERE binary_id = ?1", [binary_id])
         .map_err(|e| e.to_string())?;
-    if calls.is_empty() {
+    if calls.is_empty() && deleted == 0 {
         return Ok(());
     }
-    let by_addr: HashMap<u64, i64> = {
+    if !calls.is_empty() {
+        let by_addr: HashMap<u64, i64> = {
+            let mut st = conn
+                .prepare_cached(
+                    "SELECT address, COALESCE(piece_of, id) FROM functions WHERE binary_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = st
+                .query_map([binary_id], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut m = HashMap::default();
+            for r in rows.flatten() {
+                m.insert(r.0, r.1);
+            }
+            m
+        };
         let mut st = conn
             .prepare_cached(
-                "SELECT address, COALESCE(piece_of, id) FROM functions WHERE binary_id = ?1",
+                "INSERT INTO vcalls(binary_id, caller_id, site, callee_id, tail, via_class, slot)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .map_err(|e| e.to_string())?;
-        let rows = st
-            .query_map([binary_id], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?))
-            })
+        for c in calls {
+            let Some(&caller_id) = by_addr.get(&c.caller) else {
+                continue;
+            };
+            let Some(&callee_id) = by_addr.get(&c.callee) else {
+                continue;
+            };
+            st.execute(rusqlite::params![
+                binary_id,
+                caller_id,
+                c.site as i64,
+                callee_id,
+                c.tail as i64,
+                c.via_class.as_deref(),
+                c.slot.map(|s| s as i64),
+            ])
             .map_err(|e| e.to_string())?;
-        let mut m = HashMap::default();
-        for r in rows.flatten() {
-            m.insert(r.0, r.1);
         }
-        m
-    };
-    let mut st = conn
-        .prepare_cached(
-            "INSERT INTO vcalls(binary_id, caller_id, site, callee_id, tail, via_class, slot)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .map_err(|e| e.to_string())?;
-    for c in calls {
-        let Some(&caller_id) = by_addr.get(&c.caller) else {
-            continue;
-        };
-        let Some(&callee_id) = by_addr.get(&c.callee) else {
-            continue;
-        };
-        st.execute(rusqlite::params![
-            binary_id,
-            caller_id,
-            c.site as i64,
-            callee_id,
-            c.tail as i64,
-            c.via_class.as_deref(),
-            c.slot.map(|s| s as i64),
-        ])
-        .map_err(|e| e.to_string())?;
     }
+    // Keep cached `functions.calls` and `functions.callers` counts (used by the
+    // Functions table and `sort=callers` / `sort=calls`) in sync with `vcalls`.
+    conn.execute(
+        "UPDATE functions SET
+            calls = (SELECT COUNT(*) FROM calls c WHERE c.caller_id = functions.id)
+                  + (SELECT COUNT(DISTINCT v.site) FROM vcalls v
+                     WHERE v.caller_id = functions.id
+                       AND NOT EXISTS (
+                           SELECT 1 FROM calls c
+                           WHERE c.caller_id = v.caller_id AND c.site = v.site
+                       )),
+            callers = (SELECT COUNT(*) FROM calls c WHERE c.callee_id = functions.id)
+                    + (SELECT COUNT(*) FROM vcalls v WHERE v.callee_id = functions.id)
+         WHERE binary_id = ?1",
+        [binary_id],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1756,5 +1954,13 @@ mod tests {
         assert!(m.tags("printf").is_empty());
         assert_eq!(m.tags("_system"), vec!["shell"]);
         assert_eq!(m.tags("net/http.(*Client).Do"), vec!["http"]);
+        // Android / Java DEX API symbols
+        assert_eq!(m.tags("Cipher.getInstance"), vec!["crypto"]);
+        assert_eq!(m.tags("SecretKeySpec.<init>"), vec!["crypto"]);
+        assert_eq!(m.tags("BiometricPrompt.authenticate"), vec!["biometric"]);
+        assert_eq!(m.tags("ClipboardManager.setPrimaryClip"), vec!["clipboard"]);
+        assert_eq!(m.tags("SharedPreferences.edit"), vec!["preferences"]);
+        assert_eq!(m.tags("FileOutputStream.<init>"), vec!["file-write"]);
+        assert_eq!(m.tags("BroadcastReceiver.<init>"), vec!["ipc"]);
     }
 }

@@ -19,6 +19,17 @@ use serde_json::{Value, json};
 
 pub use cms::Cert;
 
+/// Parse X.509 certificates embedded in a raw CMS / PKCS #7 SignedData block
+/// (e.g. Android APK `META-INF/*.RSA`, `.DSA`, `.EC`).
+pub fn parse_cms_certs(raw: &[u8]) -> Vec<Cert> {
+    cms::signed(raw).map(|s| s.certs).unwrap_or_default()
+}
+
+/// Parse a single DER-encoded X.509 certificate (e.g. from APK Signature Scheme v2/v3).
+pub fn parse_x509_cert(raw: &[u8]) -> Option<Cert> {
+    cms::cert(raw)
+}
+
 /// One signature found in a binary.
 #[derive(Debug, Default)]
 pub struct Signature {

@@ -67,10 +67,11 @@ impl Blocks {
         b.stmts.extend(stmts);
         if ends {
             self.done.extend(self.cur.take());
-        } else if !next_known {
+        } else if !next_known
+            && let Some(mut b) = self.cur.take()
+        {
             // Runs into something that isn't decoded (the end of the
             // function, or bytes that didn't decode).
-            let mut b = self.cur.take().unwrap();
             b.stmts.push(Stmt::new(
                 StmtKind::Asm {
                     text: format!("/* falls through to {next:#x} */"),

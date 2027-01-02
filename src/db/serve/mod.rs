@@ -478,7 +478,13 @@ fn handle(conn: &Connection, mut req: Request, state: &State) {
             Ok(entries) if !entries.is_empty() => {
                 let zip_bytes = crate::jvm::jar::write_zip(&entries);
                 let base = jar_filter
-                    .and_then(|j| j.strip_suffix(".jar"))
+                    .map(|j| {
+                        j.strip_suffix(".jar")
+                            .or_else(|| j.strip_suffix(".apk"))
+                            .or_else(|| j.strip_suffix(".xapk"))
+                            .or_else(|| j.strip_suffix(".apks"))
+                            .unwrap_or(j)
+                    })
                     .unwrap_or("java-src");
                 let file: String = format!("{base}-src.zip")
                     .chars()

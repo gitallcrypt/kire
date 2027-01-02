@@ -391,11 +391,15 @@ fn dominators(
     idom[entry] = Some(entry);
     let intersect = |idom: &Vec<Option<usize>>, mut a: usize, mut b: usize| -> usize {
         while a != b {
+            // (Both have a dominator, or `intersect` isn't asked; the entry
+            // rather than going round for ever.)
             while index[a] > index[b] {
-                a = idom[a].unwrap();
+                let Some(up) = idom[a] else { return entry };
+                a = up;
             }
             while index[b] > index[a] {
-                b = idom[b].unwrap();
+                let Some(up) = idom[b] else { return entry };
+                b = up;
             }
         }
         a
@@ -640,8 +644,14 @@ impl<'a> Structurer<'a> {
                 }
             }
             if let Some((&x, _)) = exits.iter().max_by_key(|(x, c)| (**c, usize::MAX - **x)) {
-                self.loops.get_mut(&h).unwrap().follow = Some(x);
+                self.set_follow(h, x);
             }
+        }
+    }
+
+    fn set_follow(&mut self, head: usize, follow: usize) {
+        if let Some(l) = self.loops.get_mut(&head) {
+            l.follow = Some(follow);
         }
     }
 
@@ -671,7 +681,7 @@ impl<'a> Structurer<'a> {
                 .filter(|&x| self.small_exit(x).is_none() && self.return_region(x).is_none())
                 .collect();
             if exits.len() >= 2 && rest.len() == 1 && l.follow != Some(rest[0]) {
-                self.loops.get_mut(&h).unwrap().follow = Some(rest[0]);
+                self.set_follow(h, rest[0]);
                 continue;
             }
             // All of them short returns: the one the loop's test at its
@@ -692,7 +702,7 @@ impl<'a> Structurer<'a> {
             {
                 let x = if a == h { b } else { a };
                 if (a == h || b == h) && !l.body.contains(&x) && l.follow != Some(x) {
-                    self.loops.get_mut(&h).unwrap().follow = Some(x);
+                    self.set_follow(h, x);
                 }
             }
         }
@@ -739,7 +749,7 @@ impl<'a> Structurer<'a> {
                 && !self.loops[&h].body.contains(&j)
                 && self.loops[&h].follow != Some(j)
             {
-                self.loops.get_mut(&h).unwrap().follow = Some(j);
+                self.set_follow(h, j);
             }
         }
     }
@@ -3214,8 +3224,8 @@ fn loop_breaks(nodes: &mut Vec<Node>, follow: usize, short: Option<&[Node]>) -> 
     for mut n in std::mem::take(nodes) {
         match &mut n {
             // (The follow a short return: that return, here.)
-            Node::Break if short.is_some() => {
-                out.extend(short.unwrap().iter().cloned());
+            Node::Break if let Some(short) = short => {
+                out.extend(short.iter().cloned());
                 continue;
             }
             Node::Break => {
@@ -3764,8 +3774,14 @@ struct Chain {
 }
 
 impl Chain {
-    /// Is `x` the chain's value (the first test sets it)?
+    /// Is `x` the chain's value (the first test sets it)? (Not a call,
+    /// which each test makes again: `op(re) == 11 || op(re) == 12` isn't
+    /// `switch (op(re))`, RE2 at -O0, where nothing is put inline. Change
+    /// 1095, `KIRE_SWITCH_ON_CALLS`.)
     fn take(&mut self, x: &Expr) -> bool {
+        if x.has_call() && !crate::switches::on("KIRE_SWITCH_ON_CALLS") {
+            return false;
+        }
         match &self.value {
             Some(v) => same_value(v, x),
             None => {
@@ -3963,7 +3979,7 @@ fn breaks_out(nodes: &[Node]) -> bool {
 }
 
 /// The blocks the nodes print.
-fn blocks_in(nodes: &[Node], out: &mut HashSet<usize>) {
+pub(super) fn blocks_in(nodes: &[Node], out: &mut HashSet<usize>) {
     for n in nodes {
         match n {
             Node::Block(b) => {
@@ -4386,8 +4402,18 @@ pub fn merge_tests(f: &mut Func) {
                     continue;
                 }
                 let mut stmt = s.clone();
-                if let StmtKind::Branch(c, _, _) = &mut stmt.kind {
+                // (Where it goes too, past the blocks that only jump, which
+                // are gone after this: linked again by its addresses, the
+                // test led to nothing, and the loop after it was left out as
+                // not reached: spdlog's `for (auto &sink :
+                // sinks_) { try {...} catch (...) {...} catch (...) {...}
+                // }`. Change 1104, `KIRE_MERGED_TEST_TARGETS_KEPT`.)
+                let starts = (f.blocks[to.0].start, f.blocks[to.1].start);
+                if let StmtKind::Branch(c, yes, no) = &mut stmt.kind {
                     *c = tests[i].cond.clone();
+                    if !crate::switches::on("KIRE_MERGED_TEST_TARGETS_KEPT") {
+                        (*yes, *no) = starts;
+                    }
                 }
                 f.blocks.push(Block {
                     start,
@@ -5392,5 +5418,20 @@ mod handler_tests {
         assert!(matches!(&h[&2][..], [Node::Block(2), Node::Block(3), Node::Stmt(_)]));
         assert!(matches!(&h[&6][..], [Node::Block(6), Node::Goto(5)]));
         assert_eq!(h[&1].len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+
+    #[test]
+    fn a_call_is_no_value_of_a_switch() {
+        // `op(re) == 11 || op(re) == 12`: two calls (change 1095).
+        let call = Expr::Call(Box::new(Callee::Named("op".into())), Vec::new());
+        assert!(!Chain::default().take(&call));
+        let mut c = Chain::default();
+        assert!(c.take(&Expr::Loc(Loc::Reg(0))) && c.take(&Expr::Loc(Loc::Reg(0))));
+        assert!(!c.take(&Expr::Loc(Loc::Reg(3))));
     }
 }

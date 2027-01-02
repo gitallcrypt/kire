@@ -88,6 +88,18 @@ impl Printer<'_> {
     /// `name = value` with the register written at the width that matters:
     /// `eax = ...` for a 32-bit write, `al = ...` for a byte merged in.
     fn assign(&self, l: &Loc, e: &Expr) -> String {
+        if let Loc::Stack(o, 16) = l
+            && let Some(t) = self.long_into_slot(*o, e)
+        {
+            return t;
+        }
+        // (A variable of an enumeration's: by the enumerator. Change 1084.)
+        if let Expr::Const(v, w) = if let Expr::Zext(x, ..) = e { &**x } else { e }
+            && let Some(t) = self.enum_var(l)
+            && let Some(t) = self.enumerator_in(&t, *v, *w)
+        {
+            return format!("{} = {t}", self.lvalue(l).0);
+        }
         // (A `float` of a struct passed in an integer's place, Win64's: that
         // member, `xmm3 = s0.m0`, not its bits as a number. Change 1005.)
         if let Expr::Loc(Loc::Stack(o, w @ (4 | 8))) = e
@@ -844,6 +856,19 @@ impl Printer<'_> {
             && matches!(e, Expr::Loc(Loc::Reg(r) | Loc::Web(r, _)) if *r == crate::decompile::x86::RSP)
     }
 
+    /// Is there a variable below stack offset `o` (`buf + sizeof(buf) -
+    /// len`, Mbed TLS's writers of ASN.1)? Then what is counted down from it
+    /// is no `alloca`, which starts where the stack pointer is, below all
+    /// the function's own. Change 1082, `KIRE_BUFFER_END_ALLOCA`.
+    pub(super) fn past_a_variable(&self, o: i64) -> bool {
+        // (32-bit x86 pushes arguments below what it takes: as it was.)
+        self.f.full == 8
+            && !crate::switches::on("KIRE_BUFFER_END_ALLOCA")
+            && (self.stack_vars.keys().next().is_some_and(|s| *s < o)
+                || self.slot_widths.keys().any(|s| *s < o)
+                || self.f.vars.keys().any(|v| matches!(v, crate::decompile::typing::Var::Stack(s) if *s < o)))
+    }
+
     /// `alloca` as the readable view writes it, `__builtin_alloca` in C
     /// that compiles (and the readable view's check).
     pub(super) fn alloca_name(&self) -> &'static str {
@@ -860,6 +885,21 @@ impl Printer<'_> {
         // change 746.)
         let bits = self.struct_results_as_bits(e);
         let e = bits.as_ref().unwrap_or(e);
+        // (A floating point register's variable, read as the `double` it
+        // is: `d0 += x`, not `d0 = d0 + x`. Change 1110.)
+        let whole = match e {
+            Expr::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b, w)
+                if matches!(&**a, Expr::Bits(x, aw, true) if **x == *me && aw == w)
+                    && matches!(me, Expr::Loc(l @ (Loc::Reg(_) | Loc::Web(..)))
+                        if l.reg_base().is_some_and(|r| self.vector(r)
+                            && self.vector_width(r, if let Loc::Web(_, n) = l { *n } else { 0 }) == *w))
+                    && !crate::switches::on("KIRE_FLOAT_COMPOUND_WRITTEN_OUT") =>
+            {
+                Some(Expr::Bin(*op, Box::new(me.clone()), b.clone(), *w))
+            }
+            _ => None,
+        };
+        let e = whole.as_ref().unwrap_or(e);
         // A few flags cleared: which, `c->flags &= ~0x400000000000`, not all
         // the others. (An alignment, `&= -16`, as it is; not bit 31 alone,
         // whose `~` is 32 bits wide in C.) Change 1041,
@@ -1485,6 +1525,32 @@ impl Printer<'_> {
         matches!(e, Expr::Loc(Loc::Stack(o, _)) if self.f.float_slots.contains(o))
     }
 
+    /// C that compiles: a struct of one register another function gives
+    /// (`call`), which this one returns as the number or pointer in it,
+    /// `return number(Out{p}, v).p;`: its bits. Change 1104,
+    /// `KIRE_LIBRARY_STRUCT_TAIL_BARE`.
+    fn struct_member_given(&self, callee: &Callee, call: &str) -> Option<String> {
+        use crate::decompile::proto::TKind;
+        let own = &self.f.proto.as_ref()?.ret;
+        if !self.ctx.compilable.get()
+            || !matches!(own.kind, TKind::Int | TKind::Uint | TKind::Pointer)
+            || crate::switches::on("KIRE_LIBRARY_STRUCT_TAIL_BARE")
+        {
+            return None;
+        }
+        let q = self.ctx.callee_proto(callee)?;
+        let t = &q.ret;
+        let one = t.kind == TKind::Aggregate
+            && matches!(t.size, 1 | 2 | 4 | 8)
+            && !q.ret_memory
+            && !q.ret_parts.iter().any(|x| x.is_float())
+            && !t.text.contains(['[', '{']);
+        one.then(|| {
+            let bits = int_type(t.size as u8, false);
+            format!("((union {{ {}; {bits} i_; }}){{ {call} }}).i_", t.declare("s_").trim_end())
+        })
+    }
+
     /// C that compiles: a small struct the function returns in a
     /// register (Win64's `D3D12_CPU_DESCRIPTOR_HANDLE`, eight bytes in
     /// rax), the value a variable of another type: its bytes, `return
@@ -1492,6 +1558,11 @@ impl Printer<'_> {
     fn struct_ret_bits(&self, e: &Expr) -> Option<String> {
         if !self.ctx.compilable.get() || crate::switches::on("KIRE_STRUCT_TO_REG_BITS_OFF") {
             return None;
+        }
+        if let Expr::Call(c, _) = e
+            && let Some(t) = self.struct_member_given(c, &self.expr(e, 0))
+        {
+            return Some(format!("return {t};"));
         }
         let p = self.f.proto.as_ref()?;
         let t = &p.ret;
@@ -1551,6 +1622,12 @@ impl Printer<'_> {
     }
 
     pub(super) fn store(&self, a: &Expr, v: &Expr, w: u8) -> String {
+        if w == 16
+            && let Expr::StackAddr(o) = a
+            && let Some(t) = self.long_into_slot(*o, v)
+        {
+            return t;
+        }
         // (A struct's floating point register stored: as one, not its bits
         // as a number, which a `double` slot converts. Change 1003.)
         if let Expr::Bits(x, vw, false) = v
@@ -1913,9 +1990,8 @@ impl Printer<'_> {
             }
             Expr::Global(g) if let Some(n) = self.unnamed_global(*g) => n,
             Expr::Global(g)
-                if (self.ctx.name_at)(*g).is_some() && (self.ctx.string_at)(*g).is_none() =>
+                if let Some(n) = (self.ctx.name_at)(*g) && (self.ctx.string_at)(*g).is_none() =>
             {
-                let n = (self.ctx.name_at)(*g).unwrap();
                 self.note_data(&n, *g);
                 // (Or an array the debug information declares, written
                 // whole: C assigns no array, `static DWORD dwRet[2]` cleared
@@ -1996,6 +2072,7 @@ impl Printer<'_> {
                     .unwrap_or_else(|| self.deref_cast(&type_of(w, fl), a, true))
             }
         };
+        let target = Self::as_place(target);
         // Sixteen zero bytes.
         if w == 16
             && (matches!(v, Expr::Const(0, _)) || matches!(v, Expr::FConst(x, _) if *x == 0.0))
@@ -2180,6 +2257,36 @@ impl Printer<'_> {
         }
     }
 
+    /// An AArch64 `long double` put in a slot of sixteen bytes whose parts
+    /// are used too: into the union's whole (`overlay_slots`).
+    fn long_into_slot(&self, o: i64, e: &Expr) -> Option<String> {
+        let e = match e {
+            Expr::Bits(x, 16, _) => &**x,
+            e => e,
+        };
+        if !self.long_double(e) {
+            return None;
+        }
+        let long = self.slot_type(o).is_some_and(|t| t.text.contains("long double"));
+        let into = Expr::Load(Box::new(Expr::StackAddr(o)), if long { crate::decompile::simplify::X87_W } else { 16 }, true);
+        let (into, e) = (self.expr(&into, 0), self.expr(e, 0));
+        Some(if long || !self.ctx.compilable.get() { format!("{into} = {e}") } else { format!("{into} = __vec_ld({e})") })
+    }
+
+    /// An AArch64 `long double`, in a register's variable or worked out.
+    pub(super) fn long_double(&self, e: &Expr) -> bool {
+        const W: u8 = crate::decompile::simplify::X87_W;
+        self.f.conv == crate::decompile::Conv::Aapcs64
+            && match e {
+                Expr::Bits(_, W, true) => true,
+                Expr::Loc(Loc::Reg(r)) => self.vector(*r) && self.vector_width(*r, 0) == W,
+                Expr::Loc(Loc::Web(r, n)) => self.vector(*r) && self.vector_width(*r, *n) == W,
+                Expr::Param(_, W) | Expr::Loc(Loc::Stack(_, W)) => true,
+                Expr::Call(c, _) => self.ctx.callee_proto(c).is_some_and(|p| p.ret.is_quad(self.f.conv)),
+                e => e.is_float() && e.width() == W,
+            }
+    }
+
     /// C that compiles: what a 16-byte stack slot, a vector, is given when
     /// that is a call's `float` or `double`, or a pointer or a number of
     /// eight bytes.
@@ -2194,6 +2301,9 @@ impl Printer<'_> {
             Expr::Bits(x, 16, _) => &**x,
             e => e,
         };
+        if self.long_double(e) {
+            return Some(format!("__vec_ld({})", self.expr(e, 0)));
+        }
         match e {
             // (`-x`, `fabsf(x)`, as the sign idioms print.)
             Expr::Call(..) if let Some((_, _, w)) = super::sign_idiom(self.ctx, e)
@@ -2576,6 +2686,27 @@ impl Printer<'_> {
             self.line(t, &s.addrs);
             return;
         }
+        // `a0 = f(); a0 = (int32_t)a0;`, an `int`'s result in a wider
+        // variable, which C widens the same (RISC-V, `widened_results`).
+        // Change 1112.
+        let before = self.int_result.take();
+        if let StmtKind::Assign(l, Expr::Sext(x, 4, 8)) = &s.kind
+            && before == Some(*l)
+            && matches!(&**x, Expr::Trunc(y, 4) if **y == Expr::Loc(*l))
+            && self.lines.last().is_some_and(|t| t.trim_start().starts_with(&format!("{} = ", self.lvalue(l).0)))
+        {
+            self.pending.extend(s.addrs.iter().copied());
+            return;
+        }
+        if let StmtKind::Call { ret: Some(l), callee, .. } = &s.kind
+            && self.f.conv == crate::decompile::Conv::RiscV64
+            && self
+                .ctx
+                .callee_proto(callee)
+                .is_some_and(|p| p.ret.size == 4 && p.ret.kind == crate::decompile::proto::TKind::Int)
+        {
+            self.int_result = Some(*l);
+        }
         // What a call here decodes, run in the emulator.
         let mut k = 0;
         while k < self.decoded.len() {
@@ -2616,14 +2747,18 @@ impl Printer<'_> {
         }
         // (In a landing pad's clause: what the catch statement does.)
         if self.in_pad_clause > 0
-            && let StmtKind::Call {
-                callee, ret: None, ..
-            } = &s.kind
+            && let StmtKind::Call { callee, ret, .. } = &s.kind
+            && ret.as_ref().is_none_or(|l| self.catch_vars.borrow().contains(l))
             && matches!(
                 self.callee(callee).as_str(),
                 "__cxa_begin_catch" | "__cxa_end_catch" | "___cxa_begin_catch" | "___cxa_end_catch"
             )
         {
+            if let Some(l) = ret {
+                let name = self.lvalue(l).0;
+                self.dropped.push(name);
+                self.dropped.push("exc".into());
+            }
             self.pending.extend(s.addrs.iter().copied());
             return;
         }
@@ -3034,6 +3169,23 @@ impl Printer<'_> {
                             {
                                 format!("*({}*)&({}){{ {call} }}", p.ret.text, int_type(p.ret.size as u8, false))
                             }
+                            _ if let Some(t) = self.struct_member_given(callee, &call) => t,
+                            // (A library's function nothing describes, in
+                            // C one giving a number: `return std::chrono::
+                            // system_clock::now();`. Change 1104,
+                            // `KIRE_LIBRARY_STRUCT_TAIL_BARE`.)
+                            Some(p)
+                                if self.ctx.compilable.get()
+                                    && p.ret.kind == crate::decompile::proto::TKind::Aggregate
+                                    && matches!(p.ret.size, 1 | 2 | 4 | 8)
+                                    && p.ret_parts.len() <= 1
+                                    && !p.ret_parts.iter().any(|x| x.is_float())
+                                    && !matches!(callee, Callee::Ptr(_))
+                                    && self.ctx.callee_proto(callee).is_none()
+                                    && !crate::switches::on("KIRE_LIBRARY_STRUCT_TAIL_BARE") =>
+                            {
+                                format!("*({}*)&({}){{ {call} }}", p.ret.text, int_type(p.ret.size as u8, false))
+                            }
                             // (A vector register's low part, another
                             // function's `double` or `float` by its own
                             // code: `return *(ImVec2*)&(double){ f(x) };`.
@@ -3193,7 +3345,20 @@ impl Printer<'_> {
                                         && self.all_float(&p.ret, 0) == Some(false)))
                                 && p.ret_parts.is_empty()
                                 && !p.ret.text.contains('[')
-                                && !matches!(r, Loc::Stack(..))
+                                // (Or into a slot that is a number, libstdc++'s
+                                // `__merge_without_buffer`: change 1074,
+                                // `KIRE_STRUCT_RESULT_SLOT_OFF`.)
+                                && match r {
+                                    Loc::Stack(o, 4 | 8) => {
+                                        !crate::switches::on("KIRE_STRUCT_RESULT_SLOT_OFF")
+                                            && self.slot_type(*o).is_none_or(|t| {
+                                                use crate::decompile::proto::TKind;
+                                                matches!(t.kind, TKind::Int | TKind::Uint)
+                                            })
+                                    }
+                                    Loc::Stack(..) => false,
+                                    _ => true,
+                                }
                                 && self
                                     .c_type(&Expr::Loc(*r))
                                     .is_none_or(|t| t.kind != crate::decompile::proto::TKind::Aggregate) =>
@@ -3205,6 +3370,14 @@ impl Printer<'_> {
                                 int_type(p.ret.size.min(8) as u8, false)
                             )
                         }
+                        // (An object made, and where it is: change 1093.)
+                        (Some(r), None)
+                            if !self.ctx.compilable.get()
+                                && let Some(made) = call.strip_prefix("&(").and_then(|x| x.strip_suffix(')'))
+                                && let Some((object, _)) = made.split_once(" = ") =>
+                        {
+                            format!("{made}; {} = &{object};", self.lvalue(r).0)
+                        }
                         (Some(r), None) => format!("{} = {call};", self.lvalue(r).0),
                         // The runtime's rethrow (MSVC: no object, no
                         // type): `throw;`.
@@ -3214,6 +3387,18 @@ impl Printer<'_> {
                                 && !crate::switches::on("KIRE_RETHROW_CALL") =>
                         {
                             "throw;".to_string()
+                        }
+                        // (The Itanium runtime's: the object, its type's
+                        // `typeinfo`, its destructor. Change 1093.)
+                        (None, None)
+                            if self.callee(callee).split('@').next() == Some("__cxa_throw")
+                                && args.len() >= 2
+                                && !self.ctx.compilable.get()
+                                && !self.ctx.rust
+                                && !crate::switches::on("KIRE_RETHROW_CALL")
+                                && let Some(ty) = crate::decompile::names::typeinfo_class(&self.expr(&args[1], 15)) =>
+                        {
+                            format!("throw *{}; /* {ty} */", self.expr(&args[0], 15))
                         }
                         (None, None)
                             if matches!(
@@ -3325,6 +3510,9 @@ impl Printer<'_> {
             // here. Change 1003.)
             StmtKind::Return(Some(e)) if let Some(v) = self.struct_returned(e) => {
                 format!("return {v};")
+            }
+            StmtKind::Return(Some(e)) if let Some(t) = self.enum_returned(e) => {
+                format!("return {t};")
             }
             StmtKind::Return(Some(e)) => {
                 // C that compiles: a vector variable returned as the
@@ -3720,6 +3908,36 @@ impl Printer<'_> {
         }
     }
 
+    /// The variables a clause keeps the address of what it caught in:
+    /// given what `__cxa_begin_catch` gives, and nothing else anywhere.
+    /// Change 1105, `KIRE_CAUGHT_BY_ADDRESS`. Of a clause without a name for
+    /// it (`named`), `catch (...)`, those nothing reads.
+    fn caught_in(&self, body: &[Node], pad: bool, named: bool) -> Vec<Loc> {
+        if !pad || self.ctx.compilable.get() || crate::switches::on("KIRE_CAUGHT_BY_ADDRESS") {
+            return Vec::new();
+        }
+        let mut blocks = Default::default();
+        crate::decompile::structure::blocks_in(body, &mut blocks);
+        let own = blocks.iter().flat_map(|&b| &self.f.blocks[b].stmts);
+        let given: Vec<Loc> = own
+            .chain(body.iter().filter_map(|n| if let Node::Stmt(s) = n { Some(s) } else { None }))
+            .filter_map(|s| match &s.kind {
+                StmtKind::Call { callee, ret: Some(l), .. }
+                    if matches!(self.callee(callee).as_str(), "__cxa_begin_catch" | "___cxa_begin_catch") =>
+                {
+                    Some(*l)
+                }
+                _ => None,
+            })
+            .collect();
+        let defs = |l: &Loc| {
+            let all = self.f.blocks.iter().flat_map(|b| &b.stmts);
+            all.filter(|s| s.defs().contains(l) && !matches!(&s.kind, StmtKind::Call { ret, .. } if ret.as_ref() != Some(l))).count()
+        };
+        let read = |l: &Loc| blocks.iter().flat_map(|&b| &self.f.blocks[b].stmts).any(|s| s.uses().contains(l));
+        given.into_iter().filter(|l| defs(l) == 1 && (named || !read(l))).collect()
+    }
+
     /// The innermost open `try` block closed: its clauses, each with its
     /// code (without the return to where the block goes on).
     fn close_try(&mut self) {
@@ -3806,6 +4024,7 @@ impl Printer<'_> {
             ) {
                 body.pop();
             }
+            *self.catch_vars.borrow_mut() = self.caught_in(&body, r.pad.is_some(), caught.is_some());
             let before = self.lines.len();
             if let Some((sel, _)) = r.pad {
                 self.in_pad_clause += 1;

@@ -472,6 +472,13 @@ HOLDOUT = [
          + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
          ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "jsoncpp_test"],
          ["cp", f"{s}/build/bin/jsoncpp_test", f"{out}/jsoncpp"],
+     ],
+     # (And by MSVC, `--msvc --holdout`, change 1085: the Windows
+     # programs' own hold-out, without CMake.)
+     "msvc": True, "msvc_build": lambda s, cc, cxx, fl, out, cfg: [
+         [cxx, "-I", f"{s}/include", "-o", f"{out}/jsoncpp",
+          *(f"{s}/src/lib_json/json_{x}.cpp" for x in ("reader", "value", "writer")),
+          *(f"{s}/src/test_lib_json/{x}.cpp" for x in ("fuzz", "jsontest", "main"))],
      ], "bins": ["jsoncpp"]},
 ]
 
@@ -517,6 +524,13 @@ VISITS = [
          + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
          ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "yaml-cpp-parse"],
          ["cp", f"{s}/build/util/parse", f"{out}/yaml-cpp"],
+     ],
+     # (By MSVC, `--msvc --visit yaml-cpp`, change 1087: C++ with a PDB, to
+     # read. In another of its small programs: two files `parse.cpp` would
+     # be one object file.)
+     "msvc": True, "msvc_build": lambda s, cc, cxx, fl, out, cfg: [
+         [cxx, "-DYAML_CPP_STATIC_DEFINE", "-I", f"{s}/include", "-I", f"{s}/src", "-o", f"{out}/yaml-cpp",
+          *sorted(glob.glob(f"{s}/src/**/*.cpp", recursive=True)), f"{s}/util/read.cpp"],
      ], "bins": ["yaml-cpp"]},
     # C++14 as written lately: smart pointers, maps and vectors of strings,
     # streams, lambdas, exceptions, many small virtual classes. The library
@@ -595,6 +609,40 @@ VISITS = [
          + [f"{s}/imgui{p}.cpp" for p in ("", "_demo", "_draw", "_tables", "_widgets")]
          + ["-o", f"{out}/imgui"],
      ], "bins": ["imgui"]},
+    # A compiler of patterns and four machines that run them: C++ with the
+    # standard library as its authors use it (strings, vectors, maps, sets,
+    # `std::function`, atomics, mutexes, `call_once`), trees walked by
+    # templates of classes, bit sets, sparse arrays. A shared library, the
+    # last version without Abseil.
+    {"name": "re2", "arm64": True, "git": "https://github.com/google/re2.git", "tag": "2023-03-01", "lang": "c++",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         ["cmake", "-S", s, "-B", f"{s}/build", f"-DCMAKE_CXX_COMPILER={cxx}", "-DCMAKE_BUILD_TYPE=None",
+          f"-DCMAKE_CXX_FLAGS={' '.join(fl)}", "-DBUILD_SHARED_LIBS=ON", "-DRE2_BUILD_TESTING=OFF"]
+         + (["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=aarch64"] if is_arm64(cfg) else []),
+         ["cmake", "--build", f"{s}/build", f"-j{JOBS}", "--target", "re2"],
+         ["cp", f"{s}/build/libre2.so.10", f"{out}/re2"],
+     ], "bins": ["re2"]},
+    # Cryptography and TLS in C: numbers of thousands of bits with 128-bit
+    # products, ciphers by tables and by the processor's own instructions,
+    # constant-time selection, ASN.1, state machines, structs of function
+    # pointers. Its three libraries as one.
+    {"name": "mbedtls", "arm64": True, "git": "https://github.com/Mbed-TLS/mbedtls.git", "tag": "v3.6.8", "lang": "c",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         [cc, *fl, "-shared", "-fPIC", f"-I{s}/include", f"-I{s}/library", "-o", f"{out}/mbedtls"]
+         + sorted(glob.glob(f"{s}/library/*.c")),
+     ], "bins": ["mbedtls"]},
+    # Logging in modern C++: {fmt} inside it (templates of variadic
+    # arguments, a formatter for each type, numbers written by tables),
+    # sinks as classes of a virtual base, shared pointers, a thread pool
+    # with a queue, chrono. The library with its own example.
+    {"name": "spdlog", "arm64": True, "git": "https://github.com/gabime/spdlog.git", "tag": "v1.15.3", "lang": "c++",
+     "configs": ["gcc-O2", "clang-O2", "arm64-O2"], "copy": True,
+     "build": lambda s, cc, cxx, fl, out, cfg: [
+         [cxx, *fl, "-std=c++17", "-pthread", "-DSPDLOG_COMPILED_LIB", f"-I{s}/include", f"{s}/example/example.cpp"]
+         + sorted(glob.glob(f"{s}/src/*.cpp")) + ["-o", f"{out}/spdlog"],
+     ], "bins": ["spdlog"]},
 ]
 
 
@@ -798,7 +846,7 @@ def build_msvc(progs, out, config=None):
                 exe = build_nmake(prog, src, os.path.join(out, "build", cfg, prog["name"]), cfg_out, arch, tc.arches[arch]["env"])
                 built += [(cfg, prog["name"], exe, os.path.join(out, "build", cfg, prog["name"]))] if os.path.exists(exe) else []
                 continue
-            for cmd in prog["build"](src, "cc", "c++", [], cfg_out, cfg):
+            for cmd in prog.get("msvc_build", prog["build"])(src, "cc", "c++", [], cfg_out, cfg):
                 argv, exe = to_cl(cmd, tc.arches[arch], cfg_out, obj_dir)
                 exes.append(exe)
                 if os.path.exists(exe):
@@ -2350,7 +2398,7 @@ def main():
     if a.visit:
         a.save = False
     base_path = os.path.join(a.out, f"visit-{a.visit}-first.json") if a.visit else \
-        os.path.join(HERE, "holdout.json" if a.holdout else "baseline.json")
+        os.path.join(HERE, "holdout-msvc.json" if a.holdout and a.msvc else "holdout.json" if a.holdout else "baseline.json")
     base = json.load(open(base_path)) if os.path.exists(base_path) else {}
     bsum = base.get("summary", {})
 
@@ -2614,7 +2662,9 @@ def main():
     # which the compile server's task copies: its measures, never its code.)
     if a.holdout and os.path.isdir(os.path.join(ROOT, "target")):
         # (copyfile: not the mode, which a Windows drive in WSL refuses.)
-        shutil.copyfile(os.path.join(a.out, "holdout-result.json"), os.path.join(ROOT, "target", "holdout-result.json"))
+        # (MSVC's beside the others', not over them.)
+        name = "holdout-msvc-result.json" if a.msvc else "holdout-result.json"
+        shutil.copyfile(os.path.join(a.out, "holdout-result.json"), os.path.join(ROOT, "target", name))
     if a.visit and not IS_WINDOWS and os.path.isdir(os.path.join(ROOT, "target")):
         shutil.copyfile(os.path.join(a.out, result), os.path.join(ROOT, "target", result))
     if a.save:
